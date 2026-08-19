@@ -21,6 +21,25 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# fail-fast: OFF. nextest's default cancels the whole run at the first failing
+# test, which turns a sweep into a tripwire: the run stops, and the report
+# answers "something is broken" instead of "what is broken". That distinction
+# is the difference between one diagnosis and one per iteration.
+#
+# It is the wrong default for THIS workspace specifically. Several tests are
+# load-sensitive -- differentials that boot two VMs, latency bounds that measure
+# a wait, ecosystem probes that bind ports -- so the first failure a saturated
+# host produces is frequently the least interesting one. A preflight sweep once
+# stopped after the first red and left 181 of 13371 tests unrun; a lane's crate
+# sweep stopped at 957 tests on a known flake and hid four real results.
+#
+# Setting it here rather than passing `--no-fail-fast` at each call site is
+# deliberate: the flag has to be remembered, and the runs that most need it --
+# an ad-hoc `cargo nextest run -p <crate>` while chasing a bug -- are exactly
+# the ones typed from memory. `--fail-fast` still works for anyone who wants
+# the old behaviour on one run.
+fail-fast = false
+
 # CLI integration tests frequently launch several DREAM, OTP, Mix, or rebar3
 # subprocesses apiece. Unbounded package parallelism oversubscribes the host
 # before reaching its PID cgroup limit and makes healthy child processes miss

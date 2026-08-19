@@ -55,6 +55,14 @@ just check      # gate plus the fast unit and integration tests
 just preflight  # complete local CI sweep
 ```
 
+`just gate`, `just check`, and the acceptance suite run every step even after
+one fails, list the failures together at the end, and exit non-zero. Read the
+summary rather than the first red line: one run tells you everything the tree
+needs. Test runs default to reporting every failure too, because
+`.config/nextest.toml` sets `fail-fast = false`. The recipes pass
+`--no-fail-fast` to direct `cargo test` invocations, which have no such default
+of their own.
+
 Run focused tests while iterating. Run `just preflight` before a change is
 integrated or pushed. It checks the pinned external tools, builds the
 workspace, runs the nextest and doctest suites, exercises external SDK

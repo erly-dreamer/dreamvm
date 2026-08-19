@@ -301,6 +301,14 @@ just gate        # fmt-check + clippy + check-layers + check-version-stamps -- r
 just preflight   # full local CI sweep -- run before push or when in doubt
 ```
 
+`just gate`, `just check`, `just integrity`, `just compat-cli`, and the
+acceptance suite run EVERY step even after one fails, then list the failures
+together and exit non-zero (`scripts/sweep.sh`). A sweep is a diagnosis, not a
+tripwire: stopping at the first red used to hide the steps below it, so fixing
+one failure only revealed the next. `_guard-cargo-target` remains the one
+abort-first dependency: a wrong Cargo target dir must stop everything before
+the next command writes tens of gigabytes into the worktree.
+
 The ADR 0048 direct-cutover arc uses focused checks plus `just gate` for each
 coherent commit, workspace nextest after each production authority switch, and
 one serialized `just preflight` after the integrated switch and deletion
@@ -377,6 +385,14 @@ one at a time. Doctests stay on `cargo test --doc` (nextest's doctest
 support is gated behind an unbuilt experimental feature). cargo-nextest is
 pinned in `mise.toml` and installed by `mise install` with the other release
 tools.
+
+`.config/nextest.toml` sets `fail-fast = false`, so a bare
+`cargo nextest run -p <crate>` reports every failure rather than cancelling at
+the first. That is the flag most worth not having to remember: the runs that
+need it most are the ad-hoc ones typed while chasing a bug, and this workspace
+has enough load-sensitive tests that the first red on a busy host is often the
+least interesting one. Direct `cargo test` invocations get no such default and
+still need an explicit `--no-fail-fast`; the justfile recipes carry it.
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and oracle

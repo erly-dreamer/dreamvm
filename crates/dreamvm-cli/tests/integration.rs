@@ -29,6 +29,43 @@ struct CapturedOutput {
     stderr: String,
 }
 
+/// Multiply a deadline written for a release build on an idle host by
+/// [`timeout_scale`].
+#[cfg(unix)]
+fn scaled(base: std::time::Duration) -> std::time::Duration {
+    base.mul_f64(timeout_scale())
+}
+
+/// How much slower this build and this machine are than the release build on an
+/// idle host that a scaled deadline is written for.
+///
+/// A test that drives the `dreamvm` binary runs whatever profile the test
+/// binary itself was built with, and for anything that executes BEAM code the
+/// gap between the profiles is not subtle. Measured on the cold `mix test`
+/// below: 3.1s release against 32-35s debug, so roughly ten to one. A deadline
+/// written as one constant therefore describes only one of the two builds, and
+/// the debug build is the one that actually runs in every ordinary sweep.
+///
+/// Load is the second multiplier and the one this cannot know: the same cold
+/// `mix test` measured 33s alone and 85s inside a saturated whole-workspace
+/// run. So the build is handled here, where it is knowable, and
+/// `DREAM_TEST_TIMEOUT_SCALE` (a positive multiplier) covers the host. Raise it
+/// on a loaded CI runner rather than editing the constants, so the numbers keep
+/// describing the work instead of the worst environment anyone has run them in.
+///
+/// This deliberately does NOT scale [`command_output_with_timeout`] for every
+/// caller. A test that makes several subprocess calls has to fit all of them
+/// inside nextest's whole-test cap, so how much of that budget one call may
+/// take is a per-test judgment; only tests that opt in call [`scaled`].
+#[cfg(unix)]
+fn timeout_scale() -> f64 {
+    std::env::var("DREAM_TEST_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(if cfg!(debug_assertions) { 10.0 } else { 1.0 })
+}
+
 #[cfg(unix)]
 fn command_output_with_timeout(
     mut command: std::process::Command,
@@ -7361,9 +7398,25 @@ fn dream_mix_compile_fresh_project_succeeds() {
 /// Keep the launcher basename, shim-first PATH shape, cwd, and cold isolated
 /// Mix state in the test: together they prove the executable is not recursively
 /// selected as Mix's source script.
+///
+/// The budget is a hang bound, not a performance assertion. It is written for a
+/// release build on an idle host and scaled by [`timeout_scale`], because what
+/// this one `mix test` costs is dominated by the build and the host rather than
+/// by anything the test controls: 3.1s release, 32-35s debug alone, 85s debug
+/// inside a saturated whole-workspace sweep. Warming `_build` first does NOT
+/// help -- a warm run measured 32.3s against a cold 32.3s -- because the cost
+/// is Mix's compile pipeline booting on the interpreter once per invocation,
+/// not the 82 lines of Elixir it then compiles. So there is no cold build here
+/// to stop paying, and the deadline has to cover the spread instead.
 #[cfg(unix)]
 #[test]
 fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
+    /// Release-build, idle-host budget for one cold `mix test` through the
+    /// public symlink. Multiplied by [`timeout_scale`]; the debug default
+    /// takes it to 150s, comfortably inside nextest's 180s whole-test cap so
+    /// this deadline fires first and reports the child's output.
+    const COLD_MIX_TEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
     let tmp = tempfile::TempDir::new().expect("create cold Mix test tempdir");
     let shim_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&shim_dir).expect("create shim directory");
@@ -7414,7 +7467,7 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
         .env("HEX_HOME", tmp.path().join("hex-home"));
     let output = command_output_with_timeout(
         command,
-        std::time::Duration::from_secs(90),
+        scaled(COLD_MIX_TEST_BUDGET),
         "DREAM public mix symlink cold test",
     );
 
