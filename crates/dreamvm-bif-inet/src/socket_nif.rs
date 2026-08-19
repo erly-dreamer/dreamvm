@@ -926,6 +926,69 @@ impl SocketRegistryEntry {
     }
 }
 
+/// OTP's `recv(2)` buffer size for a `Length = 0` call, and the control-message
+/// buffer sizes for `recvmsg` and `sendmsg`.
+///
+/// OTP: `ESOCK_RECV_BUFFER_SIZE_DEFAULT`, `ESOCK_RECV_CTRL_BUFFER_SIZE_DEFAULT`,
+/// and `ESOCK_SEND_CTRL_BUFFER_SIZE_DEFAULT` in
+/// `erts/emulator/nifs/common/prim_socket_nif.c`. The 8 KiB read default is the
+/// non-Windows arm; this host is Unix-only.
+const OTP_RECV_BUFFER_SIZE_DEFAULT: usize = 8 * 1024;
+const OTP_RECV_CTRL_BUFFER_SIZE_DEFAULT: usize = 1024;
+const OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT: usize = 1024;
+
+/// The `otp` option level: descriptor-local state OTP keeps beside the socket
+/// rather than in the kernel.
+///
+/// `socket:setopt(S, {otp, _}, _)` never reaches `setsockopt(2)`. OTP answers
+/// these from the esock descriptor itself, which is why they survive on a
+/// socket the kernel knows nothing about and why they are absent from
+/// `socket:supports(options)`.
+///
+/// OTP: `esock_setopt_otp` and `esock_getopt_otp` in
+/// `erts/emulator/nifs/common/prim_socket_nif.c`; the level is encoded by
+/// `prim_socket.erl`'s `enc_sockopt({otp, Opt}, 0)`.
+struct OtpLevel {
+    /// `descP->dbg`. Stored and reported; DREAM emits no esock debug trace.
+    debug: bool,
+    /// `descP->iow`. Stored and reported; DREAM sends no inform-on-wrap
+    /// counter messages.
+    iow: bool,
+    /// `descP->selectRead`. Stored and reported; DREAM's select protocol is
+    /// driven by the caller's own handle rather than by a descriptor-wide
+    /// toggle.
+    select_read: bool,
+    /// `descP->meta.ref`. An arbitrary term only the controlling process may
+    /// write; `None` reports OTP's initial `undefined`.
+    meta: Option<OffHeapTerm>,
+    /// `descP->rNum`: how many `rbufsz`-sized reads a zero-length *stream*
+    /// receive may make. Zero means one read, and makes `getopt` report a bare
+    /// size instead of `{N, Size}`.
+    rnum: u32,
+    /// `descP->rBufSz`.
+    rbufsz: usize,
+    /// `descP->rCtrlSz`.
+    rctrlsz: usize,
+    /// `descP->wCtrlSz`. Stored and reported; DREAM sizes an outbound control
+    /// buffer from the control messages it was handed.
+    wctrlsz: usize,
+}
+
+impl Default for OtpLevel {
+    fn default() -> Self {
+        OtpLevel {
+            debug: false,
+            iow: false,
+            select_read: false,
+            meta: None,
+            rnum: 0,
+            rbufsz: OTP_RECV_BUFFER_SIZE_DEFAULT,
+            rctrlsz: OTP_RECV_CTRL_BUFFER_SIZE_DEFAULT,
+            wctrlsz: OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT,
+        }
+    }
+}
+
 struct Slot {
     registry: SocketRegistryEntry,
     /// The descriptor number `{otp, fd}` reports.
@@ -940,7 +1003,12 @@ struct Slot {
     /// protocol is resolved by socket type when the slot is created, as the
     /// OTP socket descriptor does after `socket(2)` succeeds.
     protocol: i32,
-    owner: Option<Pid>,
+    /// The controlling process. `{otp, controlling_process}` moves it, so it
+    /// is not fixed at open time: a descriptor outlives the process that
+    /// created it and dies with whoever holds it now.
+    owner: Mutex<Option<Pid>>,
+    /// The `otp` option level's descriptor-local state.
+    otp: Mutex<OtpLevel>,
     state: Mutex<SockState>,
     bound: AtomicBool,
     /// Set by a successful `listen` on a message-oriented descriptor, whose
@@ -982,7 +1050,8 @@ impl Slot {
             domain,
             typ,
             protocol,
-            owner,
+            owner: Mutex::new(owner),
+            otp: Mutex::new(OtpLevel::default()),
             state: Mutex::new(state),
             bound: AtomicBool::new(false),
             listening: AtomicBool::new(false),
@@ -998,6 +1067,42 @@ impl Slot {
             write_queue: Mutex::new(OperationQueue::default()),
             active_sendfile: Mutex::new(None),
         }
+    }
+
+    /// The process that currently controls this descriptor.
+    fn owner(&self) -> Option<Pid> {
+        self.owner.lock().expect("socket owner poisoned").clone()
+    }
+
+    /// Whether `pid` is the current controlling process.
+    ///
+    /// OTP compares the caller against `descP->ctrlPid` before honouring
+    /// `{otp, controlling_process}` or `{otp, meta}`, and answers
+    /// `{error, {invalid, not_owner}}` otherwise.
+    fn is_owner(&self, pid: Option<&Pid>) -> bool {
+        self.owner.lock().expect("socket owner poisoned").as_ref() == pid
+    }
+
+    /// Buffer plan for a `Length = 0` receive: how many reads, and how large.
+    ///
+    /// One read of `rBufSz` for a datagram; up to `rNum` of them for a stream,
+    /// which is the only shape `recv_check_full_maybe_done` continues.
+    fn zero_length_read_plan(&self) -> (u32, usize) {
+        let otp = self.otp.lock().expect("socket otp options poisoned");
+        (otp.rnum.max(1), otp.rbufsz)
+    }
+
+    /// `descP->rBufSz`: the buffer a `Length = 0` receive fills.
+    fn recv_buffer_size(&self) -> usize {
+        self.otp.lock().expect("socket otp options poisoned").rbufsz
+    }
+
+    /// `descP->rCtrlSz`: the control buffer `recvmsg` offers the kernel.
+    fn recv_ctrl_buffer_size(&self) -> usize {
+        self.otp
+            .lock()
+            .expect("socket otp options poisoned")
+            .rctrlsz
     }
 }
 
@@ -1068,6 +1173,10 @@ struct ClosedInfo {
     counters: SocketCounters,
     /// Whether the socket had been bound, which adds `bound` to the read states.
     bound: bool,
+    /// The registry toggle at close time. `esock_getopt_otp_use_registry` is
+    /// the one `otp`-level read with no open check, so it still answers after
+    /// `close`.
+    use_registry: bool,
 }
 
 /// Live modern `socket` resources owned by one VM.
@@ -1219,7 +1328,7 @@ impl PrimSocketRegistry {
             .lock()
             .expect("prim_socket registry poisoned")
             .iter()
-            .filter_map(|(key, slot)| (slot.owner.as_ref() == Some(owner)).then_some(*key))
+            .filter_map(|(key, slot)| (slot.owner().as_ref() == Some(owner)).then_some(*key))
             .collect();
         let mut closed = 0;
         for key in &victims {
@@ -4013,7 +4122,7 @@ fn ps_recv_datagram(
     };
     let want = match length.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 65536,
+        _ => slot.recv_buffer_size(),
     };
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_recv, owner.as_ref());
@@ -4129,7 +4238,7 @@ pub fn bif_ps_recv_4(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    match try_read_now(&rd, want, flags) {
+    match try_read_now(&rd, want, slot.zero_length_read_plan(), flags) {
         ReadNow::Data(bytes) => {
             complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
@@ -4220,9 +4329,12 @@ fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
 
 /// Attempt one non-blocking read on the stream's read half.
 ///
-/// `Length == 0` does a single read (return whatever is available);
-/// `Length > 0` loops, accumulating until `want` bytes are collected or the
-/// socket would block. A failed `try_lock` (a concurrent reader, e.g. an
+/// `Length == 0` returns whatever is available, sized by the descriptor's
+/// `{otp, rcvbuf}` plan: up to `reads` buffers of `size` bytes, stopping as
+/// soon as one comes back short. That is OTP's `recv_check_full_maybe_done`
+/// loop, which is why `{4, 4}` on a stream yields sixteen bytes and a bare `4`
+/// yields four. `Length > 0` loops instead until `want` bytes are collected or
+/// the socket would block. A failed `try_lock` (a concurrent reader, e.g. an
 /// in-flight readiness wait) is treated as would-block.
 ///
 /// Reads issue a raw recv(2) on the stream's fd instead of tokio's
@@ -4232,7 +4344,12 @@ fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
 /// `{error,timeout}` where OTP reports `{error,closed}` in the shutdown
 /// differential. The descriptor is non-blocking, so an empty buffer still
 /// returns `WouldBlock` immediately.
-fn try_read_now(rd: &Arc<tokio::sync::Mutex<ModernReadHalf>>, want: usize, flags: i32) -> ReadNow {
+fn try_read_now(
+    rd: &Arc<tokio::sync::Mutex<ModernReadHalf>>,
+    want: usize,
+    zero_plan: (u32, usize),
+    flags: i32,
+) -> ReadNow {
     use std::os::fd::AsRawFd;
 
     let Ok(g) = rd.try_lock() else {
@@ -4240,18 +4357,32 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<ModernReadHalf>>, want: usize, flags
     };
     let msg_flags = nix::sys::socket::MsgFlags::from_bits_retain(flags);
     if want == 0 {
-        let mut buf = vec![0u8; 65536];
-        return match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut buf, msg_flags)
-            .map_err(nix_io_error)
-        {
-            Ok(0) => ReadNow::Eof(Vec::new()),
-            Ok(n) => {
-                buf.truncate(n);
-                ReadNow::Data(buf)
+        let (reads, size) = zero_plan;
+        let mut out: Vec<u8> = Vec::new();
+        for _ in 0..reads {
+            let mut buf = vec![0u8; size];
+            match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut buf, msg_flags)
+                .map_err(nix_io_error)
+            {
+                Ok(0) => return ReadNow::Eof(out),
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    // A short read means the kernel had nothing more for this
+                    // buffer, which is where OTP stops counting reads too.
+                    if n < size {
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if out.is_empty() {
+                        return ReadNow::WouldBlock(Vec::new());
+                    }
+                    break;
+                }
+                Err(ref e) => return ReadNow::Error(io_reason(e), out),
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => ReadNow::WouldBlock(Vec::new()),
-            Err(ref e) => ReadNow::Error(io_reason(e), Vec::new()),
-        };
+        }
+        return ReadNow::Data(out);
     }
     let mut out: Vec<u8> = Vec::with_capacity(want);
     let mut tmp = vec![0u8; want];
@@ -5370,7 +5501,7 @@ pub fn bif_ps_recvfrom_4(
     };
     let want = match length.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 65536,
+        _ => slot.recv_buffer_size(),
     };
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_recvfrom, owner.as_ref());
@@ -5748,11 +5879,23 @@ fn udp_recvmsg_generic<S: nix::sys::socket::SockaddrLike>(
         // source address. Present it only when the kernel filled `msg_name`.
         let peer = message.address.as_ref().and_then(&source);
 
+        // A control buffer smaller than the ancillary data the kernel had is a
+        // *truncated success* on OTP: `esock_encode_cmsgs` walks whatever
+        // complete headers fit and the `ctrunc` flag reports the cut. `nix`
+        // instead refuses to iterate at all once `MSG_CTRUNC` is set and
+        // reports `ENOBUFS`, which would surface as `{error, enobufs}` -- an
+        // error OTP never produces here.
         let mut entries = Vec::new();
-        for control in message.cmsgs().map_err(nix_io_error)? {
-            if let Some(entry) = cmsg_entry(control) {
-                entries.push(entry);
+        match message.cmsgs() {
+            Ok(controls) => {
+                for control in controls {
+                    if let Some(entry) = cmsg_entry(control) {
+                        entries.push(entry);
+                    }
+                }
             }
+            Err(nix::errno::Errno::ENOBUFS) => {}
+            Err(error) => return Err(nix_io_error(error)),
         }
         (
             peer,
@@ -5909,11 +6052,11 @@ pub fn bif_ps_recvmsg_5(
     };
     let want = match bufsz.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 65536,
+        _ => slot.recv_buffer_size(),
     };
     let ctrl_want = match ctrlsz.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 8192,
+        _ => slot.recv_ctrl_buffer_size(),
     };
     if let Some(rd) = stream_read {
         return ps_recvmsg_stream(&slot, &sref, &recvref, rd, want, ctrl_want, flags);
@@ -6043,11 +6186,11 @@ pub fn bif_ps_recvmmsg_6(
     };
     let want = match bufsz.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 65536,
+        _ => slot.recv_buffer_size(),
     };
     let ctrl_want = match ctrlsz.view() {
         ReprView::Int(n) if n > 0 => n as usize,
-        _ => 8192,
+        _ => slot.recv_ctrl_buffer_size(),
     };
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_recvmsg, owner.as_ref());
@@ -6149,7 +6292,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         // reclaims it). Only retained when an owner exists, so every snapshot has
         // a reclaim path and cannot orphan-leak past its owner's death.
         if let Some(key) = ref_key_in(&registry, &sref)
-            && let Some(owner) = slot.owner.clone()
+            && let Some(owner) = slot.owner()
         {
             let bound = slot.bound.load(Ordering::Acquire);
             let counters = slot
@@ -6163,6 +6306,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
                     domain: slot.domain,
                     typ: slot.typ,
                     protocol: slot.protocol,
+                    use_registry: slot.registry.use_registry.load(Ordering::Acquire),
                     owner,
                     counters,
                     bound,
@@ -7011,8 +7155,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
         }
     };
     let owner = slot
-        .owner
-        .clone()
+        .owner()
         .map(Term::pid)
         .unwrap_or_else(|| atom("undefined"));
     let counters = slot
@@ -7061,6 +7204,189 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
+
+/// `esock_decode_bool`: an `otp`-level boolean takes only `true` or `false`.
+/// An integer is `{invalid, value}`, not a truthiness test.
+fn otp_bool(value: &Term) -> Option<bool> {
+    match atom_name(value) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// `esock_decode_bufsz` (`socket_util.c`): the atom `default`, or a positive
+/// integer that fits an `unsigned long`. Zero and negatives fail `GET_ULONG`
+/// and are rejected, and so is every other term.
+fn otp_bufsz(value: &Term, default: usize) -> Option<usize> {
+    match value.view() {
+        ReprView::Int(n) if n > 0 => usize::try_from(n).ok(),
+        _ if atom_name(value) == Some("default") => Some(default),
+        _ => None,
+    }
+}
+
+/// `{otp, rcvbuf}`: `default | pos_integer() | {Reads, default | pos_integer()}`
+/// decoded into `descP->rNum` and `descP->rBufSz`.
+///
+/// OTP: `esock_setopt_otp_rcvbuf`. `Reads` goes through `GET_UINT` and must be
+/// non-zero; the bare form leaves `rNum` at zero, which is what makes `getopt`
+/// answer with a bare size rather than a pair.
+fn otp_rcvbuf(value: &Term) -> Option<(u32, usize)> {
+    if let Some(size) = otp_bufsz(value, OTP_RECV_BUFFER_SIZE_DEFAULT) {
+        return Some((0, size));
+    }
+    let ReprView::Tuple(elements) = value.view() else {
+        return None;
+    };
+    if elements.len() != 2 {
+        return None;
+    }
+    let reads = match elements[0].view() {
+        ReprView::Int(n) => u32::try_from(n).ok().filter(|n| *n != 0)?,
+        _ => return None,
+    };
+    Some((
+        reads,
+        otp_bufsz(&elements[1], OTP_RECV_BUFFER_SIZE_DEFAULT)?,
+    ))
+}
+
+/// The result of an `otp`-level `setopt`, before it is wrapped in the option
+/// and value `prim_socket.erl` names in the error.
+enum OtpSet {
+    Ok,
+    /// `esock_make_invalid(env, esock_atom_value)`, which `setopt_common`
+    /// renders as `{invalid, {socket_option, Option, Value}}`.
+    InvalidValue,
+    /// `esock_make_error_invalid(env, esock_atom_not_owner)`. The NIF builds
+    /// this error whole, so it is not re-wrapped.
+    NotOwner,
+}
+
+/// Apply one `otp`-level option to the descriptor.
+///
+/// OTP: `esock_setopt_otp` in `erts/emulator/nifs/common/prim_socket_nif.c`.
+/// Every handler there checks the descriptor is open first, which the caller
+/// has already done; `controlling_process` and `meta` then require the caller
+/// to be the current controlling process.
+fn otp_setopt(slot: &Arc<Slot>, name: &str, value: &Term) -> OtpSet {
+    let caller = async_bif::owning_pid_attribution();
+    match name {
+        "controlling_process" => {
+            if !slot.is_owner(caller.as_ref()) {
+                return OtpSet::NotOwner;
+            }
+            // `GET_LPID`: a local pid, which is also the only shape
+            // `close_owned_by` can reclaim a descriptor for.
+            let ReprView::Pid(pid) = value.view() else {
+                return OtpSet::InvalidValue;
+            };
+            let Some(registry) = current_prim_socket_registry() else {
+                return OtpSet::InvalidValue;
+            };
+            if pid.local_parts(&registry.identity_domain).is_none() {
+                return OtpSet::InvalidValue;
+            }
+            *slot.owner.lock().expect("socket owner poisoned") = Some((*pid).clone());
+            OtpSet::Ok
+        }
+        "meta" => {
+            if !slot.is_owner(caller.as_ref()) {
+                return OtpSet::NotOwner;
+            }
+            slot.otp.lock().expect("socket otp options poisoned").meta =
+                Some(OffHeapTerm::detach(value));
+            OtpSet::Ok
+        }
+        "debug" | "iow" | "select_read" => {
+            let Some(flag) = otp_bool(value) else {
+                return OtpSet::InvalidValue;
+            };
+            let mut otp = slot.otp.lock().expect("socket otp options poisoned");
+            match name {
+                "debug" => otp.debug = flag,
+                "iow" => otp.iow = flag,
+                _ => otp.select_read = flag,
+            }
+            OtpSet::Ok
+        }
+        "rcvbuf" => {
+            let Some((reads, size)) = otp_rcvbuf(value) else {
+                return OtpSet::InvalidValue;
+            };
+            let mut otp = slot.otp.lock().expect("socket otp options poisoned");
+            otp.rnum = reads;
+            otp.rbufsz = size;
+            OtpSet::Ok
+        }
+        "rcvctrlbuf" | "sndctrlbuf" => {
+            let default = if name == "rcvctrlbuf" {
+                OTP_RECV_CTRL_BUFFER_SIZE_DEFAULT
+            } else {
+                OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT
+            };
+            let Some(size) = otp_bufsz(value, default) else {
+                return OtpSet::InvalidValue;
+            };
+            let mut otp = slot.otp.lock().expect("socket otp options poisoned");
+            if name == "rcvctrlbuf" {
+                otp.rctrlsz = size;
+            } else {
+                otp.wctrlsz = size;
+            }
+            OtpSet::Ok
+        }
+        _ => unreachable!("guarded by the caller's match"),
+    }
+}
+
+/// Read one `otp`-level option off the descriptor.
+///
+/// OTP: `esock_getopt_otp`.
+fn otp_getopt(slot: &Arc<Slot>, name: &str) -> Term {
+    let otp = slot.otp.lock().expect("socket otp options poisoned");
+    let boolean = |flag: bool| ok_tuple(atom(if flag { "true" } else { "false" }));
+    match name {
+        "debug" => boolean(otp.debug),
+        "iow" => boolean(otp.iow),
+        "select_read" => boolean(otp.select_read),
+        "meta" => ok_tuple(
+            otp.meta
+                .as_ref()
+                .map_or_else(|| atom("undefined"), |meta| meta.as_term().clone()),
+        ),
+        "rcvbuf" => ok_tuple(if otp.rnum == 0 {
+            Term::from(otp.rbufsz as i64)
+        } else {
+            Term::tuple2(
+                Term::from(i64::from(otp.rnum)),
+                Term::from(otp.rbufsz as i64),
+            )
+        }),
+        "rcvctrlbuf" => ok_tuple(Term::from(otp.rctrlsz as i64)),
+        "sndctrlbuf" => ok_tuple(Term::from(otp.wctrlsz as i64)),
+        "controlling_process" => {
+            drop(otp);
+            slot.owner()
+                .map_or_else(|| err_atom("closed"), |pid| ok_tuple(Term::pid(pid)))
+        }
+        _ => unreachable!("guarded by the caller's match"),
+    }
+}
+
+/// `{otp, domain}` and `{otp, fd}` are read-only *internal* options: they are
+/// in `esock_getopt_otp`'s switch and not in `esock_setopt_otp`'s, so a write
+/// falls through to `esock_raise_invalid`, which raises rather than returning
+/// an error. The numbers are `prim_socket.erl`'s `?ESOCK_OPT_OTP_DOMAIN` and
+/// `?ESOCK_OPT_OTP_FD`, because `enc_sockopt` has already replaced the name.
+fn otp_setopt_read_only(name: &str) -> Exception {
+    let number = if name == "domain" { 1999i64 } else { 1008 };
+    Exception::error(Term::tuple(vec![
+        atom("invalid"),
+        Term::tuple(vec![atom("otp_socket_option"), Term::from(number)]),
+    ]))
+}
 
 fn socket_option_int(value: &Term) -> Option<i32> {
     match value.view() {
@@ -7399,6 +7725,24 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             }
             returned(ok())
         }
+        (Some("otp"), Some(name @ ("domain" | "fd"))) => Err(otp_setopt_read_only(name)),
+        (
+            Some("otp"),
+            Some(
+                name @ ("debug"
+                | "iow"
+                | "select_read"
+                | "meta"
+                | "rcvbuf"
+                | "rcvctrlbuf"
+                | "sndctrlbuf"
+                | "controlling_process"),
+            ),
+        ) => returned(match otp_setopt(&slot, name, &value) {
+            OtpSet::Ok => ok(),
+            OtpSet::InvalidValue => invalid_value(),
+            OtpSet::NotOwner => err_invalid(atom("not_owner")),
+        }),
         (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
         | (Some("ipv6"), Some("v6only"))
         | (Some("tcp"), Some("nodelay")) => {
@@ -7731,6 +8075,32 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
     }
 }
 
+/// Answer a `getopt` on a descriptor that is already closed.
+///
+/// Every `otp`-level reader in `esock_getopt_otp` checks `IS_OPEN` first and
+/// answers `{error, closed}` -- except `esock_getopt_otp_use_registry`, which
+/// reads the flag unconditionally and so keeps answering. DREAM drops a closed
+/// slot from the live map, so that one option is served from the retained
+/// close-time snapshot.
+fn closed_getopt(sref: &Term, option: &Term) -> Term {
+    let ReprView::Tuple(elements) = option.view() else {
+        return err_atom("closed");
+    };
+    if elements.len() != 2
+        || atom_name(&elements[0]) != Some("otp")
+        || atom_name(&elements[1]) != Some("use_registry")
+    {
+        return err_atom("closed");
+    }
+    let Some(registry) = current_prim_socket_registry() else {
+        return err_atom("closed");
+    };
+    match ref_key_in(&registry, sref).and_then(|key| registry.closed_info(&key)) {
+        Some(info) => ok_tuple(atom(if info.use_registry { "true" } else { "false" })),
+        None => err_atom("closed"),
+    }
+}
+
 /// `prim_socket:getopt(SockRef, Option) -> {ok, Value} | {error, _}`
 ///
 /// Handles descriptor metadata plus the host options accepted by
@@ -7742,7 +8112,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
 pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
         Some(s) => s,
-        None => return Ok(err_atom("closed")),
+        None => return Ok(closed_getopt(&sref, &option)),
     };
     let (level, name) = match option.view() {
         ReprView::Tuple(e) if e.len() == 2 => (atom_name(&e[0]), atom_name(&e[1])),
@@ -7865,6 +8235,19 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 "false"
             },
         ))),
+        (
+            Some("otp"),
+            Some(
+                name @ ("debug"
+                | "iow"
+                | "select_read"
+                | "meta"
+                | "rcvbuf"
+                | "rcvctrlbuf"
+                | "sndctrlbuf"
+                | "controlling_process"),
+            ),
+        ) => Ok(otp_getopt(&slot, name)),
         (Some("socket"), Some("type")) => Ok(ok_tuple(atom(slot.typ.name()))),
         (Some("socket"), Some("protocol")) => Ok(ok_tuple(match slot.domain {
             // AF_LOCAL descriptors carry no IP protocol; OTP names that
@@ -8985,7 +9368,7 @@ mod tests {
         // WouldBlock window.
         let mut last = None;
         for _ in 0..100 {
-            match try_read_now(&rd, 0, 0) {
+            match try_read_now(&rd, 0, (1, OTP_RECV_BUFFER_SIZE_DEFAULT), 0) {
                 ReadNow::WouldBlock(_) => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;

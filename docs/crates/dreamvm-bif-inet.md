@@ -440,6 +440,23 @@ traffic class, the IPv6 multicast controls (`multicast_hops`,
 `multicast_if`, `multicast_loop`, and `add_membership` / `drop_membership`),
 and the IPv6 receive-ancillary enables (`recvtclass`, `recvhoplimit`,
 `hoplimit`, `recvpktinfo`, and `flowinfo`).
+The `otp` option level is hosted separately from the kernel levels, because it
+is not a kernel level: OTP keeps `debug`, `iow`, `select_read`, `meta`,
+`controlling_process`, `rcvbuf`, `rcvctrlbuf`, `sndctrlbuf`, `use_registry`,
+`fd`, and `domain` on the descriptor and answers from there, which is why they
+work on a socket the kernel knows nothing about and why they never appear in
+`socket:supports(options)`. `controlling_process` moves ownership, so the
+descriptor dies with whoever holds it now rather than with the process that
+opened it, and only the current holder may hand it on or write `meta`.
+`rcvbuf` sizes a `Length = 0` receive: 8192 bytes by default, and in its
+`{Reads, Size}` form up to `Reads` buffers from a *stream*, which is the only
+shape OTP's `recv_check_full_maybe_done` continues. `rcvctrlbuf` sizes the
+control buffer `recvmsg` offers the kernel. `domain` and `fd` are read-only
+internal options: a write raises rather than returning an error, carrying the
+numeric option `enc_sockopt` substituted for the name. A closed descriptor
+answers `{error, closed}` for every one of them except `use_registry`, whose
+reader is the one in that switch with no open check.
+
 Setters and getters operate on the live descriptor, so buffer reads include
 host normalization, `reuseport` and `v6only` change real bind behavior, and
 accepted sockets inherit their listener's host options. Unsupported or
@@ -706,8 +723,11 @@ claims that the behavior is permanently out of scope.
   `num_dinet6` while leaving `num_dlocal` unchanged; DREAM preserves that
   observable placement and records the upstream issue rather than silently
   correcting it.
-  The `debug`, `socket_debug`, `eei`, and `iow` fields remain false; their
-  corresponding esock controls are not hosted. `use_registry` reports the
+  The `debug`, `socket_debug`, `eei`, and `iow` fields remain false: these are
+  the emulator-wide esock toggles, and DREAM emits no esock trace and sends no
+  inform-on-wrap counter messages. Their per-socket namesakes at the `otp`
+  option level are stored and read back faithfully; they simply drive nothing,
+  which is the same additive shape. `use_registry` reports the
   per-VM default changed by `socket:use_registry/1`. The public
   `load_nif_result` remains `{error, {load, not_supported}}`, truthfully
   describing DREAM's native host instead of pretending that OTP's C NIF was
@@ -729,8 +749,8 @@ claims that the behavior is permanently out of scope.
 - `prim_socket:open/4` validates the requested protocol through the host socket
   call, including named, numeric, and default protocols. Its option map is
   partially applied: `use_registry` selects registry participation and is
-  inherited by accepted sockets, while `debug` does not change DREAM's
-  behavior.
+  inherited by accepted sockets, while `debug` is recorded on the descriptor
+  and read back by `getopt(S, {otp, debug})` without producing any trace.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
   `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, linger, IPv4
   `ttl`, IPv4 `tos`, IPv6 `unicast_hops`, IPv6 `tclass`, and the IPv6 multicast
@@ -803,7 +823,14 @@ claims that the behavior is permanently out of scope.
   readability registration. `sendmsg` encodes the IPv6 `ctrl` subset (traffic
   class, hop limit, packet info); IP-level send ancillary is a separate lane, so
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
-  error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
+  error rather than reaching the wire. A control buffer too small for the
+  ancillary data is a truncated success carrying the `ctrunc` flag, as it is on
+  OTP, and not `{error, enobufs}`; the control messages that *fit* before the
+  cut are not recovered, because this crate decodes through `nix`'s typed
+  iterator, which refuses to run at all once the kernel set `MSG_CTRUNC`. A
+  buffer that fits nothing (the common shape) therefore matches OTP exactly,
+  and a partially-truncating one reports an empty `ctrl` list where OTP reports
+  the messages that fit. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
   `sendv`, ioctl, the libsctp helper entry points, modern Unix-domain datagram
   sockets, and opening an existing host descriptor are not implemented.
   `socket:sendfile/5` is implemented and advertised for both deadline and

@@ -11,6 +11,32 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+The modern socket's `otp` option level is hosted. These options never reach
+`setsockopt(2)`: OTP keeps them on the esock descriptor and answers from there.
+DREAM had three of the eleven, so `socket:setopt(S, {otp, rcvbuf},
+{12, 1024})` and `socket:getopt(S, {otp, controlling_process})` both answered
+`{error, {invalid, _}}` on a perfectly ordinary socket. `debug`, `iow`,
+`select_read`, `meta`, `controlling_process`, `rcvbuf`, `rcvctrlbuf`, and
+`sndctrlbuf` now work, with OTP's defaults and its `{error, closed}` on a dead
+descriptor.
+
+Two of them do real work. `controlling_process` moves ownership, so a socket
+stops dying with the process that opened it and starts dying with the one that
+holds it, and only the current holder may hand it on or write `meta`
+(`{error, {invalid, not_owner}}` otherwise). `rcvbuf` sizes a `Length = 0`
+receive, and its default was observably wrong even for callers that never
+touched the option: `socket:recv(S, 0)` on a 20 000-byte datagram returned all
+20 000 bytes where OTP returns 8192, and `socket:recvmsg/1` dropped the `trunc`
+flag that goes with the cut. Its `{Reads, Size}` form now reads up to `Reads`
+buffers from a stream, as OTP's `recv_check_full_maybe_done` loop does. The
+receive control buffer picks up OTP's 1024-byte default at the same time.
+
+Relatedly, a `recvmsg` whose control buffer is too small for the ancillary data
+is a truncated success with the `ctrunc` flag, as it is on OTP, rather than
+`{error, enobufs}`. DREAM does not yet recover the control messages that fit
+before the cut, so a partially-truncating buffer reports an empty `ctrl` list
+where OTP reports the ones that fit.
+
 Sending to a destination on a node DREAM is not connected to now brings the
 connection up and delivers, instead of silently going nowhere, and the same is
 true of a remote spawn. In BEAM a send is one of the things that ESTABLISHES a
