@@ -3917,7 +3917,10 @@ impl ProcessState {
         sender
     }
 
-    /// Complete one monitored channel alias after its server goes down.
+    /// Complete a channel call from remote monitor exit or node-down.
+    ///
+    /// Unlike reply/cancellation cleanup, a terminal monitor event does not
+    /// emit `DOP_DEMONITOR_P`: the remote monitor is already gone.
     #[doc(hidden)]
     pub fn complete_channel_alias_server_down(&mut self, alias: &DreamRef, reason: Term) -> bool {
         if alias.local_parts(&self.identity_domain).is_none() {
@@ -4004,7 +4007,10 @@ impl ProcessState {
             });
     }
 
-    /// Cancel one inbound registered-name monitor binding.
+    /// Return the process originally selected by a registered-name monitor.
+    ///
+    /// This consumes the binding because an inbound demonitor retires the
+    /// monitor regardless of whether the name still exists or who owns it now.
     #[doc(hidden)]
     pub fn cancel_inbound_dist_name_monitor(
         &mut self,
@@ -4407,7 +4413,35 @@ impl ProcessState {
         }
     }
 
-    /// Arm one native timer with a fresh reference.
+    /// Arm a native one-shot timer owned by the executing process, the
+    /// substrate op backing `Env::start_timer` / `Env::send_after`.
+    ///
+    /// Validates `dest` (a local pid, or an atom naming a locally registered
+    /// process, resolved to a live process at FIRE time; a remote pid or any
+    /// other term is [`SendError::BadTarget`], which the caller maps to
+    /// `badarg` -- OTP `setup_bif_timer`'s arm-time
+    /// `is_not_internal_pid && is_not_atom` guard), detaches `dest`/`msg`
+    /// off-heap so they outlive the caller's slot GC, and registers the timer
+    /// in THIS scheduler's wheel `delay_ms` after the shared monotonic clock.
+    /// `wrapped` selects the fire-time shape: `{timeout, Ref, Msg}` (`true`,
+    /// the `erlang:start_timer/3` shape) or the bare `Msg` (`false`, the
+    /// `erlang:send_after/3` shape). Returns the freshly-minted timer `Ref`.
+    ///
+    /// A fired timer is an ORDINARY message: it flows through the same
+    /// [`Self::expire_timers`] delivery seam every send uses -- no new event
+    /// variant, no separate delivery path. This shares the wheel and the whole
+    /// fire path with the `erlang:start_timer` / `send_after` BIFs verbatim;
+    /// the only thing new here is the ARM entry point for native callers.
+    ///
+    /// The off-heap detach is unskippable: the wheel is node-wide storage
+    /// outliving this slot's GC, and a raw arena `Term` would dangle after the
+    /// caller's next minor collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`.
     #[doc(hidden)]
     pub fn arm_native_timer(
         &mut self,
@@ -4431,7 +4465,22 @@ impl ProcessState {
         ))
     }
 
-    /// Arm one native timer at an absolute monotonic deadline.
+    /// Arm a native one-shot timer at an ABSOLUTE monotonic-millisecond
+    /// `deadline`, the substrate op behind the `{abs, true}` option of
+    /// `erlang:start_timer/4` and `erlang:send_after/4`.
+    ///
+    /// Identical destination validation, off-heap detach, and wheel semantics
+    /// as [`Self::arm_native_timer`]; only the deadline interpretation
+    /// differs. `deadline` is on the same clock [`dreamvm_timer::now_ms`]
+    /// reads, which is what `erlang:monotonic_time(millisecond)` reports. A
+    /// deadline already in the past fires at the next expiry sweep, matching
+    /// OTP's clamp of a past-due absolute timeout to "immediately."
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`.
     #[doc(hidden)]
     pub fn arm_native_timer_abs(
         &mut self,
@@ -6655,39 +6704,6 @@ impl ProcessTable {
             .insert((peer_node, ref_), target);
     }
 
-    /// Return the process originally selected by a registered-name monitor.
-    ///
-    /// This consumes the binding because an inbound demonitor retires the
-    /// monitor regardless of whether the name still exists or who owns it now.
-    pub fn cancel_inbound_dist_name_monitor(
-        &mut self,
-        peer_node: &NodeName,
-        ref_: &DreamRef,
-    ) -> Option<Pid> {
-        let target = self
-            .inbound_dist_name_monitors
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(peer_node.clone(), ref_.clone()));
-        self.pending_dist_name_monitor_binds
-            .retain(|binding| &binding.peer_node != peer_node || &binding.ref_ != ref_);
-        target
-    }
-
-    /// Retire inbound registered-name monitors owned by a lost peer.
-    ///
-    /// Connection records can only enumerate monitors whose scheduler-side
-    /// bind has already reached the daemon. This VM-wide index also covers the
-    /// setup window between name resolution and that bind, so node-down cleanup
-    /// can always demonitor the process selected at monitor time.
-    pub fn cancel_inbound_dist_name_monitors_for_peer(
-        &mut self,
-        peer_node: &NodeName,
-    ) -> Vec<(DreamRef, Pid)> {
-        self.state
-            .cancel_inbound_dist_name_monitors_for_peer(peer_node)
-    }
-
     /// Drain resolved inbound registered-name monitor bindings for the daemon.
     pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
         let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
@@ -8402,60 +8418,6 @@ impl ProcessTable {
         }
     }
 
-    /// Install the cross-scheduler outbox.
-    ///
-    /// `home` is this table's `0`-based home index; `senders` holds one inbox
-    /// `CrossSchedSender` per scheduler (so `senders[home]` is this
-    /// scheduler's own inbox); `home_of` resolves a target pid to its home
-    /// index. After install, [`Self::home_is_local`] consults the outbox and
-    /// [`Self::try_route_cross_sched`] can enqueue onto a sibling's inbox.
-    ///
-    /// A one-scheduler VM never installs an outbox because there is no sibling
-    /// to route to.
-    ///
-    /// # Panics
-    ///
-    /// Panics when this state already has a different resident home. Routing
-    /// and residency name the same fixed scheduler index for a resident's
-    /// whole life.
-    pub fn install_cross_sched_outbox(
-        &mut self,
-        home: usize,
-        senders: Vec<CrossSchedSender>,
-        home_of: Box<dyn Fn(&Pid) -> usize + Send + Sync>,
-    ) {
-        debug_assert!(
-            home < senders.len(),
-            "home index {home} out of range for {} senders",
-            senders.len()
-        );
-        match self.resident_home {
-            Some(configured) => assert_eq!(
-                configured, home,
-                "scheduler routing must match its configured resident home"
-            ),
-            None => self.configure_resident_home(home),
-        }
-        self.cross_sched = Some(CrossSchedOutbox {
-            home,
-            senders,
-            routed_senders: None,
-            placement_home: None,
-            home_of,
-            wake_home: None,
-            activity: None,
-            #[cfg(feature = "test-observability")]
-            authority_observation: crate::authority_observation::RouteWakeCounters::default(),
-        });
-        // Stamp this scheduler's home into every timer ref this wheel mints, so a
-        // cross-scheduler `cancel_timer` / `read_timer` can recover the arming
-        // scheduler from the ref and route access to the wheel that holds the
-        // timer. At N=1 no
-        // outbox is ever installed, so the wheel keeps `arming_home == None` and
-        // the mint shape stays byte-identical.
-        self.timers.set_arming_home(home);
-    }
-
     /// Install the exact-route transport used only by staged-delivery wakes.
     ///
     /// Scheduler coordination continues to use the raw cross-scheduler lane
@@ -8545,7 +8507,7 @@ impl ProcessTable {
     /// a freshly-routed signal promptly instead of waiting out its bounded park.
     /// The scheduler (L7) supplies a closure that pokes the destination's
     /// `sched_inbox_notify`; this layer stays tokio-free. Must be called after
-    /// [`Self::install_cross_sched_outbox`]; a no-op (and warning in debug) if no
+    /// [`ProcessState::install_cross_sched_outbox`]; a no-op (and warning in debug) if no
     /// outbox is installed.
     pub fn set_cross_sched_waker(&mut self, wake_home: Box<dyn Fn(usize) + Send + Sync>) {
         match &mut self.cross_sched {
@@ -12216,30 +12178,6 @@ impl ProcessTable {
         sender
     }
 
-    /// Complete a channel call from remote monitor exit or node-down.
-    ///
-    /// Unlike reply/cancellation cleanup, a terminal monitor event does not
-    /// emit `DOP_DEMONITOR_P`: the remote monitor is already gone.
-    pub fn complete_channel_alias_server_down(&mut self, alias: &DreamRef, reason: Term) -> bool {
-        if alias.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.cancel_pending_off_vm_remote_channel_monitor(alias);
-        if let Some(key) = alias.exact_local_identity_key() {
-            self.established_off_vm_remote_channel_monitors.remove(&key);
-        }
-        let sender = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_channel(alias);
-        let Some(sender) = sender else {
-            return false;
-        };
-        sender.server_down(reason);
-        true
-    }
-
     /// Record an alias `ErlRef` -> owner `ErlPid` AND mark it a *priority alias*
     /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
     /// to it inserts the message ahead of ordinary mailbox traffic.
@@ -12497,112 +12435,8 @@ impl ProcessTable {
         &self.timers
     }
 
-    /// Arm a native one-shot timer owned by the executing process, the
-    /// substrate op backing `Env::start_timer` / `Env::send_after`.
-    ///
-    /// Validates `dest` (a local pid, or an atom naming a locally registered
-    /// process, resolved to a live process at FIRE time; a remote pid or any
-    /// other term is [`SendError::BadTarget`], which the caller maps to
-    /// `badarg` -- OTP `setup_bif_timer`'s arm-time
-    /// `is_not_internal_pid && is_not_atom` guard), detaches `dest`/`msg`
-    /// off-heap so they outlive the caller's slot GC, and registers the timer
-    /// in THIS scheduler's wheel `delay_ms` after the shared monotonic clock.
-    /// `wrapped` selects the fire-time shape: `{timeout, Ref, Msg}` (`true`,
-    /// the `erlang:start_timer/3` shape) or the bare `Msg` (`false`, the
-    /// `erlang:send_after/3` shape). Returns the freshly-minted timer `Ref`.
-    ///
-    /// A fired timer is an ORDINARY message: it flows through the same
-    /// [`Self::expire_timers`] delivery seam every send uses -- no new event
-    /// variant, no separate delivery path. This shares the wheel and the whole
-    /// fire path with the `erlang:start_timer` / `send_after` BIFs verbatim; the
-    /// only thing new here is the ARM entry point for native callers.
-    ///
-    /// The `Exception` type is deliberately kept out of `dreamvm-process` (see
-    /// [`Self::deliver_send`]); the opaque [`SendError`] lets the interpreter
-    /// pick the BIF-appropriate exception shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`.
-    pub fn arm_native_timer(
-        &mut self,
-        dest: &Term,
-        delay_ms: u64,
-        msg: Term,
-        wrapped: bool,
-    ) -> Result<DreamRef, SendError> {
-        // Local pid or atom only. A remote (external) pid, or any non-pid /
-        // non-atom term, is badarg at ARM time -- OTP rejects it in
-        // `setup_bif_timer` rather than fizzling silently at fire.
-        match dest.view() {
-            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
-            ReprView::Atom(_) => {}
-            _ => return Err(SendError::BadTarget),
-        }
-        let kind = if wrapped {
-            dreamvm_timer::DeliveryKind::Wrapped
-        } else {
-            dreamvm_timer::DeliveryKind::Bare
-        };
-        let now = dreamvm_timer::now_ms();
-        // The wheel takes `OffHeapTerm`, so the detach is unskippable: it is
-        // node-wide storage outliving this slot's GC (a raw arena `Term` would
-        // dangle after the caller's next minor GC).
-        let r = self.timers.start(
-            now,
-            delay_ms,
-            dreamvm_term::OffHeapTerm::detach(dest),
-            dreamvm_term::OffHeapTerm::detach(&msg),
-            kind,
-        );
-        Ok(r)
-    }
-
-    /// Arm a native one-shot timer at an ABSOLUTE monotonic-millisecond
-    /// `deadline`, the substrate op behind the `{abs, true}` option of
-    /// `erlang:start_timer/4` and `erlang:send_after/4`.
-    ///
-    /// Identical destination validation, off-heap detach, and wheel semantics as
-    /// [`Self::arm_native_timer`]; only the deadline interpretation differs.
-    /// `deadline` is on the same clock [`dreamvm_timer::now_ms`] reads, which is
-    /// what `erlang:monotonic_time(millisecond)` reports. A deadline already in
-    /// the past fires at the next expiry sweep, matching OTP's clamp of a
-    /// past-due absolute timeout to "immediately."
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`.
-    pub fn arm_native_timer_abs(
-        &mut self,
-        dest: &Term,
-        deadline: u64,
-        msg: Term,
-        wrapped: bool,
-    ) -> Result<DreamRef, SendError> {
-        match dest.view() {
-            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
-            ReprView::Atom(_) => {}
-            _ => return Err(SendError::BadTarget),
-        }
-        let kind = if wrapped {
-            dreamvm_timer::DeliveryKind::Wrapped
-        } else {
-            dreamvm_timer::DeliveryKind::Bare
-        };
-        Ok(self.timers.start_abs(
-            deadline,
-            dreamvm_term::OffHeapTerm::detach(dest),
-            dreamvm_term::OffHeapTerm::detach(&msg),
-            kind,
-        ))
-    }
-
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
-    /// by [`Self::arm_native_timer`] or [`ProcessState::arm_native_timer_with_ref`] in
+    /// by [`ProcessState::arm_native_timer`] or [`ProcessState::arm_native_timer_with_ref`] in
     /// this scheduler's wheel. Returns the
     /// milliseconds remaining until it would fire, or `None` if it already
     /// fired / was cancelled / is not a live timer of this scheduler. Reading is
@@ -12610,7 +12444,7 @@ impl ProcessTable {
     ///
     /// Synchronous and LOCAL: the BIF path above this seam validates identity
     /// provenance and performs cross-scheduler async routing. A native ref
-    /// comes straight from [`Self::arm_native_timer`], retains this VM domain,
+    /// comes straight from [`ProcessState::arm_native_timer`], retains this VM domain,
     /// and matches the wheel's stable local key directly. A ref for a timer
     /// armed on a sibling scheduler reads `None` here; the cross-scheduler BIF
     /// path must route access back to the arming wheel.

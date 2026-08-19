@@ -3976,7 +3976,7 @@ impl ProcessKernel {
     ) -> Option<Box<dyn dreamvm_rust_process::DriveRustProcess>> {
         let resident = self.table.resident_pid(pid)?;
         let generation = self
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&resident)?;
         self.host_attachments
@@ -4025,7 +4025,7 @@ impl ProcessKernel {
     #[doc(hidden)]
     #[must_use]
     pub fn channel_alias_count_for_runtime_observation(&self) -> usize {
-        self.table
+        self.state()
             .alias_registry_handle()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4430,7 +4430,7 @@ impl ProcessKernel {
     pub fn try_eval_handle(&self) -> Option<EvalHandle> {
         let caller_number = self.state().arc_pid_gen().next();
         let caller = self
-            .table
+            .state()
             .identity_domain()
             .mint_pid(caller_number.id, caller_number.serial)
             .ok()?;
@@ -4903,7 +4903,7 @@ impl ProcessKernel {
             process.status = ProcessStatus::TrapWaiting;
         });
         let directory = self
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&resident_pid)
             .expect("a freshly spawned fiber holds one directory generation");
@@ -4934,7 +4934,7 @@ impl ProcessKernel {
         })
         .expect("a reserved child is resident before its fiber is installed");
         let directory = self
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("a reserved child holds one directory generation");
@@ -4988,7 +4988,7 @@ impl ProcessKernel {
         } else {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
-        self.table
+        self.state()
             .pending_work_defaults()
             .set_limit(dreamvm_process::PendingWorkKind::PendingMessages, limit);
         Ok(())
@@ -4996,7 +4996,7 @@ impl ProcessKernel {
 
     /// Current native-only pending-message backstop.
     pub fn max_message_queue_len(&self) -> u64 {
-        self.table
+        self.state()
             .pending_work_defaults()
             .get()
             .pending_messages()
@@ -5024,7 +5024,7 @@ impl ProcessKernel {
         } else {
             Some(dreamvm_process::PendingWorkLimit::new(cap)?)
         };
-        self.table
+        self.state()
             .pending_work_defaults()
             .set_limit(dreamvm_process::PendingWorkKind::PendingSignals, limit);
         Ok(())
@@ -5032,7 +5032,7 @@ impl ProcessKernel {
 
     /// Current native-only pending-signal backstop.
     pub fn max_signal_queue_len(&self) -> u64 {
-        self.table
+        self.state()
             .pending_work_defaults()
             .get()
             .pending_signals()
@@ -5284,7 +5284,7 @@ impl ProcessKernel {
                 op,
             } => {
                 if self
-                    .table
+                    .state()
                     .pid_directory_handle()
                     .directory_generation(&subject)
                     != Some(generation)
@@ -5681,7 +5681,7 @@ impl ProcessKernel {
             } => {
                 let dest = Term::pid(dest);
                 match self
-                    .table
+                    .state_mut()
                     .arm_native_timer(&dest, after_ms, msg.into_term(), wrapped)
                 {
                     Ok(ref_) => {
@@ -5728,7 +5728,7 @@ impl ProcessKernel {
                     let local_target = match &dest {
                         SendDest::LocalPid(pid) => Some(pid.clone()),
                         SendDest::LocalName(name) => self
-                            .table
+                            .state()
                             .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
                             .and_then(|target| match target {
                                 RegName::Pid(pid) => Some(pid),
@@ -5751,10 +5751,11 @@ impl ProcessKernel {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
                         return;
                     }
-                    match self
-                        .table
-                        .insert_monitored_channel_alias(alias, target.clone(), sender)
-                    {
+                    match self.state_mut().insert_monitored_channel_alias(
+                        alias,
+                        target.clone(),
+                        sender,
+                    ) {
                         Ok(()) => {
                             // `from` is EvalHandle's synthetic envelope identity,
                             // not a resident executing process. The admitted
@@ -5789,7 +5790,7 @@ impl ProcessKernel {
                         return;
                     }
                     if let Err(sender) = self
-                        .table
+                        .state_mut()
                         .insert_monitored_channel_alias(alias, target, sender)
                     {
                         sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
@@ -5873,7 +5874,7 @@ impl ProcessKernel {
         let target = match dest {
             SendDest::LocalPid(pid) => Some(pid),
             SendDest::LocalName(name) => self
-                .table
+                .state()
                 .whereis_name(&AtomIndex::pack(name, 0, 0))
                 .and_then(|target| match target {
                     RegName::Pid(pid) => Some(pid),
@@ -7132,10 +7133,10 @@ impl ProcessKernel {
                                     // scheduler's arming-home stamp.
                                     let timer_ref = match when {
                                         TimerDeadline::After(delay_ms) => self
-                                            .table
+                                            .state_mut()
                                             .arm_native_timer(&dest, delay_ms, msg, wrapped),
                                         TimerDeadline::At(deadline_ms) => self
-                                            .table
+                                            .state_mut()
                                             .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped),
                                     }
                                     .expect("normalized fiber timer destination is local");
@@ -8681,7 +8682,7 @@ mod tests {
         // Reinstall at the same pid: the entry is replaced and the attachment
         // generation advances, so the retained key is stale.
         let directory = kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("the fiber resident holds one directory generation");
@@ -8891,13 +8892,13 @@ mod tests {
     #[cfg(feature = "beam")]
     fn install_nondefault_static_placement(kernel: &mut ProcessKernel) -> Arc<MigrationOverride> {
         let placement = Arc::new(MigrationOverride::new(
-            kernel.table.identity_domain().clone(),
+            kernel.state().identity_domain().clone(),
         ));
         let resolver = Arc::clone(&placement);
         let (sender, _receiver) = dreamvm_resources::cross_sched::Channel::<
             dreamvm_resources::cross_sched::CrossSchedSignal,
         >::new();
-        kernel.table.install_cross_sched_outbox(
+        kernel.state_mut().install_cross_sched_outbox(
             0,
             vec![sender],
             Box::new(move |pid| resolver.get(pid).unwrap_or(1)),
@@ -8936,7 +8937,7 @@ mod tests {
 
         assert!(kernel.table.is_empty());
         assert_eq!(kernel.table.max_processes(), 1);
-        assert_eq!(kernel.table.pending_work_defaults().get(), pending_limits);
+        assert_eq!(kernel.state().pending_work_defaults().get(), pending_limits);
         kernel
             .table
             .try_spawn(SpawnOpts::default())
@@ -9021,7 +9022,7 @@ mod tests {
         assert!(kernel.table.is_empty());
         assert!(kernel.host_attachments.is_empty());
         assert!(!kernel.table.has_pending_work_limited_processes());
-        assert_eq!(kernel.table.whereis_name(&name), None);
+        assert_eq!(kernel.state().whereis_name(&name), None);
         assert!(tracker.is_empty());
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -9087,7 +9088,10 @@ mod tests {
             })
         );
         assert_eq!(kernel.table.len(), 1);
-        assert_eq!(kernel.table.whereis_name(&name), Some(RegName::Pid(holder)));
+        assert_eq!(
+            kernel.state().whereis_name(&name),
+            Some(RegName::Pid(holder))
+        );
         assert!(kernel.host_attachments.is_empty());
         assert!(!kernel.table.has_pending_work_limited_processes());
         assert!(tracker.is_empty());
@@ -9153,7 +9157,10 @@ mod tests {
             "the resource boundary contains the user destructor panic"
         );
         assert_eq!(kernel.table.len(), 1);
-        assert_eq!(kernel.table.whereis_name(&name), Some(RegName::Pid(holder)));
+        assert_eq!(
+            kernel.state().whereis_name(&name),
+            Some(RegName::Pid(holder))
+        );
         assert!(kernel.host_attachments.is_empty());
         assert!(!kernel.table.has_pending_work_limited_processes());
         assert!(tracker.is_empty());
@@ -9189,7 +9196,7 @@ mod tests {
 
         assert!(kernel.host_attachments.contains(&pid));
         assert_eq!(
-            kernel.table.whereis_name(&name),
+            kernel.state().whereis_name(&name),
             Some(RegName::Pid(pid.clone()))
         );
         let process = kernel.table.get(&pid).expect("published root process");
@@ -9506,14 +9513,14 @@ mod tests {
 
         assert!(kernel.reply_scope().belongs_to(before.vm_identity_domain()));
         let incarnation = kernel
-            .table
+            .state()
             .identity_domain()
             .begin_distribution_incarnation()
             .unwrap();
         let mut reservation =
             dreamvm_term::NodeIdentityReservation::exact(assigned.clone(), creation).unwrap();
         kernel
-            .table
+            .state()
             .identity_domain()
             .activate_distribution(&incarnation, &mut reservation)
             .unwrap();
@@ -9892,13 +9899,13 @@ mod tests {
         .expect("fiber stack allocation");
         let pid = kernel.spawn_fiber(future, SpawnOpts::default());
         let generation = kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("the native fiber has one directory generation");
         let other = kernel.table.spawn(SpawnOpts::default());
         let stale_generation = kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&other)
             .expect("the sibling has another generation");
@@ -9990,7 +9997,7 @@ mod tests {
         let observer = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([1, 0, 0])
             .expect("valid local monitor reference");
@@ -10033,12 +10040,12 @@ mod tests {
         let observer = kernel.table.spawn(SpawnOpts::default());
         let observer_pid = kernel.table.resident_pid(&observer).expect("live observer");
         let dead_target = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_pid(99, 0)
             .expect("valid absent local pid");
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([3, 0, 0])
             .expect("valid local monitor reference");
@@ -10086,7 +10093,7 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let retired = kernel.table.spawn(SpawnOpts::default());
         let retired_generation = kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&retired)
             .expect("the retired process has one directory generation");
@@ -10094,14 +10101,14 @@ mod tests {
 
         let replacement = kernel.table.spawn(SpawnOpts::default());
         let replacement_generation = kernel
-            .table
+            .state()
             .pid_directory_handle()
             .directory_generation(&replacement)
             .expect("the replacement has one directory generation");
         assert_ne!(retired_generation, replacement_generation);
         let peer = kernel.table.spawn(SpawnOpts::default());
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([91, 0, 0])
             .expect("valid local monitor reference");
@@ -10296,7 +10303,7 @@ mod tests {
         let source = kernel.table.spawn(SpawnOpts::default());
         let source_pid = kernel.table.resident_pid(&source).expect("live source");
         let target = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_pid(99, 0)
             .expect("valid absent local pid");
@@ -10381,7 +10388,7 @@ mod tests {
         let target = kernel.table.spawn(SpawnOpts::default());
         let queued_link_source = kernel.table.spawn(SpawnOpts::default());
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([2, 0, 0])
             .expect("valid local monitor reference");
@@ -10431,7 +10438,7 @@ mod tests {
     #[test]
     fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
         let mut kernel = ProcessKernel::new();
-        assert!(kernel.table.pending_work_defaults().get().is_empty());
+        assert!(kernel.state().pending_work_defaults().get().is_empty());
         assert!(!kernel.table.has_pending_work_limited_processes());
         assert!(!kernel.enforce_pending_limits());
     }
@@ -10443,7 +10450,7 @@ mod tests {
         let error = kernel.set_max_message_queue_len(rejected).unwrap_err();
         assert_eq!(error.value(), rejected);
         assert_eq!(kernel.max_message_queue_len(), 0);
-        assert!(kernel.table.pending_work_defaults().get().is_empty());
+        assert!(kernel.state().pending_work_defaults().get().is_empty());
     }
 
     #[test]
@@ -10536,13 +10543,13 @@ mod tests {
         );
         assert!(
             watcher
-                .local_parts(kernel.table.identity_domain())
+                .local_parts(kernel.state().identity_domain())
                 .is_none(),
             "the remote watcher must not acquire local VM authority"
         );
         assert!(
             monitor_ref
-                .local_parts(kernel.table.identity_domain())
+                .local_parts(kernel.state().identity_domain())
                 .is_none(),
             "the remote monitor ref must not acquire local VM authority"
         );
@@ -10595,7 +10602,9 @@ mod tests {
             8,
         ));
         assert!(
-            remote.local_parts(kernel.table.identity_domain()).is_none(),
+            remote
+                .local_parts(kernel.state().identity_domain())
+                .is_none(),
             "the remote linker must not acquire local VM authority"
         );
 
@@ -10703,7 +10712,7 @@ mod tests {
 
         let (monitor_ack, monitor_rx) = ProcessEffectAck::channel();
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([1, 0, 0])
             .expect("valid monitor ref");
@@ -10744,7 +10753,7 @@ mod tests {
             1,
         ));
         let monitor_ref = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_ref([2, 0, 0])
             .expect("valid monitor ref");
@@ -10781,7 +10790,7 @@ mod tests {
         let mut kernel = ProcessKernel::new();
         let live = kernel.table.spawn(SpawnOpts::default());
         let stale = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_pid(live.id(), live.serial().wrapping_add(1))
             .expect("a stale serial remains a valid local pid identity");
@@ -10859,7 +10868,7 @@ mod tests {
             .expect("matching visible pid fields remain valid in a foreign domain");
         assert!(
             foreign_pid
-                .local_parts(kernel.table.identity_domain())
+                .local_parts(kernel.state().identity_domain())
                 .is_none(),
             "matching wire fields do not confer this kernel's authority"
         );
@@ -10927,7 +10936,7 @@ mod tests {
             process.heap.young_len() + process.heap.old_len()
         };
         let stale_pid = kernel
-            .table
+            .state()
             .identity_domain()
             .mint_pid(pid.id(), pid.serial().wrapping_add(1))
             .expect("a stale serial remains a valid local pid identity");

@@ -1795,8 +1795,7 @@ impl Scheduler {
                         // not have an entry, so this is harmless for them.
                         if let Ok(peer_node) = NodeName::parse(from.node_atom().as_str()) {
                             self.kernel
-                                .table
-                                .cancel_inbound_dist_name_monitor(&peer_node, &mref);
+                                .state_mut().cancel_inbound_dist_name_monitor(&peer_node, &mref);
                         }
                         self.kernel.table.pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Monitor {
@@ -3447,8 +3446,7 @@ impl Scheduler {
                 let dest = Term::pid(dest);
                 match self
                     .kernel
-                    .table
-                    .arm_native_timer(&dest, after_ms, msg.into_term(), wrapped)
+                    .state_mut().arm_native_timer(&dest, after_ms, msg.into_term(), wrapped)
                 {
                     Ok(ref_) => {
                         ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
@@ -5349,8 +5347,7 @@ impl Scheduler {
                 } => {
                     let Some(target) = self
                         .kernel
-                        .table
-                        .cancel_inbound_dist_name_monitor(&peer_node, &ref_)
+                        .state_mut().cancel_inbound_dist_name_monitor(&peer_node, &ref_)
                     else {
                         continue;
                     };
@@ -5373,8 +5370,7 @@ impl Scheduler {
                     let reason = reason.into_term();
                     let DistMonitorRecipient::Process(to) = recipient else {
                         self.kernel
-                            .table
-                            .complete_channel_alias_server_down(&ref_, reason);
+                            .state_mut().complete_channel_alias_server_down(&ref_, reason);
                         continue;
                     };
                     let Some(key) = self.local_pid_key(&to) else {
@@ -5827,8 +5823,7 @@ impl Scheduler {
                     // demonitor signal is harmless.
                     let inbound_name_monitors = self
                         .kernel
-                        .table
-                        .cancel_inbound_dist_name_monitors_for_peer(&node);
+                        .state_mut().cancel_inbound_dist_name_monitors_for_peer(&node);
                     apply_nodedown_to_table(
                         &node,
                         cause,
@@ -7372,15 +7367,13 @@ impl Scheduler {
                         let (timer_ref, wake_in_ms) = match when {
                             TimerDeadline::After(delay_ms) => (
                                 self.kernel
-                                    .table
-                                    .arm_native_timer(&dest, delay_ms, msg, wrapped)
+                                    .state_mut().arm_native_timer(&dest, delay_ms, msg, wrapped)
                                     .expect("normalized fiber timer destination is local"),
                                 delay_ms,
                             ),
                             TimerDeadline::At(deadline_ms) => (
                                 self.kernel
-                                    .table
-                                    .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped)
+                                    .state_mut().arm_native_timer_abs(&dest, deadline_ms, msg, wrapped)
                                     .expect("normalized fiber timer destination is local"),
                                 deadline_ms.saturating_sub(dreamvm_timer::now_ms()),
                             ),

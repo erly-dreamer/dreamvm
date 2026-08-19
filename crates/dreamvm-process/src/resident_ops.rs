@@ -1085,7 +1085,9 @@ impl ResidentSemanticBackend for ProcessTable {
         message: Term,
         wrapped: bool,
     ) -> Result<DreamRef, SendError> {
-        ProcessTable::arm_native_timer(self, destination, delay_ms, message, wrapped)
+        // As in `is_priority_alias`: the state half owns the body, and naming
+        // `ProcessTable` would resolve back to this trait method.
+        crate::ProcessState::arm_native_timer(self, destination, delay_ms, message, wrapped)
     }
 
     fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {

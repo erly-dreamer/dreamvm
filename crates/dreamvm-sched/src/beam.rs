@@ -117,6 +117,13 @@ use erly_symbols::Pid as ErlPid;
 
 const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 
+/// The NIF resource callback environment, which borrows a table not a kernel.
+///
+/// Its reads below still name the table rather than the resident-independent
+/// state half, because it holds no kernel and has no state accessor to reach.
+/// It genuinely needs both halves: identity, registered names and the export
+/// lookup are state, while `is_process_alive` is resident work. It converts
+/// with its own boundary, as one value carrying the two halves.
 struct SchedulerResourceCallbackEnv<'a> {
     atom_table: &'a AtomTable,
     table: &'a mut ProcessTable,
@@ -3640,8 +3647,7 @@ impl Scheduler {
         home_of: Box<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) {
         self.kernel
-            .table
-            .install_cross_sched_outbox(home, senders, home_of);
+            .state_mut().install_cross_sched_outbox(home, senders, home_of);
     }
 
     /// Install the exact-route sibling lane after the raw coordination outbox.
