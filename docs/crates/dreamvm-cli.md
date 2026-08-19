@@ -635,7 +635,12 @@ the `%Z` zone abbreviation matches on the host. Setting `RUN_ERL_DISABLE_FLOWCNT
 (to any value) clears `IXON`/`IXOFF` on the VM's controlling terminal so
 `Ctrl-S`/`Ctrl-Q` reach the application instead of pausing the tty, exactly as
 `run_erl` does. The FIFO pair is removed
-when the VM exits. This path re-executes the same assembled application binary
+when the VM exits, and that exit is the supervised child's own: the supervisor
+flushes the output already waiting on the PTY rather than waiting for the
+master to report end-of-file. A master reports end-of-file only once the last
+slave descriptor closes, so a process the command left running keeps the PTY
+open indefinitely and waiting on it would park the supervisor on a VM that has
+already gone. This path re-executes the same assembled application binary
 and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
 platforms reject the option rather than pretending to detach.
 

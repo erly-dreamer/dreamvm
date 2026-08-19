@@ -44,6 +44,12 @@ const POLL_INTERVAL: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 100_000_000,
 };
+/// Poll timeout for the post-exit drain: report what is readable right now and
+/// return, never wait for more.
+const POLL_NOW: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
 
 /// Where the supervisor puts the FIFO pair `to_erl` attaches to.
 ///
@@ -1102,6 +1108,60 @@ fn next_generation(current: usize, generations: usize) -> usize {
     }
 }
 
+/// Read everything already waiting on `fd` and return it, without blocking.
+///
+/// The post-exit flush the supervisor owes its log and its attached `to_erl`
+/// client. Every read is gated on a zero-timeout `poll`, and the loop ends the
+/// moment the fd is no longer readable.
+///
+/// The gate is load-bearing, not defensive dressing. The PTY master is a
+/// BLOCKING fd (`openpt` is called without `O_NONBLOCK`) and a master reports
+/// end-of-file only once the LAST slave fd closes -- so a grandchild that
+/// outlived the command, a backgrounded job or a detached daemon, leaves this
+/// fd permanently open and permanently empty. An unguarded read there parks the
+/// supervisor forever on a VM that has already exited, and neither the log nor
+/// an attached client ever learns the VM is gone. Measured on the exact
+/// arrangement `Supervisor::start` produces (a `/bin/sh -c` child holding the
+/// slave as its stdio, the parent keeping no slave copy): `sh -c 'echo hi'`
+/// fails the read with `EIO` in under a millisecond, while
+/// `sh -c 'sleep 20 & exit 0'` never returns at all. `setsid ... &` and a
+/// backgrounded subshell behave the same.
+///
+/// `run_erl.c:586-590` reaches the same bound from the other side: when its
+/// `waitpid(..., WNOHANG)` reports the child gone it arms `alarm(5)` and clears
+/// the `select` fd sets, so the exit starts a hard grace window and every later
+/// read still goes through `select`. OTP never issues an unguarded read on the
+/// master either.
+fn read_pending(fd: &OwnedFd) -> Result<Vec<u8>, String> {
+    let mut buffer = [0_u8; 8192];
+    let mut pending = Vec::new();
+    // A grandchild that is still writing can keep the fd readable indefinitely.
+    // This is a courtesy flush of what the exited VM left behind, not a
+    // transfer, so cap it the way the client backlog is capped; OTP bounds the
+    // same window with `alarm(5)`.
+    while pending.len() < MAX_CLIENT_BACKLOG {
+        let mut poll_fds = [PollFd::new(fd, PollFlags::IN)];
+        match poll(&mut poll_fds, Some(&POLL_NOW)) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(format!("PTY drain poll failed: {error}")),
+        }
+        if !poll_fds[0].revents().contains(PollFlags::IN) {
+            break;
+        }
+        match rustix::io::read(fd, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) => pending.extend_from_slice(&buffer[..count]),
+            Err(rustix::io::Errno::INTR) => continue,
+            // `EIO` is the master's own hangup, and every other error ends the
+            // flush the same way: the caller reports `VmClosed` regardless.
+            Err(_) => break,
+        }
+    }
+    Ok(pending)
+}
+
 fn previous_generation(current: usize, generations: usize) -> usize {
     if current <= 1 {
         generations
@@ -1325,13 +1385,10 @@ impl Supervisor {
                 .map_err(|error| format!("cannot inspect detached VM: {error}"))?
                 .is_some()
             {
-                // Drain any bytes already waiting on the PTY before removing
-                // the FIFO pair.
-                while let Ok(count) = rustix::io::read(&self.master, &mut buffer) {
-                    if count == 0 {
-                        break;
-                    }
-                    self.forward_output(&buffer[..count])?;
+                // Flush what the VM left behind before removing the FIFO pair.
+                let pending = read_pending(&self.master)?;
+                if !pending.is_empty() {
+                    self.forward_output(&pending)?;
                 }
                 // The VM is gone, which is the same condition run_erl reaches
                 // through the PTY master's `EIO`.
@@ -1840,6 +1897,96 @@ mod tests {
         assert!(
             after.contains(InputModes::ICRNL),
             "unrelated input flags must be preserved"
+        );
+    }
+
+    /// Build the exact fd arrangement `Supervisor::start` produces: a blocking
+    /// PTY master, a `/bin/sh -c` child holding the slave as its stdio, and no
+    /// slave copy retained by this process. Returns the master and the reaped
+    /// child's status once the direct child has exited.
+    fn run_under_a_pty(command: &str) -> OwnedFd {
+        use rustix::fs::{Mode, OFlags, open};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave_name = ptsname(&master, Vec::new()).unwrap();
+        let slave = open(&slave_name, OFlags::RDWR, Mode::empty()).unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .expect("spawn the shell under the PTY");
+        child.wait().expect("reap the direct child");
+        master
+    }
+
+    /// Run `read_pending` off-thread so a version that blocks fails the test
+    /// instead of hanging it.
+    fn read_pending_within(master: OwnedFd, budget: Duration) -> Result<Vec<u8>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_pending(&master));
+        });
+        rx.recv_timeout(budget).unwrap_or_else(|_| {
+            panic!(
+                "the post-exit PTY flush must return within {budget:?}; it is still parked, \
+                 which is what an unguarded blocking read does when a grandchild holds the slave"
+            )
+        })
+    }
+
+    /// The supervisor's post-exit flush must not wait on a process the command
+    /// left behind.
+    ///
+    /// A PTY master reports end-of-file only when the LAST slave fd closes, and
+    /// the master here is a blocking fd, so an unguarded `read` after the direct
+    /// child exits parks forever whenever a grandchild inherited the slave.
+    /// `run_erl` then never reports the VM gone, never unlinks its FIFO pair,
+    /// and never exits.
+    ///
+    /// The control case pins the other half: with nothing holding the slave the
+    /// master hangs up (`EIO` on Linux) and both versions return, so the
+    /// grandchild case is the only thing this test can be measuring.
+    #[test]
+    fn post_exit_flush_returns_while_a_grandchild_still_holds_the_pty_slave() {
+        // Control: no grandchild. The master hangs up on its own.
+        let control = run_under_a_pty("printf control-output");
+        let drained = read_pending_within(control, Duration::from_secs(10))
+            .expect("the flush must succeed when the master hangs up");
+        assert_eq!(
+            drained, b"control-output",
+            "the flush must still deliver what the VM wrote before exiting"
+        );
+
+        // Subject: the command backgrounds a process that outlives it, so the
+        // slave stays open and the master never reports EOF. Pre-fix the read
+        // parked here and the budget below expired.
+        let subject = run_under_a_pty("printf subject-output; sleep 60 & echo \" bg=$!\"");
+        let drained = read_pending_within(subject, Duration::from_secs(10))
+            .expect("the flush must succeed while a grandchild holds the slave");
+        let text = String::from_utf8_lossy(&drained).to_string();
+        assert!(
+            text.contains("subject-output"),
+            "the flush must still deliver what the VM wrote before exiting, got {text:?}"
+        );
+
+        // Reap the grandchild rather than leaving a minute of `sleep` behind.
+        let grandchild: i32 = text
+            .split("bg=")
+            .nth(1)
+            .expect("the shell reports the backgrounded pid")
+            .trim()
+            .parse()
+            .expect("the backgrounded pid is an integer");
+        let _ = kill_process(
+            Pid::from_raw(grandchild).expect("a live pid is non-zero"),
+            Signal::KILL,
         );
     }
 

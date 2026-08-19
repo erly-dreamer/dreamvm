@@ -28,6 +28,18 @@ peer first. `[noconnect]` is unchanged and still refuses to connect;
 of trying it. A node with no distribution identity is unaffected: it has no
 dialler, so it keeps answering immediately.
 
+`run_erl` no longer hangs when the command it supervises leaves a process
+running behind it. The supervisor used to notice the child exit and then drain
+the PTY to end-of-file, but a PTY master reports end-of-file only once the last
+slave descriptor closes, and a backgrounded job or a detached daemon still
+holds one. So `run_erl pipe/ log/ 'start-my-thing &'` parked forever on a
+command that had already finished: the FIFO pair was never removed, an attached
+`to_erl` never learned the VM was gone, and a foreground `run_erl` never
+returned to its caller. The supervisor now flushes what is already waiting and
+finishes, which is the same bound OTP reaches from the other side by arming a
+five-second alarm when its own `waitpid` reports the child gone. Output the VM
+wrote before exiting is still delivered to the log and to an attached client.
+
 `net_kernel:start/1,2` now applies its options instead of reading `name_domain`
 and discarding the rest. The old behaviour was not merely a dropped option:
 `net_kernel:start(foo, #{bogus_key => 1})` returned `{ok, Pid}` and brought

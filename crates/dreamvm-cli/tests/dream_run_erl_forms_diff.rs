@@ -46,6 +46,11 @@ const PAYLOAD: &str = "RUNERL-PROBE-PAYLOAD";
 /// How long a probe waits for a FIFO or a log line to appear.
 const SETTLE: Duration = Duration::from_secs(20);
 
+/// How long the process left behind by the outliving-grandchild case holds the
+/// PTY slave open. Long enough that waiting for it is unmistakable, short
+/// enough that a failing run does not leave it around.
+const SURVIVOR: Duration = Duration::from_secs(15);
+
 #[test]
 fn run_erl_grammar_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -149,6 +154,78 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     seen.insert("foreground-named.status".into(), status_code(&out.status));
     seen.insert("foreground-named.pipes".into(), read_listing(&listing));
     seen.insert("foreground-named.log".into(), read_log(&case.join("log")));
+
+    // -- foreground, a command that leaves a process behind --
+    //
+    // The command finishes but a process it started is still holding the PTY
+    // slave. A PTY master reports end-of-file only once the LAST slave
+    // descriptor closes, so anything that waits for the master to hang up is
+    // waiting on the survivor rather than on the VM.
+    //
+    // The two implementations reach the same answer by different routes, which
+    // is the reason this case is worth pinning. OTP makes the supervised
+    // command itself the session leader and gives it the terminal
+    // (run_erl.c:415-421 `setsid()`, then `ioctl(sfd, TIOCSCTTY)` at :444), so
+    // the command's exit hangs the terminal up and the survivor's descriptors
+    // go with it. DREAM puts the controlling terminal on the supervisor
+    // instead, so the command's exit hangs nothing up and the supervisor has to
+    // stop on the child's exit rather than on the master's end-of-file. Both
+    // must still answer `Erlang closed the connection.`, exit 1, deliver what
+    // the command printed, and remove the FIFO pair.
+    //
+    // A regression shows up as a hang rather than a diff, which is why
+    // `pipe_to.rs` also carries a bounded unit test over the same seam. This
+    // case is the OTP-anchored half: only it says DREAM's answer is OTP's.
+    //
+    // The survivor is a plain background job. Shapes that also ignore the
+    // hangup (`trap "" HUP`) are NOT usable here: OTP's own answer on those
+    // flips between an immediate exit and a five-second `alarm(5)` death that
+    // orphans the FIFO pair, measured 3 of 5 runs one way against the pinned
+    // OTP, so no fixed expectation exists to assert.
+    //
+    // The survivor's lifetime is what makes the timing observation below a
+    // real one. A supervisor that waits for the master to hang up waits
+    // exactly `SURVIVOR` and then produces the SAME status, log, and empty
+    // pipe directory as one that does not wait, so every other observation
+    // here agrees whether or not the bug is present. Only "did it come back
+    // before the survivor exited" separates them.
+    let case = probe_dir(root, "foreground-outliving-grandchild");
+    let started = Instant::now();
+    let out = Command::new(run_erl)
+        .arg(with_slash(&case.join("pipes")))
+        .arg(case.join("log"))
+        .arg(format!(
+            "echo {PAYLOAD}; sleep {} & exit 0",
+            SURVIVOR.as_secs()
+        ))
+        .expect_output("run a foreground run_erl whose command leaves a process behind");
+    let elapsed = started.elapsed();
+    // Bucketed, not a latency assertion: OTP answers in ~0.0s and DREAM in
+    // ~0.1s against a 15-second survivor, so half its lifetime is a decision
+    // boundary with two orders of magnitude of headroom on both sides.
+    seen.insert(
+        "foreground-outliving-grandchild.returned-before-the-survivor-exited".into(),
+        (elapsed * 2 < SURVIVOR).to_string(),
+    );
+    seen.insert(
+        "foreground-outliving-grandchild.status".into(),
+        status_code(&out.status),
+    );
+    seen.insert(
+        "foreground-outliving-grandchild.diagnostic".into(),
+        diagnostic(&String::from_utf8_lossy(&out.stderr)),
+    );
+    // What the command printed before exiting must still reach the log.
+    seen.insert(
+        "foreground-outliving-grandchild.log".into(),
+        read_log(&case.join("log")),
+    );
+    // And the FIFO pair must be gone: a supervisor still parked on the PTY
+    // never reaches its own cleanup.
+    seen.insert(
+        "foreground-outliving-grandchild.pipes-after".into(),
+        directory_listing(&case.join("pipes")),
+    );
 
     // -- an explicit pipe name that is already owned --
     //
