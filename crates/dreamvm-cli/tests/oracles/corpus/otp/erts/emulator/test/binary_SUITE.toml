@@ -45,7 +45,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 8103
+budget_secs = 8104
 
 # Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite
 # DREAM cannot finish is data about the suite, so it is recorded with a
@@ -59,36 +59,27 @@ note = """
 [[incomplete.abort]]
 engine = "dream"
 reason = "timeout"
-recovered_cases = 25
+recovered_cases = 33
 detail = """
-n/otp-erts-emulator-test-binary-SUITE-erl-dream)
+timed out after 2700s:
+stdout:
+corpus_node|corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu
+
+Common Test starting (cwd is /home/devuser/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream)
 
 
 
-CWD set to: "/home/devuser/dream-slot-3-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream/logs/ct_run.corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu.2026-08-19_10.31.55"
+CWD set to: "/home/devuser/dream-slot-1-disk/corpus-run/otp-erts-emulator-test-binary-SUITE-erl-dream/logs/ct_run.corpus_otp_erts_emulator_test_binary_SUITE_erl_dream@mizu.2026-08-20_01.52.54"
 
 TEST INFO: 1 test(s), 54 case(s) in 1 suite(s)
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: Starting test, 54 test cases
 
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-erlang:hd at erlang.erl failed
-Reason: {badarg,[{erlang,...},{...}|...]}
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+- - - - - - - - - - - - -
 
-Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 1 of 54 ***
+[... 906 characters elided ...]
 
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
-Reason: {badarg,[{binary_SUITE,...},{...}|...]}
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-
-Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 9 of 54 ***
-
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
-Reason: {badarg,[{binary_SUITE,...},{...}|...]}
-- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+- - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 10 of 54 ***
 
@@ -99,6 +90,33 @@ Reason: {badarg,[{binary_SUITE,...},{...}|...]}
 
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 11 of 54 ***
 Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** SKIPPED test case 22 of 54 ***
+
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+erlang:binary_to_float at erlang.erl failed
+Reason: {badarg,[{erlang,...},{...}|...]}
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 24 of 54 ***
+
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+binary_SUITE:set_reds at binary_SUITE.erl:2282 failed
+Reason: {badarg,[{binary_SUITE,...},{...}|...]}
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 26 of 54 ***
+
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+erlang:hd at erlang.erl failed
+Reason: {badarg,[{erlang,...},{...}|...]}
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+Testing corpus-run.otp-erts-emulator-test-binary-SUITE-erl-dream.binary_SUITE: *** FAILED test case 28 of 54 ***
+
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+erlang:binary_to_term at erlang.erl failed
+Reason: {badarg,[{erlang,...},{...}|...]}
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
 
 stderr:
 """
@@ -169,8 +187,12 @@ name = "binary_SUITE.erl"
 [suite.dream]
 "b2t_used_big" = "skipped"
 "bad_binary_to_list" = "ok"
+"bad_binary_to_term" = "ok"
+"bad_binary_to_term_2" = "ok"
 "bad_list_to_binary" = "ok"
+"bad_size" = "ok"
 "bad_split" = "ok"
+"bad_terms" = "failed"
 "conversions" = "ok"
 "copy_terms" = "failed"
 "deep_bitstr_lists" = "ok"
@@ -180,6 +202,10 @@ name = "binary_SUITE.erl"
 "float_middle_endian" = "failed"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
+"safe_binary_to_term2" = "failed"
+"t2b_deterministic" = "ok"
+"t2b_minor_version" = "failed"
+"t_hash" = "ok"
 "t_iolist_size" = "ok"
 "t_iolist_size_deep_short_lists" = "ok"
 "t_iolist_size_deep_tiny_lists" = "ok"
@@ -218,11 +244,20 @@ name = "binary_SUITE.erl"
 "b2t_used_big" = """
 skipped: "This is not a 32-bit machine"
 """
+"bad_terms" = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,make_port,0,[{file,"binary_SUITE.erl"},{line,1775}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1666}]},{binary_SUITE,bad_terms,1,[{file,"binary_SUITE.erl"},{line,1237}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{binary_SUITE,make_port,1775},{binary_SUITE,test_terms,1666},{binary_SUITE,bad_terms,1237},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
 "copy_terms" = """
 failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,make_port,0,[{file,"binary_SUITE.erl"},{line,1775}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1666}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{binary_SUITE,make_port,1775},{binary_SUITE,test_terms,1666},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "float_middle_endian" = """
 failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,float_middle_endian,1,[{file,"binary_SUITE.erl"},{line,704}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,float_middle_endian,704},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"safe_binary_to_term2" = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,safe_binary_to_term2,1,[{file,"binary_SUITE.erl"},{line,1212}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,safe_binary_to_term2,1212},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+"""
+"t2b_minor_version" = """
+failed:{badarg,[{erlang,binary_to_float,[<<51,46,49,52,48,48,48,48,48,48,48,48,48,48,48,48,48,49,50,52,51,52,101,43,48,48,0,0,0,0,0>>],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,t2b_minor_version,1,[{file,"binary_SUITE.erl"},{line,750}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,binary_to_float},{binary_SUITE,t2b_minor_version,750},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "terms" = """
 failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,'-terms/1-fun-0-',1,[{file,"binary_SUITE.erl"},{line,618}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1622}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_SUITE,set_reds,2282},{binary_SUITE,b2t,2277},{binary_SUITE,binary_to_term_stress,2255},{binary_SUITE,'-terms/1-fun-0-',618},{binary_SUITE,test_terms,1622},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
@@ -251,42 +286,6 @@ failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]
 # `[incomplete]` above.
 
 [[suite.divergence]]
-case = "bad_binary_to_term"
-otp = "ok"
-dream = "absent"
-otp_reason = """
-ok
-"""
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "bad_binary_to_term_2"
-otp = "ok"
-dream = "absent"
-otp_reason = """
-ok
-"""
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "bad_size"
-otp = "ok"
-dream = "absent"
-otp_reason = """
-ok
-"""
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "bad_term_to_binary"
 otp = "ok"
 dream = "absent"
@@ -301,9 +300,12 @@ note = """
 [[suite.divergence]]
 case = "bad_terms"
 otp = "ok"
-dream = "absent"
+dream = "failed"
 otp_reason = """
 ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,make_port,0,[{file,"binary_SUITE.erl"},{line,1775}]},{binary_SUITE,test_terms,1,[{file,"binary_SUITE.erl"},{line,1666}]},{binary_SUITE,bad_terms,1,[{file,"binary_SUITE.erl"},{line,1237}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"} ...
 """
 classification = "UNCLASSIFIED"
 note = """
@@ -559,9 +561,12 @@ note = """
 [[suite.divergence]]
 case = "safe_binary_to_term2"
 otp = "ok"
-dream = "absent"
+dream = "failed"
 otp_reason = """
 ok
+"""
+dream_reason = """
+failed:{badarg,[{binary_SUITE,set_reds,1,[{file,"binary_SUITE.erl"},{line,2282}]},{binary_SUITE,b2t,4,[{file,"binary_SUITE.erl"},{line,2277}]},{binary_SUITE,binary_to_term_stress,2,[{file,"binary_SUITE.erl"},{line,2255}]},{binary_SUITE,safe_binary_to_term2,1,[{file,"binary_SUITE.erl"},{line,1212}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{fi ...
 """
 classification = "UNCLASSIFIED"
 note = """
@@ -581,23 +586,14 @@ note = """
 """
 
 [[suite.divergence]]
-case = "t2b_deterministic"
-otp = "ok"
-dream = "absent"
-otp_reason = """
-ok
-"""
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "t2b_minor_version"
 otp = "ok"
-dream = "absent"
+dream = "failed"
 otp_reason = """
 ok
+"""
+dream_reason = """
+failed:{badarg,[{erlang,binary_to_float,[<<51,46,49,52,48,48,48,48,48,48,48,48,48,48,48,48,48,49,50,52,51,52,101,43,48,48,0,0,0,0,0>>],[{error_info,#{module => erl_erts_errors}}]},{binary_SUITE,t2b_minor_version,1,[{file,"binary_SUITE.erl"},{line,750}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_serv ...
 """
 classification = "UNCLASSIFIED"
 note = """
@@ -606,18 +602,6 @@ note = """
 
 [[suite.divergence]]
 case = "t2b_system_limit"
-otp = "ok"
-dream = "absent"
-otp_reason = """
-ok
-"""
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "t_hash"
 otp = "ok"
 dream = "absent"
 otp_reason = """

@@ -20,9 +20,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6828 cases. **5865 actually compared**, of which 4297 agree with C BEAM. 73 suites are fully compared and fully agreeing.
+268 suites, 6836 cases. **5865 actually compared**, of which 4297 agree with C BEAM. 73 suites are fully compared and fully agreeing.
 
-**963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**971 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
 **24 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
@@ -37,7 +37,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `beam_literals_SUITE.erl` | `erts/emulator/test/beam_literals_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `bif_SUITE.erl` | `erts/emulator/test/bif_SUITE.erl` | 36 | 36 | 17 | 19 | 0 |
 | `big_SUITE.erl` | `erts/emulator/test/big_SUITE.erl` | 25 | 25 | 23 | 2 | 0 |
-| `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 25 | 0 | 0 | 0 | 25 |
+| `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
 | `bs_bincomp_SUITE.erl` | `erts/emulator/test/bs_bincomp_SUITE.erl` | 8 | 8 | 8 | 0 | 0 |
 | `bs_bit_binaries_SUITE.erl` | `erts/emulator/test/bs_bit_binaries_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 31 | 1 | 1 |
@@ -316,7 +316,7 @@ register classification, exactly as a divergence does.
 
 `erts/emulator/test/binary_SUITE.erl`
 
-- `dream` stopped: **timeout**, after 25 case(s).
+- `dream` stopped: **timeout**, after 33 case(s).
 
 **UNCLASSIFIED.** 
 ### `bs_match_bin_SUITE.erl`
