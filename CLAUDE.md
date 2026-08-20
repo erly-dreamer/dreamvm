@@ -323,7 +323,7 @@ one serialized `just preflight` after the integrated switch and deletion
 series. This changes sweep frequency for that arc, not the requirement that
 every commit remain functional and preflight-capable.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs 47 stages
+`just preflight` delegates to `cargo xtask preflight`, which runs 48 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
 the authoritative list; the groups are:
 
