@@ -47,9 +47,11 @@ use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
 use crate::host_attachment::{HostAttachmentKey, HostAttachmentStore, PreparedHostAttachment};
+#[cfg(feature = "beam")]
+use crate::resident_store::ActiveBeamResidentScope;
 use crate::resident_store::{
-    FiberAttachmentGeneration, FiberAttachmentKey, PeerDisposition, PreparedPendingResident,
-    ResidentBody, ResidentSeatError, ResidentStore, RunLease,
+    CurrentResidentProjection, FiberAttachmentGeneration, FiberAttachmentKey, PeerDisposition,
+    PreparedPendingResident, ResidentBody, ResidentSeatError, ResidentStore,
 };
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
@@ -97,7 +99,8 @@ pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 #[allow(dead_code)]
 enum ResidentAccess<'store> {
     /// One resident is leased for its run slice.
-    Current(RunLease<'store>),
+    #[cfg(feature = "beam")]
+    Current(ActiveBeamResidentScope<'store>),
     /// No resident is leased; the store is reached directly.
     Unleased(&'store mut ResidentStore),
 }
@@ -106,14 +109,16 @@ impl ResidentAccess<'_> {
     /// The exact current resident, when one is leased.
     fn current_process(&self) -> Option<&dreamvm_process::Process> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => Some(lease.process()),
             Self::Unleased(_) => None,
         }
     }
 
-    fn is_current_pid(&self, pid: &DreamPid) -> bool {
+    fn is_current_pid(&self, _pid: &DreamPid) -> bool {
         match self {
-            Self::Current(lease) => lease.is_current_pid(pid),
+            #[cfg(feature = "beam")]
+            Self::Current(lease) => lease.is_current_pid(_pid),
             Self::Unleased(_) => false,
         }
     }
@@ -124,6 +129,7 @@ impl ResidentAccess<'_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
     ) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.visit_any_process(pid, visit),
             Self::Unleased(store) => store.visit_any_process(pid, visit),
         }
@@ -135,6 +141,7 @@ impl ResidentAccess<'_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.visit_any_process_mut(pid, visit),
             Self::Unleased(store) => store.visit_any_process_mut(pid, visit),
         }
@@ -146,6 +153,7 @@ impl ResidentAccess<'_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
     ) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.visit_any_process_by_key(key, visit),
             Self::Unleased(store) => store.visit_any_process_by_key(key, visit),
         }
@@ -157,6 +165,7 @@ impl ResidentAccess<'_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.visit_any_process_by_key_mut(key, visit),
             Self::Unleased(store) => store.visit_any_process_by_key_mut(key, visit),
         }
@@ -176,6 +185,7 @@ impl ResidentAccess<'_> {
         ) -> (R, PeerDisposition),
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => {
                 lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
             }
@@ -188,9 +198,13 @@ impl ResidentAccess<'_> {
     fn with_noncurrent_body_mut<R>(
         &mut self,
         pid: &DreamPid,
-        visit: impl FnOnce(Option<&mut ResidentBody>, &mut ResidentBody) -> (R, PeerDisposition),
+        visit: impl FnOnce(
+            Option<CurrentResidentProjection<'_>>,
+            &mut ResidentBody,
+        ) -> (R, PeerDisposition),
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => {
                 lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
             }
@@ -205,11 +219,18 @@ impl ResidentAccess<'_> {
         &mut self,
         first: &DreamPid,
         second: &DreamPid,
-        visit: impl FnOnce(Option<&mut ResidentBody>, &mut ResidentBody, &mut ResidentBody) -> R,
+        visit: impl FnOnce(
+            Option<CurrentResidentProjection<'_>>,
+            &mut ResidentBody,
+            &mut ResidentBody,
+        ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => {
-                lease.with_two_peer_bodies_mut(first, second, |c, a, b| visit(Some(c), a, b))
+                lease.with_two_peer_bodies_mut(first, second, |current, first, second| {
+                    visit(Some(current), first, second)
+                })
             }
             Self::Unleased(store) => {
                 store.with_two_resident_bodies_mut(first, second, |a, b| visit(None, a, b))
@@ -219,6 +240,7 @@ impl ResidentAccess<'_> {
 
     fn has_pending(&self, kind: crate::resident_store::PendingResidentKind) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.has_pending(kind),
             Self::Unleased(store) => store.has_pending(kind),
         }
@@ -282,6 +304,7 @@ impl ResidentAccess<'_> {
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(_) => {
                 drop(reservation);
                 Self::no_unleased_owner("seating a runtime mailbox")
@@ -292,6 +315,7 @@ impl ResidentAccess<'_> {
 
     fn resident_pids(&self) -> Vec<DreamPid> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.resident_pids(),
             Self::Unleased(store) => store.resident_pid_list(),
         }
@@ -299,6 +323,7 @@ impl ResidentAccess<'_> {
 
     fn resident_count(&self) -> usize {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.resident_count(),
             Self::Unleased(store) => store.resident_count(),
         }
@@ -309,6 +334,7 @@ impl ResidentAccess<'_> {
         visit: impl for<'resident> FnMut(&'resident dreamvm_process::Process),
     ) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.visit_residents(visit),
             Self::Unleased(store) => store.visit_residents(visit),
         }
@@ -316,6 +342,7 @@ impl ResidentAccess<'_> {
 
     fn queue_wakeup(&mut self, pid: DreamPid) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.queue_wakeup(pid),
             Self::Unleased(store) => store.queue_wakeup(pid),
         }
@@ -323,6 +350,7 @@ impl ResidentAccess<'_> {
 
     fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
             Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
         }
@@ -330,6 +358,7 @@ impl ResidentAccess<'_> {
 
     fn has_pending_wakeups(&self) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.has_pending_wakeups(),
             Self::Unleased(store) => store.has_pending_wakeups(),
         }
@@ -337,6 +366,7 @@ impl ResidentAccess<'_> {
 
     fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.take_pending_wakeups(),
             Self::Unleased(store) => store.take_pending_wakeups(),
         }
@@ -348,6 +378,7 @@ impl ResidentAccess<'_> {
         kind: crate::resident_store::PendingResidentKind,
     ) -> Result<PreparedPendingResident, ResidentSeatError> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.prepare_pending_pid(pid, kind),
             Self::Unleased(store) => store.prepare_pending_pid(pid, kind),
         }
@@ -355,6 +386,7 @@ impl ResidentAccess<'_> {
 
     fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.commit_pending(prepared),
             Self::Unleased(store) => store.commit_prepared_pending(prepared),
         }
@@ -362,6 +394,7 @@ impl ResidentAccess<'_> {
 
     fn pending_pids(&mut self, kind: crate::resident_store::PendingResidentKind) -> Vec<DreamPid> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.pending_pids(kind),
             Self::Unleased(store) => store.pending_pids(kind),
         }
@@ -383,20 +416,23 @@ impl ResidentAccess<'_> {
     /// one of its operations from a leased owner means the operation acquired
     /// a resident on the way in. That is a scheduler bug, not a runtime
     /// condition.
+    #[cfg(feature = "beam")]
     fn no_unleased_owner(operation: &'static str) -> ! {
         panic!("{operation} is nonresident boundary work and cannot run under a leased resident")
     }
 
-    fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
+    fn insert_monitor_tag(&mut self, _monitor_ref: DreamRef, _tag: OffHeapTerm) {
         match self {
-            Self::Current(lease) => lease.insert_monitor_tag(monitor_ref, tag),
+            #[cfg(feature = "beam")]
+            Self::Current(lease) => lease.insert_monitor_tag(_monitor_ref, _tag),
             Self::Unleased(_) => Self::no_leased_owner("a custom monitor tag"),
         }
     }
 
-    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+    fn take_monitor_tag(&mut self, _monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
         match self {
-            Self::Current(lease) => lease.take_monitor_tag(monitor_ref),
+            #[cfg(feature = "beam")]
+            Self::Current(lease) => lease.take_monitor_tag(_monitor_ref),
             Self::Unleased(_) => Self::no_leased_owner("taking a custom monitor tag"),
         }
     }
@@ -450,15 +486,17 @@ impl ResidentAccess<'_> {
         .flatten()
     }
 
-    fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
+    fn remove_monitor_tag(&mut self, _monitor_ref: &DreamRef) {
         match self {
-            Self::Current(lease) => lease.remove_monitor_tag(monitor_ref),
+            #[cfg(feature = "beam")]
+            Self::Current(lease) => lease.remove_monitor_tag(_monitor_ref),
             Self::Unleased(_) => Self::no_leased_owner("dropping a custom monitor tag"),
         }
     }
 
     fn request_self_gc(&mut self) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.request_self_gc(),
             Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
         }
@@ -466,6 +504,7 @@ impl ResidentAccess<'_> {
 
     fn take_self_gc(&mut self) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.take_self_gc(),
             Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
         }
@@ -473,6 +512,7 @@ impl ResidentAccess<'_> {
 
     fn request_self_system_task(&mut self) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.request_self_system_task(),
             Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
         }
@@ -480,6 +520,7 @@ impl ResidentAccess<'_> {
 
     fn take_self_system_task(&mut self) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.take_self_system_task(),
             Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
         }
@@ -487,6 +528,7 @@ impl ResidentAccess<'_> {
 
     fn request_self_signal_drain(&mut self) {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.request_self_signal_drain(),
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
@@ -494,6 +536,7 @@ impl ResidentAccess<'_> {
 
     fn take_self_signal_drain(&mut self) -> bool {
         match self {
+            #[cfg(feature = "beam")]
             Self::Current(lease) => lease.take_self_signal_drain(),
             Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
         }
@@ -2471,7 +2514,7 @@ impl ResidentCallbackContext<'_, '_> {
                     );
                     SignalDispatch::demonitor(
                         &mut observer.process,
-                        &mut target.process,
+                        target.process,
                         monitor_ref,
                         flush,
                     );
@@ -8494,6 +8537,10 @@ mod tests {
     use super::*;
     #[cfg(feature = "beam")]
     use crate::root_inventory::{RootCategory, RootLifecycle};
+    #[cfg(feature = "beam")]
+    use dreamvm_interp::ProcessImpl as InterpreterProcess;
+    #[cfg(feature = "beam")]
+    use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
 
     /// Render one resident's BEAM-observable state with PIDs normalised to
     /// fixture indexes, so two backends over different VM domains compare.
@@ -8982,51 +9029,38 @@ mod tests {
             .collect();
         let store_returns = match binding {
             ResidentBinding::Current => {
-                let lease = store
+                let mut lease = store
                     .lease_pid(&store_pids[0])
                     .expect("the store observes its own resident")
                     .expect("the current resident is seated");
-                let mut context = ResidentCallbackContext {
-                    state: &mut state,
-                    residents: ResidentAccess::Current(lease),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                };
-                // The VALUE-shaped binding, deliberately: this arm is the one
-                // a scheduler slice takes, and a slice cannot use the scoped
-                // one at all. The interpreter's `ProcessBifCtx` holds its
-                // `ResidentOps` by value, so the backend has to sit on the
-                // slot's own stack and outlive the facade. Exercising it here
-                // is what proves the slice's shape compiles under the store
-                // before anything depends on it.
-                let mut backend = dreamvm_process::ResidentCallbackBackend::new(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                );
-                let mut ops = ResidentOps::bind_callbacks(
-                    &mut backend,
-                    Some(dreamvm_process::CurrentResident::new(
-                        &store_pids[0],
-                        &current_key,
-                    )),
-                );
-                let mut returns = script(&mut ops, &store_pids, &store_refs);
-                // Neither value has a destructor, so the borrow of `context`
-                // ends at their last use and the probe below reaches the
-                // context directly. A slice ends the same way: its facade goes
-                // out of scope at the end of dispatch, before the epilogue
-                // touches the owner again.
-                let _ = &ops;
-                let _ = &backend;
-                returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
-                // The removal runs on the owner rather than through
-                // `ResidentOps`, and under this binding the resident it
-                // retires is the leased one -- which is the production shape:
-                // a run slice exits the process whose slice it is.
-                let retirement = apply_removal(&mut context, removal, &store_pids[0]);
-                let disposition = context.current_disposition.get();
-                let ResidentAccess::Current(lease) = context.residents else {
-                    unreachable!("a current binding keeps its lease for the whole call")
-                };
+                install_test_beam_execution(&mut lease, state.atom_table());
+                let (returns, disposition, retirement) = lease
+                    .with_active_beam(|scope| {
+                        let (_task, residents) = scope.into_parts();
+                        let mut context = ResidentCallbackContext {
+                            state: &mut state,
+                            residents: ResidentAccess::Current(residents),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        let mut backend = dreamvm_process::ResidentCallbackBackend::new(
+                            &mut context,
+                            &ResidentCallbackContext::CALLBACKS,
+                        );
+                        let mut ops = ResidentOps::bind_callbacks(
+                            &mut backend,
+                            Some(dreamvm_process::CurrentResident::new(
+                                &store_pids[0],
+                                &current_key,
+                            )),
+                        );
+                        let mut returns = script(&mut ops, &store_pids, &store_refs);
+                        let _ = &ops;
+                        let _ = &backend;
+                        returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
+                        let retirement = apply_removal(&mut context, removal, &store_pids[0]);
+                        (returns, context.current_disposition.get(), retirement)
+                    })
+                    .expect("the current differential installs active BEAM execution");
                 // The store expresses a wake as queue membership, not as a
                 // pending list, so the lease's own disposition is part of the
                 // answer. A terminal walk returns its close claim to this
@@ -10365,6 +10399,34 @@ mod tests {
         pid
     }
 
+    #[cfg(feature = "beam")]
+    fn install_test_beam_execution(
+        lease: &mut crate::resident_store::RunLease<'_>,
+        atoms: &AtomTable,
+    ) {
+        let pid = lease.process().pid.clone();
+        let name = atoms
+            .intern("lease_projection_test")
+            .expect("atom capacity");
+        let module = Arc::new(DreamModule::with_defaults(
+            name,
+            vec![],
+            vec![Instruction::Return],
+            LabelOffsets::from_iter([(Label(1), 0)]),
+        ));
+        lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::Beam {
+                execution: Box::new(crate::Task::new(
+                    pid.clone(),
+                    InterpreterProcess::new(pid),
+                    module,
+                    crate::Priority::Normal,
+                )),
+                parked_parent: None,
+            },
+        );
+    }
+
     /// The lease-backed callback context answers the same process-aware
     /// operations as the production `ProcessTable` backend.
     ///
@@ -10396,52 +10458,56 @@ mod tests {
             dreamvm_process::LocalPidKey::validated(state.identity_domain(), &current)
                 .expect("the fixture pid belongs to the state domain");
 
-        let lease = store
+        let mut lease = store
             .lease_pid(&current)
             .expect("the store observes its own resident")
             .expect("the current resident is seated");
-        let lease = {
-            let mut context = ResidentCallbackContext {
-                state: &mut state,
-                residents: ResidentAccess::Current(lease),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
+        install_test_beam_execution(&mut lease, state.atom_table());
+        lease
+            .with_active_beam(|scope| {
+                let (task, residents) = scope.into_parts();
+                assert_eq!(task.pid, current);
+                task.priority = crate::Priority::High;
+                let mut context = ResidentCallbackContext {
+                    state: &mut state,
+                    residents: ResidentAccess::Current(residents),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
 
-            ResidentOps::with_callbacks(
-                &mut context,
-                &ResidentCallbackContext::CALLBACKS,
-                Some(dreamvm_process::CurrentResident::new(
-                    &current,
-                    &current_key,
-                )),
-                |ops| {
-                    assert_eq!(ops.process_limit(), 64);
-                    assert!(ops.is_alive(&current));
-                    assert!(ops.is_alive(&peer), "a peer is reachable through the lease");
-                    assert!(!ops.is_waiting(&peer));
-                    assert!(ops.set_group_leader(&current, peer.clone()));
-                    assert_eq!(ops.group_leader(&current), Some(peer.clone()));
-                    assert_eq!(
-                        ops.set_trap_exit(&peer, true),
-                        Some(false),
-                        "a mutating callback withdraws and restores the exact peer"
-                    );
-                    assert!(ops.send(&peer, Term::from(7_i64)));
-                    assert_eq!(ops.peek_current_message(&peer), Some(Term::from(7_i64)));
-                    assert_eq!(ops.resident_count(), 2);
-                    let mut pids = ops.resident_pids();
-                    pids.sort();
-                    let mut expected = vec![current.clone(), peer.clone()];
-                    expected.sort();
-                    assert_eq!(pids, expected);
-                },
-            );
-
-            let ResidentAccess::Current(lease) = context.residents else {
-                unreachable!("a current binding keeps its lease for the whole call")
-            };
-            lease
-        };
+                ResidentOps::with_callbacks(
+                    &mut context,
+                    &ResidentCallbackContext::CALLBACKS,
+                    Some(dreamvm_process::CurrentResident::new(
+                        &current,
+                        &current_key,
+                    )),
+                    |ops| {
+                        assert_eq!(ops.process_limit(), 64);
+                        assert!(ops.is_alive(&current));
+                        assert!(ops.is_alive(&peer), "a peer is reachable through the lease");
+                        assert!(!ops.is_waiting(&peer));
+                        assert!(ops.set_group_leader(&current, peer.clone()));
+                        assert_eq!(ops.group_leader(&current), Some(peer.clone()));
+                        assert_eq!(
+                            ops.set_trap_exit(&peer, true),
+                            Some(false),
+                            "a mutating callback withdraws and restores the exact peer"
+                        );
+                        assert!(ops.send(&peer, Term::from(7_i64)));
+                        assert_eq!(ops.peek_current_message(&peer), Some(Term::from(7_i64)));
+                        assert_eq!(ops.resident_count(), 2);
+                        let mut pids = ops.resident_pids();
+                        pids.sort();
+                        let mut expected = vec![current.clone(), peer.clone()];
+                        expected.sort();
+                        assert_eq!(pids, expected);
+                    },
+                );
+                assert_eq!(task.pid, current);
+                assert_eq!(task.priority, crate::Priority::High);
+                task.priority = crate::Priority::Low;
+            })
+            .expect("the callback fixture installs active BEAM execution");
         assert_eq!(lease.process().pid, current);
         lease.finish_parked();
 

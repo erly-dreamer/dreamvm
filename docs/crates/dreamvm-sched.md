@@ -471,6 +471,17 @@ the withdrawal surface through `&mut Self`. There is no interior mutability and
 so no dynamic-borrow failure mode. Nothing in production constructs it yet; the
 switch does.
 
+The lease now supplies the compile-critical execution projection for that
+switch. `RunLease::with_active_beam` destructures an active BEAM body into its
+boxed task and a resident-semantic half for one higher-ranked scope. Consuming
+`into_parts` lends those halves together, so the interpreter task stays live
+while callback-backed `ResidentOps` reaches the current process, resident-local
+state, and guarded peer store. A non-BEAM execution kind is a typed,
+mutation-free refusal. The task is never replaced with a placeholder, and no
+lease-derived borrow can escape the callback. The store-backed current
+`ResidentOps` differential uses this projection directly; production still
+uses the table-backed run slice until the complete field cut.
+
 Consumers do not bind that context themselves. Each owner exposes one scoped
 `with_resident_ops`, and every boundary consumer (drain, cross-scheduler
 routing, introspection replies, break and crashdump rendering, shutdown
