@@ -462,8 +462,19 @@ alone.
     against the available tracer implementation;
   - implement concrete port trace targets and event behavior for the accepted
     `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
-  - close the remaining match-spec action and multi-session flag-union edge
-    semantics described in
+  - join process trace state under one ordered authority before optimizing
+    trace-session teardown. `SessionMap` contributions, collapsed PCB flags
+    and tracer identity, match-spec `silent` and enable or disable actions,
+    module-tracer removal, inheritance, and cross-scheduler publication must
+    not overwrite one another. Carry stable contribution order through
+    explicit, `new`, spawn, and link inheritance rather than map traversal;
+    publish revisioned effective state without unordered raw PCB writers; and
+    retire only the destroyed contribution. Prove both update and destroy
+    orders, reversed sibling delivery, distinct-tracer fallback, match-spec
+    and module-removal interleavings, exit and respawn, and a pinned OTP
+    lifecycle differential. Keep the remaining non-call per-session fan-out
+    gap explicit. The broader match-spec and multi-session edge semantics are
+    described in
     [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
 - Measure the implemented `compile_pattern/1` Aho-Corasick path against the
