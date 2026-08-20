@@ -2776,6 +2776,30 @@ impl ResidentStateClose {
     }
 }
 
+/// Move-only terminal result of one common resident removal walk.
+///
+/// The walk owns BEAM-visible relationship and registry cleanup, but it does
+/// not own either physical resident container. The caller must consume this
+/// value with the exact resident authority it already holds: `ProcessTable`
+/// removes its table row, while the scheduler consumes the resident's
+/// `RunLease`. Keeping that last step outside [`ResidentOwner`] prevents a
+/// store-backed walk from hollowing out a borrowed lease in place.
+#[doc(hidden)]
+#[must_use = "terminal removal must be consumed by the physical resident owner"]
+pub struct ResidentRetirement {
+    pid: Pid,
+    directory: ResidentCloseClaim,
+}
+
+impl ResidentRetirement {
+    /// Split the terminal result into its resident identity and directory
+    /// publication authority.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Pid, ResidentCloseClaim) {
+        (self.pid, self.directory)
+    }
+}
+
 impl ProcessState {
     /// Claim the detached-state half of one exact scheduler resident close.
     ///
@@ -5316,27 +5340,6 @@ impl crate::ResidentOwner for ProcessTable {
         Self::route_or_deliver_introspect_reply(self, requester, req_ref, result, cell);
     }
 
-    fn retire_exited_resident(&mut self, pid: &Pid, closing: ResidentCloseClaim) {
-        let pid_key = self
-            .packed_local_pid_key(pid)
-            .expect("a retiring resident retains this VM's PID authority");
-        if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
-            proc.transition_to_exited();
-        }
-        self.pending_work_limited_processes.remove(&pid_key);
-        let retired = self
-            .processes
-            .remove_by_key(pid_key)
-            .expect("a retiring resident remains seated until cleanup");
-        if let Err(payload) = drop_resident_then_finish_close(
-            retired,
-            closing,
-            "resident cleanup completes its exact PID close",
-        ) {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
     fn install_pending_trap(&mut self, pid: &Pid, future: TrapFuture) -> bool {
         Self::install_pending_trap(self, pid, future)
     }
@@ -5425,6 +5428,32 @@ impl crate::ResidentOwner for ProcessTable {
 
     fn monitor_by_name(&mut self, observer: &Pid, name: &AtomIndex, monitor_ref: DreamRef) -> bool {
         Self::monitor_by_name(self, observer, name, monitor_ref)
+    }
+}
+
+impl ProcessTable {
+    /// Consume the common removal walk's terminal result through this table's
+    /// concrete storage authority.
+    fn complete_resident_retirement(&mut self, retirement: ResidentRetirement) {
+        let (pid, closing) = retirement.into_parts();
+        let pid_key = self
+            .packed_local_pid_key(&pid)
+            .expect("a retiring resident retains this VM's PID authority");
+        if let Some(process) = self.processes.get_mut_by_key(pid_key) {
+            process.transition_to_exited();
+        }
+        self.pending_work_limited_processes.remove(&pid_key);
+        let retired = self
+            .processes
+            .remove_by_key(pid_key)
+            .expect("a retiring resident remains seated until cleanup");
+        if let Err(payload) = drop_resident_then_finish_close(
+            retired,
+            closing,
+            "resident cleanup completes its exact PID close",
+        ) {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -11712,7 +11741,9 @@ impl ProcessTable {
     /// reply-tag atom for each failed system task from a `&'static str`
     /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
     pub fn exit_process(&mut self, pid: &Pid, reason: ExitReason) {
-        exit_process(self, pid, reason);
+        if let Some(retirement) = exit_process(self, pid, reason) {
+            self.complete_resident_retirement(retirement);
+        }
     }
 
     /// Remove a halt-caller process from the table WITHOUT delivering exit
@@ -11746,7 +11777,9 @@ impl ProcessTable {
     /// publish cleanup completion after the resident is removed. That indicates
     /// internal PID-directory ownership corruption.
     pub fn remove_process_halted(&mut self, pid: &Pid) {
-        remove_process_halted(self, pid);
+        if let Some(retirement) = remove_process_halted(self, pid) {
+            self.complete_resident_retirement(retirement);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -12524,7 +12557,8 @@ impl From<Term> for ExitReason {
 // each so its several hundred existing callers are untouched, which is what
 // lets the walk move one body at a time with the suite green throughout.
 
-/// Remove a process during VM halt, without delivering exit or DOWN signals.
+/// Prepare removal of a process during VM halt, without delivering exit or
+/// DOWN signals.
 ///
 /// The halt counterpart of [`exit_process`]: it retires the same
 /// relationships so no survivor keeps a dangling reference, but it delivers
@@ -12533,19 +12567,24 @@ impl From<Term> for ExitReason {
 /// Written against [`ResidentOwner`] for the same reason as the exit walk -
 /// one body, either owner.
 ///
+/// The returned retirement must be consumed by the physical resident owner.
+/// `ProcessTable` removes its row through the inherent wrapper; a scheduler
+/// store consumes the exact `RunLease` or leases the resident for close.
+///
 /// # Panics
 ///
 /// Never in practice, and for the same reason as [`exit_process`]: it asserts
 /// same-VM invariants while unwinding `pid`'s own retained state, and every
 /// value it checks was minted by this VM and stored on a process that was, by
 /// construction, resident in this exact owner.
-pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
-    let Some(exact_pid) = owner.resident_pid(pid) else {
-        return;
-    };
+pub fn remove_process_halted(
+    owner: &mut impl ResidentOwner,
+    pid: &Pid,
+) -> Option<ResidentRetirement> {
+    let exact_pid = owner.resident_pid(pid)?;
     queue_fiber_apply_cancel(owner, pid);
     resolve_pending_introspect_on_exit(owner, pid);
-    let Some((monitors_out, monitors_in, suspended_by)) = owner.with_resident_mut(pid, |proc| {
+    let (monitors_out, monitors_in, suspended_by) = owner.with_resident_mut(pid, |proc| {
         proc.transition_to_exiting(ExitStatusReason { is_normal: true });
         // The monitor/link cluster lives behind the lazy rare box. A
         // process with no monitors (common) has `rare_opt() == None` and
@@ -12569,9 +12608,7 @@ pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
             .rare_opt()
             .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
         (monitors_out, monitors_in, suspended_by)
-    }) else {
-        return;
-    };
+    })?;
 
     // Symmetric cleanup of monitors_out (dying process WAS the watcher):
     // drop each target's monitors_in entry pointing at this now-dead process
@@ -12645,17 +12682,17 @@ pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
 
     drop(abandoned_callers);
 
-    // Retire the resident from its owner and settle the exact directory close.
-    owner.retire_exited_resident(
-        pid,
-        ResidentCloseClaim::from_closing(
+    // Return the exact terminal authority to the physical resident owner.
+    Some(ResidentRetirement {
+        pid: exact_pid,
+        directory: ResidentCloseClaim::from_closing(
             closing_pid.expect("a halted resident retains exact close authority"),
         ),
-    );
+    })
 }
 
-/// Exit a process: send the exit signal to `pid`, propagate to links, deliver
-/// DOWN to monitors, and retire it from its owner.
+/// Prepare a process exit: send the exit signal to `pid`, propagate to links,
+/// deliver DOWN to monitors, and return its terminal retirement authority.
 ///
 /// This implements the BEAM exit sequence:
 ///
@@ -12664,7 +12701,7 @@ pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
 ///    `deliver_exit_signal`).
 /// 3. Deliver `{'DOWN', Ref, process, Pid, Reason}` to each monitor-in
 ///    observer.
-/// 4. Retire the process from its owner (set to `Exited`, then drop).
+/// 4. Return the terminal retirement for the physical owner to consume.
 ///
 /// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
 /// sequence walks the link set and monitor table in order.
@@ -12688,10 +12725,12 @@ pub fn remove_process_halted(owner: &mut impl ResidentOwner, pid: &Pid) {
 /// owner, so none can carry a foreign domain. It also reconstructs a
 /// reply-tag atom for each failed system task from a `&'static str`
 /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
-pub fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReason) {
-    let Some(exact_pid) = owner.resident_pid(pid) else {
-        return;
-    };
+pub fn exit_process(
+    owner: &mut impl ResidentOwner,
+    pid: &Pid,
+    reason: ExitReason,
+) -> Option<ResidentRetirement> {
+    let exact_pid = owner.resident_pid(pid)?;
     queue_fiber_apply_cancel(owner, pid);
     // Fold sibling-staged delivery before capturing unfinished system
     // tasks. If the target exits before executing one, OTP notifies the
@@ -12968,7 +13007,7 @@ pub fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReaso
         )
     })
     else {
-        return; // already gone
+        return None; // already gone
     };
 
     for (requester, request_id, tag) in failed_system_tasks {
@@ -13595,13 +13634,13 @@ pub fn exit_process(owner: &mut impl ResidentOwner, pid: &Pid, reason: ExitReaso
         caller.server_down(reason_term.clone());
     }
 
-    // Retire the resident from its owner and settle the exact directory close.
-    owner.retire_exited_resident(
-        pid,
-        ResidentCloseClaim::from_closing(
+    // Return the exact terminal authority to the physical resident owner.
+    Some(ResidentRetirement {
+        pid: exact_pid,
+        directory: ResidentCloseClaim::from_closing(
             closing_pid.expect("an exiting resident retains exact close authority"),
         ),
-    );
+    })
 }
 
 /// Clean up queued relationship signals after process exit begins.

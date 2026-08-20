@@ -25,7 +25,6 @@
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamRef, Term};
 
-use crate::pid_directory::ResidentCloseClaim;
 use crate::{MsgToken, Process, ProcessState, ProcessStatus, SendError, TrapFuture};
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
@@ -131,14 +130,6 @@ pub trait ResidentOwner {
         result: Term,
         cell: &dreamvm_resources::cross_sched::IntrospectReply,
     );
-
-    /// Complete terminal cleanup for the exiting resident.
-    ///
-    /// Marks it exited, drops its pending-work membership, retires it from
-    /// this owner, drops the process record, and publishes `Dead` through
-    /// `closing`. A destructor panic is contained until the lifecycle
-    /// obligation is settled and then resumed.
-    fn retire_exited_resident(&mut self, pid: &Pid, closing: ResidentCloseClaim);
 
     /// Park one resident on an async BIF trap and publish it for the next
     /// scheduler poll.

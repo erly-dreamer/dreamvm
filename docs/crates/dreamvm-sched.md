@@ -156,19 +156,25 @@ membership. Neither surface is movement; residency is fixed.
 
 The scheduler's resident callback context is the store-backed half of
 `dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks run under
-it as the same body `ProcessTable` runs. Three of its answers are store-shaped
-rather than forwarded. Writing one resident derives its run-lane membership
-from the status the write leaves behind, because under the store the run lanes
-*are* the scheduling state and the walks flip a peer to runnable inside an
-opaque visitor: not-runnable to runnable takes queued membership, runnable to
-not-runnable leaves every lane, and an unchanged status republishes exactly the
-prior membership. The leased resident holds no lane membership while it is out
-of the arena, so its flip becomes the lease disposition its own slice applies.
-The terminal step closes the lease in place rather than consuming it, since the
-seam hands the walk a `&mut` owner; what remains is a disarmed lease whose
-destructor is a no-op and whose every other method panics. Most removals reach
-the store with no resident of its own (a cascade, a kill, a shutdown sweep), and
-those lease the dying resident for the close alone.
+it as the same body `ProcessTable` runs. Writing one resident derives its
+run-lane membership from the status the write leaves behind, because under the
+store the run lanes *are* the scheduling state and the walks flip a peer to
+runnable inside an opaque visitor: not-runnable to runnable takes queued
+membership, runnable to not-runnable leaves every lane, and an unchanged
+status republishes exactly the prior membership. The leased resident holds no
+lane membership while it is out of the arena, so its flip becomes the lease
+disposition its own slice applies.
+
+The common walk does not retire storage through that borrowed context. It
+returns a move-only `ResidentRetirement` containing the exact PID and directory
+claim. A run-slice caller then recovers its actual `RunLease` from the context
+by value and consumes `begin_close_with_claim(self, claim).finish()`. A
+boundary removal recovers the unleased store and leases the named resident for
+the same consuming close. The consuming close transitions the resident process
+to `Exited` before destroying any `ResidentBody` field, matching the table
+cleanup order. Every close consumes the lease value. Most removals reach the
+store with no resident of their own (a cascade, a kill, or a shutdown sweep),
+so the boundary shape remains the common one.
 
 Scheduler code reaches a resident through a scoped visit rather than a
 returned `&mut Process`, because that is the shape both owners can serve: a

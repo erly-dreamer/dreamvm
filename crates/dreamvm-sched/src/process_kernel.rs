@@ -33,8 +33,8 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
     NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
-    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentCloseClaim,
-    ResidentMessageAdmission, ResidentOwner, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentMessageAdmission, ResidentOwner,
+    SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
@@ -325,39 +325,6 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
             Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
-        }
-    }
-
-    /// Complete the terminal close of one exiting resident.
-    ///
-    /// A removal walk reaches its last statement through a `&mut` owner, so
-    /// neither arm may consume itself here. The leased arm closes its lease in
-    /// place and is left disarmed, which is why every later use of it panics
-    /// rather than resurrecting a retired resident; the unleased arm leases
-    /// the dying resident for the close alone, which is the shape every
-    /// boundary removal takes -- a cascade, a kill, or a shutdown sweep runs
-    /// with no resident of its own.
-    ///
-    /// Reaching a noncurrent resident from a leased owner is not expressible:
-    /// a peer is withdrawn beneath the current lease and has to be given back.
-    /// A run slice exits its own resident, so that combination is a scheduler
-    /// bug rather than a runtime condition.
-    fn retire_resident(&mut self, pid: &DreamPid, closing: ResidentCloseClaim) {
-        match self {
-            Self::Current(lease) if lease.is_current_pid(pid) => {
-                lease.begin_close_with_claim_in_place(closing).finish();
-            }
-            Self::Current(_) => {
-                panic!("a leased owner retires its own resident, not a peer it withdrew")
-            }
-            Self::Unleased(store) => {
-                assert!(
-                    store
-                        .retire_resident(pid, closing)
-                        .expect("a retiring resident observes a coherent store"),
-                    "a retiring resident remains seated until cleanup"
-                );
-            }
         }
     }
 
@@ -3020,10 +2987,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         Self::route_or_deliver_introspect_reply(self, requester, req_ref, result, cell);
     }
 
-    fn retire_exited_resident(&mut self, pid: &DreamPid, closing: ResidentCloseClaim) {
-        self.residents.retire_resident(pid, closing);
-    }
-
     fn install_pending_trap(
         &mut self,
         pid: &DreamPid,
@@ -4310,7 +4273,7 @@ impl ProcessKernel {
         if let Some(owner) = self.resident_pid(pid) {
             self.resource_owner_registry.fire_owner_down(&owner);
         }
-        self.with_resident_owner(|owner| dreamvm_process::exit_process(owner, pid, reason));
+        self.with_resident_owner(|owner| owner.exit_process(pid, reason));
     }
 
     /// Terminate a native process through every kernel-owned lifecycle seam.
@@ -4374,7 +4337,7 @@ impl ProcessKernel {
         if let Some(owner) = self.resident_pid(pid) {
             self.resource_owner_registry.fire_owner_down(&owner);
         }
-        self.with_resident_owner(|owner| dreamvm_process::remove_process_halted(owner, pid));
+        self.with_resident_owner(|owner| owner.remove_process_halted(pid));
     }
 
     /// Borrow the VM atom table.
@@ -8526,7 +8489,7 @@ mod tests {
     use dreamvm_process::signal_queue::MonitorObject;
     use dreamvm_term::{ErasedResource, ResourceRef};
     use std::any::Any;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     #[cfg(feature = "beam")]
@@ -8673,15 +8636,28 @@ mod tests {
         owner: &mut impl dreamvm_process::ResidentOwner,
         removal: Removal,
         pid: &DreamPid,
-    ) {
+    ) -> Option<dreamvm_process::ResidentRetirement> {
         match removal {
-            Removal::None => {}
+            Removal::None => None,
             Removal::Exit => dreamvm_process::exit_process(
                 owner,
                 pid,
                 ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
             ),
             Removal::Halted => dreamvm_process::remove_process_halted(owner, pid),
+        }
+    }
+
+    /// Apply the same common walk through the production table wrapper, which
+    /// consumes its returned retirement through the table's concrete cleanup.
+    fn apply_table_removal(table: &mut ProcessTable, removal: Removal, pid: &DreamPid) {
+        match removal {
+            Removal::None => {}
+            Removal::Exit => table.exit_process(
+                pid,
+                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+            ),
+            Removal::Halted => table.remove_process_halted(pid),
         }
     }
 
@@ -8902,7 +8878,7 @@ mod tests {
         let mut residents_ops = ResidentOps::bind(&mut table, table_current);
         let mut table_returns = script(&mut residents_ops, &table_pids, &table_refs);
         table_returns.extend(probe.probe(&mut table, &table_pids, &table_refs));
-        apply_removal(&mut table, removal, &table_pids[0]);
+        apply_table_removal(&mut table, removal, &table_pids[0]);
         let mut table_wakes: Vec<String> = table
             .take_pending_wakeups()
             .iter()
@@ -8970,6 +8946,17 @@ mod tests {
             seed(at, lease.process_mut(), &store_refs);
             lease.finish_parked();
         }
+        let observed_exited_before_drop = Arc::new(AtomicBool::new(false));
+        if removal != Removal::None {
+            let mut lease = store
+                .lease_pid(&store_pids[0])
+                .expect("the store observes its own resident")
+                .expect("the fixture resident is seated");
+            lease
+                .body_mut()
+                .install_terminal_status_drop_probe(Arc::clone(&observed_exited_before_drop));
+            lease.finish_parked();
+        }
         let current_key =
             dreamvm_process::LocalPidKey::validated(state.identity_domain(), &store_pids[0])
                 .expect("the fixture pid is local");
@@ -9035,19 +9022,28 @@ mod tests {
                 // `ResidentOps`, and under this binding the resident it
                 // retires is the leased one -- which is the production shape:
                 // a run slice exits the process whose slice it is.
-                apply_removal(&mut context, removal, &store_pids[0]);
+                let retirement = apply_removal(&mut context, removal, &store_pids[0]);
                 let disposition = context.current_disposition.get();
                 let ResidentAccess::Current(lease) = context.residents else {
                     unreachable!("a current binding keeps its lease for the whole call")
                 };
                 // The store expresses a wake as queue membership, not as a
                 // pending list, so the lease's own disposition is part of the
-                // answer. A retired resident has no membership left to name,
-                // and its disarmed lease drops without touching the store.
-                match (removal, disposition) {
-                    (Removal::None, CurrentLeaseDisposition::Restore) => lease.finish_parked(),
-                    (Removal::None, CurrentLeaseDisposition::Queued) => lease.finish_queued(false),
-                    _ => drop(lease),
+                // answer. A terminal walk returns its close claim to this
+                // physical owner, which recovers and consumes the actual
+                // lease by value.
+                if let Some(retirement) = retirement {
+                    let (pid, closing) = retirement.into_parts();
+                    assert!(
+                        lease.is_current_pid(&pid),
+                        "a leased removal retires the resident whose slice is running"
+                    );
+                    lease.begin_close_with_claim(closing).finish();
+                } else {
+                    match disposition {
+                        CurrentLeaseDisposition::Restore => lease.finish_parked(),
+                        CurrentLeaseDisposition::Queued => lease.finish_queued(false),
+                    }
                 }
                 returns
             }
@@ -9064,10 +9060,28 @@ mod tests {
                     |ops| script(ops, &store_pids, &store_refs),
                 );
                 returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
-                apply_removal(&mut context, removal, &store_pids[0]);
+                let retirement = apply_removal(&mut context, removal, &store_pids[0]);
+                let ResidentAccess::Unleased(store) = context.residents else {
+                    unreachable!("an unleased binding retains the store boundary")
+                };
+                if let Some(retirement) = retirement {
+                    let (pid, closing) = retirement.into_parts();
+                    assert!(
+                        store
+                            .retire_resident(&pid, closing)
+                            .expect("a retiring resident observes a coherent store"),
+                        "a retiring resident remains seated until cleanup"
+                    );
+                }
                 returns
             }
         };
+        if removal != Removal::None {
+            assert!(
+                observed_exited_before_drop.load(Ordering::Acquire),
+                "{removal:?} under {binding:?} must reach Exited before resident destruction"
+            );
+        }
         let _ = &current_key;
         store
             .drain_pending_wakeups()
@@ -11867,13 +11881,10 @@ mod tests {
             "prepare must not publish the source half"
         );
 
-        kernel.with_resident_owner(|owner| {
-            dreamvm_process::exit_process(
-                owner,
-                &target,
-                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-            )
-        });
+        kernel.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
         kernel.apply_host_op(HostOp::CommitLink {
             from: source_pid,
             to: target_pid,
@@ -12026,13 +12037,10 @@ mod tests {
         let target = kernel.spawn_resident(SpawnOpts::default());
         let source_pid = kernel.resident_pid(&source).expect("live source");
         let target_pid = kernel.resident_pid(&target).expect("live target");
-        kernel.with_resident_owner(|owner| {
-            dreamvm_process::exit_process(
-                owner,
-                &source,
-                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
-            )
-        });
+        kernel.exit_process(
+            &source,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
+        );
         assert!(!kernel.resident_is_alive(&source));
 
         kernel.apply_host_op(HostOp::Exit {

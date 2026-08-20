@@ -438,6 +438,8 @@ impl ResidentExecution {
 /// Complete resident payload owned by one stable slot.
 pub(crate) struct ResidentBody {
     #[cfg(test)]
+    terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
     drop_probe: Option<ResidentDropProbe>,
     /// Execution and every detached root precede `process` so terminal drop
     /// retires tasks and attachment associations before their heap owner.
@@ -529,6 +531,8 @@ impl ResidentBody {
         }
         Box::new(Self {
             #[cfg(test)]
+            terminal_status_drop_probe: None,
+            #[cfg(test)]
             drop_probe: None,
             execution,
             monitor_tags: HashMap::new(),
@@ -539,6 +543,19 @@ impl ResidentBody {
             pending_self_signal_drain: false,
             process,
         })
+    }
+
+    /// Require terminal destruction to observe `Exited` before dropping any
+    /// resident-owned field.
+    #[cfg(test)]
+    pub(crate) fn install_terminal_status_drop_probe(
+        &mut self,
+        observed: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        assert!(
+            self.terminal_status_drop_probe.replace(observed).is_none(),
+            "one resident body carries at most one terminal status probe"
+        );
     }
 }
 
@@ -1887,7 +1904,7 @@ impl ResidentStore {
     /// Retire one resident of this owner while no resident is leased.
     ///
     /// This is the lease-less counterpart to
-    /// [`RunLease::begin_close_with_claim_in_place`]. Most removals reach the
+    /// [`RunLease::begin_close_with_claim`]. Most removals reach the
     /// store from a slot boundary rather than from inside the dying
     /// resident's own slice -- a cascade, a kill, a shutdown sweep -- so the
     /// resident is leased for the close alone. Answers `false` when the pid
@@ -1897,12 +1914,10 @@ impl ResidentStore {
         pid: &Pid,
         directory_claim: ResidentCloseClaim,
     ) -> Result<bool, ResidentSeatError> {
-        let Some(mut lease) = self.lease_pid(pid)? else {
+        let Some(lease) = self.lease_pid(pid)? else {
             return Ok(false);
         };
-        lease
-            .begin_close_with_claim_in_place(directory_claim)
-            .finish();
+        lease.begin_close_with_claim(directory_claim).finish();
         Ok(true)
     }
 
@@ -4009,25 +4024,7 @@ impl<'store> RunLease<'store> {
         mut self,
         directory_claim: ResidentCloseClaim,
     ) -> CloseTransaction<'store> {
-        self.begin_close_with_claim_in_place(directory_claim)
-    }
-
-    /// Join an already claimed exact PID-directory close without consuming the
-    /// lease value.
-    ///
-    /// The removal walks reach their terminal step through a `&mut` owner
-    /// rather than by consuming one, because that step is a method on the
-    /// owner seam both physical owners implement. A store-backed owner holds
-    /// the dying resident's lease inside itself and cannot hand it out, so the
-    /// close takes the body and the store out of the lease in place. What
-    /// remains is a disarmed lease: it owns no body and retains no store, and
-    /// its destructor is therefore a no-op. Every other lease method
-    /// prevalidates and will panic on it, which is the intended fail-fast
-    /// answer to using a resident after its close.
-    pub(crate) fn begin_close_with_claim_in_place(
-        &mut self,
-        directory_claim: ResidentCloseClaim,
-    ) -> CloseTransaction<'store> {
+        self.body_mut().process.transition_to_exited();
         let body = self.body.take().expect("an armed lease owns its body");
         let address = self.address;
         let lease_generation = self.lease_generation;
@@ -4491,6 +4488,11 @@ impl<'store> PeerWithdrawal<'store> {
                     current_origin,
                     repaired,
                 );
+                self.body
+                    .as_mut()
+                    .expect("an armed peer withdrawal owns its body")
+                    .process
+                    .transition_to_exited();
                 let body = self
                     .body
                     .take()
@@ -4499,7 +4501,7 @@ impl<'store> PeerWithdrawal<'store> {
                     lease: self.lease_generation,
                     origin: self.origin,
                 };
-                let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(body)));
+                let dropped = drop_terminal_resident_body(body);
                 self.store.retire_closed_slot(self.address);
                 assert!(
                     claim.finish(),
@@ -4704,6 +4706,8 @@ impl CloseTransaction<'_> {
 fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<()> {
     let ResidentBody {
         #[cfg(test)]
+        terminal_status_drop_probe,
+        #[cfg(test)]
         drop_probe,
         execution,
         monitor_tags,
@@ -4715,6 +4719,20 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         process,
     } = *body;
     let mut first = None;
+    #[cfg(test)]
+    if let Some(observed) = terminal_status_drop_probe.as_ref() {
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(
+                process.status,
+                ProcessStatus::Exited,
+                "terminal resident destruction starts only after Exited"
+            );
+            observed.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        first = checked.err();
+    }
+    #[cfg(test)]
+    catch_terminal_drop(terminal_status_drop_probe, &mut first);
     #[cfg(test)]
     catch_terminal_drop(drop_probe, &mut first);
     catch_terminal_drop(execution, &mut first);

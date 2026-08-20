@@ -264,15 +264,17 @@ pub use table::{
 #[doc(hidden)]
 pub use table::{
     OutboundDistributionRootAuthority, ProcessTableRootAuthorities, ReservedProcess,
-    ResidentStateClose, RuntimeAdmissionMismatch, RuntimePidPublication, RuntimeResidentCandidate,
-    RuntimeResidentPhase, TableDetachedRootAuthority,
+    ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch, RuntimePidPublication,
+    RuntimeResidentCandidate, RuntimeResidentPhase, TableDetachedRootAuthority,
 };
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///
 /// Both physical owners of a scheduler's residents run these exact bodies, so
 /// the semantics of an exit cannot drift between them. They are exported for
 /// the scheduler that owns residents in a slot arena; a `ProcessTable` reaches
-/// the same bodies through its own inherent methods.
+/// the same bodies through its own inherent methods. Each body returns a
+/// move-only [`ResidentRetirement`] for the physical owner to consume through
+/// its concrete table row or run lease.
 ///
 /// Calling either one directly bypasses the resource-owner revocation the
 /// scheduler performs before a process is removed. `check-process-exit-callers`

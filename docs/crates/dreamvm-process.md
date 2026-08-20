@@ -76,20 +76,27 @@ resident through a scoped visitor, never a returned `&mut Process`. A
 store-backed owner leases the current resident out of its arena for the
 duration of a slice and reaches a peer by withdrawing it, so no borrowed
 resident may outlive the call. Operations that need both halves at once
-(delivery, ingest, cross-scheduler routing, tracing, terminal cleanup) are
-owner methods, so each owner reaches them the way it already does: the table
-through its inherent methods, a store-backed owner through `ResidentOps`.
-Neither surface absorbs the other: distribution queues, the name registry,
-and the alias table stay on `ProcessState` rather than joining the curated BIF
-boundary.
+(delivery, ingest, cross-scheduler routing, and tracing) are owner methods, so
+each owner reaches them the way it already does: the table through its
+inherent methods, a store-backed owner through `ResidentOps`. Terminal storage
+cleanup is deliberately not an owner method. The common exit and halt walks
+return a move-only `ResidentRetirement`, and the physical owner consumes that
+result through its concrete table row or `RunLease`. Neither surface absorbs
+the other: distribution queues, the name registry, and the alias table stay on
+`ProcessState` rather than joining the curated BIF boundary.
 
 The two removal walks are the first bodies on the seam: `exit_process`, which
 propagates exit signals and DOWNs before retiring the process, and
 `remove_process_halted`, which retires the same relationships during VM halt
 without delivering anything. Both are free functions over
-`&mut impl ResidentOwner`, and `ProcessTable` keeps a thin inherent wrapper for
-each, so existing callers are untouched. Where both owners run the same body,
-they cannot answer differently.
+`&mut impl ResidentOwner` and stop after claiming the exact directory close.
+They return that claim with the resident PID as one move-only terminal result.
+`ProcessTable` keeps a thin inherent wrapper which consumes the result through
+its existing removal and destructor-containment path, so production callers
+are untouched. A store-backed run slice recovers its actual lease by value and
+consumes it into close; a boundary removal leases the named resident only for
+that close. Where both owners run the same walk, they cannot answer
+differently, and neither can leave a hollow lease behind.
 
 Both walks are exported for a store-backed owner, which lives in
 `dreamvm-sched` and cannot reach a `pub(crate)` item. Calling either one
@@ -157,6 +164,11 @@ visible half starts:
   the alias lock, then performs the infallible alias and registered-name
   cleanup, and returns `ResidentStateClose` carrying the claim plus the
   detached off-VM callers to notify after resident effects are folded.
+- `ResidentRetirement` joins the exact PID selected by a common exit or halt
+  walk to its `ResidentCloseClaim`. It grants no resident lookup or removal.
+  The physical owner must consume it through the table row or exact
+  `RunLease`; terminal storage authority never passes through
+  `&mut ResidentOwner`.
 - `PreparedSpawnParent` and `AppliedSpawnParent` hold the parent's sequence-
   trace advance and optional link reversibly: the applied form rolls back on
   drop until `commit` runs, which is only after the child pid is live.

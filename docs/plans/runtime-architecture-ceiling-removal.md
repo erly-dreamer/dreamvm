@@ -735,7 +735,9 @@ thread-home finalization, or ArrivalIngress. The resident switch owns the first
 group. It may retain the current stable `InboxProducer` as the sole ingress and
 the exact routed wake as a prompt. Every resident-side fold, mutation, and
 close or transfer preparation derives from `RunLease`; park, close, or transfer
-consumes or disarms the lease into its exact disposition or quiescence first.
+consumes the lease into its exact disposition or quiescence first. A shared
+exit or halt walk returns the move-only terminal PID and directory claim to the
+physical owner, so it cannot empty a lease through a borrowed owner context.
 
 The [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)
 selects a route mutex plus one lazy ingress-state mutex. The latter owns
