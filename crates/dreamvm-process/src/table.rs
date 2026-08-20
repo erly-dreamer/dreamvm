@@ -2347,14 +2347,27 @@ impl PreparedNativeTimer {
     }
 }
 
-/// Owner-minted proof for detached process-table records outside distribution
-/// and the timer wheel.
+/// Owner-minted proof for detached scheduler state outside distribution and
+/// the timer wheel.
 #[doc(hidden)]
-pub struct TableDetachedRootAuthority {
+pub struct ProcessStateDetachedRootAuthority {
     _private: (),
 }
 
-impl TableDetachedRootAuthority {
+impl ProcessStateDetachedRootAuthority {
+    /// Retain the proof through the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn retain(&self) {}
+}
+
+/// Owner-minted proof for detached process-table fields outside
+/// [`ProcessState`].
+#[doc(hidden)]
+pub struct ProcessTableDetachedRootAuthority {
+    _private: (),
+}
+
+impl ProcessTableDetachedRootAuthority {
     /// Retain the proof through the root-inventory boundary.
     #[doc(hidden)]
     pub fn retain(&self) {}
@@ -2373,12 +2386,37 @@ impl OutboundDistributionRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// Zero-root authorities owned by one scheduler's process table.
+/// Zero-root authorities owned by one scheduler's resident-independent state.
 #[doc(hidden)]
-pub struct ProcessTableRootAuthorities {
-    detached: TableDetachedRootAuthority,
+pub struct ProcessStateRootAuthorities {
+    detached: ProcessStateDetachedRootAuthority,
     outbound_distribution: OutboundDistributionRootAuthority,
     timer_payloads: TimerRootAuthority,
+}
+
+impl ProcessStateRootAuthorities {
+    /// Separate the sealed state authorities for table composition.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ProcessStateDetachedRootAuthority,
+        OutboundDistributionRootAuthority,
+        TimerRootAuthority,
+    ) {
+        (
+            self.detached,
+            self.outbound_distribution,
+            self.timer_payloads,
+        )
+    }
+}
+
+/// Zero-root authorities owned by one scheduler's process table and state.
+#[doc(hidden)]
+pub struct ProcessTableRootAuthorities {
+    detached: ProcessTableDetachedRootAuthority,
+    state: ProcessStateRootAuthorities,
 }
 
 /// Unforgeable identity for one scheduler-local resident table.
@@ -2394,15 +2432,10 @@ impl ProcessTableRootAuthorities {
     pub fn into_parts(
         self,
     ) -> (
-        TableDetachedRootAuthority,
-        OutboundDistributionRootAuthority,
-        TimerRootAuthority,
+        ProcessTableDetachedRootAuthority,
+        ProcessStateRootAuthorities,
     ) {
-        (
-            self.detached,
-            self.outbound_distribution,
-            self.timer_payloads,
-        )
+        (self.detached, self.state)
     }
 }
 
@@ -6460,6 +6493,152 @@ impl ProcessState {
         );
         true
     }
+
+    /// Mint the resident-independent state's zero-root authorities.
+    ///
+    /// This performs no queue or timer traversal. The exhaustive destructure
+    /// keeps every state field in one compile-time ownership classification;
+    /// adding a field stops compilation until it is classified as detached,
+    /// identity-only, or promoted into the mutable root schema.
+    #[doc(hidden)]
+    pub fn gc_root_authorities(&self) -> ProcessStateRootAuthorities {
+        let Self {
+            prepared_native_timers,
+            pid_directory,
+            identity_domain,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            pending_work_defaults_cache,
+            os_signal_inbox,
+            dist_port_suspends,
+            pending_dist_sends,
+            pending_dist_monitors,
+            pending_off_vm_remote_channel_monitors,
+            established_off_vm_remote_channel_monitors,
+            pending_off_vm_remote_channel_demonitors,
+            pending_dist_name_monitor_binds,
+            inbound_dist_name_monitors,
+            pending_dist_demonitors,
+            pending_dist_links,
+            pending_dist_exits,
+            pending_dist_link_exits,
+            pending_dist_relationship_noprocs,
+            pending_dist_unlinks,
+            pending_dist_spawn_requests,
+            pending_dist_spawn_links,
+            pending_dist_spawn_monitors,
+            dist_spawn_cleanup,
+            pending_dist_spawn_req_replies,
+            alias_table,
+            name_registry,
+            timers,
+            export_lookup,
+            trace_match_spec_validator,
+            trace_code_barrier,
+            native_spawner,
+            resident_home,
+            cross_sched,
+            inbox_directory,
+            receive_trace_hook,
+            #[cfg(feature = "test-observability")]
+            message_observation,
+        } = self;
+        let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
+        let _: &Arc<PidDirectory> = pid_directory;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Arc<AtomTable> = atom_table;
+        let _: &Arc<SpawnDefaultsStore> = spawn_defaults;
+        let _: &Arc<PendingWorkDefaultsStore> = pending_work_defaults;
+        let _: &Cell<PendingWorkDefaultsCache> = pending_work_defaults_cache;
+        let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
+        let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
+        let _: &Vec<PendingDistSend> = pending_dist_sends;
+        let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
+        let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
+        let _: &HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor> =
+            established_off_vm_remote_channel_monitors;
+        let _: &Vec<PendingOffVmRemoteChannelDemonitor> = pending_off_vm_remote_channel_demonitors;
+        let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
+        let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
+        let _: &Vec<PendingDistDemonitor> = pending_dist_demonitors;
+        let _: &Vec<PendingDistLink> = pending_dist_links;
+        let _: &Vec<PendingDistExit> = pending_dist_exits;
+        let _: &Vec<PendingDistLinkExit> = pending_dist_link_exits;
+        let _: &Vec<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
+        let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
+        let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
+        let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
+        let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
+        let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
+        let _: &Vec<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
+        let _: &SharedAliasRegistry = alias_table;
+        let _: &SharedNameRegistry = name_registry;
+        let _: &TimerWheel = timers;
+        let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
+        let _: &Option<TraceMatchSpecValidator> = trace_match_spec_validator;
+        let _: &Option<TraceCodeBarrier> = trace_code_barrier;
+        let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
+        let _: &Option<usize> = resident_home;
+        let _: &Option<CrossSchedOutbox> = cross_sched;
+        let _: &Option<Arc<InboxDirectory>> = inbox_directory;
+        let _: &Option<ReceiveTraceHook> = receive_trace_hook;
+        #[cfg(feature = "test-observability")]
+        let _: &MessageCounters = message_observation;
+
+        let _: fn(&PendingDistSend) = PendingDistSend::assert_detached_root_contract;
+        let _: fn(&PendingDistDemonitor) = PendingDistDemonitor::assert_detached_root_contract;
+        let _: fn(&PendingDistMonitor) = PendingDistMonitor::assert_detached_root_contract;
+        let _: fn(&PendingOffVmRemoteChannelMonitor) =
+            PendingOffVmRemoteChannelMonitor::assert_detached_root_contract;
+        let _: fn(&EstablishedOffVmRemoteChannelMonitor) =
+            EstablishedOffVmRemoteChannelMonitor::assert_detached_root_contract;
+        let _: fn(&PendingOffVmRemoteChannelDemonitor) =
+            PendingOffVmRemoteChannelDemonitor::assert_detached_root_contract;
+        let _: fn(&PendingDistNameMonitorBind) =
+            PendingDistNameMonitorBind::assert_detached_root_contract;
+        let _: fn(&PendingDistLink) = PendingDistLink::assert_detached_root_contract;
+        let _: fn(&PendingDistExit) = PendingDistExit::assert_detached_root_contract;
+        let _: fn(&PendingDistLinkExit) = PendingDistLinkExit::assert_detached_root_contract;
+        let _: fn(&PendingDistRelationshipNoproc) =
+            PendingDistRelationshipNoproc::assert_detached_root_contract;
+        let _: fn(&PendingDistUnlink) = PendingDistUnlink::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnRequest) =
+            PendingDistSpawnRequest::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnLink) = PendingDistSpawnLink::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnMonitor) =
+            PendingDistSpawnMonitor::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnReply) = PendingDistSpawnReply::assert_detached_root_contract;
+        let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
+        let _: fn(&DistSpawnReplyState) = DistSpawnReplyState::assert_detached_root_contract;
+        let _: fn(&PreparedNativeTimer) = PreparedNativeTimer::assert_detached_root_contract;
+        let _: fn(&PidDirectory) = PidDirectory::assert_detached_root_contract;
+        let _: fn(&AtomTable) = AtomTable::assert_gc_field_contract;
+        let _: fn(&SpawnDefaultsStore) = SpawnDefaultsStore::assert_gc_field_contract;
+        let _: fn(&PendingWorkDefaultsStore) = PendingWorkDefaultsStore::assert_gc_field_contract;
+        let _: fn(&PendingWorkDefaultsCache) = PendingWorkDefaultsCache::assert_gc_field_contract;
+        let _: fn(&dreamvm_resources::os_signal_inbox::OsSignalInbox) =
+            dreamvm_resources::os_signal_inbox::OsSignalInbox::assert_detached_root_contract;
+        let _: fn(&PortRegistryMap<PidRegistrySet>) =
+            PortRegistryMap::<PidRegistrySet>::assert_gc_storage_contract;
+        let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
+        let _: fn(&DistSpawnCleanupRegistry) =
+            DistSpawnCleanupRegistry::assert_detached_root_contract;
+        let _: fn(&crate::alias_registry::AliasRegistry) =
+            crate::alias_registry::AliasRegistry::assert_detached_root_contract;
+        let _: fn(&crate::name_registry::NameRegistry) =
+            crate::name_registry::NameRegistry::assert_gc_field_contract;
+        let _: fn(&CrossSchedOutbox) = CrossSchedOutbox::assert_detached_root_contract;
+        let _: fn(&InboxDirectory) = InboxDirectory::assert_detached_root_contract;
+        #[cfg(feature = "test-observability")]
+        let _: fn(&MessageCounters) = MessageCounters::assert_gc_field_contract;
+
+        ProcessStateRootAuthorities {
+            detached: ProcessStateDetachedRootAuthority { _private: () },
+            outbound_distribution: OutboundDistributionRootAuthority { _private: () },
+            timer_payloads: timers.gc_root_authority(),
+        }
+    }
 }
 
 impl ProcessTable {
@@ -6994,13 +7173,11 @@ impl ProcessTable {
         self.pending_dist_spawn_req_replies.clear();
     }
 
-    /// Mint the process-table-owned zero-root authorities.
+    /// Compose this table's zero-root proof with its state authorities.
     ///
-    /// This performs no queue or timer traversal. Every retained outbound
-    /// record has an exhaustive ownership proof linked below, so adding a field
-    /// stops compilation until it is classified as detached, identity-only, or
-    /// promoted into the mutable root schema. Timer-wheel authority is minted
-    /// by the wheel itself under the same rule.
+    /// The table destructure intentionally stops at the nested state field.
+    /// [`ProcessState::gc_root_authorities`] owns that field classification, so
+    /// neither owner can silently cover the other's future fields.
     #[doc(hidden)]
     pub fn gc_root_authorities(&self) -> ProcessTableRootAuthorities {
         let Self {
@@ -7016,153 +7193,25 @@ impl ProcessTable {
             pending_self_signal_drain,
             state,
         } = self;
-        let ProcessState {
-            prepared_native_timers,
-            pid_directory,
-            identity_domain,
-            atom_table,
-            spawn_defaults,
-            pending_work_defaults,
-            pending_work_defaults_cache,
-            os_signal_inbox,
-            dist_port_suspends,
-            pending_dist_sends,
-            pending_dist_monitors,
-            pending_off_vm_remote_channel_monitors,
-            established_off_vm_remote_channel_monitors,
-            pending_off_vm_remote_channel_demonitors,
-            pending_dist_name_monitor_binds,
-            inbound_dist_name_monitors,
-            pending_dist_demonitors,
-            pending_dist_links,
-            pending_dist_exits,
-            pending_dist_link_exits,
-            pending_dist_relationship_noprocs,
-            pending_dist_unlinks,
-            pending_dist_spawn_requests,
-            pending_dist_spawn_links,
-            pending_dist_spawn_monitors,
-            dist_spawn_cleanup,
-            pending_dist_spawn_req_replies,
-            alias_table,
-            name_registry,
-            timers,
-            export_lookup,
-            trace_match_spec_validator,
-            trace_code_barrier,
-            native_spawner,
-            resident_home,
-            cross_sched,
-            inbox_directory,
-            receive_trace_hook,
-            #[cfg(feature = "test-observability")]
-            message_observation,
-        } = state;
         let _: &LocalPidMap = processes;
         let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
-        let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
-        let _: &Arc<PidDirectory> = pid_directory;
         let _: &Arc<ProcessTableSeatAuthority> = table_seat_authority;
-        let _: &VmIdentityDomain = identity_domain;
-        let _: &Arc<AtomTable> = atom_table;
-        let _: &Arc<SpawnDefaultsStore> = spawn_defaults;
-        let _: &Arc<PendingWorkDefaultsStore> = pending_work_defaults;
-        let _: &Cell<PendingWorkDefaultsCache> = pending_work_defaults_cache;
         let _: &Vec<Pid> = pending_wakeups;
         let _: &Vec<Pid> = pending_fiber_apply_cancels;
-        let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
         let _: &PendingWorkIndex = pending_work;
-        let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
-        let _: &Vec<PendingDistSend> = pending_dist_sends;
-        let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
-        let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
-        let _: &HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor> =
-            established_off_vm_remote_channel_monitors;
-        let _: &Vec<PendingOffVmRemoteChannelDemonitor> = pending_off_vm_remote_channel_demonitors;
-        let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
-        let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
-        let _: &Vec<PendingDistDemonitor> = pending_dist_demonitors;
-        let _: &Vec<PendingDistLink> = pending_dist_links;
-        let _: &Vec<PendingDistExit> = pending_dist_exits;
-        let _: &Vec<PendingDistLinkExit> = pending_dist_link_exits;
-        let _: &Vec<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
-        let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
-        let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
-        let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
-        let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
-        let _: fn(&PendingDistSpawnMonitor) =
-            PendingDistSpawnMonitor::assert_detached_root_contract;
-        let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
-        let _: &Vec<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
-        let _: &SharedAliasRegistry = alias_table;
-        let _: fn(&PendingDistSend) = PendingDistSend::assert_detached_root_contract;
-        let _: fn(&PendingDistDemonitor) = PendingDistDemonitor::assert_detached_root_contract;
-        let _: fn(&PendingDistMonitor) = PendingDistMonitor::assert_detached_root_contract;
-        let _: fn(&PendingOffVmRemoteChannelMonitor) =
-            PendingOffVmRemoteChannelMonitor::assert_detached_root_contract;
-        let _: fn(&EstablishedOffVmRemoteChannelMonitor) =
-            EstablishedOffVmRemoteChannelMonitor::assert_detached_root_contract;
-        let _: fn(&PendingOffVmRemoteChannelDemonitor) =
-            PendingOffVmRemoteChannelDemonitor::assert_detached_root_contract;
-        let _: fn(&PendingDistNameMonitorBind) =
-            PendingDistNameMonitorBind::assert_detached_root_contract;
-        let _: fn(&PendingDistLink) = PendingDistLink::assert_detached_root_contract;
-        let _: fn(&PendingDistExit) = PendingDistExit::assert_detached_root_contract;
-        let _: fn(&PendingDistLinkExit) = PendingDistLinkExit::assert_detached_root_contract;
-        let _: fn(&PendingDistRelationshipNoproc) =
-            PendingDistRelationshipNoproc::assert_detached_root_contract;
-        let _: fn(&PendingDistUnlink) = PendingDistUnlink::assert_detached_root_contract;
-        let _: fn(&PendingDistSpawnRequest) =
-            PendingDistSpawnRequest::assert_detached_root_contract;
-        let _: fn(&PendingDistSpawnLink) = PendingDistSpawnLink::assert_detached_root_contract;
-        let _: fn(&PendingDistSpawnReply) = PendingDistSpawnReply::assert_detached_root_contract;
-        let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
-        let _: fn(&DistSpawnReplyState) = DistSpawnReplyState::assert_detached_root_contract;
-        let _: fn(&PreparedNativeTimer) = PreparedNativeTimer::assert_detached_root_contract;
         let _: &HashMap<DreamRef, dreamvm_term::OffHeapTerm> = monitor_tags;
-        let _: &SharedNameRegistry = name_registry;
-        let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
-        let _: &Option<TraceMatchSpecValidator> = trace_match_spec_validator;
-        let _: &Option<TraceCodeBarrier> = trace_code_barrier;
-        let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
-        let _: &Option<usize> = resident_home;
-        let _: &Option<CrossSchedOutbox> = cross_sched;
-        let _: &Option<Arc<InboxDirectory>> = inbox_directory;
-        let _: &Option<ReceiveTraceHook> = receive_trace_hook;
-        #[cfg(feature = "test-observability")]
-        let _: &MessageCounters = message_observation;
+        let _: &ProcessState = state;
 
         let _: fn(&LocalPidMap) = LocalPidMap::assert_gc_field_contract;
         let _: fn(&PackedLocalPidKey) = PackedLocalPidKey::assert_gc_field_contract;
-        let _: fn(&PidDirectory) = PidDirectory::assert_detached_root_contract;
-        let _: fn(&AtomTable) = AtomTable::assert_gc_field_contract;
-        let _: fn(&SpawnDefaultsStore) = SpawnDefaultsStore::assert_gc_field_contract;
-        let _: fn(&PendingWorkDefaultsStore) = PendingWorkDefaultsStore::assert_gc_field_contract;
-        let _: fn(&PendingWorkDefaultsCache) = PendingWorkDefaultsCache::assert_gc_field_contract;
-        let _: fn(&dreamvm_resources::os_signal_inbox::OsSignalInbox) =
-            dreamvm_resources::os_signal_inbox::OsSignalInbox::assert_detached_root_contract;
         let _: fn(&PendingWorkIndex) = PendingWorkIndex::assert_gc_field_contract;
-        let _: fn(&PortRegistryMap<PidRegistrySet>) =
-            PortRegistryMap::<PidRegistrySet>::assert_gc_storage_contract;
-        let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
-        let _: fn(&DistSpawnCleanupRegistry) =
-            DistSpawnCleanupRegistry::assert_detached_root_contract;
-        let _: fn(&crate::alias_registry::AliasRegistry) =
-            crate::alias_registry::AliasRegistry::assert_detached_root_contract;
-        let _: fn(&crate::name_registry::NameRegistry) =
-            crate::name_registry::NameRegistry::assert_gc_field_contract;
-        let _: fn(&CrossSchedOutbox) = CrossSchedOutbox::assert_detached_root_contract;
-        let _: fn(&InboxDirectory) = InboxDirectory::assert_detached_root_contract;
-        #[cfg(feature = "test-observability")]
-        let _: fn(&MessageCounters) = MessageCounters::assert_gc_field_contract;
 
         ProcessTableRootAuthorities {
-            detached: TableDetachedRootAuthority { _private: () },
-            outbound_distribution: OutboundDistributionRootAuthority { _private: () },
-            timer_payloads: timers.gc_root_authority(),
+            detached: ProcessTableDetachedRootAuthority { _private: () },
+            state: state.gc_root_authorities(),
         }
     }
 
@@ -14022,6 +14071,15 @@ mod tests {
 
     fn table() -> ProcessTable {
         ProcessTable::new(Arc::new(AtomTable::default()))
+    }
+
+    fn process_state() -> ProcessState {
+        ProcessState::new_with_runtime_limits(
+            Arc::new(AtomTable::default()),
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
+        )
     }
 
     fn sibling_table(owner: &ProcessTable, atoms: Arc<AtomTable>) -> ProcessTable {
@@ -21967,5 +22025,54 @@ mod tests {
 
         let p = t.spawn(SpawnOpts::default());
         assert!(t.get_mut(&p).is_some());
+    }
+
+    #[test]
+    fn bare_process_state_mints_its_complete_root_authorities() {
+        let mut state = process_state();
+        let domain = state.identity_domain().clone();
+        let from = domain.mint_pid(1, 0).expect("valid local pid");
+        let target = Pid::external(ErlPid::new(Atom::known("peer@host"), 2, 0, 1));
+        let message = Term::cons(Term::int(41), Term::nil());
+        state.pending_dist_sends.push(PendingDistSend::new(
+            DistSendTarget::Pid(target),
+            from,
+            off(message.clone()),
+            None,
+        ));
+
+        let ProcessStateRootAuthorities {
+            detached,
+            outbound_distribution,
+            timer_payloads,
+        } = state.gc_root_authorities();
+        detached.retain();
+        outbound_distribution.retain();
+        timer_payloads.retain();
+
+        assert_eq!(state.pending_dist_sends[0].msg, message);
+    }
+
+    #[test]
+    fn process_table_composes_state_and_table_root_authorities() {
+        let mut table = table();
+        let pid = table.spawn(SpawnOpts::default());
+        let monitor_ref = table.mint_ref();
+        let tag = Term::cons(Term::int(42), Term::nil());
+        table.monitor_tags.insert(monitor_ref, off(tag.clone()));
+
+        let ProcessTableRootAuthorities { detached, state } = table.gc_root_authorities();
+        detached.retain();
+        let ProcessStateRootAuthorities {
+            detached,
+            outbound_distribution,
+            timer_payloads,
+        } = state;
+        detached.retain();
+        outbound_distribution.retain();
+        timer_payloads.retain();
+
+        assert!(table.get(&pid).is_some());
+        assert_eq!(table.monitor_tags.values().next(), Some(&off(tag)));
     }
 }

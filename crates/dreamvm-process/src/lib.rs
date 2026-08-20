@@ -263,9 +263,10 @@ pub use table::{
 };
 #[doc(hidden)]
 pub use table::{
-    OutboundDistributionRootAuthority, ProcessTableRootAuthorities, ReservedProcess,
-    ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch, RuntimePidPublication,
-    RuntimeResidentCandidate, RuntimeResidentPhase, TableDetachedRootAuthority,
+    OutboundDistributionRootAuthority, ProcessStateDetachedRootAuthority,
+    ProcessStateRootAuthorities, ProcessTableDetachedRootAuthority, ProcessTableRootAuthorities,
+    ReservedProcess, ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch,
+    RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
 };
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///

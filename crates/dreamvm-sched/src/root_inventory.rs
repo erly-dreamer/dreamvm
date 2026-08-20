@@ -24,7 +24,8 @@ use dreamvm_interp::{
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
     OpaqueProcessRootAuthority, OutboundDistributionRootAuthority, Process,
-    ProcessRareState, ProcessTableRootAuthorities, SeqTraceToken, TableDetachedRootAuthority,
+    ProcessRareState, ProcessStateDetachedRootAuthority, ProcessTableDetachedRootAuthority,
+    ProcessTableRootAuthorities, SeqTraceToken,
 };
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -409,7 +410,8 @@ struct ProcessRootScope<'roots> {
 }
 
 struct TableZeroRoots {
-    detached: TableDetachedRootAuthority,
+    table_detached: ProcessTableDetachedRootAuthority,
+    state_detached: ProcessStateDetachedRootAuthority,
     outbound_distribution: OutboundDistributionRootAuthority,
     timer_payloads: TimerRootAuthority,
 }
@@ -466,12 +468,37 @@ impl NativeStatepointZeroReservation {
 
 impl From<ProcessTableRootAuthorities> for TableZeroRoots {
     fn from(authorities: ProcessTableRootAuthorities) -> Self {
-        let (detached, outbound_distribution, timer_payloads) = authorities.into_parts();
+        let (table_detached, state) = authorities.into_parts();
+        let (state_detached, outbound_distribution, timer_payloads) = state.into_parts();
         Self {
-            detached,
+            table_detached,
+            state_detached,
             outbound_distribution,
             timer_payloads,
         }
+    }
+}
+
+impl TableZeroRoots {
+    fn classify(&self, categories: &mut RootZeroCategorySet) {
+        let Self {
+            table_detached,
+            state_detached,
+            outbound_distribution,
+            timer_payloads,
+        } = self;
+        let _: &ProcessTableDetachedRootAuthority = table_detached;
+        let _: &ProcessStateDetachedRootAuthority = state_detached;
+        let _: &OutboundDistributionRootAuthority = outbound_distribution;
+        let _: &TimerRootAuthority = timer_payloads;
+        table_detached.retain();
+        state_detached.retain();
+        outbound_distribution.retain();
+        timer_payloads.retain();
+        // Both detached owners establish one semantic boundary category.
+        categories.insert(RootCategory::DetachedProcessBoundary);
+        categories.insert(RootCategory::OutboundDistribution);
+        categories.insert(RootCategory::TimerPayload);
     }
 }
 
@@ -607,22 +634,7 @@ impl RetainedZeroRoots<'_> {
             }
         }
 
-        let TableZeroRoots {
-            detached: table_detached,
-            outbound_distribution,
-            timer_payloads,
-        } = &self.table;
-        let _: &TableDetachedRootAuthority = table_detached;
-        let _: &OutboundDistributionRootAuthority = outbound_distribution;
-        let _: &TimerRootAuthority = timer_payloads;
-        table_detached.retain();
-        outbound_distribution.retain();
-        timer_payloads.retain();
-        // Both halves of the process/table ownership split are retained before
-        // the detached boundary receives its one category disposition.
-        categories.insert(RootCategory::DetachedProcessBoundary);
-        categories.insert(RootCategory::OutboundDistribution);
-        categories.insert(RootCategory::TimerPayload);
+        self.table.classify(&mut categories);
         categories
     }
 }
@@ -2323,6 +2335,8 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
+        assert_eq!(RootCategory::COUNT, 28);
+        assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         assert_eq!(RootCategory::ALL.len(), RootCategory::COUNT);
         let mut seen = [false; RootCategory::COUNT];
 
@@ -2504,6 +2518,20 @@ mod tests {
                 "{category:?}"
             );
         }
+    }
+
+    #[test]
+    fn table_authorities_classify_both_detached_owners_once() {
+        let harness = Harness::new();
+        let table_roots = TableZeroRoots::from(harness.kernel.table.gc_root_authorities());
+        let mut categories = RootZeroCategorySet::empty();
+
+        table_roots.classify(&mut categories);
+
+        assert_eq!(categories.len(), 3);
+        assert!(categories.contains(RootCategory::DetachedProcessBoundary));
+        assert!(categories.contains(RootCategory::OutboundDistribution));
+        assert!(categories.contains(RootCategory::TimerPayload));
     }
 
     #[test]

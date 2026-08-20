@@ -1749,6 +1749,13 @@ process table, inbox, and timer wheel mint sealed authorities only after an
 exhaustive owner-shape classification, so a new field cannot bypass the
 inventory through a bare nested borrow.
 
+The table-side bundle retains distinct detached proofs for `ProcessTable` and
+its nested resident-independent `ProcessState`. The state bundle also carries
+the outbound-distribution and timer authorities. `RootInventory` retains the
+process, table, and state proofs together, then emits the single
+`DetachedProcessBoundary` typed-zero category exactly once; the split adds no
+second schema category or resident-store proof.
+
 The outer `ProcessKernel` also proves execution-owner exclusivity for every
 scope. A running or hibernating scope combines its resident task authority
 with a kernel-minted proof that neither the native-fiber registry nor the

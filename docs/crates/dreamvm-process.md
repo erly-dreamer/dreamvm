@@ -553,9 +553,13 @@ The returned fragment authority is retained in the typed zero-root bundle for
 the full collector borrow instead of being acknowledged and discarded during
 enumeration.
 
-`ProcessTable` mints its detached distribution and timer authorities only
-after an exhaustive table pattern and linked nested-record proofs. This is a
-compile-time owner-shape tripwire rather than a runtime queue scan.
+`ProcessState` mints its detached-state, outbound-distribution, and timer
+authorities only after exhaustively destructuring its own fields. The timer
+wheel alone mints the timer authority. `ProcessTable` separately exhausts its
+resident map, pending indexes, monitor tags, and slot-local flags, then
+composes that table-detached proof with the already-complete state bundle.
+Neither owner repeats the other's field pattern. These are compile-time
+owner-shape tripwires rather than runtime queue scans.
 
 Terms crossing a process-ownership or scheduler boundary must be detached from
 the sender's movable heap. `OffHeapTerm`, `StagedEntry`, and the staged
