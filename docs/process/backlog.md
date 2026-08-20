@@ -926,6 +926,24 @@ flake means the isolation is incomplete.
   failing to bring the node down is a real parity assertion**, and this is
   concurrency-sensitive rather than a pure flake, so it wants a lane rather than
   an ignore.
+- **`binary_to_term/1` rejects a well-formed `BINARY_EXT` somewhere between 16
+  and 32 MiB.** 16 MiB round-trips; 32, 48 and 64 MiB answer `badarg` on a term
+  whose header is correct (`<<131,109,4,0,0,0,...>>`, a valid 0x04000000
+  length). C BEAM decodes 256 MiB without complaint. This is a decode-side cap
+  OTP does not have, so it is a parity gap rather than a resource policy, and it
+  is what stops `binary_SUITE`'s `big_binary_to_term` on DREAM where C BEAM
+  finishes the case in 13 s. Found by re-recording that suite after the ordered
+  HAMT walk was fixed; it was hidden behind the walk, not caused by it.
+- **A `badarg` renders its offending argument in full.** The 2 GiB case in
+  `binary_SUITE:big_binary_to_term` produced a **4.29 GB stderr dump**
+  standalone, and 134 MB for the 64 MiB case: the same pathology at 1/32 scale,
+  so it is proportional rather than a one-off. Standalone the case fails FAST
+  (3.3 s to `badarg`); it is carrying that failure term through the CT framework
+  that burns 36 minutes and aborts the suite. `perf` on the live wedged process
+  (86 502 samples over 20 s) reads 73.1% `hashbrown::HashMap::insert`, 17.6%
+  `dreamvm_gc::collector::evacuate_word`, 8.2% `drain_pending` - the collector
+  copying the term, not the decode. An error's diagnostic should be bounded
+  independently of the size of the value that caused it.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
