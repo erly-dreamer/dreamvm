@@ -46,15 +46,18 @@ fn native_types(table: &mut ProcessTable) -> Vec<String> {
 #[test]
 fn scheduler_installs_and_replaces_the_single_native_spawner() {
     let mut scheduler = scheduler();
+    assert!(!scheduler.has_native_spawner());
     assert!(native_types(scheduler.process_table_mut()).is_empty());
 
     scheduler.install_native_spawner(Arc::new(NamedSpawner("first")));
+    assert!(scheduler.has_native_spawner());
     assert_eq!(
         native_types(scheduler.process_table_mut()),
         vec!["first".to_owned()]
     );
 
     scheduler.install_native_spawner(Arc::new(NamedSpawner("replacement")));
+    assert!(scheduler.has_native_spawner());
     assert_eq!(
         native_types(scheduler.process_table_mut()),
         vec!["replacement".to_owned()]

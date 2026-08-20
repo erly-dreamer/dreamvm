@@ -477,10 +477,14 @@ routing, introspection replies, break and crashdump rendering, shutdown
 liveness, native receive semantics, the trace and profile emit points) enters
 through it. The storage is therefore named once per owner rather than at each
 of the forty-odd consumers, which is what makes the resident-store cutover one
-body per owner instead of a rewrite of every consumer. A source guard asserts
-the exact production count per file. The one remaining binding with a current
-resident is the run slice's own, which belongs to the run loop because the run
-loop owns the lease.
+body per owner instead of a rewrite of every consumer. No count guard freezes
+the internal distribution of those semantic calls. The external production
+boundary is closed today. At the field cut, rename both raw `Scheduler`
+process-table accessors and use the resulting compiler failures as the complete
+caller census rather than preserving a handwritten Rust source parser. The one
+binding with a current resident is the run slice's own, which belongs to the
+run loop because the run loop owns the lease; the boundary bindings live in
+`ProcessKernel` and change with the field.
 
 The kernel's own bodies enter through the same two seams. A signal, host-op, or
 fiber-effect body that monitors, links, sends, demonitors, or traces now calls

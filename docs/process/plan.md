@@ -158,29 +158,28 @@ including ID uniqueness, exact tracked source paths, and the marker-row
 bijection.
 
 The current C3 resident checkpoint has converged the seam and has NOT cut the
-field, deliberately and three times over. Production `.table.<method>` call
-sites outside `ProcessKernel` are down from 881 to 11, resident binds from 46 to
-4, raw resident borrows outside the kernel from 164 to 9, and test-side sites
-naming the field from 221 to 2. Every one of those steps left main green.
-
-The 11 survivors are inseparable from the cut by borrowck, not by preference:
-`RunLease` holds `&mut ResidentStore`, so post-cut the lease mutably borrows the
-kernel's store field for the whole slice and no kernel-shaped entry is CALLABLE
-at those sites. A second store seeded alongside the table would be ADR 0048's
-forbidden second owner. So the cut is one commit series: cut the field, take the
-run slice's lease, the pool task map, the GC owner split, and the boot seat.
+field. The remaining storage-local sites are the field switch itself: kernel
+admission and resident visitors, the run slice, the pool task and membership
+owner, the GC owner split, and the boot seat. `RunLease` holds
+`&mut ResidentStore`, so post-cut it mutably borrows the store for the whole
+slice and those operations have to move to the lease in the same coherent
+series. A second store seeded alongside the table would be ADR 0048's forbidden
+second owner.
 
 Two scope items the plan did not previously carry, both found by measurement
 rather than reading. **`ResidentStore` has zero production consumers today** -
 its only non-doc reference outside its own file is behind `#[allow(dead_code)]`
 - so the cut is the first moment the arena, the run lanes, the lease lifecycle,
 the seat machinery and the exit close carry production traffic, all at once. And
-`Scheduler::process_table{,_mut}` is a SECOND storage surface that a `.table`
-census structurally cannot see, measured at ~1800 sites. Its 45 cross-crate
-production callers are closed: they clustered into one consumer with one shape,
-the node driver draining a distribution outbox, and now go through
-`Scheduler::dist_outbox()`. The ~1570 test-side callers and 34 in-crate ones
-remain and are mechanical.
+`Scheduler::process_table{,_mut}` is a second storage surface that a `.table`
+census structurally cannot see. The former node-driver cluster now claims
+resident-independent distribution state through `Scheduler::dist_outbox()`.
+The remaining CLI capacity, boot assertion, relationship-flush, reconnect, and
+message-observation callers now use narrow scheduler or outbox operations. A
+fresh compiler-driven rename census is the field-cut gate rather than a durable
+source parser. The large external test compatibility tier and this crate's
+storage-local implementation callers remain; they migrate with the field cut
+without reopening a production composition surface.
 
 The run queue moves into the store in the same series. The store already writes
 a queued disposition on every peer wake, so leaving its lanes inert would leave

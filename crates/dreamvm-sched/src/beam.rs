@@ -3028,6 +3028,14 @@ impl Scheduler {
         self.kernel.take_resident_authority_observation()
     }
 
+    /// Snapshot this stopped scheduler's message-path counters.
+    #[cfg(feature = "test-observability")]
+    pub fn message_observation(
+        &self,
+    ) -> dreamvm_process::message_observation::MessageSnapshot {
+        self.kernel.table.message_observation()
+    }
+
     /// Snapshot shared source activity advances after every sibling stops.
     ///
     /// The tracker includes process-table and host-operation routes. Read it
@@ -3189,6 +3197,14 @@ impl Scheduler {
     /// home is published in the same transaction as the resident.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.kernel.table
+    }
+
+    /// Set this VM's process-admission limit.
+    ///
+    /// Runtime configuration uses this state operation rather than borrowing
+    /// the current resident-storage backend.
+    pub fn set_max_processes(&self, limit: u32) {
+        self.kernel.state().set_max_processes(limit);
     }
 
     /// Borrow of the `RwLock<EtsRegistry>`.
@@ -3547,6 +3563,12 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
         self.kernel.install_native_spawner(spawner);
+    }
+
+    /// Whether runtime assembly installed the native child-spawn capability.
+    #[doc(hidden)]
+    pub fn has_native_spawner(&self) -> bool {
+        self.kernel.state().native_spawner().is_some()
     }
 
     /// Admit one scheduler-owned root Rust host without exposing resident

@@ -67,6 +67,16 @@ pub struct DistOutbox<'sched> {
 }
 
 impl DistOutbox<'_> {
+    /// Whether a link or unlink is waiting for the node driver.
+    ///
+    /// The daemon uses this read-only hint to end a long scheduler batch as
+    /// soon as relationship work is parked. The later claim still owns the
+    /// records and their wire order.
+    pub fn has_pending_relationship_work(&self) -> bool {
+        !self.kernel.state().pending_dist_links().is_empty()
+            || !self.kernel.state().pending_dist_unlinks().is_empty()
+    }
+
     /// Claim outbound sends parked by `erlang:send/2,3`, the `!` operator, a
     /// native host's `HostOp::Send`, and alias replies.
     pub fn take_sends(&mut self) -> Vec<PendingDistSend> {

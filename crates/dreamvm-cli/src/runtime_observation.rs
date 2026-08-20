@@ -48,7 +48,7 @@ impl StoppedRuntimeObservation {
         Self {
             fast_resume: scheduler.fast_resume_observation(),
             scheduler_work: scheduler.scheduler_work_observation(),
-            message_path: scheduler.process_table().message_observation(),
+            message_path: scheduler.message_observation(),
             garbage_collection: take_gc_observation(),
             socket_list_construction: take_socket_list_construction_counts(),
             trap_result_ownership: scheduler.trap_result_ownership_observation(),

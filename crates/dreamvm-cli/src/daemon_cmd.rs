@@ -5080,7 +5080,7 @@ fn apply_resolved_capacity_limits(
                 "max_processes must fit in the runtime process table, got {limit}"
             ))
         })?;
-        scheduler.process_table_mut().set_max_processes(limit);
+        scheduler.set_max_processes(limit);
         tracing::info!(max_processes = limit, "process-table limit configured");
     }
     if let Some(limit) = config.scheduler.max_ets_tables {
@@ -8168,7 +8168,7 @@ fn apply_cgroup_advisory_defaults(
     // Apply the advisory max_processes cap when the limit warrants it.
     let advisory = advisory_max_processes(memory_limit);
     if advisory < 1_048_576 {
-        scheduler.process_table_mut().set_max_processes(advisory);
+        scheduler.set_max_processes(advisory);
         tracing::info!(
             max_processes = advisory,
             "cgroup advisory: max_processes capped for container memory limit"
@@ -8345,7 +8345,7 @@ fn configure_vm_flags(
     // OTP source: `erl_process.c::create_process` checks `erts_max_processes`.
     if let Some(n) = vm_flags.max_processes {
         let limit = n.min(u32::MAX as u64) as u32;
-        scheduler.process_table_mut().set_max_processes(limit);
+        scheduler.set_max_processes(limit);
         tracing::info!(max_processes = limit, "+P: process-table limit set");
     }
     // +Q: wire into the PortTable limit.
@@ -8787,7 +8787,7 @@ fn run_boot_script(
     // discipline: "installed at boot" has to mean "installed before BEAM code
     // runs."
     debug_assert!(
-        scheduler.process_table().native_spawner().is_some(),
+        scheduler.has_native_spawner(),
         "install_native_spawner must run BEFORE run_boot_script -- a supervised \
          native child is evaluated during its supervisor's init and would fail \
          `notsup`"
@@ -11536,9 +11536,7 @@ async fn run_until_signal(
                 // reverse `DOP_EXIT` is sent. The check is two `Vec::is_empty`
                 // reads; link/unlink BIFs are rare, so the early break costs at
                 // most one slot of batch throughput.
-                if !scheduler.process_table().pending_dist_links.is_empty()
-                    || !scheduler.process_table().pending_dist_unlinks.is_empty()
-                {
+                if scheduler.dist_outbox().has_pending_relationship_work() {
                     break;
                 }
             }
@@ -11587,9 +11585,7 @@ async fn run_until_signal(
             // scheduler around them (see `maybe_pump_dial`). Default dials await
             // directly, unchanged.
             let pump = distribution.node().dials_via_epmd_module();
-            let quarantined = scheduler
-                .process_table()
-                .dist_spawn_cleanup_quarantined_peers();
+            let quarantined = scheduler.dist_spawn_cleanup_quarantined_peers();
             let eligible_seeds: Vec<_> = seeds
                 .iter()
                 .filter(|seed| !quarantined.contains(*seed))

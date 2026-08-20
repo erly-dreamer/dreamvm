@@ -654,6 +654,7 @@ fn deferred_remote_link_publishes_only_when_committed() {
         rx.blocking_recv().expect("remote link validation"),
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
     );
+    assert!(!scheduler.dist_outbox().has_pending_relationship_work());
     assert!(scheduler.process_table().pending_dist_links.is_empty());
     assert!(
         scheduler
@@ -670,6 +671,7 @@ fn deferred_remote_link_publishes_only_when_committed() {
             to: remote.clone(),
         },
     );
+    assert!(scheduler.dist_outbox().has_pending_relationship_work());
     assert_eq!(scheduler.process_table().pending_dist_links.len(), 1);
     assert!(
         scheduler
