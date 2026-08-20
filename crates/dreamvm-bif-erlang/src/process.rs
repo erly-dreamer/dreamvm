@@ -54,7 +54,7 @@ use dreamvm_process::{
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
 use dreamvm_term::{
-    Arena, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
+    Arena, AtomIndex, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
 };
 #[cfg(test)]
 use erly_symbols::Atom;
@@ -3595,20 +3595,36 @@ pub(crate) fn monitor_setup(
                 if !crate::lifecycle::is_node_connected_bif(target_erl.node_atom().as_str()) {
                     crate::lifecycle::enqueue_auto_connect(target_erl.node_atom().as_str());
                 }
-            } else if table.route_sibling_monitor(target.clone(), caller.clone(), mref.clone()) {
+            } else if table.route_sibling_monitor(
+                target.clone(),
+                caller.clone(),
+                mref.clone(),
+                monitor_name.clone(),
+            ) {
                 // The target is a live same-node PID absent from this table.
                 // One exact route observation selects its stable producer and
                 // accompanies the wake, independent of a stale pure-home answer.
                 // Record the watcher's outgoing half here; owner drain records
                 // the target's incoming half or emits one immediate noproc DOWN
                 // when close won producer admission.
-                table.record_outgoing_monitor(
-                    &caller_erl,
-                    mref.clone(),
-                    OutgoingMonitorTarget::Pid(target.clone()),
-                );
-            } else if !table.is_alive(&target)
-                || table.monitor(caller, &target, mref.clone()).is_none()
+                let outgoing = if let Some(name) = &monitor_name {
+                    OutgoingMonitorTarget::Name {
+                        name: name.clone(),
+                        node: AtomIndex::pack(table.local_node(), 0, 0),
+                        resolved_local_pid: Some(target.clone()),
+                    }
+                } else {
+                    OutgoingMonitorTarget::Pid(target.clone())
+                };
+                table.record_outgoing_monitor(&caller_erl, mref.clone(), outgoing);
+            } else if !table.is_alive(&target) || {
+                if let Some(name) = &monitor_name {
+                    table.monitor_with_registered_name(caller, &target, mref.clone(), name.clone())
+                } else {
+                    table.monitor(caller, &target, mref.clone())
+                }
+            }
+            .is_none()
             {
                 // Local target is dead: deliver immediate DOWN with reason
                 // `noproc`. OTP: `erl_proc_sig_queue.c` -- when the target
@@ -3616,45 +3632,18 @@ pub(crate) fn monitor_setup(
                 // pid and sends DOWN immediately.
                 deliver_immediate_down(caller, &mref, &target, "noproc", table);
             } else {
-                // Name-target monitor on a live local pid: record the name
-                // override so the DOWN this monitor fires on the target's exit
-                // carries `{Name, node()}` instead of the resolved pid
-                // (OTP `ERTS_ML_FLG_NAME`). The pid-keyed monitor is already
-                // recorded by the `table.monitor(...)` call in the guard above,
-                // so this only stamps the name side-channel.
-                if let Some(name_idx) = &monitor_name {
-                    table.record_incoming_name_monitor(&target_erl, mref.clone(), name_idx.clone());
-                }
-                // Watcher-side name override: record the (Name, Node) pair so
-                // that `process_info(Pid, monitors)` returns `{process, {Name,
-                // node()}}` instead of `{process, Pid}` for name-target
-                // monitors (OTP `ERTS_ML_FLG_NAME` drives both the DOWN object
-                // AND the monitors list representation).
+                // The complete owner operation records the target's incoming
+                // relationship and the watcher's creation-time pid or
+                // `{Name, Node}` target together. That makes
+                // `process_info(Pid, monitors)` name-shaped without a later
+                // watcher-side overwrite.
                 //
                 // OTP 29.0.5 probe:
                 //   erlang:monitor(process, init),
                 //   erlang:process_info(self(), monitors)
                 //   -> {monitors,[{process,{init,nonode@nohost}}]}
-                if let Some(name_idx) = &monitor_name {
-                    let node_str = table.local_node().as_str().to_owned();
-                    if let Ok(node_idx) = table.atom_table().intern(&node_str) {
-                        table.record_outgoing_monitor(
-                            &caller_erl,
-                            mref.clone(),
-                            OutgoingMonitorTarget::Name {
-                                name: name_idx.clone(),
-                                node: node_idx,
-                                resolved_local_pid: Some(target.clone()),
-                            },
-                        );
-                    }
-                }
-                // The pid-keyed monitor is ALREADY recorded on the target's
-                // `monitors_in` by the `table.monitor(...)` call in the guard
-                // above (`SignalDispatch::monitor` inserts both sides' tables
-                // synchronously). Setting up a monitor therefore needs no
-                // further signal delivery to the target and -- critically --
-                // must NOT wake it.
+                // Setting up a monitor therefore needs no further signal
+                // delivery to the target and must not wake it.
                 //
                 // OTP `erts_proc_sig_send_monitor` routes the monitor signal
                 // into the target's signal queue, but a monitor signal does not
@@ -3671,7 +3660,6 @@ pub(crate) fn monitor_setup(
                 // the redundant push keeps the target hibernated, exactly as C
                 // BEAM does, and the already-recorded `monitors_in` entry still
                 // fires the DOWN on the target's real exit.
-                let _ = &mref;
             }
         }
         Err(name_target) => {
@@ -13674,6 +13662,95 @@ mod tests {
                 .signal_len(),
             1,
             "the exact producer receives one monitor signal"
+        );
+    }
+
+    #[test]
+    fn monitor_2_retains_registered_name_across_exact_sibling_route() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+
+        let atoms = Arc::new(AtomTable::new(0));
+        let mut watcher_table = make_table_with_atoms(Arc::clone(&atoms));
+        let mut target_table = ProcessTable::with_pid_directory_in_domain(
+            watcher_table.pid_directory_handle(),
+            Arc::clone(&atoms),
+            watcher_table.identity_domain().clone(),
+        );
+        target_table.set_name_registry(watcher_table.name_registry_handle());
+        let watcher = watcher_table.spawn(SpawnOpts::default());
+        let target = target_table.spawn(SpawnOpts::default());
+        let name = AtomIndex::pack(erly_symbols::Atom::known("sibling_named_target"), 0, 0);
+        target_table
+            .register_name(name.clone(), target.clone())
+            .expect("register the sibling target");
+
+        let producer = target_table
+            .get(&target)
+            .expect("target is resident on its owner")
+            .inbox
+            .producer();
+        let pid_directory = watcher_table.pid_directory_handle();
+        let inbox_directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&target)
+            .expect("target has one live directory generation");
+        pid_directory
+            .seed_initial_route(&target, generation, 1, producer)
+            .expect("target receives one exact route");
+
+        let (raw_zero_tx, _raw_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (raw_one_tx, _raw_one_rx) = Channel::<CrossSchedSignal>::new();
+        watcher_table.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
+        let (exact_zero_tx, _exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        let (exact_one_tx, _exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        watcher_table.install_routed_cross_sched_outbox(
+            vec![exact_zero_tx, exact_one_tx],
+            Box::new(|_| None),
+        );
+        watcher_table.install_inbox_directory(inbox_directory);
+
+        let result = bif_monitor_2_inner(
+            &watcher,
+            Term::atom_indexed(AtomIndex::pack(erly_symbols::Atom::known("process"), 0, 0)),
+            Term::atom_indexed(name.clone()),
+            &mut dreamvm_process::ResidentOps::bind(&mut watcher_table, None),
+        )
+        .expect("monitoring a registered sibling target returns a reference");
+        let ReprView::Ref(monitor_ref) = result.view() else {
+            panic!("monitor/2 must return a reference, got {result:?}");
+        };
+
+        let local_node = AtomIndex::pack(watcher_table.local_node(), 0, 0);
+        assert_eq!(
+            watcher_table
+                .get(&watcher)
+                .and_then(|process| process.rare_opt())
+                .and_then(|rare| rare.monitors_out.get(monitor_ref)),
+            Some(&OutgoingMonitorTarget::Name {
+                name: name.clone(),
+                node: local_node,
+                resolved_local_pid: Some(target.clone()),
+            }),
+            "the sibling watcher must retain the creation-time name object"
+        );
+
+        target_table.ingest(&target);
+        assert!(matches!(
+            target_table
+                .get(&target)
+                .expect("target remains resident")
+                .inbox
+                .signal_iter()
+                .next(),
+            Some(Signal::Monitor {
+                ref_id,
+                by,
+                registered_name: Some(carried_name),
+            }) if ref_id == monitor_ref && by == &watcher && carried_name == &name
+        ));
+        assert!(
+            atoms.is_empty(),
+            "sibling name monitoring cannot admit VM-owned node identity"
         );
     }
 

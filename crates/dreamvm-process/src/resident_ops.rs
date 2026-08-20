@@ -202,7 +202,12 @@ declare_resident_semantic_callbacks! {
         fn link(left: &Pid, right: &Pid) -> bool;
         fn unlink(left: &Pid, right: &Pid) -> bool;
         fn mark_link_priority(linker: &Pid, peer: &Pid) -> ();
-        fn monitor(observer: &Pid, target: &Pid, monitor_ref: DreamRef) -> Option<MonitorRef>;
+        fn monitor(
+            observer: &Pid,
+            target: &Pid,
+            monitor_ref: DreamRef,
+            registered_name: Option<AtomIndex>
+        ) -> Option<MonitorRef>;
         fn mark_monitor_priority(observer: &Pid, monitor_ref: &DreamRef) -> ();
         fn demonitor(
             observer: &Pid,
@@ -990,8 +995,15 @@ impl ResidentSemanticBackend for ProcessTable {
         observer: &Pid,
         target: &Pid,
         monitor_ref: DreamRef,
+        registered_name: Option<AtomIndex>,
     ) -> Option<MonitorRef> {
-        ProcessTable::monitor(self, observer, target, monitor_ref)
+        ProcessTable::monitor_with_registered_name(
+            self,
+            observer,
+            target,
+            monitor_ref,
+            registered_name,
+        )
     }
 
     fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
@@ -1987,7 +1999,19 @@ impl<'a> ResidentOps<'a> {
         target: &Pid,
         monitor_ref: DreamRef,
     ) -> Option<MonitorRef> {
-        self.backend.monitor(observer, target, monitor_ref)
+        self.backend.monitor(observer, target, monitor_ref, None)
+    }
+
+    /// Establish a co-resident registered-name process monitor.
+    pub fn monitor_with_registered_name(
+        &mut self,
+        observer: &Pid,
+        target: &Pid,
+        monitor_ref: DreamRef,
+        registered_name: AtomIndex,
+    ) -> Option<MonitorRef> {
+        self.backend
+            .monitor(observer, target, monitor_ref, Some(registered_name))
     }
 
     /// Mark an outgoing monitor as priority.
@@ -4123,11 +4147,18 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Route a monitor request to a sibling-owned target.
-    pub fn route_sibling_monitor(&mut self, target: Pid, from: Pid, monitor_ref: DreamRef) -> bool {
+    pub fn route_sibling_monitor(
+        &mut self,
+        target: Pid,
+        from: Pid,
+        monitor_ref: DreamRef,
+        registered_name: Option<AtomIndex>,
+    ) -> bool {
         self.backend.route_cross_sched(CrossSchedSignal::Monitor {
             target,
             from,
             mref: monitor_ref,
+            registered_name,
         })
     }
 
@@ -4463,14 +4494,14 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         target: Pid,
         monitor_ref: DreamRef,
-        watched: Pid,
+        object: crate::MonitorObject,
         reason: OffHeapTerm,
     ) -> bool {
         self.backend
             .route_cross_sched(CrossSchedSignal::MonitorDown {
                 target,
                 mref: monitor_ref,
-                watched,
+                object: object.into(),
                 reason,
             })
     }
@@ -4539,37 +4570,19 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Record the registered-name object carried by an incoming monitor.
-    pub fn record_incoming_name_monitor(
-        &mut self,
-        target: &Pid,
-        monitor_ref: DreamRef,
-        name: AtomIndex,
-    ) -> bool {
-        self.write_process(target, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process
-                .rare_mut()
-                .name_monitors_in
-                .insert(monitor_ref, name);
-            true
-        })
-    }
-
     /// Record one incoming process monitor.
     pub fn record_incoming_monitor(
         &mut self,
         pid: &Pid,
         monitor_ref: DreamRef,
         observer: Pid,
+        registered_name: Option<AtomIndex>,
     ) -> bool {
         self.write_process(pid, |process| {
             let Some(process) = process else {
                 return false;
             };
-            process.rare_mut().monitors_in.insert(monitor_ref, observer);
+            process.record_incoming_monitor(monitor_ref, observer, registered_name);
             true
         })
     }
@@ -4578,7 +4591,7 @@ impl<'a> ResidentOps<'a> {
     pub fn remove_incoming_monitor(&mut self, pid: &Pid, monitor_ref: &DreamRef) {
         self.write_process(pid, |process| {
             if let Some(process) = process {
-                process.rare_mut().monitors_in.remove(monitor_ref);
+                process.remove_incoming_monitor(monitor_ref);
             }
         });
     }

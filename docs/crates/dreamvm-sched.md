@@ -1881,6 +1881,12 @@ EEP-76 `[priority]`, or an exit that arrived through an active priority alias,
 is inserted into the priority prefix rather than at the mailbox tail. A trapped
 exit also carries its sequence-trace token onto the converted message.
 
+A local registered-name monitor retains the name through sibling establishment
+and through the target's exit-effects snapshot. The scheduler routes its DOWN
+with the creation-time `{Name, Node}` object, never a resident address, store
+slot, or directory generation. Reassigning the name therefore cannot redirect
+the monitor to the replacement process, including after a store slot is reused.
+
 The scheduler and native process owners enforce these optional resilience
 bounds:
 

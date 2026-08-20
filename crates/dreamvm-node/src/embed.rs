@@ -784,23 +784,23 @@ mod multi_scheduler_tests {
                 };
                 for signal in signals {
                     match signal {
-                        Signal::Monitor { ref_id, by } => {
+                        Signal::Monitor {
+                            ref_id,
+                            by,
+                            registered_name,
+                        } => {
                             scheduler
                                 .process_table_mut()
                                 .get_mut(target)
                                 .expect("monitor target remains resident")
-                                .rare_mut()
-                                .monitors_in
-                                .insert(ref_id.clone(), by);
+                                .record_incoming_monitor(ref_id, by, registered_name);
                         }
                         Signal::Demonitor { ref_id } => {
                             scheduler
                                 .process_table_mut()
                                 .get_mut(target)
                                 .expect("demonitor target remains resident")
-                                .rare_mut()
-                                .monitors_in
-                                .remove(&ref_id);
+                                .remove_incoming_monitor(&ref_id);
                         }
                         other => panic!("unexpected signal on inert monitor target: {other:?}"),
                     }

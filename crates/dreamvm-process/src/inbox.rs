@@ -538,6 +538,7 @@ enum StagedSignalKind {
     Monitor {
         ref_id: Ref,
         by: dreamvm_term::Pid,
+        registered_name: Option<dreamvm_term::AtomIndex>,
     },
     Demonitor {
         ref_id: Ref,
@@ -603,9 +604,14 @@ impl StagedSignalKind {
                 let _: &MonitorObject = object;
                 let _: &dreamvm_term::OffHeapTerm = reason;
             }
-            Self::Monitor { ref_id, by } => {
+            Self::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
                 let _: &Ref = ref_id;
                 let _: &dreamvm_term::Pid = by;
+                let _: &Option<dreamvm_term::AtomIndex> = registered_name;
             }
             Self::Demonitor { ref_id } => {
                 let _: &Ref = ref_id;
@@ -689,7 +695,15 @@ impl StagedSignal {
                 object,
                 reason: dreamvm_term::OffHeapTerm::detach(&reason),
             },
-            Signal::Monitor { ref_id, by } => StagedSignalKind::Monitor { ref_id, by },
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => StagedSignalKind::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            },
             Signal::Demonitor { ref_id } => StagedSignalKind::Demonitor { ref_id },
             Signal::Link { from } => StagedSignalKind::Link { from },
             Signal::Unlink { from, id } => StagedSignalKind::Unlink { from, id },
@@ -807,7 +821,15 @@ impl StagedSignal {
                 object,
                 reason: reason.into_term(),
             },
-            StagedSignalKind::Monitor { ref_id, by } => Signal::Monitor { ref_id, by },
+            StagedSignalKind::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            },
             StagedSignalKind::Demonitor { ref_id } => Signal::Demonitor { ref_id },
             StagedSignalKind::Link { from } => Signal::Link { from },
             StagedSignalKind::Unlink { from, id } => Signal::Unlink { from, id },
@@ -4108,7 +4130,11 @@ mod tests {
             .expect("valid local ref");
 
         assert!(
-            !producer.stage_relationship_signal(Signal::Monitor { ref_id, by }),
+            !producer.stage_relationship_signal(Signal::Monitor {
+                ref_id,
+                by,
+                registered_name: None,
+            }),
             "a monitor cannot enter an abandoned producer after closure"
         );
     }

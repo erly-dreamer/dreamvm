@@ -571,6 +571,11 @@ remains. C2 may optimize sharing, integration, adoption, chunking, and
 placement over those already-correct carriers only. A later 5c attachment
 schema requires its own fresh selection and does not alter this 5b contract.
 
+Monitor transport carries semantic identity separately from residency. A
+registered-name setup carries its optional name to the target owner, and a
+monitor DOWN carries either `Pid` or `Name { name, node }`. Neither record can
+name a scheduler slot or resident generation.
+
 The `native_trap` substrate also changes in V1a. A `Send` future publishes
 either `Result<OwnedTerm, OwnedException>` or a consuming `Send` resume recipe
 containing typed `Send + 'static` data and exact detached resources.

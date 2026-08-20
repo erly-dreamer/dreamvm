@@ -3090,18 +3090,18 @@ impl<'store> RunLease<'store> {
         effects.post_fatal_relationships = relationships;
         effects.failed_system_signals = system_tasks;
         let process = self.process_mut();
-        if let Some(rare) = process.rare_opt_mut() {
+        if process.rare_opt().is_some() {
             for signal in &effects.post_fatal_relationships {
                 match signal {
-                    dreamvm_process::Signal::Unlink { from, .. }
-                        if !rare.links_unlinking.contains_key(from) =>
-                    {
-                        rare.links.remove(from);
-                        rare.priority_links.remove(from);
+                    dreamvm_process::Signal::Unlink { from, .. } => {
+                        let rare = process.rare_mut();
+                        if !rare.links_unlinking.contains_key(from) {
+                            rare.links.remove(from);
+                            rare.priority_links.remove(from);
+                        }
                     }
                     dreamvm_process::Signal::Demonitor { ref_id, .. } => {
-                        rare.monitors_in.remove(ref_id);
-                        rare.name_monitors_in.remove(ref_id);
+                        process.remove_incoming_monitor(ref_id);
                     }
                     _ => {}
                 }
@@ -6982,6 +6982,58 @@ mod tests {
             .store
             .lease(new)
             .expect("new resident")
+            .finish_parked();
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn slot_reuse_cannot_rewrite_captured_name_monitor_identity() {
+        let mut fixture = Fixture::new();
+        let observer = fixture.table.spawn(SpawnOpts::default());
+        let monitor_ref = fixture.table.mint_ref();
+        let name = fixture
+            .table
+            .atom_table()
+            .intern("slot_reuse_name")
+            .expect("atom table capacity");
+        let (_, old) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        let mut lease = fixture.store.lease(old).expect("live resident");
+        lease.process_mut().record_incoming_monitor(
+            monitor_ref.clone(),
+            observer.clone(),
+            Some(name.clone()),
+        );
+        let prepared = lease.prepare_exit_effects().expect("exit effects reserve");
+        let (staged, prepared_signals) = lease
+            .process_mut()
+            .prepare_exit_ingress()
+            .expect("empty ingress preflights");
+        assert!(staged.is_empty());
+        let prepared_signals = lease.process().capture_exit_signals(prepared_signals);
+        let effects = lease.capture_exit_effects(
+            dreamvm_process::ExitStatusReason { is_normal: true },
+            prepared,
+            prepared_signals,
+        );
+        let close = match lease.begin_close() {
+            Ok(close) => close,
+            Err(_) => panic!("taskless resident has no external attachment"),
+        };
+        close.finish();
+
+        let (_, replacement) =
+            fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        assert_eq!(old.slot, replacement.slot);
+        assert_ne!(old.slot_generation, replacement.slot_generation);
+        assert_eq!(
+            effects.monitors_in,
+            vec![(monitor_ref, observer, Some(name))],
+            "detached exit traffic retains semantic name identity across slot reuse"
+        );
+        fixture
+            .store
+            .lease(replacement)
+            .expect("replacement resident")
             .finish_parked();
     }
 

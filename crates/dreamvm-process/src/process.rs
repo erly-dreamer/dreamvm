@@ -4958,6 +4958,33 @@ impl Process {
             .get_or_insert_with(|| Box::new(ProcessRareState::new(identity_domain)))
     }
 
+    /// Record the complete target half of one incoming process monitor.
+    pub fn record_incoming_monitor(
+        &mut self,
+        monitor_ref: DreamRef,
+        observer: Pid,
+        registered_name: Option<AtomIndex>,
+    ) {
+        let rare = self.rare_mut();
+        rare.monitors_in.insert(monitor_ref.clone(), observer);
+        match registered_name {
+            Some(name) => {
+                rare.name_monitors_in.insert(monitor_ref, name);
+            }
+            None => {
+                rare.name_monitors_in.remove(&monitor_ref);
+            }
+        }
+    }
+
+    /// Remove the complete target half of one incoming process monitor.
+    pub fn remove_incoming_monitor(&mut self, monitor_ref: &DreamRef) {
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.monitors_in.remove(monitor_ref);
+            rare.name_monitors_in.remove(monitor_ref);
+        }
+    }
+
     /// Non-materialising read access to the cold-state cluster.
     ///
     /// Returns `None` when no rare field has ever been touched (the common

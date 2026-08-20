@@ -44,7 +44,7 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
-use dreamvm_term::{Pid, Ref, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 
 use crate::process::{
     ExitStatusReason, MsgToken, OutgoingMonitorTarget, Process, ProcessStatus, SeqTraceToken,
@@ -388,20 +388,34 @@ impl SignalDispatch {
     ///
     /// OTP: `erts_monitor_create`. The monitor ref is added to both the
     /// observer's and the target's monitor tables.
-    pub fn monitor(observer: &mut Process, target: &mut Process, monitor_ref: Ref) -> MonitorRef {
+    pub fn monitor(
+        observer: &mut Process,
+        target: &mut Process,
+        monitor_ref: Ref,
+        registered_identity: Option<(AtomIndex, AtomIndex)>,
+    ) -> MonitorRef {
         let target_pid = target.pid.clone();
         let observer_pid = observer.pid.clone();
-        // Observer records: ref -> target pid.
+        let incoming_name = registered_identity
+            .as_ref()
+            .map(|(name, _node)| name.clone());
+        let outgoing_target = match registered_identity {
+            Some((name, node)) => OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: Some(target_pid.clone()),
+            },
+            None => OutgoingMonitorTarget::Pid(target_pid),
+        };
+        // Observer records the creation-time semantic target and its exact
+        // resolved local pid, when this was a registered-name monitor.
         observer
             .rare_mut()
             .monitors_out
-            .insert(monitor_ref.clone(), OutgoingMonitorTarget::Pid(target_pid));
+            .insert(monitor_ref.clone(), outgoing_target);
         // Target records: ref -> observer pid (keyed by ref so the same
         // observer may hold multiple monitors on this process simultaneously).
-        target
-            .rare_mut()
-            .monitors_in
-            .insert(monitor_ref.clone(), observer_pid);
+        target.record_incoming_monitor(monitor_ref.clone(), observer_pid, incoming_name);
         MonitorRef(monitor_ref)
     }
 
@@ -427,7 +441,7 @@ impl SignalDispatch {
             .is_some()
         {
             // Remove the corresponding monitors_in entry from target (keyed by ref).
-            target.rare_mut().monitors_in.remove(monitor_ref);
+            target.remove_incoming_monitor(monitor_ref);
         }
         // Drop any EEP-76 priority-monitor mark for this ref (OTP `demonitor_2`
         // runs `erts_proc_sig_prio_item_deleted` when clearing a PRIO monitor,
@@ -1042,7 +1056,7 @@ mod tests {
         let mut target = make_process();
         let r = make_ref(1);
 
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
 
         assert!(
             observer
@@ -1059,7 +1073,7 @@ mod tests {
         let r = make_ref(2);
         let observer_pid = observer.pid.clone();
 
-        SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
 
         // monitors_in is keyed by ref; the value is the observer PID.
         assert!(
@@ -1076,7 +1090,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(3);
-        SignalDispatch::monitor(&mut observer, &mut target, r);
+        SignalDispatch::monitor(&mut observer, &mut target, r, None);
         assert!(
             target
                 .rare_opt()
@@ -1090,7 +1104,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(4);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r);
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r, None);
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         assert!(
             observer
@@ -1104,7 +1118,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(5);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         // monitors_in is keyed by ref; verify the entry was removed.
         assert!(
@@ -1122,7 +1136,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(7);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
         observer.rare_mut().priority_monitors_out.insert(r.clone());
 
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
@@ -1161,7 +1175,7 @@ mod tests {
         let mut observer = make_process();
         let mut target = make_process();
         let r = make_ref(6);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r);
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r, None);
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         // Second demonitor: no panic.
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
@@ -1719,7 +1733,7 @@ mod tests {
         let mut target = make_process();
         let at = atom_table();
         let r = make_ref(11);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
 
         // Inject a custom-tag monitor message with the matching ref.
         let custom_down = Term::tuple(vec![
@@ -1747,7 +1761,7 @@ mod tests {
         let mut target = make_process();
         let at = atom_table();
         let r = make_ref(10);
-        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone(), None);
 
         // Manually inject a DOWN message into the observer's mailbox
         // (simulating what exit_process would do).

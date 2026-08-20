@@ -156,8 +156,8 @@ pub mod vm_settings;
 pub use build_info::{ApplicationBuildInfo, BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{
-    Channel, CrossSchedSignal, CrossSchedSystemTask, CrossSchedulerActivity, IntrospectItems,
-    IntrospectReply, Receiver, Sender, StagedToken,
+    Channel, CrossSchedMonitorObject, CrossSchedSignal, CrossSchedSystemTask,
+    CrossSchedulerActivity, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
 };
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,

@@ -611,6 +611,11 @@ demonitor therefore follows the selected process rather than re-resolving the
 name, and node-down cleanup also reaches a worker target when the peer vanishes
 before the connection-table bind is published.
 
+That connection-side binding remains the sole registered-name owner for a
+distributed-origin monitor. Its process signal deliberately carries no local
+name claim; disconnect and remote exit recover `{Name, Peer}` from the
+connection table and deliver `noconnection` or the peer's exit reason.
+
 When a local process exits, `exit_local_process` performs local process-table
 cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already

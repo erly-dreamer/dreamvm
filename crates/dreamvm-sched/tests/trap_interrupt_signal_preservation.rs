@@ -296,6 +296,7 @@ fn a_monitor_queued_ahead_of_a_fatal_exit_still_answers_its_observer() {
         p.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
+            registered_name: None,
         });
         p.push_signal(exit);
     }
@@ -329,6 +330,7 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
         p.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
+            registered_name: None,
         });
     }
     sched.wake_for_signal(victim.clone());
@@ -476,6 +478,7 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
         p.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
+            registered_name: None,
         });
         p.push_signal(Signal::PortExit {
             from: port,

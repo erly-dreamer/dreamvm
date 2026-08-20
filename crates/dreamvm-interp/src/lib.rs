@@ -33282,9 +33282,17 @@ fn drain_signals_inner(
                     DrainOutcome::Discard
                 }
             }
-            Signal::Monitor { ref_id, by } => {
-                ctx.resident_ops
-                    .record_incoming_monitor(caller_erl_pid, ref_id, by);
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
+                ctx.resident_ops.record_incoming_monitor(
+                    caller_erl_pid,
+                    ref_id,
+                    by,
+                    registered_name,
+                );
                 DrainOutcome::Discard
             }
             Signal::Demonitor { ref_id } => {
@@ -33293,8 +33301,8 @@ fn drain_signals_inner(
                 // later exit no longer fires a DOWN to it. Drained in arrival
                 // order behind the matching `Signal::Monitor` (ADR 0022), so the
                 // establish-then-cancel pair can never reorder. Mirrors the
-                // same-scheduler direct `monitors_in.remove` (the drain-side of
-                // the old `CrossSchedSignal::Demonitor` arm).
+                // same-scheduler complete target-half removal (the drain-side
+                // of the old `CrossSchedSignal::Demonitor` arm).
                 ctx.resident_ops
                     .remove_incoming_monitor(caller_erl_pid, &ref_id);
                 DrainOutcome::Discard

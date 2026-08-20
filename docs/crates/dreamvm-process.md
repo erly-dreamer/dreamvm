@@ -463,6 +463,12 @@ single typed `monitors_out` entry retains either the watched pid or the original
 at setup so cleanup can remove the target half without splitting routing and
 semantic identity across parallel maps.
 
+The target half publishes `monitors_in` and its optional registered-name claim
+in one owner operation. Demonitor removes both in the matching operation. On
+exit, pid and registered-name monitors both become ordinary `Signal::Down`
+records, so name identity cannot bypass signal ordering, custom tags, priority,
+alias deactivation, or the observer's final subscription check.
+
 Inbound distributed monitor routing reports success only after the target
 producer accepts the relationship signal. Directory absence or producer
 closure returns routing control to the connection owner, which emits the typed

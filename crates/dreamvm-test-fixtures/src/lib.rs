@@ -1068,6 +1068,10 @@ static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handle
 static PROCESS_INFO_CROSS_STACKTRACE_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_stacktrace.beam");
 
+/// Registered-name monitor identity across reassignment, exit, and demonitor.
+static REGISTERED_NAME_MONITOR_IDENTITY_BEAM: &[u8] =
+    include_bytes!("../fixtures/registered_name_monitor_identity.beam");
+
 /// Cross-process `process_info/2` snapshot oracle for `dictionary`,
 /// `{dictionary, Key}`,
 /// `stack_size`, `catchlevel`, `label`, `backtrace`. A introspects B (parked in
@@ -2242,6 +2246,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "kill_uncatchable_in_receive" => KILL_UNCATCHABLE_IN_RECEIVE_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
+        "registered_name_monitor_identity" => REGISTERED_NAME_MONITOR_IDENTITY_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
         "process_info_cross_list" => PROCESS_INFO_CROSS_LIST_BEAM,
@@ -2881,6 +2886,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",
+        "registered_name_monitor_identity",
         "process_info_self_list_dict",
         "purge_live_frame",
         "put_record_test",

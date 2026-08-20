@@ -1797,6 +1797,7 @@ pub fn apply_events_to_table(
                 let signal = Signal::Monitor {
                     ref_id: ref_.clone(),
                     by: by.clone(),
+                    registered_name: None,
                 };
                 // Exact-current locality was classified at collect time.
                 let key = to.clone();
@@ -1826,7 +1827,7 @@ pub fn apply_events_to_table(
                 // Exact-current locality was classified at collect time.
                 let key = to;
                 if let Some(proc) = table.get_mut(&key) {
-                    proc.rare_opt_mut().map(|r| r.monitors_in.remove(&ref_));
+                    proc.remove_incoming_monitor(&ref_);
                     // A successful monitor removal counts as routed.
                     outcome.delivered += 1;
                 }
@@ -1966,6 +1967,7 @@ pub fn apply_events_to_table(
                         let signal = Signal::Monitor {
                             ref_id: ref_.clone(),
                             by: by.clone(),
+                            registered_name: None,
                         };
                         if let Some(proc) = table.get_mut(&target) {
                             let retained_target = proc.pid.clone();

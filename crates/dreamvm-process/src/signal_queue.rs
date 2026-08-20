@@ -41,6 +41,26 @@ pub enum MonitorObject {
     },
 }
 
+impl From<dreamvm_resources::CrossSchedMonitorObject> for MonitorObject {
+    fn from(object: dreamvm_resources::CrossSchedMonitorObject) -> Self {
+        match object {
+            dreamvm_resources::CrossSchedMonitorObject::Pid(pid) => Self::Pid(pid),
+            dreamvm_resources::CrossSchedMonitorObject::Name { name, node } => {
+                Self::Name { name, node }
+            }
+        }
+    }
+}
+
+impl From<MonitorObject> for dreamvm_resources::CrossSchedMonitorObject {
+    fn from(object: MonitorObject) -> Self {
+        match object {
+            MonitorObject::Pid(pid) => Self::Pid(pid),
+            MonitorObject::Name { name, node } => Self::Name { name, node },
+        }
+    }
+}
+
 impl MonitorObject {
     /// Compile-time ownership contract for a monitor's visible identity.
     pub(crate) fn assert_gc_field_contract(&self) {
@@ -202,9 +222,9 @@ pub enum Signal {
     ///
     /// A pid monitor carries [`MonitorObject::Pid`]. A registered-name monitor
     /// carries [`MonitorObject::Name`], preserving `{Name, Node}` after the name
-    /// moves or the peer disconnects. The local exit walk still uses a direct
-    /// mailbox delivery for its local-name fast path; distributed name monitors
-    /// use this explicit object.
+    /// moves or the peer disconnects. Local pid and name monitors both use this
+    /// ordinary signal path; distributed name monitors use the same explicit
+    /// object after the connection owner resolves their retained identity.
     ///
     /// OTP: `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
     Down {
@@ -226,6 +246,8 @@ pub enum Signal {
         ref_id: Ref,
         /// The PID of the monitoring process (the observer).
         by: Pid,
+        /// Registered name used to create this local monitor, when any.
+        registered_name: Option<AtomIndex>,
     },
 
     /// An incoming demonitor request: an observer is cancelling a monitor it
@@ -416,9 +438,14 @@ impl Signal {
                 let _: &MonitorObject = object;
                 let _: &Term = reason;
             }
-            Self::Monitor { ref_id, by } => {
+            Self::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
                 let _: &Ref = ref_id;
                 let _: &Pid = by;
+                let _: &Option<AtomIndex> = registered_name;
             }
             Self::Demonitor { ref_id } => {
                 let _: &Ref = ref_id;
@@ -939,6 +966,7 @@ mod tests {
             Signal::Monitor {
                 ref_id: r.clone(),
                 by: pid.clone(),
+                registered_name: None,
             },
             Signal::Link { from: pid.clone() },
             Signal::Unlink {

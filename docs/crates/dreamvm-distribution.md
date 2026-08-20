@@ -158,6 +158,11 @@ fan-out available. Channel rollback is keyed by the monitor reference, rebuilds
 `DEMONITOR_P` from the stored wire identity, and always retires the local entry
 even when the write fails. It cannot remove a process-owned monitor.
 
+Registered-name identity for a distributed monitor stays in this connection
+entry through exit, demonitor, and disconnect. Scheduler-local target routing
+may retain the selected pid for cleanup, but it does not copy that remote name
+into the process's local registered-name monitor map.
+
 Monitor references follow the same provenance rule as pids and message
 payloads. Exact-current local references retain the VM domain; outbound
 `MONITOR_P` and `DEMONITOR_P` controls project that domain's current registered

@@ -6296,14 +6296,21 @@ impl ProcessState {
                     from,
                     mref,
                     target: watched,
-                    ..
+                    registered_name,
                 } = signal
                 {
+                    let object = match registered_name {
+                        Some(name) => crate::MonitorObject::Name {
+                            name: name.clone(),
+                            node: AtomIndex::pack(self.local_node(), 0, 0),
+                        },
+                        None => crate::MonitorObject::Pid(watched.clone()),
+                    };
                     return if self.deliver_nonresident_noproc_down(
                         outbox,
                         from.clone(),
                         mref.clone(),
-                        watched.clone(),
+                        object,
                     ) {
                         CrossSchedRouteOutcome::HandledWithoutTransfer
                     } else {
@@ -6367,16 +6374,29 @@ impl ProcessState {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
-            CrossSchedSignal::Monitor { from, mref, .. } => {
+            CrossSchedSignal::Monitor {
+                from,
+                mref,
+                registered_name,
+                ..
+            } => {
                 if !producer.stage_relationship_signal(Signal::Monitor {
                     ref_id: mref.clone(),
                     by: from.clone(),
+                    registered_name: registered_name.clone(),
                 }) {
+                    let object = match registered_name {
+                        Some(name) => crate::MonitorObject::Name {
+                            name: name.clone(),
+                            node: AtomIndex::pack(self.local_node(), 0, 0),
+                        },
+                        None => crate::MonitorObject::Pid(target.clone()),
+                    };
                     return if self.deliver_nonresident_noproc_down(
                         outbox,
                         from.clone(),
                         mref.clone(),
-                        target,
+                        object,
                     ) {
                         CrossSchedRouteOutcome::HandledWithoutTransfer
                     } else {
@@ -6393,13 +6413,13 @@ impl ProcessState {
             }
             CrossSchedSignal::MonitorDown {
                 mref,
-                watched,
+                object,
                 reason,
                 ..
             } => {
                 if !producer.stage_detached_signal(StagedSignal::down_detached(
                     mref.clone(),
-                    crate::MonitorObject::Pid(watched.clone()),
+                    object.clone().into(),
                     reason.clone(),
                 )) {
                     return CrossSchedRouteOutcome::HandledWithoutTransfer;
@@ -6464,7 +6484,7 @@ impl ProcessState {
         outbox: &CrossSchedOutbox,
         watcher: Pid,
         mref: DreamRef,
-        watched: Pid,
+        object: crate::MonitorObject,
     ) -> bool {
         if watcher.local_parts(&self.identity_domain).is_none() {
             return false;
@@ -6478,7 +6498,7 @@ impl ProcessState {
         let noproc = Term::atom_indexed(self.atom_table.intern("noproc").expect("atom table cap"));
         if !route.producer().try_stage_signal(Signal::Down {
             ref_id: mref,
-            object: crate::MonitorObject::Pid(watched),
+            object,
             reason: noproc,
         }) {
             return false;
@@ -8907,15 +8927,17 @@ impl ProcessTable {
                     from,
                     mref,
                     target: watched,
-                    ..
+                    registered_name,
                 } = signal
                 {
-                    return if self.deliver_noproc_down(
-                        outbox,
-                        from.clone(),
-                        mref.clone(),
-                        watched.clone(),
-                    ) {
+                    let object = match registered_name {
+                        Some(name) => crate::MonitorObject::Name {
+                            name: name.clone(),
+                            node: AtomIndex::pack(self.local_node(), 0, 0),
+                        },
+                        None => crate::MonitorObject::Pid(watched.clone()),
+                    };
+                    return if self.deliver_noproc_down(outbox, from.clone(), mref.clone(), object) {
                         CrossSchedRouteOutcome::HandledWithoutTransfer
                     } else {
                         CrossSchedRouteOutcome::NotRouted
@@ -8988,12 +9010,25 @@ impl ProcessTable {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
-            CrossSchedSignal::Monitor { from, mref, .. } => {
+            CrossSchedSignal::Monitor {
+                from,
+                mref,
+                registered_name,
+                ..
+            } => {
                 if !producer.stage_relationship_signal(Signal::Monitor {
                     ref_id: mref.clone(),
                     by: from.clone(),
+                    registered_name: registered_name.clone(),
                 }) {
-                    return if self.deliver_noproc_down(outbox, from.clone(), mref.clone(), target) {
+                    let object = match registered_name {
+                        Some(name) => crate::MonitorObject::Name {
+                            name: name.clone(),
+                            node: AtomIndex::pack(self.local_node(), 0, 0),
+                        },
+                        None => crate::MonitorObject::Pid(target),
+                    };
+                    return if self.deliver_noproc_down(outbox, from.clone(), mref.clone(), object) {
                         CrossSchedRouteOutcome::HandledWithoutTransfer
                     } else {
                         CrossSchedRouteOutcome::NotRouted
@@ -9009,13 +9044,13 @@ impl ProcessTable {
             }
             CrossSchedSignal::MonitorDown {
                 mref,
-                watched,
+                object,
                 reason,
                 ..
             } => {
                 if !producer.stage_detached_signal(StagedSignal::down_detached(
                     mref.clone(),
-                    crate::MonitorObject::Pid(watched.clone()),
+                    object.clone().into(),
                     reason.clone(),
                 )) {
                     return CrossSchedRouteOutcome::HandledWithoutTransfer;
@@ -9094,7 +9129,7 @@ impl ProcessTable {
         outbox: &CrossSchedOutbox,
         watcher: Pid,
         mref: dreamvm_term::Ref,
-        watched: Pid,
+        object: crate::MonitorObject,
     ) -> bool {
         let Some(_) = self.project_local_pid(&watcher) else {
             return false;
@@ -9109,7 +9144,7 @@ impl ProcessTable {
             Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
         if route.producer().try_stage_signal(Signal::Down {
             ref_id: mref,
-            object: crate::MonitorObject::Pid(watched),
+            object,
             reason: noproc,
         }) {
             outbox.record_delivery_stage();
@@ -11312,10 +11347,10 @@ impl ProcessTable {
     /// Place a monitor on a *registered name*, recording the name so the DOWN
     /// object is `{Name, node()}`.
     ///
-    /// Resolves `name` to a live local pid and records a normal pid-keyed
-    /// monitor (so demonitor + the exit-walk both work unchanged), PLUS a
-    /// `name_monitors_in[ref] = name` override on the target so the DOWN it
-    /// fires on exit carries `{Name, node()}` rather than the resolved pid.
+    /// Resolves `name` to a live local pid and records the pid-keyed monitor
+    /// and its `name_monitors_in[ref] = name` identity in one target operation.
+    /// Demonitor and the exit walk retain `{Name, node()}` rather than
+    /// collapsing the DOWN object to the resolved pid.
     ///
     /// Returns:
     /// - `true` -- the name resolved to a live pid and the monitor is in place;
@@ -11341,19 +11376,16 @@ impl ProcessTable {
             _ => return false, // unregistered / non-pid: caller fires noproc DOWN
         };
         if self
-            .monitor(observer_pid, &target_pid, monitor_ref.clone())
+            .monitor_with_registered_name(
+                observer_pid,
+                &target_pid,
+                monitor_ref,
+                Some(name.clone()),
+            )
             .is_none()
         {
             // Target raced to exit between resolve and record: treat as noproc.
             return false;
-        }
-        // Record the name override on the target so its exit-walk delivers the
-        // `{Name, node()}` DOWN object.
-        if let Some(target_proc) = self.get_mut(&target_pid) {
-            target_proc
-                .rare_mut()
-                .name_monitors_in
-                .insert(monitor_ref, name.clone());
         }
         true
     }
@@ -11542,26 +11574,53 @@ impl ProcessTable {
         target_pid: &Pid,
         monitor_ref: DreamRef,
     ) -> Option<MonitorRef> {
+        self.monitor_with_registered_name(observer_pid, target_pid, monitor_ref, None)
+    }
+
+    /// Place a monitor while retaining its registered-name identity.
+    pub fn monitor_with_registered_name(
+        &mut self,
+        observer_pid: &Pid,
+        target_pid: &Pid,
+        monitor_ref: DreamRef,
+        registered_name: Option<AtomIndex>,
+    ) -> Option<MonitorRef> {
         monitor_ref.local_parts(&self.identity_domain)?;
         let observer_key = self.packed_local_pid_key(observer_pid)?;
         let target_key = self.packed_local_pid_key(target_pid)?;
+        let registered_identity =
+            registered_name.map(|name| (name, AtomIndex::pack(self.local_node(), 0, 0)));
 
         let established = if observer_key == target_key {
             let proc = self.processes.get_mut_by_key(observer_key)?;
             let proc_pid = proc.pid.clone();
-            let r = proc.rare_mut();
-            r.monitors_out.insert(
-                monitor_ref.clone(),
-                OutgoingMonitorTarget::Pid(proc_pid.clone()),
-            );
-            r.monitors_in.insert(monitor_ref.clone(), proc_pid);
+            let incoming_name = registered_identity
+                .as_ref()
+                .map(|(name, _node)| name.clone());
+            let outgoing_target = match registered_identity {
+                Some((name, node)) => OutgoingMonitorTarget::Name {
+                    name,
+                    node,
+                    resolved_local_pid: Some(proc_pid.clone()),
+                },
+                None => OutgoingMonitorTarget::Pid(proc_pid.clone()),
+            };
+            proc.rare_mut()
+                .monitors_out
+                .insert(monitor_ref.clone(), outgoing_target);
+            proc.record_incoming_monitor(monitor_ref.clone(), proc_pid, incoming_name);
             Some(MonitorRef(monitor_ref))
         } else {
             let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
             let (Some(observer), Some(target)) = (observer, target) else {
                 return None;
             };
-            Some(SignalDispatch::monitor(observer, target, monitor_ref))
+            Some(SignalDispatch::monitor(
+                observer,
+                target,
+                monitor_ref,
+                registered_identity,
+            ))
         };
         #[cfg(feature = "test-observability")]
         self.message_observation.record_monitor_setup();
@@ -11614,7 +11673,7 @@ impl ProcessTable {
                     return false;
                 };
                 if Self::clear_observer_monitor(observer, mref, flush) {
-                    observer.rare_mut().monitors_in.remove(&mref.0);
+                    observer.remove_incoming_monitor(&mref.0);
                 }
                 self.monitor_tags.remove(&mref.0);
                 return true;
@@ -12665,9 +12724,7 @@ pub fn remove_process_halted(
     for (ref_id, monitor_target) in &monitors_out {
         if let Some(target_pid) = monitor_target.process_pid() {
             owner.with_resident_mut(target_pid, |target_proc| {
-                target_proc
-                    .rare_opt_mut()
-                    .map(|r| r.monitors_in.remove(ref_id));
+                target_proc.remove_incoming_monitor(ref_id);
             });
         }
         // The halting process was the observer, so it owns this tag.
@@ -13128,9 +13185,7 @@ pub fn exit_process(
     for (ref_id, monitor_target) in &monitors_out {
         if let Some(target_pid) = monitor_target.process_pid() {
             owner.with_resident_mut(target_pid, |target_proc| {
-                target_proc
-                    .rare_opt_mut()
-                    .map(|r| r.monitors_in.remove(ref_id));
+                target_proc.remove_incoming_monitor(ref_id);
             });
         }
         // Drop any custom DOWN tag for a monitor the exiting observer held
@@ -13476,102 +13531,23 @@ pub fn exit_process(
     // the OTP analogue). The observer re-drains at `LoopRec` on its next
     // slot.
     let reason_term = reason.term_clone(&owner.state().atom_table);
-    let local_node = owner.state().local_node().clone();
+    let local_node = AtomIndex::pack(owner.state().local_node(), 0, 0);
     for (monitor_ref, observer_pid) in &monitors_in {
-        // Name-target monitor (ADR 0015 C10 / C5 GAP 2): a ref placed on a
-        // *registered name* delivers `{Name, node()}` as the DOWN object,
-        // not the resolved pid -- the monitor is conceptually on the name.
-        // The name -> object resolution needs the registered name, which the
-        // pid-target `Signal::Down` does not carry; rather than widen that
-        // signal (a cross-crate ripple through every Down producer +
-        // consumer), the name-target DOWN is built here and delivered as a
-        // direct mailbox message. This is BEAM-faithful for the substrate's
-        // usage: a name-target monitor's DOWN is the only signal the host
-        // delivers to that observer on this exit, so the
-        // signal-queue-ordering interleave the pid path needs does not
-        // apply. The common pid-target path (`name_monitors_in` empty) is
-        // untouched.
-        if let Some(name_idx) = monitor_ref
+        let object = monitor_ref
             .local_parts(&owner.state().identity_domain)
             .and_then(|_| monitor_ref.exact_local_identity_key())
             .and_then(|key| {
                 name_monitors_in
                     .iter()
-                    .find_map(|(candidate, name)| (candidate == &key).then_some(name))
+                    .find_map(|(candidate, name)| (candidate == &key).then_some(name.clone()))
             })
-        {
-            let object = crate::signal_queue::name_node_object(name_idx, &local_node);
-            // OTP 24+ `{tag, T}`: take the custom DOWN tag (one-shot) for this
-            // ref; absent -> default `'DOWN'`.
-            let down = match owner.take_monitor_tag(observer_pid, monitor_ref) {
-                Some(tag) => crate::signal_queue::down_message_with_object_tagged(
-                    monitor_ref,
-                    tag.into_term(),
-                    object,
-                    reason_term.clone(),
-                    &owner.state().atom_table,
-                ),
-                None => crate::signal_queue::down_message_with_object(
-                    monitor_ref,
-                    object,
-                    reason_term.clone(),
-                    &owner.state().atom_table,
-                ),
-            };
-            let mut deactivate_alias = false;
-            let mut trace_receive = false;
-            let mut wake_observer = false;
-            owner.with_resident_mut(observer_pid, |observer_proc| {
-                // Gate on the monitor still being live (the observer may have
-                // demonitored), mirroring the interp B1 `still_subscribed`
-                // check the pid path applies at LoopRec.
-                if observer_proc
-                    .rare_opt()
-                    .is_some_and(|r| r.monitors_out.contains_key(monitor_ref))
-                {
-                    trace_receive = observer_proc.flags.trace_flags != 0;
-                    // EEP-76: a `[priority]` name-target monitor inserts its
-                    // DOWN ahead of ordinary mailbox traffic. The name-target
-                    // DOWN is delivered directly (not via `Signal::Down`), so
-                    // the priority routing lives here rather than at the interp
-                    // conversion the pid-target path takes.
-                    if observer_proc
-                        .rare_mut()
-                        .priority_monitors_out
-                        .remove(monitor_ref)
-                    {
-                        observer_proc.push_priority_msg_token(down.clone(), MsgToken::Undefined);
-                    } else {
-                        observer_proc.push_with_token(down.clone(), None);
-                    }
-                    observer_proc.rare_mut().monitors_out.remove(monitor_ref);
-                    // A `{alias, demonitor}` / `{alias, reply_demonitor}`
-                    // name-target monitor deactivates its alias on DOWN, exactly
-                    // like the pid-target interp-drain path
-                    // (`erl_proc_sig_queue.c:6476-6483`). Deferred to after the
-                    // process borrow ends (the alias table is a sibling field).
-                    deactivate_alias = observer_proc
-                        .rare_mut()
-                        .alias_monitors_out
-                        .remove(monitor_ref)
-                        .is_some();
-                    if observer_proc.wake_eligible() {
-                        observer_proc.status = ProcessStatus::Runnable;
-                        wake_observer = true;
-                    }
-                }
-            });
-            if wake_observer {
-                owner.queue_wakeup(observer_pid.clone());
-            }
-            if deactivate_alias {
-                owner.state_mut().remove_alias(monitor_ref);
-            }
-            if trace_receive {
-                owner.trace_message_enqueued(observer_pid, &down);
-            }
-            continue;
-        }
+            .map_or_else(
+                || crate::MonitorObject::Pid(exit_pid_term.clone()),
+                |name| crate::MonitorObject::Name {
+                    name,
+                    node: local_node.clone(),
+                },
+            );
         // Cross-scheduler monitor-DOWN (multi-scheduler K-A 5b): a watcher
         // owned by a *sibling* scheduler is not resident here, so
         // the bare resident visit below would MISS and silently drop
@@ -13583,7 +13559,7 @@ pub fn exit_process(
         if owner.try_route_cross_sched(CrossSchedSignal::MonitorDown {
             target: observer_pid.clone(),
             mref: monitor_ref.clone(),
-            watched: exit_pid_term.clone(),
+            object: object.clone().into(),
             reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
         }) {
             continue;
@@ -13604,7 +13580,7 @@ pub fn exit_process(
             observer_proc.settle_io_reply_on_down(monitor_ref);
             observer_proc.push_signal(Signal::Down {
                 ref_id: monitor_ref.clone(),
-                object: crate::MonitorObject::Pid(exit_pid_term.clone()),
+                object,
                 reason: reason_term.clone(),
             });
             // Re-enqueue Waiting observers: they are parked at a receive
@@ -13700,9 +13676,8 @@ pub fn exit_process(
 /// `noproc`, Unlink replies with its correlated ack, and Demonitor/UnlinkAck
 /// are released. Process them in that order here rather than folding them into
 /// the exiting process's relationship snapshots. `Signal::Link` and
-/// `Signal::Monitor` carry no priority or registered-name metadata: priority
-/// state lives on the observer/source half, while named monitors use the
-/// owner's direct name-monitor path rather than this signal.
+/// `Signal::Monitor` carries registered-name identity when local setup used a
+/// name. Priority state remains on the observer/source half.
 pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner, pid: &Pid) {
     let dying_pid = owner.resident_pid(pid).unwrap_or_else(|| pid.clone());
     let signals: Vec<Signal> = owner
@@ -13809,7 +13784,11 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
                 }
             }
             Signal::UnlinkAck { .. } => {}
-            Signal::Monitor { ref_id, by } => {
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
                 if by.local_parts(&owner.state().identity_domain).is_none() {
                     owner.state_mut().pending_dist_relationship_noprocs.push(
                         PendingDistRelationshipNoproc::Monitor {
@@ -13827,10 +13806,17 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
                         .intern("noproc")
                         .expect("atom table cap"),
                 );
+                let object = match registered_name {
+                    Some(name) => crate::MonitorObject::Name {
+                        name,
+                        node: AtomIndex::pack(owner.state().local_node(), 0, 0),
+                    },
+                    None => crate::MonitorObject::Pid(dying_pid.clone()),
+                };
                 let down = CrossSchedSignal::MonitorDown {
                     target: by.clone(),
                     mref: ref_id.clone(),
-                    watched: dying_pid.clone(),
+                    object: object.clone().into(),
                     reason: OffHeapTerm::detach(&noproc),
                 };
                 if owner.try_route_cross_sched(down) {
@@ -13843,7 +13829,7 @@ pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner,
                         process.settle_io_reply_on_down(&ref_id);
                         process.push_signal(Signal::Down {
                             ref_id,
-                            object: crate::MonitorObject::Pid(dying_pid.clone()),
+                            object,
                             reason: noproc,
                         });
                         process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
@@ -17933,15 +17919,11 @@ mod tests {
 
     /// The name-target DOWN arm, pinned end to end.
     ///
-    /// This is the arm the exit walk restructured most when it moved onto the
-    /// owner seam: the observer's mailbox push, its monitor bookkeeping, the
-    /// one-shot custom DOWN tag, the EEP-76 priority insertion, and the wake
-    /// all happened inside one `&mut Process` borrow, and now happen inside a
-    /// scoped visitor whose wake nomination is published after the visit.
-    /// Nothing in the suite covered it, so a dropped tag, a DOWN that stopped
-    /// jumping the queue, or a lost wake would all have passed silently.
+    /// The exit walk retains the name object but leaves tag, priority, alias,
+    /// and observer-half retirement to the ordinary DOWN drain. This proves a
+    /// name monitor cannot bypass process-signal ordering.
     #[test]
-    fn exit_delivers_name_target_downs_with_their_tags_priority_and_wake() {
+    fn exit_routes_name_target_downs_through_the_ordered_signal_queue() {
         let atoms = Arc::new(AtomTable::default());
         let mut table = ProcessTable::new(Arc::clone(&atoms));
         let dying = table.spawn(SpawnOpts::default());
@@ -17986,55 +17968,170 @@ mod tests {
             vec![plain.clone()],
             "only the parked watcher is nominated for a wake"
         );
-        assert!(
-            table.monitor_tags.is_empty(),
-            "the custom DOWN tag is a one-shot and the exit consumes it"
-        );
+        assert!(table.monitor_tags.contains_key(&plain_ref));
 
         let plain_proc = table.get(&plain).expect("the watcher survives");
         assert_eq!(plain_proc.status, ProcessStatus::Runnable);
         assert!(
-            plain_proc.inbox.signal_iter().next().is_none(),
-            "a name-target DOWN is a mailbox message, not a queued signal"
+            matches!(
+                plain_proc.inbox.signal_iter().next(),
+                Some(Signal::Down {
+                    ref_id,
+                    object: crate::MonitorObject::Name { name: got_name, .. },
+                    ..
+                }) if ref_id == &plain_ref && got_name == &name
+            ),
+            "a name-target DOWN retains its object on the ordinary signal path"
         );
         assert!(
-            !plain_proc
+            plain_proc
                 .rare_opt()
                 .expect("the watcher retains its monitor cluster")
                 .monitors_out
                 .contains_key(&plain_ref),
-            "the fired monitor is retired from the observer half"
+            "the observer half remains authoritative until signal drain"
         );
         let plain_mailbox = plain_proc.inbox.peek_all();
-        assert_eq!(plain_mailbox.len(), 1);
-        assert_eq!(
-            format!("{:?}", plain_mailbox[0]),
-            format!(
-                "{:?}",
-                Term::tuple(vec![
-                    Term::atom(erly_symbols::Atom::known("watching")),
-                    Term::reference(plain_ref.clone()),
-                    Term::atom(erly_symbols::Atom::known("process")),
-                    Term::tuple(vec![
-                        Term::atom_indexed(name.clone()),
-                        Term::atom(table.local_node().clone()),
-                    ]),
-                    Term::atom(erly_symbols::Atom::known("boom")),
-                ])
-            ),
-            "the DOWN carries the custom tag and the {{Name, node()}} object"
-        );
+        assert!(plain_mailbox.is_empty());
 
         let priority_mailbox = table
             .get(&prioritised)
             .expect("the prioritised watcher survives")
             .inbox
             .peek_all();
-        assert_eq!(priority_mailbox.len(), 2);
+        assert_eq!(priority_mailbox.len(), 1);
         assert!(
-            format!("{:?}", priority_mailbox[0]).contains("DOWN"),
-            "an EEP-76 priority name monitor inserts its DOWN ahead of ordinary \
-             mailbox traffic, got {priority_mailbox:?}"
+            !format!("{:?}", priority_mailbox[0]).contains("DOWN"),
+            "the name DOWN cannot bypass the queued earlier signal boundary"
+        );
+        assert!(matches!(
+            table
+                .get(&prioritised)
+                .expect("the prioritised watcher survives")
+                .inbox
+                .signal_iter()
+                .next(),
+            Some(Signal::Down {
+                ref_id,
+                object: crate::MonitorObject::Name { name: got_name, .. },
+                ..
+            }) if ref_id == &priority_ref && got_name == &name
+        ));
+    }
+
+    #[test]
+    fn name_monitor_reassignment_demonitors_the_exact_original_ref() {
+        let atoms = Arc::new(AtomTable::new(0));
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let observer = table.spawn(SpawnOpts::default());
+        let original = table.spawn(SpawnOpts::default());
+        let replacement = table.spawn(SpawnOpts::default());
+        let name = AtomIndex::pack(erly_symbols::Atom::known("reassigned_monitor_target"), 0, 0);
+        let node = AtomIndex::pack(table.local_node(), 0, 0);
+        let original_ref = table.mint_ref();
+        let replacement_ref = table.mint_ref();
+        let replacement_self_ref = table.mint_ref();
+
+        table
+            .register_name(name.clone(), original.clone())
+            .expect("register the original target");
+        assert!(table.monitor_by_name(&observer, &name, original_ref.clone()));
+        let original_target = OutgoingMonitorTarget::Name {
+            name: name.clone(),
+            node: node.clone(),
+            resolved_local_pid: Some(original.clone()),
+        };
+        assert_eq!(
+            table
+                .get(&observer)
+                .and_then(Process::rare_opt)
+                .and_then(|rare| rare.monitors_out.get(&original_ref)),
+            Some(&original_target),
+            "the table owner publishes the complete creation-time name target"
+        );
+
+        assert!(table.unregister_name(&name));
+        table
+            .register_name(name.clone(), replacement.clone())
+            .expect("reassign the name");
+        assert!(table.monitor_by_name(&observer, &name, replacement_ref.clone()));
+        let replacement_target = OutgoingMonitorTarget::Name {
+            name: name.clone(),
+            node: node.clone(),
+            resolved_local_pid: Some(replacement.clone()),
+        };
+        assert_eq!(
+            table
+                .get(&observer)
+                .and_then(Process::rare_opt)
+                .and_then(|rare| rare.monitors_out.get(&replacement_ref)),
+            Some(&replacement_target),
+            "the later ref captures the replacement without rewriting the first"
+        );
+        assert!(table.monitor_by_name(&replacement, &name, replacement_self_ref.clone()));
+        assert_eq!(
+            table
+                .get(&replacement)
+                .and_then(Process::rare_opt)
+                .and_then(|rare| rare.monitors_out.get(&replacement_self_ref)),
+            Some(&replacement_target),
+            "the table self-monitor route publishes the same complete name target"
+        );
+
+        assert!(table.demonitor_target(
+            &observer,
+            &original_target,
+            &MonitorRef(original_ref.clone()),
+            false,
+        ));
+        let observer_rare = table
+            .get(&observer)
+            .and_then(Process::rare_opt)
+            .expect("the observer retains its second monitor");
+        assert!(!observer_rare.monitors_out.contains_key(&original_ref));
+        assert_eq!(
+            observer_rare.monitors_out.get(&replacement_ref),
+            Some(&replacement_target),
+            "demonitoring the original ref cannot follow the reassigned name"
+        );
+        assert!(
+            table
+                .get(&original)
+                .and_then(Process::rare_opt)
+                .is_some_and(|rare| !rare.monitors_in.contains_key(&original_ref))
+        );
+        assert!(
+            table
+                .get(&replacement)
+                .and_then(Process::rare_opt)
+                .is_some_and(|rare| rare.monitors_in.contains_key(&replacement_ref))
+        );
+        table.exit_process(&replacement, ExitReason::Abnormal(Term::int(73)));
+        assert!(
+            table
+                .get(&observer)
+                .expect("the observer survives the replacement")
+                .inbox
+                .signal_iter()
+                .any(|signal| matches!(
+                    signal,
+                    Signal::Down {
+                        ref_id,
+                        object: crate::MonitorObject::Name {
+                            name: down_name,
+                            node: down_node,
+                        },
+                        reason,
+                    } if ref_id == &replacement_ref
+                        && down_name == &name
+                        && down_node == &node
+                        && reason == &Term::int(73)
+                )),
+            "exit preserves the exact name and VM-owned node at a full atom cap"
+        );
+        assert!(
+            atoms.is_empty(),
+            "monitor setup and DOWN routing cannot admit VM-owned node identity"
         );
     }
 
@@ -18235,6 +18332,7 @@ mod tests {
         target_process.push_signal(Signal::Monitor {
             ref_id: monitor_ref.clone(),
             by: observer.clone(),
+            registered_name: None,
         });
         target_process.push_signal(Signal::Demonitor {
             ref_id: monitor_ref.clone(),
@@ -18270,6 +18368,10 @@ mod tests {
         let mut t = table();
         let observer = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
+        let registered_name = t
+            .atom_table()
+            .intern("queued_name_target")
+            .expect("atom cap");
         let monitor_ref = t
             .identity_domain()
             .mint_ref([78, 0, 0])
@@ -18279,6 +18381,7 @@ mod tests {
             .push_signal(Signal::Monitor {
                 ref_id: monitor_ref.clone(),
                 by: observer.clone(),
+                registered_name: Some(registered_name.clone()),
             });
 
         t.exit_process(
@@ -18293,11 +18396,16 @@ mod tests {
                 .signal_iter()
                 .any(|signal| matches!(
                     signal,
-                    Signal::Down { ref_id, reason, .. }
+                    Signal::Down {
+                        ref_id,
+                        object: crate::MonitorObject::Name { name, .. },
+                        reason,
+                    }
                         if ref_id == &monitor_ref
+                            && name == &registered_name
                             && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))
                 )),
-            "the queued monitor receives the target's terminal DOWN"
+            "the queued name monitor receives a name-shaped terminal DOWN"
         );
     }
 
@@ -18332,6 +18440,7 @@ mod tests {
         target_process.push_signal(Signal::Monitor {
             ref_id: monitor_ref.clone(),
             by: remote_watcher.clone(),
+            registered_name: None,
         });
 
         t.exit_process(
@@ -20452,10 +20561,15 @@ mod tests {
             .identity_domain()
             .mint_ref([91, 0, 0])
             .expect("valid local monitor ref");
+        let registered_name = sched_a
+            .atom_table()
+            .intern("closing_name_target")
+            .expect("atom cap");
         assert!(sched_a.try_route_cross_sched(CrossSchedSignal::Monitor {
             target: target.clone(),
             from: watcher.clone(),
             mref: mref.clone(),
+            registered_name: Some(registered_name.clone()),
         }));
 
         sched_a.ingest(&watcher);
@@ -20470,15 +20584,15 @@ mod tests {
                     signal,
                     Signal::Down {
                         ref_id,
-                        object: crate::MonitorObject::Pid(watched),
+                        object: crate::MonitorObject::Name { name, .. },
                         reason,
-                    } if ref_id == &mref && watched == &target && reason == &noproc
+                    } if ref_id == &mref && name == &registered_name && reason == &noproc
                 )
             })
             .count();
         assert_eq!(
             downs, 1,
-            "closed-target monitor admission synthesizes exactly one noproc DOWN"
+            "closed-target name monitor preserves its object in the noproc DOWN"
         );
     }
 

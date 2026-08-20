@@ -1588,11 +1588,7 @@ impl ResidentCallbackContext<'_, '_> {
                                         true,
                                     );
                                     if removed {
-                                        observer
-                                            .process
-                                            .rare_mut()
-                                            .monitors_in
-                                            .remove(&monitor_ref.0);
+                                        observer.process.remove_incoming_monitor(&monitor_ref.0);
                                     }
                                     observer.monitor_tags.remove(&monitor_ref.0);
                                     (true, crate::resident_store::PeerDisposition::Restore)
@@ -2334,18 +2330,31 @@ impl ResidentCallbackContext<'_, '_> {
         observer: &DreamPid,
         target: &DreamPid,
         monitor_ref: DreamRef,
+        registered_name: Option<AtomIndex>,
     ) -> Option<MonitorRef> {
         monitor_ref.local_parts(self.state.identity_domain())?;
+        let registered_identity =
+            registered_name.map(|name| (name, AtomIndex::pack(self.state.local_node(), 0, 0)));
         if observer == target {
             let established = self.write_process(observer, |process| {
                 let process = process?;
                 let pid = process.pid.clone();
-                let rare = process.rare_mut();
-                rare.monitors_out.insert(
-                    monitor_ref.clone(),
-                    dreamvm_process::OutgoingMonitorTarget::Pid(pid.clone()),
-                );
-                rare.monitors_in.insert(monitor_ref.clone(), pid);
+                let incoming_name = registered_identity
+                    .as_ref()
+                    .map(|(name, _node)| name.clone());
+                let outgoing_target = match registered_identity.clone() {
+                    Some((name, node)) => dreamvm_process::OutgoingMonitorTarget::Name {
+                        name,
+                        node,
+                        resolved_local_pid: Some(pid.clone()),
+                    },
+                    None => dreamvm_process::OutgoingMonitorTarget::Pid(pid.clone()),
+                };
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(monitor_ref.clone(), outgoing_target);
+                process.record_incoming_monitor(monitor_ref.clone(), pid, incoming_name);
                 Some(MonitorRef(monitor_ref))
             });
             // The table backend records the attempt, not the outcome.
@@ -2361,7 +2370,12 @@ impl ResidentCallbackContext<'_, '_> {
             let established = self
                 .residents
                 .with_two_noncurrent_bodies_mut(observer, target, |_current, observer, target| {
-                    SignalDispatch::monitor(&mut observer.process, &mut target.process, monitor_ref)
+                    SignalDispatch::monitor(
+                        &mut observer.process,
+                        &mut target.process,
+                        monitor_ref,
+                        registered_identity,
+                    )
                 })
                 .expect("monitor endpoints retain coherent resident addresses");
             #[cfg(feature = "test-observability")]
@@ -2379,9 +2393,9 @@ impl ResidentCallbackContext<'_, '_> {
                 let current = current
                     .expect("a branch selected by the current resident runs only under its lease");
                 let monitor = if current_is_observer {
-                    SignalDispatch::monitor(current, peer, monitor_ref)
+                    SignalDispatch::monitor(current, peer, monitor_ref, registered_identity)
                 } else {
-                    SignalDispatch::monitor(peer, current, monitor_ref)
+                    SignalDispatch::monitor(peer, current, monitor_ref, registered_identity)
                 };
                 (
                     Some(monitor),
@@ -2479,9 +2493,7 @@ impl ResidentCallbackContext<'_, '_> {
                         .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref.0));
                     SignalDispatch::demonitor_observer(process, monitor_ref, flush);
                     if removed {
-                        let rare = process.rare_mut();
-                        rare.monitors_in.remove(&monitor_ref.0);
-                        rare.name_monitors_in.remove(&monitor_ref.0);
+                        process.remove_incoming_monitor(&monitor_ref.0);
                     }
                     true
                 }),
@@ -3209,15 +3221,9 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
             return false;
         };
-        if Self::monitor(self, observer, &target, monitor_ref.clone()).is_none() {
+        if Self::monitor(self, observer, &target, monitor_ref, Some(name.clone())).is_none() {
             return false;
         }
-        self.write_process_by_status(&target, |process| {
-            process
-                .rare_mut()
-                .name_monitors_in
-                .insert(monitor_ref, name.clone());
-        });
         true
     }
 }
@@ -7370,19 +7376,21 @@ impl ProcessKernel {
                         self.exit_process(&resident_pid, reason);
                     }
                 }
-                Signal::Monitor { ref_id, by } => {
+                Signal::Monitor {
+                    ref_id,
+                    by,
+                    registered_name,
+                } => {
                     // Distribution ingress has already classified remote
                     // relationship sources. Retain that external provenance;
                     // only the resident target needs this kernel's authority.
                     self.with_resident_mut(pid, |process| {
-                        process.rare_mut().monitors_in.insert(ref_id, by);
+                        process.record_incoming_monitor(ref_id, by, registered_name);
                     });
                 }
                 Signal::Demonitor { ref_id } => {
                     self.with_resident_mut(pid, |process| {
-                        process
-                            .rare_opt_mut()
-                            .map(|rare| rare.monitors_in.remove(&ref_id));
+                        process.remove_incoming_monitor(&ref_id);
                     });
                 }
                 Signal::Link { from } => {
@@ -10661,15 +10669,11 @@ mod tests {
         );
     }
 
-    /// The exit walk's name-target DOWN arm runs identically under both owners.
+    /// Name-target DOWN conversion runs identically under both owners.
     ///
-    /// This is the arm the walk restructured most when it moved onto the owner
-    /// seam, and the one whose state is owner-dependent: the one-shot custom
-    /// `{tag, T}` lives in a scheduler-global map under `ProcessTable` and in
-    /// the observing resident's own body under the store, and the observer is
-    /// never the resident the store has leased. The EEP-76 priority insertion
-    /// rides the same visit, so a DOWN that stopped jumping the queue shows up
-    /// in the mailbox rendering.
+    /// The exit walk emits the same typed name object for each backend. The
+    /// ordinary observer drain then owns the custom tag and EEP-76 priority
+    /// conversion, so neither backend can bypass signal ordering.
     #[test]
     fn backends_agree_on_the_exit_walks_name_target_downs() {
         let watching = Term::atom(erly_symbols::Atom::known("watching"));
@@ -10710,16 +10714,13 @@ mod tests {
                 for (observer, monitor_ref) in [(1, &refs[0]), (2, &refs[1])] {
                     out.push(format!(
                         "m{observer}={}",
-                        ops.monitor(&pids[observer], &pids[0], monitor_ref.clone())
-                            .is_some()
-                    ));
-                    out.push(format!(
-                        "n{observer}={}",
-                        ops.record_incoming_name_monitor(
+                        ops.monitor_with_registered_name(
+                            &pids[observer],
                             &pids[0],
                             monitor_ref.clone(),
-                            name.clone()
+                            name.clone(),
                         )
+                        .is_some()
                     ));
                 }
                 out.push(format!(
@@ -11804,6 +11805,128 @@ mod tests {
                 )),
                 parked_parent: None,
             },
+        );
+    }
+
+    #[test]
+    fn store_name_monitor_reassignment_demonitors_the_exact_original_ref() {
+        let atoms = Arc::new(AtomTable::new(0));
+        let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
+            Arc::clone(&atoms),
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            ProcessLimit::new(64).expect("the fixture process limit is valid"),
+        );
+        let mut store = crate::resident_store::ResidentStore::new(
+            state.identity_domain().clone(),
+            state.pid_directory_handle(),
+            0,
+        );
+        store
+            .claim_current_thread()
+            .expect("the fixture starts on its final thread");
+        let observer = seat_runtime_resident(&mut state, &mut store);
+        let original = seat_runtime_resident(&mut state, &mut store);
+        let replacement = seat_runtime_resident(&mut state, &mut store);
+        let name = AtomIndex::pack(
+            erly_symbols::Atom::known("store_reassigned_monitor_target"),
+            0,
+            0,
+        );
+        let node = AtomIndex::pack(state.local_node(), 0, 0);
+        let original_ref = state.mint_ref();
+        let replacement_ref = state.mint_ref();
+        let replacement_self_ref = state.mint_ref();
+        let mut context = ResidentCallbackContext {
+            state: &mut state,
+            residents: ResidentAccess::Unleased(&mut store),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+
+        context
+            .register_name(name.clone(), original.clone())
+            .expect("register the original target");
+        assert!(context.monitor_by_name(&observer, &name, original_ref.clone()));
+        let original_target = dreamvm_process::OutgoingMonitorTarget::Name {
+            name: name.clone(),
+            node: node.clone(),
+            resolved_local_pid: Some(original.clone()),
+        };
+        context.read_process(&observer, |process| {
+            assert_eq!(
+                process
+                    .and_then(dreamvm_process::Process::rare_opt)
+                    .and_then(|rare| rare.monitors_out.get(&original_ref)),
+                Some(&original_target),
+                "the Store owner publishes the complete creation-time name target"
+            );
+        });
+
+        assert!(context.unregister_name(&name));
+        context
+            .register_name(name.clone(), replacement.clone())
+            .expect("reassign the name");
+        assert!(context.monitor_by_name(&observer, &name, replacement_ref.clone()));
+        let replacement_target = dreamvm_process::OutgoingMonitorTarget::Name {
+            name: name.clone(),
+            node,
+            resolved_local_pid: Some(replacement.clone()),
+        };
+        context.read_process(&observer, |process| {
+            assert_eq!(
+                process
+                    .and_then(dreamvm_process::Process::rare_opt)
+                    .and_then(|rare| rare.monitors_out.get(&replacement_ref)),
+                Some(&replacement_target),
+                "the later ref captures the replacement without rewriting the first"
+            );
+        });
+        assert!(context.monitor_by_name(&replacement, &name, replacement_self_ref.clone()));
+        context.read_process(&replacement, |process| {
+            assert_eq!(
+                process
+                    .and_then(dreamvm_process::Process::rare_opt)
+                    .and_then(|rare| rare.monitors_out.get(&replacement_self_ref)),
+                Some(&replacement_target),
+                "the Store self-monitor route publishes the complete name target"
+            );
+        });
+
+        assert!(ResidentCallbackContext::demonitor(
+            &mut context,
+            &observer,
+            &original,
+            &MonitorRef(original_ref.clone()),
+            false,
+        ));
+        context.read_process(&observer, |process| {
+            let rare = process
+                .and_then(dreamvm_process::Process::rare_opt)
+                .expect("the observer retains its second monitor");
+            assert!(!rare.monitors_out.contains_key(&original_ref));
+            assert_eq!(
+                rare.monitors_out.get(&replacement_ref),
+                Some(&replacement_target),
+                "the Store demonitor follows the exact ref and original pid"
+            );
+        });
+        context.read_process(&original, |process| {
+            assert!(
+                process
+                    .and_then(dreamvm_process::Process::rare_opt)
+                    .is_some_and(|rare| !rare.monitors_in.contains_key(&original_ref))
+            );
+        });
+        context.read_process(&replacement, |process| {
+            assert!(
+                process
+                    .and_then(dreamvm_process::Process::rare_opt)
+                    .is_some_and(|rare| rare.monitors_in.contains_key(&replacement_ref))
+            );
+        });
+        assert!(
+            atoms.is_empty(),
+            "the Store owner cannot admit VM-owned node identity"
         );
     }
 
@@ -13142,6 +13265,124 @@ mod tests {
     }
 
     #[test]
+    fn host_name_monitor_demonitors_the_creation_time_target_after_reassignment() {
+        let mut kernel = ProcessKernel::with_atom_table(AtomTable::new(0));
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let original = kernel.spawn_resident(SpawnOpts::default());
+        let replacement = kernel.spawn_resident(SpawnOpts::default());
+        let observer_pid = kernel.resident_pid(&observer).expect("live observer");
+        let original_pid = kernel
+            .resident_pid(&original)
+            .expect("live original target");
+        let replacement_pid = kernel
+            .resident_pid(&replacement)
+            .expect("live replacement target");
+        let name_atom = erly_symbols::Atom::known("host_reassigned_monitor_target");
+        let name = AtomIndex::pack(name_atom.clone(), 0, 0);
+        let node = AtomIndex::pack(kernel.local_node(), 0, 0);
+        let original_ref = kernel.state().mint_ref();
+        let replacement_ref = kernel.state().mint_ref();
+        kernel
+            .with_resident_ops(|residents| {
+                residents.register_name(name.clone(), original_pid.clone())
+            })
+            .expect("register the original target");
+
+        let (original_ack, original_rx) = ProcessEffectAck::channel();
+        kernel.apply_host_op(HostOp::Monitor {
+            from: observer_pid.clone(),
+            target: HostMonitorTarget::Name(name_atom.clone()),
+            ref_: original_ref.clone(),
+            deferred: false,
+            ack: Some(original_ack),
+        });
+        assert_eq!(
+            original_rx
+                .blocking_recv()
+                .expect("monitor acknowledgement"),
+            Ok(ProcessEffectOutcome::Done)
+        );
+        let original_target = dreamvm_process::OutgoingMonitorTarget::Name {
+            name: name.clone(),
+            node: node.clone(),
+            resolved_local_pid: Some(original_pid.clone()),
+        };
+        kernel
+            .with_resident(&observer, |process| {
+                assert_eq!(
+                    process
+                        .rare_opt()
+                        .and_then(|rare| rare.monitors_out.get(&original_ref)),
+                    Some(&original_target)
+                );
+            })
+            .expect("observer remains live");
+
+        assert!(kernel.with_resident_ops(|residents| residents.unregister_name(&name)));
+        kernel
+            .with_resident_ops(|residents| {
+                residents.register_name(name.clone(), replacement_pid.clone())
+            })
+            .expect("reassign the name");
+        let (replacement_ack, replacement_rx) = ProcessEffectAck::channel();
+        kernel.apply_host_op(HostOp::Monitor {
+            from: observer_pid.clone(),
+            target: HostMonitorTarget::Name(name_atom),
+            ref_: replacement_ref.clone(),
+            deferred: false,
+            ack: Some(replacement_ack),
+        });
+        assert_eq!(
+            replacement_rx
+                .blocking_recv()
+                .expect("replacement monitor acknowledgement"),
+            Ok(ProcessEffectOutcome::Done)
+        );
+        let replacement_target = dreamvm_process::OutgoingMonitorTarget::Name {
+            name,
+            node,
+            resolved_local_pid: Some(replacement_pid),
+        };
+
+        let (demonitor_ack, demonitor_rx) = ProcessEffectAck::channel();
+        kernel.apply_host_op(HostOp::Demonitor {
+            from: observer_pid,
+            ref_: original_ref.clone(),
+            ack: Some(demonitor_ack),
+        });
+        assert_eq!(
+            demonitor_rx
+                .blocking_recv()
+                .expect("demonitor acknowledgement"),
+            Ok(ProcessEffectOutcome::Demonitored(true))
+        );
+        kernel
+            .with_resident(&observer, |process| {
+                let rare = process
+                    .rare_opt()
+                    .expect("the observer retains its replacement monitor");
+                assert!(!rare.monitors_out.contains_key(&original_ref));
+                assert_eq!(
+                    rare.monitors_out.get(&replacement_ref),
+                    Some(&replacement_target),
+                    "HostOp demonitor follows the original ref, not the live name"
+                );
+            })
+            .expect("observer remains live");
+        assert!(
+            kernel
+                .with_resident(&original, |process| process
+                    .rare_opt()
+                    .is_some_and(|rare| !rare.monitors_in.contains_key(&original_ref)))
+                .expect("original target remains live")
+        );
+        assert!(
+            kernel.state().atom_table().is_empty(),
+            "HostOp name monitoring cannot admit VM-owned node identity"
+        );
+    }
+
+    #[test]
     fn deferred_dead_monitor_has_no_down_until_commit() {
         let mut kernel = ProcessKernel::new();
         let observer = kernel.spawn_resident(SpawnOpts::default());
@@ -13680,6 +13921,7 @@ mod tests {
                 target.push_signal(Signal::Monitor {
                     ref_id: monitor_ref.clone(),
                     by: watcher.clone(),
+                    registered_name: None,
                 });
             })
             .expect("target is alive");

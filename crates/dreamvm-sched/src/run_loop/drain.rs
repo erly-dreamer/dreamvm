@@ -1750,7 +1750,12 @@ impl Scheduler {
                 }
             }
 
-            CrossSchedSignal::Monitor { target, from, mref } => {
+            CrossSchedSignal::Monitor {
+                target,
+                from,
+                mref,
+                registered_name,
+            } => {
                 let Some(key) = self.local_pid_key(&target) else {
                     return;
                 };
@@ -1762,6 +1767,7 @@ impl Scheduler {
                         proc.push_signal(Signal::Monitor {
                             ref_id: mref.clone(),
                             by: from,
+                            registered_name: registered_name.clone(),
                         });
                     });
                     self.kernel.queue_wakeup(target);
@@ -1818,12 +1824,19 @@ impl Scheduler {
                             .intern("noproc")
                             .expect("atom table cap exceeded"),
                     );
+                    let object = match registered_name {
+                        Some(name) => MonitorObject::Name {
+                            name,
+                            node: AtomIndex::pack(self.kernel.state().local_node(), 0, 0),
+                        },
+                        None => MonitorObject::Pid(target.clone()),
+                    };
                     let routed =
                         self.kernel
                             .try_route_cross_sched(CrossSchedSignal::MonitorDown {
                                 target: from.clone(),
                                 mref: mref.clone(),
-                                watched: target.clone(),
+                                object: object.clone().into(),
                                 reason: dreamvm_term::OffHeapTerm::detach(&noproc),
                             });
                     if !routed {
@@ -1840,7 +1853,7 @@ impl Scheduler {
                                 proc.settle_io_reply_on_down(&mref);
                                 proc.push_signal(Signal::Down {
                                     ref_id: mref,
-                                    object: MonitorObject::Pid(target),
+                                    object,
                                     reason: noproc,
                                 });
                             })
@@ -1870,7 +1883,7 @@ impl Scheduler {
             CrossSchedSignal::MonitorDown {
                 target,
                 mref,
-                watched,
+                object,
                 reason,
             } => {
                 let Some(key) = self.local_pid_key(&target) else {
@@ -1885,7 +1898,7 @@ impl Scheduler {
                         proc.settle_io_reply_on_down(&mref);
                         proc.push_signal(Signal::Down {
                             ref_id: mref,
-                            object: MonitorObject::Pid(watched),
+                            object: object.into(),
                             reason: reason.into_term(),
                         });
                     })
@@ -4535,6 +4548,7 @@ impl Scheduler {
                 target: target.clone(),
                 from: watcher.clone(),
                 mref: ref_.clone(),
+                registered_name: None,
             };
             let routed = self.kernel.try_route_cross_sched(routed_monitor);
             if routed {
@@ -5265,6 +5279,7 @@ impl Scheduler {
                         target: to.clone(),
                         from: by.clone(),
                         mref: ref_.clone(),
+                        registered_name: None,
                     };
                     let routed = to
                         .local_parts(self.kernel.state().identity_domain())
@@ -5281,6 +5296,7 @@ impl Scheduler {
                             proc.push_signal(Signal::Monitor {
                                 ref_id: ref_.clone(),
                                 by: by.clone(),
+                                registered_name: None,
                             });
                         })
                     });
@@ -5497,6 +5513,9 @@ impl Scheduler {
                                 target: target.clone(),
                                 from: by.clone(),
                                 mref: ref_.clone(),
+                                // The connection table retains the registered
+                                // name for disconnect and exit routing.
+                                registered_name: None,
                             };
                             let routed = self.kernel.try_route_cross_sched(routed_monitor);
                             if routed {
@@ -5517,6 +5536,7 @@ impl Scheduler {
                                     proc.push_signal(Signal::Monitor {
                                         ref_id: ref_.clone(),
                                         by: by.clone(),
+                                        registered_name: None,
                                     });
                                 })
                                 .is_some()

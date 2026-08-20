@@ -8078,7 +8078,7 @@ mod tests {
             .expect("monitor routed through the target producer");
         assert!(matches!(
             signal,
-            Signal::Monitor { ref_id, by } if ref_id == ref_ && by == watcher
+            Signal::Monitor { ref_id, by, .. } if ref_id == ref_ && by == watcher
         ));
         assert!(
             primary.take_pending_dist_replies().is_empty(),
@@ -8506,16 +8506,31 @@ mod tests {
     /// test is the end-to-end one).
     #[test]
     fn cross_sched_monitor_dead_target_delivers_noproc_down() {
-        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_process::signal_queue::{MonitorObject, Signal};
         use dreamvm_resources::cross_sched::CrossSchedSignal;
-        let atom_table = AtomTable::default();
+        let atom_table = AtomTable::new(1_024);
         let mut sched = make_scheduler_with_atom_table(atom_table);
+        let noproc = sched
+            .env
+            .atom_table()
+            .intern("noproc")
+            .expect("the fixed noproc reason is admitted before saturation");
+        while sched.env.atom_table().len() < sched.env.atom_table().capacity() {
+            let suffix = sched.env.atom_table().len();
+            sched
+                .env
+                .atom_table()
+                .intern(&format!("dead_name_monitor_cap_sentinel_{suffix}"))
+                .expect("each remaining atom-table slot must be fillable");
+        }
 
         // The watcher is resident on this scheduler; the monitored target is a
         // local-node pid absent from the table (already dead).
         let watcher = spawn_waiting_pid(&mut sched);
         let dead = make_erl_pid_remote("nonode@nohost");
         let ref_ = make_local_ref(&sched, 91);
+        let name = AtomIndex::pack(erly_symbols::Atom::known("dead_named_target"), 0, 0);
+        let node = AtomIndex::pack(sched.process_table().local_node(), 0, 0);
 
         sched.process_table_mut().take_pending_wakeups();
 
@@ -8523,6 +8538,7 @@ mod tests {
             target: absent_local_pid(&sched, &dead),
             from: resident_pid(&sched, &watcher),
             mref: local_fixture_ref(&sched, &ref_),
+            registered_name: Some(name.clone()),
         });
 
         let proc = sched.process_table_mut().get_mut(&watcher).unwrap();
@@ -8530,18 +8546,30 @@ mod tests {
             .next_signal()
             .expect("a noproc Down must be queued for the watcher");
         match sig {
-            Signal::Down { ref_id, reason, .. } => {
+            Signal::Down {
+                ref_id,
+                object:
+                    MonitorObject::Name {
+                        name: down_name,
+                        node: down_node,
+                    },
+                reason,
+            } => {
                 assert_eq!(ref_id, ref_, "the DOWN carries the monitor ref");
-                assert!(
-                    matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "noproc"),
-                    "a dead-target monitor DOWN reports reason `noproc`; got {reason:?}"
-                );
+                assert_eq!(down_name, name, "the DOWN retains the registered name");
+                assert_eq!(down_node, node, "the DOWN carries the packed local node");
+                assert_eq!(reason, Term::atom_indexed(noproc));
             }
             other => panic!("expected Signal::Down for the dead-target monitor; got {other:?}"),
         }
         assert!(
             !sched.process_table_mut().take_pending_wakeups().is_empty(),
             "the watcher must be woken to drain its noproc DOWN"
+        );
+        assert_eq!(
+            sched.env.atom_table().len(),
+            sched.env.atom_table().capacity(),
+            "dead-target name projection cannot admit the VM-owned node"
         );
     }
 
@@ -8570,6 +8598,7 @@ mod tests {
             target: dead_local.clone(),
             from: DreamPid::external(watcher.clone()),
             mref: ref_.clone(),
+            registered_name: None,
         });
 
         assert_eq!(

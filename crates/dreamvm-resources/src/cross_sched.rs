@@ -25,7 +25,7 @@
 //! `std::sync::Mutex` and `Arc` only under the normal build, loom's
 //! model-checked equivalents under `cfg(loom)`. No Tokio, no `.await`.
 
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref, Term};
 
 #[cfg(not(loom))]
 use std::sync::{
@@ -83,6 +83,38 @@ impl StagedToken {
             Self::Preserve | Self::Reset => {}
             Self::Install(token) => {
                 let _: &OffHeapTerm = token;
+            }
+        }
+    }
+}
+
+/// BEAM-visible object retained by a cross-scheduler monitor DOWN.
+///
+/// This is semantic monitor identity, not scheduler residency. In particular,
+/// a registered-name monitor remains `{Name, Node}` after its resolved process
+/// moves, exits, or its physical slot is reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossSchedMonitorObject {
+    /// A monitor created directly from a process pid.
+    Pid(Pid),
+    /// A monitor created from a registered process name.
+    Name {
+        /// Registered process name.
+        name: AtomIndex,
+        /// Node named by the monitor object.
+        node: AtomIndex,
+    },
+}
+
+impl CrossSchedMonitorObject {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Name { name, node } => {
+                let _: &AtomIndex = name;
+                let _: &AtomIndex = node;
             }
         }
     }
@@ -176,6 +208,8 @@ pub enum CrossSchedSignal {
         from: Pid,
         /// The monitor reference minted by the watcher.
         mref: Ref,
+        /// Registered name used to create this local monitor, when any.
+        registered_name: Option<AtomIndex>,
     },
     /// A monitor teardown (`erlang:demonitor/1`).
     Demonitor {
@@ -192,8 +226,8 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// The monitor reference.
         mref: Ref,
-        /// The monitored process that went down.
-        watched: Pid,
+        /// The BEAM-visible monitor object captured at establishment.
+        object: CrossSchedMonitorObject,
         /// The exit reason term (converted to `ExitReason` at the drain site).
         reason: OffHeapTerm,
     },
@@ -536,10 +570,16 @@ impl CrossSchedSignal {
                 let _: &Pid = from;
                 let _: &u64 = id;
             }
-            Self::Monitor { target, from, mref } => {
+            Self::Monitor {
+                target,
+                from,
+                mref,
+                registered_name,
+            } => {
                 let _: &Pid = target;
                 let _: &Pid = from;
                 let _: &Ref = mref;
+                let _: &Option<AtomIndex> = registered_name;
             }
             Self::Demonitor { target, mref } => {
                 let _: &Pid = target;
@@ -559,12 +599,12 @@ impl CrossSchedSignal {
             Self::MonitorDown {
                 target,
                 mref,
-                watched,
+                object,
                 reason,
             } => {
                 let _: &Pid = target;
                 let _: &Ref = mref;
-                let _: &Pid = watched;
+                let _: &CrossSchedMonitorObject = object;
                 let _: &OffHeapTerm = reason;
             }
             Self::Exit {
@@ -675,6 +715,8 @@ impl CrossSchedSignal {
             }
         }
         let _: fn(&StagedToken) = StagedToken::assert_detached_root_contract;
+        let _: fn(&CrossSchedMonitorObject) =
+            CrossSchedMonitorObject::assert_detached_root_contract;
         let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
     }

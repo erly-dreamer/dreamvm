@@ -188,9 +188,13 @@ impl DreamConformance {
                 object,
                 reason,
             } => self.apply_down_signal(pid, ref_id, object, reason),
-            Signal::Monitor { ref_id, by } => {
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.rare_mut().monitors_in.insert(ref_id, by);
+                    p.record_incoming_monitor(ref_id, by, registered_name);
                 }
             }
             Signal::Link { from } => {
