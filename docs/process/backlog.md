@@ -875,6 +875,34 @@ flake means the isolation is incomplete.
   cargo build and they contend. Each passes in isolation. Either serialize them
   behind a test group or give them a shared build lock, so a real failure there
   is distinguishable from contention.
+- **The five Phoenix probes are effectively uncovered across the agent pool.**
+  `crates/dreamvm/tests/phase5_phoenix_boot.rs`, `phase6_3_liveview_mount.rs`,
+  `session_cookie_round_trip.rs`, `phase6_endpoint_bind.rs` and
+  `phase6_endpoint_bind_https.rs` need
+  `acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app`,
+  which `just acceptance-fixtures` builds and which is gitignored and
+  per-worktree. They now SKIP with a greppable notice when it is absent instead
+  of passing vacuously, but that makes the gap visible rather than closing it:
+  on a host with five worktrees only one had a `_build` tree at all, so a
+  14 356-pass workspace sweep reported all five green while they asserted
+  nothing. If these are meant to gate anything, the fixture needs a
+  preflight-side prerequisite check like the pinned Erlang and Elixir ones,
+  rather than existing by per-slot accident.
+- **`just acceptance-fixtures` leaves no evidence of a partial run.** An
+  interrupted invocation compiles the 18 dependencies, fails to compile the app
+  under test, and leaves a tree that looks complete to anything checking the
+  container - the only trace is a zero-byte `.mix/compile.lock`. That state
+  produced five failures that read as a VM boot-ordering defect and cost two
+  lanes an investigation each. The recipe could clean or re-drive on a stale
+  lock.
+- **`dreamvm::application_deep_conformance application_crash_matrix_matches_otp`
+  is red under crate-level nextest concurrency**: `start_type=permanent
+  reason={boom, abnormal} expected node_down=true, got false`, 2 of 2 red under
+  `nextest -p dreamvm`, 3 of 3 green run alone. Proven pre-existing by running
+  the identical sweep on main's sources. **A permanent application's crash
+  failing to bring the node down is a real parity assertion**, and this is
+  concurrency-sensitive rather than a pure flake, so it wants a lane rather than
+  an ignore.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
