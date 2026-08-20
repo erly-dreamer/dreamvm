@@ -2900,6 +2900,28 @@ impl Scheduler {
         self.kernel.has_pending_trap_candidates()
     }
 
+    /// How long until this scheduler's nearest live timer is due.
+    ///
+    /// `None` means no timer is armed. `Some(Duration::ZERO)` means a timer is
+    /// already due. Runtime owners use this to bound an external wait, such as
+    /// a distribution socket read, by the same deadline the scheduler's own
+    /// idle park observes.
+    ///
+    /// The calculation reads this scheduler's VM-local virtual clock when the
+    /// test capability has enabled it. It therefore remains correct when the
+    /// caller is between scheduler slots and the clock is not installed in the
+    /// current thread-local timer context.
+    pub fn time_until_next_timer(&mut self) -> Option<Duration> {
+        let deadline = self.kernel.state_mut().next_timer_deadline()?;
+        let virtual_clock = &self.env.vm_registries.virtual_clock;
+        let now = if virtual_clock.is_enabled() {
+            u64::try_from(virtual_clock.mono_ns().max(0) / 1_000_000).unwrap_or(u64::MAX)
+        } else {
+            dreamvm_timer::now_ms()
+        };
+        Some(Duration::from_millis(deadline.saturating_sub(now)))
+    }
+
     /// Borrow this scheduler's per-type timing and reduction ledger for native
     /// driver work.
     ///
@@ -5849,6 +5871,33 @@ mod tests {
         assert!(
             !sched.process_table().is_empty(),
             "process table hosts the internal ETS-owner pid on init"
+        );
+    }
+
+    #[test]
+    fn external_wait_observes_the_nearest_vm_timer_deadline() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        assert_eq!(sched.time_until_next_timer(), None);
+
+        let clock = sched.enable_virtual_clock();
+        clock.freeze();
+        let now = u64::try_from(
+            sched.env.vm_registries.virtual_clock.mono_ns().max(0) / 1_000_000,
+        )
+        .unwrap();
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched.kernel.arm_receive_timer(&pid, now + 125, 0);
+
+        assert_eq!(
+            sched.time_until_next_timer(),
+            Some(Duration::from_millis(125))
+        );
+
+        clock.advance(Duration::from_millis(200));
+        assert_eq!(
+            sched.time_until_next_timer(),
+            Some(Duration::ZERO),
+            "an overdue timer must prevent an external runtime wait"
         );
     }
 

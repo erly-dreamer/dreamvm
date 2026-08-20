@@ -366,9 +366,12 @@ polling, backpressure events, and BEAM-visible node-state updates. Both paths
 hold the node, listener task, and EPMD lease in `DistributionRuntime`, which
 owns the listener-before-drain and peers-before-EPMD shutdown order. The CLI
 still supplies the surrounding scheduler batches, reconnect cadence, and
-process shutdown policy. Its seed and dropped-peer sweeps exclude peers held by
-the VM's distributed-spawn cleanup fence, so a new connection incarnation
-cannot arrive before scheduler-owned node-down cleanup finishes.
+process shutdown policy. Immediately before polling, the node step sizes a
+quiet-peer read from runnable work, pollable traps, and the nearest scheduler
+timer, retaining its full idle window only when none of those need the loop.
+Its seed and dropped-peer sweeps exclude peers held by the VM's
+distributed-spawn cleanup fence, so a new connection incarnation cannot arrive
+before scheduler-owned node-down cleanup finishes.
 
 ### On-demand distribution
 

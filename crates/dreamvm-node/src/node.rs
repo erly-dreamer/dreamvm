@@ -53,6 +53,14 @@ use crate::error::NodeCoordError;
 /// 50 ms keeps the loop responsive without busy-spinning when idle.
 pub(crate) const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
 
+/// Per-peer read window while the scheduler has work of its own.
+///
+/// [`POLL_READ_WINDOW`] doubles as an idle park. Paying that whole window
+/// between runnable batches, pending trap polls, or an armed timer delays BEAM
+/// work once for every quiet peer poll. A busy drive returns after this short
+/// drain opportunity and immediately comes around again.
+pub(crate) const BUSY_POLL_READ_WINDOW: Duration = Duration::from_millis(1);
+
 fn parse_node_name(name: &str) -> Result<NodeName, NodeCoordError> {
     NodeName::parse(name).map_err(|error| NodeCoordError::InvalidNodeName {
         name: name.to_owned(),

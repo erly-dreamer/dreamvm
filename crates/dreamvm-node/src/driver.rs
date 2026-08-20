@@ -22,6 +22,43 @@ use erly_symbols::NodeName;
 
 use crate::{DreamNode, NodeCoordError};
 
+fn poll_read_window(
+    has_runnable_work: bool,
+    has_pollable_traps: bool,
+    time_until_next_timer: Option<Duration>,
+) -> Duration {
+    if has_runnable_work || has_pollable_traps {
+        return crate::node::BUSY_POLL_READ_WINDOW;
+    }
+    time_until_next_timer
+        .map(|until| until.min(crate::node::POLL_READ_WINDOW))
+        .unwrap_or(crate::node::POLL_READ_WINDOW)
+}
+
+#[derive(Clone, Copy)]
+enum PeerReadPolicy {
+    Adaptive,
+    Fixed(Duration),
+}
+
+impl PeerReadPolicy {
+    fn resolve(self, scheduler: &mut Scheduler) -> Duration {
+        match self {
+            Self::Fixed(window) => window,
+            Self::Adaptive => {
+                let has_runnable_work = scheduler.has_runnable_work();
+                let has_pollable_traps = scheduler.has_pollable_traps();
+                let time_until_next_timer = if has_runnable_work || has_pollable_traps {
+                    None
+                } else {
+                    scheduler.time_until_next_timer()
+                };
+                poll_read_window(has_runnable_work, has_pollable_traps, time_until_next_timer)
+            }
+        }
+    }
+}
+
 /// Scheduler-independent form of one outbound send.
 ///
 /// `PendingDistSend` already owns heap-independent payloads. This form encodes
@@ -184,6 +221,15 @@ impl DreamNode {
     /// [`crate::InboundListenerTask`] drive calls, reconnect timing, and
     /// shutdown ordering.
     ///
+    /// # Quiet-peer wait
+    ///
+    /// Immediately before polling, a runnable process or pollable trap selects
+    /// a short read window because the runtime will return for another cycle.
+    /// An idle scheduler keeps the full peer-poll window, capped by its nearest
+    /// timer deadline so earlier drive work cannot make `receive ... after`
+    /// late. Transport ticks and dead-peer handling run before the bounded read
+    /// for every window.
+    ///
     /// # Errors
     ///
     /// Returns a receive-side polling error after publishing any node state
@@ -199,7 +245,7 @@ impl DreamNode {
         &mut self,
         scheduler: &mut Scheduler,
     ) -> Result<usize, NodeCoordError> {
-        self.drive_scheduler_once_with_read_window(scheduler, crate::node::POLL_READ_WINDOW)
+        self.drive_scheduler_once_with_read_policy(scheduler, PeerReadPolicy::Adaptive)
             .await
     }
 
@@ -229,8 +275,11 @@ impl DreamNode {
         &mut self,
         scheduler: &mut Scheduler,
     ) -> Result<usize, NodeCoordError> {
-        self.drive_scheduler_once_with_read_window(scheduler, std::time::Duration::ZERO)
-            .await
+        self.drive_scheduler_once_with_read_policy(
+            scheduler,
+            PeerReadPolicy::Fixed(std::time::Duration::ZERO),
+        )
+        .await
     }
 
     /// Route an already-claimed batch of outbound distribution sends through
@@ -275,10 +324,10 @@ impl DreamNode {
         flush_dist_sends(self, batch.sends, &batch.atom_table).await;
     }
 
-    async fn drive_scheduler_once_with_read_window(
+    async fn drive_scheduler_once_with_read_policy(
         &mut self,
         scheduler: &mut Scheduler,
-        read_window: std::time::Duration,
+        read_policy: PeerReadPolicy,
     ) -> Result<usize, NodeCoordError> {
         quarantine_dist_spawn_cleanup_overflows(self, scheduler);
         let inbox = scheduler.dist_inbox_sender();
@@ -321,6 +370,10 @@ impl DreamNode {
         self.drain_busy_dist_suspends(&inbox);
         self.backstop_flush_dist();
         self.drain_busy_dist_resumes(&inbox);
+        // Resolve adaptive timing only after every connection drain and
+        // awaited outbound operation. Sampling at drive entry lets that work
+        // consume a receive deadline before the quiet-peer read even starts.
+        let read_window = read_policy.resolve(scheduler);
         let poll_result = self.poll_all_with_read_window(&inbox, read_window).await;
 
         for peer_name in
@@ -1574,6 +1627,81 @@ async fn flush_dist_spawn_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_work_uses_the_busy_peer_window() {
+        assert_eq!(
+            poll_read_window(true, false, None),
+            crate::node::BUSY_POLL_READ_WINDOW
+        );
+        assert_eq!(
+            poll_read_window(false, true, Some(Duration::ZERO)),
+            crate::node::BUSY_POLL_READ_WINDOW
+        );
+    }
+
+    #[test]
+    fn idle_peer_wait_is_full_but_never_outlives_a_timer() {
+        assert_eq!(
+            poll_read_window(false, false, None),
+            crate::node::POLL_READ_WINDOW
+        );
+        assert_eq!(
+            poll_read_window(false, false, Some(Duration::from_millis(7))),
+            Duration::from_millis(7)
+        );
+        assert_eq!(
+            poll_read_window(false, false, Some(Duration::from_secs(1))),
+            crate::node::POLL_READ_WINDOW
+        );
+        assert_eq!(
+            poll_read_window(false, false, Some(Duration::ZERO)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn adaptive_peer_window_samples_after_earlier_drive_work() {
+        let mut scheduler = new_test_scheduler();
+        let clock = scheduler.enable_virtual_clock();
+        clock.freeze();
+
+        let pid = scheduler
+            .process_table_mut()
+            .spawn(dreamvm_process::SpawnOpts::default());
+        let timer_ref = scheduler
+            .process_table_mut()
+            .arm_native_timer(&Term::pid(pid.clone()), 125, Term::int(0), false)
+            .expect("arm temporary deadline probe");
+        let deadline = scheduler
+            .process_table_mut()
+            .next_timer_deadline()
+            .expect("temporary timer has a deadline");
+        assert!(
+            scheduler
+                .process_table_mut()
+                .access_native_timer(&timer_ref, true)
+                .is_some(),
+            "temporary timer remains cancellable"
+        );
+        scheduler
+            .process_table_mut()
+            .arm_receive_timer(&pid, deadline, 0);
+        let early_window = scheduler
+            .time_until_next_timer()
+            .expect("armed receive timer has a deadline");
+        assert!(early_window > Duration::ZERO);
+
+        // The policy is carried across connection draining and awaited
+        // outbound work, then resolved at the poll boundary. Model that work
+        // consuming the whole early sample before polling begins.
+        clock.advance(early_window + Duration::from_millis(1));
+        assert_eq!(
+            PeerReadPolicy::Adaptive.resolve(&mut scheduler),
+            Duration::ZERO,
+            "the peer read must observe a timer that became due during earlier drive work"
+        );
+    }
 
     /// A throwaway VM-owned reference for tests.
     fn test_ref(scheduler: &Scheduler, n: u32) -> dreamvm_term::Ref {

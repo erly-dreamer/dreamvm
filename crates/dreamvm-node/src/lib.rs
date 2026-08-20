@@ -59,7 +59,9 @@
 //!   network teardown;
 //! - calling [`DreamNode::drive_scheduler_once`] between scheduler batches to
 //!   route outbound work, service peer traffic and ticks, and publish inbound
-//!   work to the scheduler;
+//!   work to the scheduler. The step keeps a full quiet-peer wait only while
+//!   the scheduler is idle, and otherwise bounds it at the poll boundary by
+//!   runnable work, pollable traps, and the nearest timer;
 //! - draining the scheduler between [`DistributionRuntime::begin_shutdown`]
 //!   and [`DistributionRuntime::finish_shutdown`].
 //!

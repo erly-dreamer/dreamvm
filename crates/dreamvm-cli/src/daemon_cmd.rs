@@ -12397,16 +12397,14 @@ async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut S
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
 ///
-/// The peer read uses the ordinary [`POLL_READ_WINDOW`]-equivalent bound, which
-/// is what the outer serve loop wants: that loop has nothing else to do while a
-/// node is idle, so waiting for a quiet socket IS the idle strategy and a
-/// zero-duration read there would busy-spin. The boot idle hook has the
-/// opposite need and calls [`drive_on_demand_dist_boot_step`] instead.
+/// The node step keeps its full peer-read window when the scheduler is idle,
+/// shortens it while work or a trap needs another loop, and caps it at the
+/// nearest timer deadline. The boot idle hook has the opposite need and calls
+/// [`drive_on_demand_dist_boot_step`] with a zero-duration read instead.
 ///
 /// Returns whether the step moved anything: a peer event routed into the
 /// scheduler, or a poll failure worth another slot.
 ///
-/// [`POLL_READ_WINDOW`]: dreamvm_node::DreamNode::drive_scheduler_once
 async fn drive_on_demand_dist_owner_step(
     dist: &mut OnDemandDist,
     scheduler: &mut Scheduler,

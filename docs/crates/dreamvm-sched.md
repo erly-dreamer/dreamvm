@@ -1561,6 +1561,9 @@ The process timer wheel handles receive timeouts, `send_after`, `start_timer`,
 native mailbox-await deadlines, and fiber sleeps. The nearest deadline is part
 of the idle wait. Successful receive cancels its logical timer; stale wheel
 entries are harmless because delivery checks the current ref and state.
+`Scheduler::time_until_next_timer` exposes that same VM-clock-relative bound to
+runtime owners whose wait lives outside the scheduler, including the
+distribution coordinator's peer read.
 
 Socket, port, trap, host-ingress, and cross-scheduler producers each have a
 notify path. When no runnable process exists, the scheduler waits on relevant
