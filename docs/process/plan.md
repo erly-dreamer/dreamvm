@@ -157,6 +157,38 @@ checks every temporary runtime-shim marker against the strict central ledger,
 including ID uniqueness, exact tracked source paths, and the marker-row
 bijection.
 
+The current C3 resident checkpoint has converged the seam and has NOT cut the
+field, deliberately and three times over. Production `.table.<method>` call
+sites outside `ProcessKernel` are down from 881 to 11, resident binds from 46 to
+4, raw resident borrows outside the kernel from 164 to 9, and test-side sites
+naming the field from 221 to 2. Every one of those steps left main green.
+
+The 11 survivors are inseparable from the cut by borrowck, not by preference:
+`RunLease` holds `&mut ResidentStore`, so post-cut the lease mutably borrows the
+kernel's store field for the whole slice and no kernel-shaped entry is CALLABLE
+at those sites. A second store seeded alongside the table would be ADR 0048's
+forbidden second owner. So the cut is one commit series: cut the field, take the
+run slice's lease, the pool task map, the GC owner split, and the boot seat.
+
+Two scope items the plan did not previously carry, both found by measurement
+rather than reading. **`ResidentStore` has zero production consumers today** -
+its only non-doc reference outside its own file is behind `#[allow(dead_code)]`
+- so the cut is the first moment the arena, the run lanes, the lease lifecycle,
+the seat machinery and the exit close carry production traffic, all at once. And
+`Scheduler::process_table{,_mut}` is a SECOND storage surface that a `.table`
+census structurally cannot see, measured at ~1800 sites. Its 45 cross-crate
+production callers are closed: they clustered into one consumer with one shape,
+the node driver draining a distribution outbox, and now go through
+`Scheduler::dist_outbox()`. The ~1570 test-side callers and 34 in-crate ones
+remain and are mechanical.
+
+The run queue moves into the store in the same series. The store already writes
+a queued disposition on every peer wake, so leaving its lanes inert would leave
+three structures expressing one membership and turn a lease disposition into a
+live panic path driven by state nothing dequeues. The task map does NOT move:
+both task seats convert to scoped visits, proved by compiling rather than by
+argument, so `Pool` keeps `tasks` and loses only the queue.
+
 The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
 packets. A feature-gated term-only `RegionSetOwner` owns the publication
 marker, two stable prototype direct spaces, and a lazy cold directory as one
@@ -283,18 +315,44 @@ silent wrong behaviour ahead of loudly-missing capability, and stays clear of th
 structural work above. The [parity register](../reference/otp-parity-gaps.md) is
 the scoreboard: a gap closes when a differential against pinned OTP proves it.
 
-The register carries fifty-five ADDRESS rows and its VERIFY section is empty.
-Seven of those rows sit in this arc's path, and each of the seven carries a
-stated blocker rather than a deferral. Two debugger substrates - the
-suspend-point register snapshot and a frame view over DREAM's separate call and
-Y stacks - wait on the register-storage and call-convention decisions above.
-`gen_sctp`'s address-bearing options wait on encoding kernel structures whose
-`packed, aligned(4)` layout a mis-encode would silently satisfy. The
-healed-partition hand-back waits on a harness that can sever a link without the
-seed dialer redialing. The rest - the modern socket option levels behind
-`setopt_native`/`getopt_native`, a post-boot cookie reaching the inbound
-handshake, the remaining un-yielded native bodies, and sequential-trace tokens on
-distributed spawn - are unblocked.
+The register carries sixty-nine ADDRESS rows and its VERIFY section is empty. It
+GREW from fifty-five while rows were being closed, which is the arc working as
+intended rather than against it: every leaf closed this cycle surfaced a
+divergence nobody had suspected, and an unsuspected gap can only enter the
+register by being found. `rcvbuf`'s default silently truncating a datagram
+differently from OTP, `net_kernel:start/2` bringing distribution up on a
+configuration OTP refuses, and `io:format/2` never returning from any process
+under an OTP application were all found this way, none of them from a register
+row.
+
+Blockers on the rows in this arc's path are now three, not seven. Two debugger
+substrates - the suspend-point register snapshot and a frame view over DREAM's
+separate call and Y stacks - still wait on the register-storage and
+call-convention decisions above. The healed-partition hand-back still waits on a
+harness that can sever a link without the seed dialer redialing.
+
+Two blockers turned out to be one, and it is a TOOLCHAIN prerequisite rather
+than engineering: the pinned OTP on this host is built without `lksctp-tools`,
+so it never registers its SCTP option table and answers the same structured
+error DREAM does for every `{sctp, _}` name. Both `gen_sctp`'s address-bearing
+options and the modern `{sctp, ...}` level are gated on rebuilding the pinned
+Erlang with that dependency. Hosting either today would mean writing behaviour
+no differential can check.
+
+The modern socket option levels are CLOSED. The `socket`, `ip`, `ipv6`, `tcp`
+and `udp` levels are hosted from one declarative table with OTP's four value
+codecs, including the ten structured IPv4 options that needed per-option
+decoders, and the advertised sets are now identical to the pinned OTP's in both
+directions rather than merely non-conflicting. What remains at that row is the
+toolchain-gated SCTP level and the un-intercepted `setopt_native`/`getopt_native`
+/`bind/3`/`peeloff/2`/`socknames/2`/`peernames/2` entry points.
+
+A structural note worth carrying: several rows are UNREACHABLE rather than
+unimplemented. `group_leader/2`'s asynchrony on a sibling-owned target is real
+and registered, but fixed residency homes every spawned process on scheduler 1,
+so no observable exists today. That row and its family un-hide the moment
+placement spreads, which is what the resident and transfer authority above
+builds.
 
 The highest-leverage next step is not a row. It is generalising the
 option-and-key-level sweep the inet work demonstrated: an accepted-but-ignored
