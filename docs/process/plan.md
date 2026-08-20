@@ -184,9 +184,10 @@ without reopening a production composition surface.
 The run queue moves into the store in the same series. The store already writes
 a queued disposition on every peer wake, so leaving its lanes inert would leave
 three structures expressing one membership and turn a lease disposition into a
-live panic path driven by state nothing dequeues. The task map does NOT move:
-both task seats convert to scoped visits, proved by compiling rather than by
-argument, so `Pool` keeps `tasks` and loses only the queue.
+live panic path driven by state nothing dequeues. The BEAM task moves with its
+process into `ResidentBody::Active(Beam)`, so one boxed resident owns execution
+state and membership under `RunLease`. Task seating becomes a scoped resident
+visit, and the field cut deletes `Pool` together with its task map and queue.
 
 The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
 packets. A feature-gated term-only `RegionSetOwner` owns the publication
