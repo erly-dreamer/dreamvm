@@ -33,8 +33,9 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken,
     NameRegError, PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices,
-    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentMessageAdmission, ResidentOwner,
-    SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ProcessState, ProcessStatus, ProcessTable, RegName, ResidentCloseClaim,
+    ResidentMessageAdmission, ResidentOwner, ResidentRetirement, SignalDispatch,
+    SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
@@ -46,12 +47,16 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
-use crate::host_attachment::{HostAttachmentKey, HostAttachmentStore, PreparedHostAttachment};
+use crate::host_attachment::{
+    DetachedHostAttachment, HostAttachmentKey, HostAttachmentStore, HostTerminalSelection,
+    PreparedHostAttachment, PreparedHostTerminalAttachment,
+};
 #[cfg(feature = "beam")]
 use crate::resident_store::ActiveBeamResidentScope;
 use crate::resident_store::{
     CurrentResidentProjection, FiberAttachmentGeneration, FiberAttachmentKey, PeerDisposition,
     PreparedPendingResident, ResidentBody, ResidentSeatError, ResidentStore,
+    ResidentTerminalAttachment, RunLease,
 };
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
@@ -3367,6 +3372,79 @@ struct NativeFiber {
     future: FiberFuture,
     resume: Resume,
     park: NativeFiberPark,
+    #[cfg(test)]
+    terminal_drop_probe: Option<NativeFiberTerminalDropProbe>,
+}
+
+#[cfg(test)]
+struct NativeFiberTerminalDropProbe;
+
+#[cfg(test)]
+struct NativeFiberTerminalDropObservation {
+    home: std::thread::ThreadId,
+    exited: Arc<AtomicBool>,
+    observed: Arc<AtomicBool>,
+    panic: Option<&'static str>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_FIBER_TERMINAL_DROP: std::cell::RefCell<
+        Option<NativeFiberTerminalDropObservation>
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Drop for NativeFiberTerminalDropProbe {
+    fn drop(&mut self) {
+        let observation = NATIVE_FIBER_TERMINAL_DROP.with(|slot| {
+            slot.borrow_mut()
+                .take()
+                .expect("a terminal fiber drop probe retains its observation")
+        });
+        assert_eq!(
+            std::thread::current().id(),
+            observation.home,
+            "a native fiber is destroyed only on its owner thread"
+        );
+        assert!(
+            observation.exited.load(Ordering::Acquire),
+            "the resident reaches Exited before its fiber is destroyed"
+        );
+        observation.observed.store(true, Ordering::Release);
+        if let Some(label) = observation.panic {
+            panic!("{label}");
+        }
+    }
+}
+
+#[cfg(test)]
+impl NativeFiber {
+    fn install_terminal_drop_probe(
+        &mut self,
+        exited: Arc<AtomicBool>,
+        observed: Arc<AtomicBool>,
+        panic: Option<&'static str>,
+    ) {
+        NATIVE_FIBER_TERMINAL_DROP.with(|slot| {
+            assert!(
+                slot.replace(Some(NativeFiberTerminalDropObservation {
+                    home: std::thread::current().id(),
+                    exited,
+                    observed,
+                    panic,
+                }))
+                .is_none(),
+                "one owner thread arms at most one terminal fiber drop probe"
+            );
+        });
+        assert!(
+            self.terminal_drop_probe
+                .replace(NativeFiberTerminalDropProbe)
+                .is_none(),
+            "one native fiber carries at most one terminal drop probe"
+        );
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -3381,6 +3459,8 @@ impl NativeFiber {
             future: _future,
             resume,
             park: _park,
+            #[cfg(test)]
+                terminal_drop_probe: _terminal_drop_probe,
         } = self;
         resume.visit_term_roots_mut(|_slot| {});
         let _: fn(&NativeFiberPark) = NativeFiberPark::assert_gc_field_contract;
@@ -3447,6 +3527,7 @@ impl Drop for PreparedNativeFiber {
 struct CommittedNativeFiber<'store> {
     registry: Option<&'store mut NativeFiberRegistry>,
     pid: DreamPid,
+    directory: dreamvm_process::DirectoryGeneration,
     key: FiberAttachmentKey,
 }
 
@@ -3464,7 +3545,7 @@ impl Drop for CommittedNativeFiber<'_> {
             return;
         };
         let fiber = registry
-            .take_exact(&self.pid, self.key)
+            .take_exact(&self.pid, self.directory, self.key)
             .expect("an armed private fiber remains installed");
         drop_native_fiber_contained(fiber);
     }
@@ -3565,17 +3646,36 @@ impl NativeFiberRegistry {
         )
     }
 
-    /// Whether `key` still names the fiber installed for `pid`.
+    /// Whether `key` still names the fiber installed for the current resident.
+    ///
+    /// `directory` comes from the live resident lease rather than from `key`,
+    /// so this joins all three authorities instead of merely proving that the
+    /// registry entry agrees with a stale attachment token.
     #[allow(dead_code)]
-    fn exact_terminal_matches(&self, pid: &DreamPid, key: FiberAttachmentKey) -> bool {
-        key.matches(&self.identity_domain, pid, key.directory_generation())
+    fn exact_terminal_matches(
+        &self,
+        pid: &DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        key: FiberAttachmentKey,
+    ) -> bool {
+        key.matches(&self.identity_domain, pid, directory)
             && self.key(pid).is_some_and(|resident| {
                 self.entries.get(&resident).is_some_and(|entry| {
                     entry.pid == *pid
-                        && entry.directory == key.directory_generation()
+                        && entry.directory == directory
                         && entry.attachment == key.attachment_generation()
                 })
             })
+    }
+
+    /// Whether any fiber phase remains installed for this exact full PID.
+    #[allow(dead_code)]
+    fn has_terminal_entry(&self, pid: &DreamPid) -> bool {
+        self.key(pid).is_some_and(|resident| {
+            self.entries
+                .get(&resident)
+                .is_some_and(|entry| entry.pid == *pid)
+        })
     }
 
     /// Reserve capacity and one attachment generation for a fiber that is not
@@ -3633,6 +3733,7 @@ impl NativeFiberRegistry {
         CommittedNativeFiber {
             registry: Some(self),
             pid: prepared.pid.clone(),
+            directory: prepared.directory,
             key: prepared.key,
         }
     }
@@ -3643,8 +3744,13 @@ impl NativeFiberRegistry {
     /// claim. A stale directory or attachment generation answers `None`
     /// rather than surrendering a live successor's payload.
     #[allow(dead_code)]
-    fn take_exact(&mut self, pid: &DreamPid, key: FiberAttachmentKey) -> Option<NativeFiber> {
-        if !self.exact_terminal_matches(pid, key) {
+    fn take_exact(
+        &mut self,
+        pid: &DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        key: FiberAttachmentKey,
+    ) -> Option<NativeFiber> {
+        if !self.exact_terminal_matches(pid, directory, key) {
             return None;
         }
         let resident = self.key(pid)?;
@@ -3669,6 +3775,317 @@ impl NativeFiberRegistry {
     fn contains(&self, pid: &DreamPid) -> bool {
         self.key(pid)
             .is_some_and(|key| self.entries.contains_key(&key))
+    }
+}
+
+/// External payload proven to match one exact resident terminal.
+///
+/// This enum is move-only because its host arm carries the store-minted proof
+/// which authorizes one later detach. It is private preparation for the direct
+/// resident field cut and has no production caller while `ProcessTable` owns
+/// resident lifecycle.
+#[allow(dead_code)]
+enum PreparedTerminalAttachment {
+    None,
+    RustHost(PreparedHostTerminalAttachment),
+    Fiber(FiberAttachmentKey),
+}
+
+/// One copy-free, allocation-free resident terminal prevalidation result.
+#[allow(dead_code)]
+struct PreparedResidentTerminal {
+    pid: DreamPid,
+    directory: dreamvm_process::DirectoryGeneration,
+    attachment: PreparedTerminalAttachment,
+    startup_selected: bool,
+}
+
+/// Typed reason a composite terminal cannot start while the lease is armed.
+#[allow(dead_code)]
+#[derive(Debug)]
+enum ResidentTerminalPrepareError {
+    Resident(ResidentSeatError),
+    StartupCleanupMismatch,
+    MissingHostAttachment,
+    MissingFiberAttachment,
+    UnexpectedHostAttachment,
+    UnexpectedFiberAttachment,
+    HostTerminalAlreadyDeferred,
+    HostTerminalNotDeferred,
+    HostTerminalChanged,
+    StartupTerminalChanged,
+}
+
+/// Result of the callback and startup-selection half of a terminal.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResidentTerminalSelection {
+    Continue,
+    Deferred,
+}
+
+/// Exact external payload detached only after `CloseTransaction` exists.
+///
+/// The native fiber stays inline deliberately: allocating a box after the
+/// one-way directory claim would add a fallible terminal step.
+#[allow(clippy::large_enum_variant)]
+enum DetachedTerminalAttachment {
+    None,
+    RustHost(DetachedHostAttachment),
+    Fiber(NativeFiber),
+}
+
+impl DetachedTerminalAttachment {
+    fn drop_contained(self) -> std::thread::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::RustHost(host) => host.drop_contained(),
+            Self::Fiber(fiber) => drop_native_fiber_result(fiber),
+        }
+    }
+}
+
+/// Validate the complete resident, startup, and external attachment join.
+///
+/// Every mismatch is answered while the lease is still armed. In particular,
+/// an attachment-free resident requires both external registries to be empty,
+/// and either attachment kind rejects an entry in the opposite registry.
+#[allow(dead_code)]
+fn prepare_resident_terminal(
+    lease: &RunLease<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    lease
+        .prevalidate_close()
+        .map_err(ResidentTerminalPrepareError::Resident)?;
+    if !lease.startup_cleanup_matches() {
+        return Err(ResidentTerminalPrepareError::StartupCleanupMismatch);
+    }
+    let pid = lease.process().pid.clone();
+    let directory = lease.address().directory_generation();
+    let host_present = hosts.has_terminal_entry(&pid);
+    let fiber_present = fibers.has_terminal_entry(&pid);
+    let attachment = match lease.body().execution.terminal_attachment() {
+        ResidentTerminalAttachment::None => {
+            if host_present {
+                return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
+            }
+            if fiber_present {
+                return Err(ResidentTerminalPrepareError::UnexpectedFiberAttachment);
+            }
+            PreparedTerminalAttachment::None
+        }
+        ResidentTerminalAttachment::RustHost(key) => {
+            if fiber_present {
+                return Err(ResidentTerminalPrepareError::UnexpectedFiberAttachment);
+            }
+            let prepared = hosts
+                .prepare_terminal_attachment(&pid, directory, key)
+                .ok_or(ResidentTerminalPrepareError::MissingHostAttachment)?;
+            PreparedTerminalAttachment::RustHost(prepared)
+        }
+        ResidentTerminalAttachment::Fiber(key) => {
+            if host_present {
+                return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
+            }
+            if !fibers.exact_terminal_matches(&pid, directory, key) {
+                return Err(ResidentTerminalPrepareError::MissingFiberAttachment);
+            }
+            PreparedTerminalAttachment::Fiber(key)
+        }
+    };
+    Ok(PreparedResidentTerminal {
+        pid,
+        directory,
+        attachment,
+        startup_selected: false,
+    })
+}
+
+impl PreparedResidentTerminal {
+    /// Select one ordinary exit before the common relationship walk claims the
+    /// directory close. The host callback observes `Exiting`; a deferred host
+    /// leaves the lease armed for an ordinary parked disposition.
+    #[allow(dead_code)]
+    fn select_exit(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        hosts: &mut HostAttachmentStore,
+        reason: ExitReason,
+        atom_table: &AtomTable,
+    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
+        debug_assert_eq!(lease.process().pid, self.pid);
+        let status = ExitStatusReason {
+            is_normal: reason.is_normal(),
+        };
+        let selection = match &self.attachment {
+            PreparedTerminalAttachment::RustHost(host) if host.is_live() => hosts
+                .select_terminal_exit(
+                    host,
+                    reason.term_clone(atom_table),
+                    reason.is_kill(),
+                    || lease.process_mut().transition_to_exiting(status),
+                )
+                .map_err(|()| ResidentTerminalPrepareError::HostTerminalChanged)?,
+            PreparedTerminalAttachment::RustHost(host) if host.is_deferred() => {
+                return Err(ResidentTerminalPrepareError::HostTerminalAlreadyDeferred);
+            }
+            PreparedTerminalAttachment::RustHost(host) => {
+                debug_assert!(host.is_terminal_pending());
+                lease.process_mut().transition_to_exiting(status);
+                HostTerminalSelection::Immediate
+            }
+            PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => {
+                lease.process_mut().transition_to_exiting(status);
+                HostTerminalSelection::Immediate
+            }
+        };
+        if selection == HostTerminalSelection::Deferred {
+            return Ok(ResidentTerminalSelection::Deferred);
+        }
+        self.select_startup(lease, reason)?;
+        Ok(ResidentTerminalSelection::Continue)
+    }
+
+    /// Resume a previously deferred host terminal without calling it again.
+    #[allow(dead_code)]
+    fn select_deferred_completion(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        hosts: &HostAttachmentStore,
+    ) -> Result<ExitReason, ResidentTerminalPrepareError> {
+        let PreparedTerminalAttachment::RustHost(host) = &self.attachment else {
+            return Err(ResidentTerminalPrepareError::HostTerminalNotDeferred);
+        };
+        let reason = hosts
+            .prepared_deferred_reason(host)
+            .ok_or(ResidentTerminalPrepareError::HostTerminalNotDeferred)?;
+        let reason = ExitReason::from_exit_term(reason);
+        self.select_startup(lease, reason.clone())?;
+        Ok(reason)
+    }
+
+    /// Select startup cleanup for VM halt without running a host callback.
+    #[allow(dead_code)]
+    fn select_halt(
+        &mut self,
+        lease: &mut RunLease<'_>,
+    ) -> Result<(), ResidentTerminalPrepareError> {
+        self.select_startup(lease, ExitReason::Normal)
+    }
+
+    fn select_startup(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        reason: ExitReason,
+    ) -> Result<(), ResidentTerminalPrepareError> {
+        if self.startup_selected {
+            return Ok(());
+        }
+        if !lease.select_startup_terminal(reason) {
+            return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
+        }
+        self.startup_selected = true;
+        Ok(())
+    }
+}
+
+/// Finish one prepared terminal using only the claim returned by the common
+/// `ResidentOwner` exit or halt walk.
+///
+/// This function never originates directory authority and never repeats the
+/// relationship algorithm. Once the claim exists, every attachment, startup,
+/// and resident-body failure is contained until `Dead`, `+P` release, and the
+/// startup completion ticket are settled. The chronologically first panic is
+/// returned for the caller to resume last.
+#[allow(dead_code)]
+fn finish_prepared_resident_terminal(
+    lease: RunLease<'_>,
+    prepared: PreparedResidentTerminal,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    retirement: ResidentRetirement,
+) -> std::thread::Result<()> {
+    let (pid, claim) = retirement.into_parts();
+    assert_eq!(
+        pid, prepared.pid,
+        "the common walk retired the prepared resident"
+    );
+    finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
+}
+
+fn finish_prepared_resident_terminal_with_claim(
+    lease: RunLease<'_>,
+    prepared: PreparedResidentTerminal,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    claim: ResidentCloseClaim,
+) -> std::thread::Result<()> {
+    assert!(
+        prepared.startup_selected,
+        "startup cleanup is selected before the common walk claims close"
+    );
+    let mut close = lease.begin_close_with_claim(claim);
+    let mut startup_cleanup = close.take_startup_cleanup();
+    let mut first = None;
+
+    let detached =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match prepared.attachment {
+            PreparedTerminalAttachment::None => DetachedTerminalAttachment::None,
+            PreparedTerminalAttachment::RustHost(host) => {
+                DetachedTerminalAttachment::RustHost(hosts.take_prepared_terminal(host))
+            }
+            PreparedTerminalAttachment::Fiber(key) => {
+                let fiber = fibers
+                    .take_exact(&prepared.pid, prepared.directory, key)
+                    .expect("a prepared fiber terminal remains exact until detach");
+                DetachedTerminalAttachment::Fiber(fiber)
+            }
+        }));
+    match detached {
+        Ok(detached) => retain_first_panic(detached.drop_contained(), &mut first),
+        Err(payload) => retain_first_panic(Err(payload), &mut first),
+    }
+    if let Some(cleanup) = startup_cleanup.as_mut() {
+        retain_first_panic(cleanup.drop_runtime_contained(), &mut first);
+    }
+    retain_first_panic(close.finish_contained(), &mut first);
+    if let Some(cleanup) = startup_cleanup {
+        cleanup.complete();
+    }
+    first.map_or(Ok(()), Err)
+}
+
+/// Test-only close harness for the contained tail.
+///
+/// Production code must receive its claim from the unchanged common
+/// `ResidentOwner` walk. This helper deliberately bypasses that walk only so
+/// unit tests can fault the private contained-close machinery in isolation.
+#[cfg(test)]
+fn finish_prepared_resident_terminal_with_test_claim(
+    lease: RunLease<'_>,
+    prepared: PreparedResidentTerminal,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    directory: &Arc<dreamvm_process::PidDirectory>,
+    vm_halt: bool,
+) -> std::thread::Result<()> {
+    let claim = if vm_halt {
+        directory.claim_resident_close_for_vm_halt(&prepared.pid, prepared.directory)
+    } else {
+        directory.claim_resident_close(&prepared.pid, prepared.directory)
+    }
+    .expect("the test-only close harness retains its exact directory claim");
+    finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
+}
+
+fn retain_first_panic(
+    result: std::thread::Result<()>,
+    first: &mut Option<Box<dyn std::any::Any + Send>>,
+) {
+    if first.is_none() {
+        *first = result.err();
     }
 }
 
@@ -5283,6 +5700,8 @@ impl ProcessKernel {
                 future,
                 resume: Resume::Start,
                 park: NativeFiberPark::Ready,
+                #[cfg(test)]
+                terminal_drop_probe: None,
             },
         );
         resident_pid
@@ -5314,6 +5733,8 @@ impl ProcessKernel {
                 future,
                 resume: Resume::Start,
                 park: NativeFiberPark::Ready,
+                #[cfg(test)]
+                terminal_drop_probe: None,
             },
         );
         assert!(replaced.is_none(), "one child admission seats one fiber");
@@ -10339,15 +10760,15 @@ mod tests {
             .fibers
             .exact_key(&pid)
             .expect("the installed fiber has one exact key");
-        assert!(kernel.fibers.exact_terminal_matches(&pid, first));
-
-        // Reinstall at the same pid: the entry is replaced and the attachment
-        // generation advances, so the retained key is stale.
         let directory = kernel
             .state()
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("the fiber resident holds one directory generation");
+        assert!(kernel.fibers.exact_terminal_matches(&pid, directory, first));
+
+        // Reinstall at the same pid: the entry is replaced and the attachment
+        // generation advances, so the retained key is stale.
         let replaced = kernel.fibers.insert(
             pid.clone(),
             directory,
@@ -10355,6 +10776,7 @@ mod tests {
                 future: stub_fiber("second"),
                 resume: Resume::Start,
                 park: NativeFiberPark::Ready,
+                terminal_drop_probe: None,
             },
         );
         assert!(replaced.is_some(), "the fixture replaced the first fiber");
@@ -10364,10 +10786,14 @@ mod tests {
             .expect("the reinstalled fiber has one exact key");
         assert_ne!(first, second);
 
-        assert!(!kernel.fibers.exact_terminal_matches(&pid, first));
-        assert!(kernel.fibers.take_exact(&pid, first).is_none());
-        assert!(kernel.fibers.exact_terminal_matches(&pid, second));
-        assert!(kernel.fibers.take_exact(&pid, second).is_some());
+        assert!(!kernel.fibers.exact_terminal_matches(&pid, directory, first));
+        assert!(kernel.fibers.take_exact(&pid, directory, first).is_none());
+        assert!(
+            kernel
+                .fibers
+                .exact_terminal_matches(&pid, directory, second)
+        );
+        assert!(kernel.fibers.take_exact(&pid, directory, second).is_some());
         assert!(kernel.fibers.exact_key(&pid).is_none());
     }
 
@@ -10397,6 +10823,960 @@ mod tests {
         assert!(publication.try_publish());
         let _ = resident.commit();
         pid
+    }
+
+    struct CompositeTerminalFixture {
+        state: dreamvm_process::ProcessState,
+        store: crate::resident_store::ResidentStore,
+        hosts: HostAttachmentStore,
+        fibers: NativeFiberRegistry,
+        directory: Arc<dreamvm_process::PidDirectory>,
+    }
+
+    impl CompositeTerminalFixture {
+        fn new(limit: u32) -> Self {
+            let state = dreamvm_process::ProcessState::new_with_runtime_limits(
+                Arc::new(AtomTable::default()),
+                Arc::new(SpawnDefaultsStore::new()),
+                Arc::new(PendingWorkDefaultsStore::new()),
+                ProcessLimit::new(limit).expect("the fixture process limit is valid"),
+            );
+            let directory = state.pid_directory_handle();
+            let identity_domain = state.identity_domain().clone();
+            let mut store = crate::resident_store::ResidentStore::new(
+                identity_domain.clone(),
+                Arc::clone(&directory),
+                0,
+            );
+            store
+                .claim_current_thread()
+                .expect("the terminal fixture stays on its owner thread");
+            Self {
+                state,
+                store,
+                hosts: HostAttachmentStore::new(identity_domain.clone()),
+                fibers: NativeFiberRegistry::new(identity_domain),
+                directory,
+            }
+        }
+
+        fn seat_taskless(&mut self) -> DreamPid {
+            seat_runtime_resident(&mut self.state, &mut self.store)
+        }
+
+        fn install_host(
+            &mut self,
+            pid: &DreamPid,
+            host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
+        ) -> HostAttachmentKey {
+            let directory = self
+                .directory
+                .directory_generation(pid)
+                .expect("the fixture host resident is live");
+            let prepared = self
+                .hosts
+                .prepare_active(host, directory)
+                .expect("the fixture reserves host capacity");
+            let key = self.hosts.install_prepared_active(prepared);
+            let mut lease = self
+                .store
+                .lease_pid(pid)
+                .expect("the fixture store remains coherent")
+                .expect("the fixture host resident is seated");
+            lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+                crate::resident_store::ActiveExecution::RustHost(key),
+            );
+            lease.finish_parked();
+            key
+        }
+
+        fn install_fiber(&mut self, pid: &DreamPid, fiber: NativeFiber) -> FiberAttachmentKey {
+            let directory = self
+                .directory
+                .directory_generation(pid)
+                .expect("the fixture fiber resident is live");
+            let prepared = self
+                .fibers
+                .prepare(pid.clone(), directory, fiber)
+                .expect("the fixture reserves fiber capacity");
+            let key = prepared.key();
+            let installed = self.fibers.install_private(prepared);
+            assert_eq!(installed.commit(), key);
+            let mut lease = self
+                .store
+                .lease_pid(pid)
+                .expect("the fixture store remains coherent")
+                .expect("the fixture fiber resident is seated");
+            lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+                crate::resident_store::ActiveExecution::Fiber(key),
+            );
+            lease.finish_parked();
+            key
+        }
+    }
+
+    struct CompositeTerminalHost {
+        pid: DreamPid,
+        disposition: dreamvm_rust_process::ExitDisposition,
+        callback_panic: Option<&'static str>,
+        drop_panic: Option<&'static str>,
+        exited: Option<Arc<AtomicBool>>,
+        exits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for CompositeTerminalHost {
+        fn drop(&mut self) {
+            if let Some(exited) = &self.exited {
+                assert!(
+                    exited.load(Ordering::Acquire),
+                    "the resident reaches Exited before its host is destroyed"
+                );
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            self.order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("host");
+            if let Some(label) = self.drop_panic {
+                panic!("{label}");
+            }
+        }
+    }
+
+    impl dreamvm_rust_process::DriveRustProcess for CompositeTerminalHost {
+        fn pid(&self) -> &DreamPid {
+            &self.pid
+        }
+
+        fn type_name(&self) -> &'static str {
+            "CompositeTerminalHost"
+        }
+
+        fn drive(
+            &mut self,
+            _residents: &mut ResidentOps<'_>,
+        ) -> dreamvm_rust_process::DriveOutcome {
+            unreachable!("a terminal fixture never drives its host")
+        }
+
+        fn exit(&mut self, _reason: Term) -> dreamvm_rust_process::ExitDisposition {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            self.order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("callback");
+            if let Some(label) = self.callback_panic {
+                panic!("{label}");
+            }
+            self.disposition
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    struct CompositeHostProbe {
+        exits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    fn composite_host(
+        pid: DreamPid,
+        disposition: dreamvm_rust_process::ExitDisposition,
+        callback_panic: Option<&'static str>,
+        drop_panic: Option<&'static str>,
+        exited: Option<Arc<AtomicBool>>,
+    ) -> (
+        Box<dyn dreamvm_rust_process::DriveRustProcess>,
+        CompositeHostProbe,
+    ) {
+        let exits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(CompositeTerminalHost {
+                pid,
+                disposition,
+                callback_panic,
+                drop_panic,
+                exited,
+                exits: Arc::clone(&exits),
+                drops: Arc::clone(&drops),
+                order: Arc::clone(&order),
+            }),
+            CompositeHostProbe {
+                exits,
+                drops,
+                order,
+            },
+        )
+    }
+
+    fn panic_label(result: std::thread::Result<()>) -> String {
+        let payload = result.expect_err("the fixture injects one contained panic");
+        if let Some(label) = payload.downcast_ref::<&'static str>() {
+            (*label).to_owned()
+        } else if let Some(label) = payload.downcast_ref::<String>() {
+            label.clone()
+        } else {
+            "non-string panic".to_owned()
+        }
+    }
+
+    fn stub_native_fiber(label: &str) -> NativeFiber {
+        NativeFiber {
+            future: FiberFuture::from_body(
+                FiberBuild {
+                    label: label.to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                |_fiber| Ok(normal_result_term()),
+            )
+            .expect("the fixture allocates a fiber stack"),
+            resume: Resume::Start,
+            park: NativeFiberPark::Ready,
+            terminal_drop_probe: None,
+        }
+    }
+
+    #[test]
+    fn composite_immediate_terminal_runs_callback_once_then_releases_capacity() {
+        let mut fixture = CompositeTerminalFixture::new(1);
+        let pid = fixture.seat_taskless();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (host, probe) = composite_host(
+            pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Immediate,
+            None,
+            None,
+            Some(Arc::clone(&exited)),
+        );
+        fixture.install_host(&pid, host);
+        let atoms = fixture.state.arc_atom_table();
+        let directory = Arc::clone(&fixture.directory);
+
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the immediate host resident is seated");
+        lease
+            .body_mut()
+            .install_terminal_status_drop_probe(Arc::clone(&exited));
+        let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+            .expect("the complete terminal join prevalidates");
+        assert_eq!(
+            prepared
+                .select_exit(&mut lease, hosts, ExitReason::Normal, &atoms)
+                .expect("the host terminal phase remains exact"),
+            ResidentTerminalSelection::Continue
+        );
+        assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
+        assert!(!hosts.contains(&pid));
+        assert!(hosts.pids().all(|candidate| candidate != &pid));
+        let (progressed, fatal) = hosts.drive_with(
+            |_, _| panic!("a terminal-pending host is not drivable"),
+            |_, _, _| {},
+        );
+        assert!(!progressed);
+        assert!(fatal.is_empty());
+        assert!(
+            finish_prepared_resident_terminal_with_test_claim(
+                lease, prepared, hosts, fibers, &directory, false,
+            )
+            .is_ok()
+        );
+
+        assert!(exited.load(Ordering::Acquire));
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *probe
+                .order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["callback", "host"]
+        );
+        assert!(directory.directory_generation(&pid).is_none());
+        let replacement = fixture.seat_taskless();
+        assert!(directory.directory_generation(&replacement).is_some());
+    }
+
+    #[test]
+    fn composite_deferred_terminal_retains_reason_without_repeating_callback() {
+        let mut fixture = CompositeTerminalFixture::new(1);
+        let pid = fixture.seat_taskless();
+        let (host, probe) = composite_host(
+            pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Deferred,
+            None,
+            Some("deferred-host"),
+            None,
+        );
+        fixture.install_host(&pid, host);
+        let atoms = fixture.state.arc_atom_table();
+        let directory = Arc::clone(&fixture.directory);
+        let begin_reason = ExitReason::Abnormal(Term::int(77));
+
+        {
+            let CompositeTerminalFixture {
+                store,
+                hosts,
+                fibers,
+                ..
+            } = &mut fixture;
+            let mut lease = store
+                .lease_pid(&pid)
+                .expect("the fixture store remains coherent")
+                .expect("the deferred host resident is seated");
+            let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+                .expect("the live host terminal prevalidates");
+            assert_eq!(
+                prepared
+                    .select_exit(&mut lease, hosts, begin_reason.clone(), &atoms)
+                    .expect("the host terminal phase remains exact"),
+                ResidentTerminalSelection::Deferred
+            );
+            assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
+            assert!(!hosts.contains(&pid));
+            assert!(hosts.pids().all(|candidate| candidate != &pid));
+            lease.finish_parked();
+        }
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the deferred host resident remains seated");
+        let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+            .expect("the exact deferred tombstone prevalidates");
+        assert_eq!(
+            prepared
+                .select_deferred_completion(&mut lease, hosts)
+                .expect("only a deferred tombstone reaches completion"),
+            begin_reason
+        );
+        assert_eq!(
+            panic_label(finish_prepared_resident_terminal_with_test_claim(
+                lease, prepared, hosts, fibers, &directory, false,
+            )),
+            "deferred-host"
+        );
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *probe
+                .order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["callback", "host"]
+        );
+        assert!(directory.directory_generation(&pid).is_none());
+        let replacement = fixture.seat_taskless();
+        assert!(directory.directory_generation(&replacement).is_some());
+    }
+
+    #[test]
+    fn composite_halt_closes_multiple_hosts_without_callbacks() {
+        let mut fixture = CompositeTerminalFixture::new(3);
+        let mut residents = Vec::new();
+        for _ in 0..3 {
+            let pid = fixture.seat_taskless();
+            let (host, probe) = composite_host(
+                pid.clone(),
+                dreamvm_rust_process::ExitDisposition::Deferred,
+                None,
+                None,
+                None,
+            );
+            fixture.install_host(&pid, host);
+            residents.push((pid, probe));
+        }
+        let directory = Arc::clone(&fixture.directory);
+
+        for (pid, probe) in &residents {
+            let CompositeTerminalFixture {
+                store,
+                hosts,
+                fibers,
+                ..
+            } = &mut fixture;
+            let mut lease = store
+                .lease_pid(pid)
+                .expect("the fixture store remains coherent")
+                .expect("the halted host resident is seated");
+            let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+                .expect("the halted host terminal prevalidates");
+            prepared
+                .select_halt(&mut lease)
+                .expect("halt selects exact startup cleanup without a callback");
+            assert!(
+                finish_prepared_resident_terminal_with_test_claim(
+                    lease, prepared, hosts, fibers, &directory, true,
+                )
+                .is_ok()
+            );
+            assert_eq!(probe.exits.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+            assert!(directory.directory_generation(pid).is_none());
+        }
+        assert!(fixture.store.resident_pids().unwrap().is_empty());
+    }
+
+    fn run_composite_host_fault_case(
+        callback_panic: Option<&'static str>,
+        host_panic: Option<&'static str>,
+        startup_panic: Option<&'static str>,
+        body_panic: Option<&'static str>,
+    ) -> String {
+        let mut fixture = CompositeTerminalFixture::new(1);
+        let pid = fixture.seat_taskless();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (host, _probe) = composite_host(
+            pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Immediate,
+            callback_panic,
+            host_panic,
+            Some(Arc::clone(&exited)),
+        );
+        let key = fixture.install_host(&pid, host);
+        let atoms = fixture.state.arc_atom_table();
+        let directory = Arc::clone(&fixture.directory);
+        let generation = directory
+            .directory_generation(&pid)
+            .expect("the faulted resident starts live");
+
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the faulted host resident is seated");
+        lease
+            .body_mut()
+            .install_terminal_status_drop_probe(Arc::clone(&exited));
+        if body_panic.is_some() {
+            lease.body_mut().install_terminal_body_drop_panic();
+        }
+        let ticket = startup_panic.map(|label| {
+            let mut cleanup = crate::spawn_child::ExactChildCleanup::new(
+                pid.clone(),
+                generation,
+                crate::spawn_child::ChildExecutionKind::RustHost(key),
+            );
+            let ticket = cleanup.completion_ticket();
+            cleanup.install_runtime_drop_panic(label);
+            lease.body_mut().startup_cleanup = Some(cleanup);
+            ticket
+        });
+        let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+            .expect("the faulted terminal join still prevalidates");
+        assert_eq!(
+            prepared
+                .select_exit(&mut lease, hosts, ExitReason::Normal, &atoms)
+                .expect("callback panic is retained instead of escaping selection"),
+            ResidentTerminalSelection::Continue
+        );
+        let label = panic_label(finish_prepared_resident_terminal_with_test_claim(
+            lease, prepared, hosts, fibers, &directory, false,
+        ));
+        assert!(exited.load(Ordering::Acquire));
+        assert!(directory.directory_generation(&pid).is_none());
+        if let Some(ticket) = ticket {
+            assert!(
+                ticket.is_completed(),
+                "a faulted terminal cannot strand its startup waiter"
+            );
+        }
+        let replacement = fixture.seat_taskless();
+        assert!(directory.directory_generation(&replacement).is_some());
+        label
+    }
+
+    #[test]
+    fn composite_terminal_faults_resume_the_chronologically_first_panic_last() {
+        let cases = [
+            (Some("callback"), None, None, None, "callback"),
+            (None, None, Some("startup"), None, "startup"),
+            (
+                None,
+                None,
+                None,
+                Some("body"),
+                "injected resident-body destructor panic",
+            ),
+            (
+                Some("callback"),
+                Some("host"),
+                Some("startup"),
+                Some("body"),
+                "callback",
+            ),
+        ];
+        for (callback, host, startup, body, expected) in cases {
+            assert_eq!(
+                run_composite_host_fault_case(callback, host, startup, body),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn composite_kill_forces_a_deferred_host_into_immediate_close() {
+        let mut fixture = CompositeTerminalFixture::new(1);
+        let pid = fixture.seat_taskless();
+        let (host, probe) = composite_host(
+            pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Deferred,
+            None,
+            None,
+            None,
+        );
+        fixture.install_host(&pid, host);
+        let atoms = fixture.state.arc_atom_table();
+        let directory = Arc::clone(&fixture.directory);
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the killed host resident is seated");
+        let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+            .expect("the killed host terminal prevalidates");
+        assert_eq!(
+            prepared
+                .select_exit(&mut lease, hosts, ExitReason::Kill, &atoms)
+                .expect("kill retains the exact host terminal"),
+            ResidentTerminalSelection::Continue
+        );
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
+        assert!(
+            finish_prepared_resident_terminal_with_test_claim(
+                lease, prepared, hosts, fibers, &directory, false,
+            )
+            .is_ok()
+        );
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+    }
+
+    fn faulting_native_fiber(
+        exited: Arc<AtomicBool>,
+        observed: Arc<AtomicBool>,
+        panic: Option<&'static str>,
+    ) -> NativeFiber {
+        let mut fiber = NativeFiber {
+            future: FiberFuture::from_body(
+                FiberBuild {
+                    label: "terminal-fiber".to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                |_fiber| Ok(normal_result_term()),
+            )
+            .expect("the fixture allocates a fiber stack"),
+            resume: Resume::Start,
+            park: NativeFiberPark::Ready,
+            terminal_drop_probe: None,
+        };
+        fiber.install_terminal_drop_probe(exited, observed, panic);
+        fiber
+    }
+
+    #[test]
+    fn composite_fiber_terminal_stays_on_home_and_precedes_body_destruction() {
+        let mut fixture = CompositeTerminalFixture::new(1);
+        let pid = fixture.seat_taskless();
+        let exited = Arc::new(AtomicBool::new(false));
+        let fiber_dropped = Arc::new(AtomicBool::new(false));
+        let fiber = faulting_native_fiber(
+            Arc::clone(&exited),
+            Arc::clone(&fiber_dropped),
+            Some("fiber"),
+        );
+        fixture.install_fiber(&pid, fiber);
+        let atoms = fixture.state.arc_atom_table();
+        let directory = Arc::clone(&fixture.directory);
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the fiber resident is seated");
+        lease
+            .body_mut()
+            .install_terminal_status_drop_probe(Arc::clone(&exited));
+        lease.body_mut().install_terminal_body_drop_panic();
+        let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
+            .expect("the exact fiber terminal prevalidates");
+        assert_eq!(
+            prepared
+                .select_exit(&mut lease, hosts, ExitReason::Normal, &atoms)
+                .expect("the fiber terminal has no host phase to change"),
+            ResidentTerminalSelection::Continue
+        );
+        assert_eq!(
+            panic_label(finish_prepared_resident_terminal_with_test_claim(
+                lease, prepared, hosts, fibers, &directory, false,
+            )),
+            "fiber"
+        );
+        assert!(fiber_dropped.load(Ordering::Acquire));
+        assert!(directory.directory_generation(&pid).is_none());
+        let replacement = fixture.seat_taskless();
+        assert!(directory.directory_generation(&replacement).is_some());
+    }
+
+    #[test]
+    fn composite_fiber_preflight_rejects_a_stale_registry_directory_without_mutation() {
+        let mut fixture = CompositeTerminalFixture::new(2);
+        let pid = fixture.seat_taskless();
+        let sibling = fixture.seat_taskless();
+        let directory = fixture
+            .directory
+            .directory_generation(&pid)
+            .expect("the fiber resident is live");
+        let stale_directory = fixture
+            .directory
+            .directory_generation(&sibling)
+            .expect("the sibling supplies a distinct directory generation");
+        assert_ne!(directory, stale_directory);
+
+        let stale = fixture
+            .fibers
+            .prepare(
+                pid.clone(),
+                stale_directory,
+                stub_native_fiber("stale-directory"),
+            )
+            .expect("the registry can represent the corrupted stale join");
+        let stale_key = stale.key();
+        let installed = fixture.fibers.install_private(stale);
+        assert_eq!(installed.commit(), stale_key);
+        let current_key = FiberAttachmentKey::validated(
+            fixture.state.identity_domain(),
+            &pid,
+            directory,
+            stale_key.attachment_generation(),
+        )
+        .expect("the test cleanup can restore the current directory join");
+
+        let CompositeTerminalFixture {
+            store,
+            hosts,
+            fibers,
+            directory: pid_directory,
+            ..
+        } = &mut fixture;
+        let mut lease = store
+            .lease_pid(&pid)
+            .expect("the fixture store remains coherent")
+            .expect("the stale-directory resident is seated");
+        lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::Fiber(stale_key),
+        );
+        #[cfg(not(feature = "beam"))]
+        {
+            lease.body_mut().startup_cleanup = Some(crate::spawn_child::ExactChildCleanup::new(
+                pid.clone(),
+                directory,
+                crate::spawn_child::ChildExecutionKind::NativeFiber,
+            ));
+        }
+        let startup_ticket = lease
+            .body()
+            .startup_cleanup
+            .as_ref()
+            .map(crate::spawn_child::ExactChildCleanup::completion_ticket);
+
+        assert!(matches!(
+            prepare_resident_terminal(&lease, hosts, fibers),
+            Err(ResidentTerminalPrepareError::Resident(
+                ResidentSeatError::StaleDirectory
+            ))
+        ));
+        assert_eq!(lease.process().pid, pid);
+        assert!(matches!(lease.process().status, ProcessStatus::Runnable));
+        assert_eq!(lease.address().directory_generation(), directory);
+        assert_eq!(
+            lease.body().execution.terminal_attachment(),
+            crate::resident_store::ResidentTerminalAttachment::Fiber(stale_key),
+            "preflight cannot repair the resident-side stale token"
+        );
+        assert_eq!(
+            pid_directory.directory_generation(&pid),
+            Some(directory),
+            "preflight cannot claim the PID directory"
+        );
+        assert!(
+            fibers.exact_terminal_matches(&pid, stale_directory, stale_key),
+            "the former key-derived condition would admit the stale join"
+        );
+        assert!(
+            !fibers.exact_terminal_matches(&pid, directory, stale_key),
+            "the current lease directory rejects that otherwise exact stale join"
+        );
+        match (
+            startup_ticket.as_ref(),
+            lease.body().startup_cleanup.as_ref(),
+        ) {
+            (Some(before), Some(after)) => {
+                assert!(Arc::ptr_eq(before, &after.completion_ticket()));
+                assert!(!before.is_completed());
+            }
+            (None, None) => {}
+            _ => panic!("preflight cannot change startup cleanup ownership"),
+        }
+        // Repair only the deliberately corrupted resident fixture so its lease
+        // can return through the ordinary invariant-checked path.
+        lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::Fiber(current_key),
+        );
+        lease.finish_parked();
+        assert!(
+            store
+                .resident_pids()
+                .expect("the rejected store remains coherent")
+                .contains(&pid),
+            "the rejected terminal leaves the resident published"
+        );
+    }
+
+    #[test]
+    fn composite_preflight_rejects_mismatched_joins_without_claiming_or_detaching() {
+        // A missing host attachment is rejected while both lease and directory
+        // remain live.
+        let mut missing = CompositeTerminalFixture::new(2);
+        let missing_pid = missing.seat_taskless();
+        let other_pid = missing.seat_taskless();
+        let missing_generation = missing
+            .directory
+            .directory_generation(&missing_pid)
+            .expect("the missing-host fixture is live");
+        let missing_key = HostAttachmentKey::validated(
+            missing.state.identity_domain(),
+            &missing_pid,
+            missing_generation,
+        )
+        .expect("the missing-host key is locally shaped");
+        let mut missing_lease = missing
+            .store
+            .lease_pid(&missing_pid)
+            .expect("the fixture store remains coherent")
+            .expect("the missing-host resident is seated");
+        missing_lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::RustHost(missing_key),
+        );
+        assert!(matches!(
+            prepare_resident_terminal(&missing_lease, &missing.hosts, &missing.fibers),
+            Err(ResidentTerminalPrepareError::MissingHostAttachment)
+        ));
+        let stale_generation = missing
+            .directory
+            .directory_generation(&other_pid)
+            .expect("the sibling fixture supplies a distinct generation");
+        assert_ne!(missing_generation, stale_generation);
+        let stale_key = HostAttachmentKey::validated(
+            missing.state.identity_domain(),
+            &missing_pid,
+            stale_generation,
+        )
+        .expect("the stale key retains local PID shape");
+        missing_lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::RustHost(stale_key),
+        );
+        assert!(matches!(
+            prepare_resident_terminal(&missing_lease, &missing.hosts, &missing.fibers),
+            Err(ResidentTerminalPrepareError::Resident(
+                ResidentSeatError::StaleDirectory
+            ))
+        ));
+        missing_lease.body_mut().execution = crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::RustHost(missing_key),
+        );
+        let cleanup = crate::spawn_child::ExactChildCleanup::new(
+            missing_pid.clone(),
+            missing_generation,
+            crate::spawn_child::ChildExecutionKind::RustHost(stale_key),
+        );
+        missing_lease.body_mut().startup_cleanup = Some(cleanup);
+        assert!(matches!(
+            prepare_resident_terminal(&missing_lease, &missing.hosts, &missing.fibers),
+            Err(ResidentTerminalPrepareError::StartupCleanupMismatch)
+        ));
+        assert_eq!(
+            missing.directory.directory_generation(&missing_pid),
+            Some(missing_generation)
+        );
+        assert!(matches!(
+            missing_lease.process().status,
+            ProcessStatus::Runnable
+        ));
+        missing_lease.finish_parked();
+
+        // An opposite-kind entry cannot coexist with a host resident.
+        let mut opposite = CompositeTerminalFixture::new(1);
+        let opposite_pid = opposite.seat_taskless();
+        let (host, _probe) = composite_host(
+            opposite_pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Immediate,
+            None,
+            None,
+            None,
+        );
+        let host_key = opposite.install_host(&opposite_pid, host);
+        let generation = opposite
+            .directory
+            .directory_generation(&opposite_pid)
+            .expect("the opposite-kind fixture is live");
+        let _ = opposite.fibers.insert(
+            opposite_pid.clone(),
+            generation,
+            stub_native_fiber("opposite"),
+        );
+        let opposite_fiber_key = opposite
+            .fibers
+            .exact_key(&opposite_pid)
+            .expect("the opposite fiber is installed");
+        let opposite_lease = opposite
+            .store
+            .lease_pid(&opposite_pid)
+            .expect("the fixture store remains coherent")
+            .expect("the opposite-kind resident is seated");
+        assert!(matches!(
+            prepare_resident_terminal(&opposite_lease, &opposite.hosts, &opposite.fibers),
+            Err(ResidentTerminalPrepareError::UnexpectedFiberAttachment)
+        ));
+        assert!(
+            opposite
+                .hosts
+                .exact_terminal_matches(&opposite_pid, generation, host_key)
+        );
+        assert!(opposite.fibers.exact_terminal_matches(
+            &opposite_pid,
+            generation,
+            opposite_fiber_key
+        ));
+        assert!(matches!(
+            opposite_lease.process().status,
+            ProcessStatus::Runnable
+        ));
+        opposite_lease.finish_parked();
+
+        // Replacing a fiber advances its attachment generation. The retained
+        // resident key cannot detach the successor.
+        let mut successor = CompositeTerminalFixture::new(1);
+        let successor_pid = successor.seat_taskless();
+        let old_key = successor.install_fiber(&successor_pid, stub_native_fiber("old"));
+        let generation = successor
+            .directory
+            .directory_generation(&successor_pid)
+            .expect("the successor fixture is live");
+        assert!(
+            successor
+                .fibers
+                .insert(
+                    successor_pid.clone(),
+                    generation,
+                    stub_native_fiber("successor")
+                )
+                .is_some()
+        );
+        let successor_key = successor
+            .fibers
+            .exact_key(&successor_pid)
+            .expect("the successor fiber has a fresh key");
+        assert_ne!(old_key, successor_key);
+        let successor_lease = successor
+            .store
+            .lease_pid(&successor_pid)
+            .expect("the fixture store remains coherent")
+            .expect("the stale-key resident is seated");
+        assert!(matches!(
+            prepare_resident_terminal(&successor_lease, &successor.hosts, &successor.fibers),
+            Err(ResidentTerminalPrepareError::MissingFiberAttachment)
+        ));
+        assert!(
+            successor
+                .fibers
+                .exact_terminal_matches(&successor_pid, generation, successor_key),
+            "preflight cannot detach the live successor"
+        );
+        assert_eq!(
+            successor.directory.directory_generation(&successor_pid),
+            Some(generation)
+        );
+        successor_lease.finish_parked();
+
+        // An attachment-free resident rejects any registry payload.
+        let mut none = CompositeTerminalFixture::new(1);
+        let none_pid = none.seat_taskless();
+        let generation = none
+            .directory
+            .directory_generation(&none_pid)
+            .expect("the attachment-free fixture is live");
+        let (host, _probe) = composite_host(
+            none_pid.clone(),
+            dreamvm_rust_process::ExitDisposition::Immediate,
+            None,
+            None,
+            None,
+        );
+        let prepared_host = none
+            .hosts
+            .prepare_active(host, generation)
+            .expect("the stray host reserves capacity");
+        let stray_key = none.hosts.install_prepared_active(prepared_host);
+        let none_lease = none
+            .store
+            .lease_pid(&none_pid)
+            .expect("the fixture store remains coherent")
+            .expect("the attachment-free resident is seated");
+        assert!(matches!(
+            prepare_resident_terminal(&none_lease, &none.hosts, &none.fibers),
+            Err(ResidentTerminalPrepareError::UnexpectedHostAttachment)
+        ));
+        assert!(
+            none.hosts
+                .exact_terminal_matches(&none_pid, generation, stray_key)
+        );
+        assert_eq!(
+            none.directory.directory_generation(&none_pid),
+            Some(generation)
+        );
+        none_lease.finish_parked();
     }
 
     #[cfg(feature = "beam")]

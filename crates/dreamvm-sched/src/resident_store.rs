@@ -513,7 +513,7 @@ struct ResidentDropProbe;
 #[cfg(test)]
 impl Drop for ResidentDropProbe {
     fn drop(&mut self) {
-        panic!("injected resident-body destructor panic")
+        panic!("injected resident-body destructor panic");
     }
 }
 
@@ -578,6 +578,14 @@ impl ResidentBody {
         assert!(
             self.terminal_status_drop_probe.replace(observed).is_none(),
             "one resident body carries at most one terminal status probe"
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_terminal_body_drop_panic(&mut self) {
+        assert!(
+            self.drop_probe.replace(ResidentDropProbe).is_none(),
+            "one resident body carries at most one terminal drop probe"
         );
     }
 }
@@ -4115,6 +4123,11 @@ impl<'store> RunLease<'store> {
         directory_claim: ResidentCloseClaim,
     ) -> CloseTransaction<'store> {
         self.body_mut().process.transition_to_exited();
+        #[cfg(test)]
+        if let Some(observed) = self.body().terminal_status_drop_probe.as_ref() {
+            assert_eq!(self.body().process.status, ProcessStatus::Exited);
+            observed.store(true, std::sync::atomic::Ordering::Release);
+        }
         let body = self.body.take().expect("an armed lease owns its body");
         let address = self.address;
         let lease_generation = self.lease_generation;
@@ -5337,11 +5350,22 @@ impl CloseTransaction<'_> {
         self.body_mut().startup_cleanup.take()
     }
 
-    pub(crate) fn finish(mut self) {
-        let dropped = self.finish_inner();
+    pub(crate) fn finish(self) {
+        let dropped = self.finish_contained();
         if let Err(payload) = dropped {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    /// Finish resident destruction and directory retirement without resuming
+    /// a contained destructor panic.
+    ///
+    /// Composite terminal ownership uses the result to preserve an earlier
+    /// callback or detached-payload panic while still publishing `Dead` and
+    /// releasing `+P`. The ordinary [`Self::finish`] surface retains its
+    /// current resume-on-return behavior.
+    pub(crate) fn finish_contained(mut self) -> std::thread::Result<()> {
+        self.finish_inner()
     }
 
     fn finish_inner(&mut self) -> std::thread::Result<()> {

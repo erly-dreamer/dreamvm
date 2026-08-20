@@ -2111,7 +2111,8 @@ impl StartupCloseTicket {
         current.selected.clone()
     }
 
-    fn is_completed(&self) -> bool {
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn is_completed(&self) -> bool {
         *self
             .completed
             .lock()
@@ -2245,6 +2246,12 @@ pub(crate) struct ExactChildCleanup {
     runtime: Option<Arc<ResidentRuntime>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static STARTUP_RUNTIME_DROP_PANIC: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Which side won the one-shot race between startup completion and close.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2304,6 +2311,21 @@ impl ExactChildCleanup {
         self.ticket.complete();
     }
 
+    #[cfg(test)]
+    pub(crate) fn completion_ticket(&self) -> Arc<StartupCloseTicket> {
+        Arc::clone(&self.ticket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_runtime_drop_panic(&mut self, label: &'static str) {
+        STARTUP_RUNTIME_DROP_PANIC.with(|slot| {
+            assert!(
+                slot.replace(Some(label)).is_none(),
+                "one owner thread arms at most one startup runtime drop probe"
+            );
+        });
+    }
+
     /// Select the matching runtime-slot terminal before the PID close claim.
     ///
     /// The exact cleanup remains the sole terminal owner. This only consumes
@@ -2336,7 +2358,15 @@ impl ExactChildCleanup {
 
     pub(crate) fn drop_runtime_contained(&mut self) -> std::thread::Result<()> {
         let runtime = self.runtime.take();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(runtime)))
+        #[cfg(test)]
+        let injected = STARTUP_RUNTIME_DROP_PANIC.with(std::cell::Cell::take);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(runtime);
+            #[cfg(test)]
+            if let Some(label) = injected {
+                panic!("{label}");
+            }
+        }))
     }
 }
 

@@ -154,6 +154,19 @@ only its own body out of the arena, so every other resident is reachable
 through the shared store borrow, and a read therefore cannot disturb queue
 membership. Neither surface is movement; residency is fixed.
 
+The private composite terminal preparation validates one exact join across the
+resident, startup cleanup, and host or fiber attachment before a close can
+begin. Its separate host selector marks the process `Exiting` before the one
+exit callback, retains an immediate payload or callback panic, and turns a
+deferred result into a nondrivable exact tombstone without repeating the
+callback at completion. The finalizer does not mint directory authority. It
+consumes only the `ResidentRetirement` returned by the common owner walk, then
+establishes `Exited` before detaching an external payload. External payload,
+selected startup runtime, and resident-body destruction are each contained;
+`Dead`, `+P` release, and startup-ticket completion still happen before the
+chronologically first panic is returned for late resume. This machinery has no
+production caller until the field cut replaces the table-backed terminal path.
+
 The scheduler's resident callback context is the store-backed half of
 `dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks run under
 it as the same body `ProcessTable` runs. Writing one resident derives its
