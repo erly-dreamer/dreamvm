@@ -306,48 +306,7 @@ fn phase6_3_get_root_returns_liveview_html() {
     use dreamvm_tokenboard as _;
     dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
-    // ADR 0033: this probe has the DAEMON's scheduler-threading shape -- it boots
-    // on a scoped `phase6_3-bootexec` thread and then MOVES the `Scheduler` by
-    // value into the `phase6_3-driver` thread below. The acceptance app's tree
-    // contains a fiber (`:doc_watcher`, element 8), and a fiber pins to the OS
-    // thread of its FIRST poll. Polling it during boot would pin it to the
-    // bootexec thread and every later poll would come from the driver thread --
-    // which the hard pin assert catches (it caught exactly this, here). Defer
-    // fiber polls across boot; the driver claims its home thread below.
-    sched.set_defer_fiber_polls(true);
-
-    // Run the BootExecutor on a scoped thread with a 32 MiB stack. The
-    // debug-build interpreter's Inspect.Algebra recursion through
-    // apply_fun on the Rust stack can exhaust the default 8 MiB during
-    // logger formatter setup. This matches the scheduler-thread stack used by
-    // the daemon and by `phase6_endpoint_bind{,_https}.rs`.
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("phase6_3-bootexec".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || {
-                let _guard = handle.enter();
-                BootExecutor::new(&mut sched)
-                    .run(&script)
-                    .unwrap_or_else(|e| panic!("phase6.3 boot failed:\n  {e}"));
-            })
-            .expect("spawn phase6_3 boot driver thread")
-            .join()
-            .expect("phase6_3 boot driver thread panicked");
-    });
-
     let _guard = runtime.enter();
-
-    // Chain A #36 item 4: running check via `ac_tab` lookup.
-    assert!(
-        sched.is_application_running("dream_acceptance"),
-        "dream_acceptance not running after boot per `ac_tab` lookup"
-    );
-
-    assert!(
-        tcp_connectable(https_port, Duration::from_secs(5)),
-        "endpoint port {https_port} must be TCP-connectable",
-    );
 
     // Drive the scheduler in a background thread while the HTTP request
     // runs. The endpoint is bound on bandit's listener process which lives
@@ -362,6 +321,7 @@ fn phase6_3_get_root_returns_liveview_html() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_drive = stop.clone();
     let handle = runtime.handle().clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     // 32 MiB stack: the LiveView render + Plug pipeline + Bandit response
     // path runs Inspect.Algebra recursion through apply_fun on the Rust
     // stack, same shape as the BootExecutor thread above. Default 8 MiB
@@ -371,10 +331,19 @@ fn phase6_3_get_root_returns_liveview_html() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
-            // ADR 0033: the scheduler now lives (and will be dropped) on THIS
-            // thread. Release the boot-phase fiber deferral: the supervised
-            // fiber's first poll happens here and pins here.
-            sched.claim_fiber_home_thread();
+            if let Err(error) = BootExecutor::new(&mut sched).run(&script) {
+                let _ = ready_tx.send(Err(format!("phase6.3 boot failed:\n  {error}")));
+                return;
+            }
+            if !sched.is_application_running("dream_acceptance") {
+                let _ = ready_tx.send(Err(
+                    "dream_acceptance not running after boot per `ac_tab` lookup".to_owned(),
+                ));
+                return;
+            }
+            ready_tx
+                .send(Ok(()))
+                .expect("the test waits for boot completion");
             while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..64 {
                     let _ = sched.run_one();
@@ -382,6 +351,15 @@ fn phase6_3_get_root_returns_liveview_html() {
             }
         })
         .expect("spawn phase6_3 driver thread");
+    ready_rx
+        .recv()
+        .expect("the scheduler owner reports boot completion")
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    assert!(
+        tcp_connectable(https_port, Duration::from_secs(5)),
+        "endpoint port {https_port} must be TCP-connectable",
+    );
 
     let result = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(120), http_get(https_port, leaf_der)).await

@@ -109,7 +109,6 @@ convergence adds two orthogonal facts inside that one resident:
 ResidentBody {
     one process lifecycle and mailbox
     one pending plan or active execution mode
-    zero or one parked native-parent attachment
 }
 ```
 
@@ -122,24 +121,20 @@ becomes resident state.
 The active mode is the semantic continuation currently allowed to make
 progress. It is one Rust-host attachment, one fiber attachment, or one real
 BEAM task carrying interpreted or generated execution. A taskless resident has
-no active continuation. The parked attachment retains only what is needed to
-resume the same Rust-host or fiber continuation. It may represent an async
-future owner, admitted OS thread, stackful fiber, service callback state, or
-process-owned parent continuation.
-
-The attachment is not a second process, resident, mailbox, lifecycle, runnable
-token, or `RunLease`. `RustHost` and `Fiber` in ADR 0043 classify durable
-resident payload and pinning requirements. They do not prohibit BEAM from
-becoming the active mode while that native payload is parked.
+no active continuation. `RustHost` and `Fiber` in ADR 0043 classify durable
+resident payload and pinning requirements. Production has no parked-parent
+attachment alongside an active BEAM task. A same-pid apply design must put its
+parent continuation in process-owned execution state or introduce a fresh
+concrete owner with complete root and terminal evidence.
 
 ADR 0043 selects a stable indexed resident slot plus one lazy out-of-line body.
 The production execution and attachment unions must make these invalid states
 unrepresentable or fail closed:
 
 - Rust and BEAM user continuations active concurrently;
-- two parent attachments for one child;
+- a child with more than one parent continuation;
 - an active child with no unique completion terminal;
-- a parked attachment outside the resident lifecycle ledger; or
+- a parent continuation outside the Task and resident lifecycle ledger; or
 - a queue-membership token coexisting with an active `RunLease`.
 
 There is no current standalone native-continuation owner. Interpreter,
@@ -327,7 +322,7 @@ BEAM truth.
 | PID, lifecycle, status | Directory and resident generations name one process; mode is subordinate to lifecycle |
 | Mailbox and receive state | One ordered resident queue and cursor across both modes |
 | Dictionary | Lazy process-owned state survives Rust and BEAM alternation and disappears only at process exit |
-| Current function, frames, stacktrace | Active mode publishes a coherent process view; parked parents remain reconstructible |
+| Current function, frames, stacktrace | Active mode publishes a coherent process view; process-owned parent continuations remain reconstructible |
 | `trap_exit`, priority, sensitive, heap flags | One resident value; native caches refresh by generation or are removed |
 | Group leader and IO | One inherited resident identity used by both modes |
 | Links, monitors, aliases, names, timers | Existing process relationships and terminals continue across apply |

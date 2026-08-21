@@ -142,16 +142,15 @@ fn system_profile_runnable_procs_drops_self_messages() {
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let profiler_term = Term::pid(profiler.clone());
     let options = Term::cons(atom("runnable_procs"), Term::nil());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+    sched.test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             profiler_term,
             options,
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("system_profile(Profiler, [runnable_procs]) must register");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound worker whose runnable transitions generate `{profile, Worker,
@@ -183,24 +182,20 @@ fn system_profile_runnable_procs_drops_self_messages() {
 
     // Clear the profiler so this process-global config does not leak.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+    sched.test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             atom("undefined"),
             Term::nil(),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("clearing system_profile must succeed");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched
-        .process_table_mut()
-        .get(&profiler)
-        .expect("profiler exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&profiler, |process| process.inbox.peek_all())
+        .expect("profiler exists");
 
     let profile_pids: Vec<dreamvm_term::Pid> = msgs.iter().filter_map(runnable_proc_pid).collect();
     let self_msgs = profile_pids.iter().filter(|p| *p == &profiler).count();

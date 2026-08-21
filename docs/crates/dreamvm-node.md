@@ -9,8 +9,8 @@ between `dreamvm-distribution` and DREAM's process model.
 This is runtime infrastructure, not the Rust application API named `Node`.
 Application authors normally depend on `dreamvm-native`, start a `Vm`, and
 use the `Node` returned by `Vm::node()`. Direct consumers of `DreamNode` must
-also own a scheduler drive loop, process table, distribution inbox, and Tokio
-runtime.
+also own a scheduler drive loop, process state, resident store, distribution
+inbox, and Tokio runtime.
 
 ## Responsibilities
 
@@ -29,9 +29,9 @@ runtime.
 - distribution queue accounting and backpressure events; and
 - the optional cross-node `pg` host integration.
 
-The crate does not own a Tokio runtime, scheduler, process table, application
-supervisor, or cluster topology policy. It provides the coordinator that a
-runtime composition drives.
+The crate does not own a Tokio runtime, scheduler, `ProcessState`,
+`ResidentStore`, standalone process table, application supervisor, or cluster
+topology policy. It provides the coordinator that a runtime composition drives.
 
 The optional pg host shares the coordinator's exact VM identity domain.
 `attach_pg_host` validates both VM ownership and the current node/creation,
@@ -67,8 +67,8 @@ The root module is the supported import path:
 - `PeerDirection`: whether DREAM accepted or dialed a peer;
 - `SeedDialOutcome`: newly connected and failed peers from a dial sweep;
 - `PendingDistSendBatch`: one scheduler's outbound distribution sends, claimed
-  off its process table and detached from it, for a caller that drives the wire
-  by hand instead of calling a whole drive cycle; and
+  from its `ProcessState` and detached from it, for a caller that drives the
+  wire by hand instead of calling a whole drive cycle; and
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
 
 `DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
@@ -129,9 +129,9 @@ the node coordinator.
 Named distribution supports multi-worker `SchedulerTopology` values. The
 primary scheduler owns the peer pool; sibling schedulers publish ordered sends,
 relationship operations, distributed-spawn work, and auto-connect requests to
-that coordinator. Process-targeted completions re-resolve the owner's current
-scheduler, including after migration. Node lifecycle events visit subscribers
-on every scheduler while `net_kernel` and off-VM completion remain
+that coordinator. Process-targeted completions re-resolve the resident's fixed
+owner through the current PID-directory route. Node lifecycle events visit
+subscribers on every scheduler while `net_kernel` and off-VM completion remain
 primary-owned. The distribution foundation service starts before application
 services and finishes after them, so worker operations queued during graceful
 shutdown still reach the peer.
@@ -570,18 +570,19 @@ selection is protocol logic that must have exactly one implementation, and
 `drive_scheduler_once` now reaches the wire through the same pair.
 
 The claim and the flush are separate calls because the batch is detached from
-the scheduler that produced it: a caller whose process table sits behind a lock
-another thread also drives claims under that lock and releases it before
-awaiting the transport. That is the same split the multi-worker runtime already
-makes when a sibling scheduler publishes its sends to the peer-pool owner.
+the scheduler that produced it: a caller whose scheduler state sits behind a
+lock another thread also drives claims under that lock and releases it before
+awaiting the transport. That is the same split the multi-worker runtime
+already makes when a sibling scheduler publishes its sends to the peer-pool
+owner.
 `PendingDistSendBatch` is opaque, because the routing decision belongs to the
 node rather than to whoever claimed the batch. Claiming empties the queue, so a
 claimed batch that is never flushed is a batch of dropped sends.
 
-Registered process names live in `dreamvm-process::ProcessTable`, alongside the
-`register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The
-distribution router resolves REG_SEND against that same table. `DreamNode` does
-not maintain a second name registry.
+Registered process names live in `dreamvm-process::ProcessState`, alongside
+the `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The
+distribution router resolves REG_SEND through that same state authority.
+`DreamNode` does not maintain a second name registry.
 
 Outbound methods cover ordinary sends, registered-name sends, aliases, remote
 spawn, links, monitors, demonitor, unlink, exit signals, and spawn replies.
@@ -606,7 +607,7 @@ channel completions remain primary-owned and run once.
 
 Inbound registered-name monitors are resolved once by the scheduler against
 the VM-wide name registry. Their ref-to-selected-pid binding is shared across
-scheduler tables while the connection remains coordinator-owned. A later
+scheduler owners while the connection remains coordinator-owned. A later
 demonitor therefore follows the selected process rather than re-resolving the
 name, and node-down cleanup also reaches a worker target when the peer vanishes
 before the connection-table bind is published.
@@ -624,12 +625,12 @@ scheduler, so removal goes through `Scheduler::terminate_process` (which
 revokes resource-owner leases before the walk) and the driver drains the parked
 `pending_dist_link_exits` into `flush_local_link_exit`. The fused form is for a
 caller that owns a `ProcessTable` outright and has no scheduler to route
-through; it must not be handed a scheduler's table, because the resource-owner
-registry is kernel-owned and the coordinator cannot revoke against it. Both
-carry the dying process's active sequential-trace
-token, captured and serial-bumped by the scheduler's exit path, onto the
-reverse link-death frames only; the reverse monitor-death frames stay tokenless
-because OTP defines no token-carrying monitor-exit opcode.
+through; it must not be used as a production scheduler-removal path, because
+the resource-owner registry is kernel-owned and the coordinator cannot revoke
+against it. Both carry the dying process's active sequential-trace token,
+captured and serial-bumped by the scheduler's exit path, onto the reverse
+link-death frames only; the reverse monitor-death frames stay tokenless because
+OTP defines no token-carrying monitor-exit opcode.
 
 The scheduler can also report inbound links and monitors that were queued but
 not established before exit. The drive step resolves those exact relationships
@@ -717,8 +718,8 @@ Integration tests cover:
   abandonment, and disconnect cleanup;
 - worker-owned node-down link exits, monitor downs, node-observer messages,
   and immediate monitor `noproc` replies;
-- repeated node-up and node-down fanout, owner migration, queued shutdown work,
-  and public named-node boot on a real two-worker scheduler topology;
+- repeated node-up and node-down fanout, fixed-owner routing, queued shutdown
+  work, and public named-node boot on a real two-worker scheduler topology;
 - distribution queue backpressure;
 - `pg` cross-node convergence; and
 - listener drain behavior.

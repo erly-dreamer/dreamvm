@@ -200,7 +200,7 @@ pub fn emit_scheduler(
         Term::int(active_count as i64),
         ts,
     ]);
-    // Scheduler activity is VM-wide; the registered profiler need not be in
-    // this scheduler's local process table.
+    // Scheduler activity is VM-wide; the registered profiler need not be
+    // resident on this scheduler.
     table.deliver_routed(&profiler, msg);
 }

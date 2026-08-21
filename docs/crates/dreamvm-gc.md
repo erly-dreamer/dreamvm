@@ -466,15 +466,18 @@ state independently. Arena and allocation-pressure state are one nested RAII
 context: context-out restores both pieces of the previous live context.
 
 The operation cannot be a sound safe borrowing guard in the current runtime.
-Its lexical `&mut ProcessHeap` borrow would prevent BIFs from looking the running
-process up through `ProcessTable`, while a guard without that borrow cannot
-prove the heap remains alive. `Term` also carries no region lifetime. The unsafe
-contract therefore names the real obligations: exclusive scheduler ownership,
-same-thread guard drop before heap reclamation, and complete GC rooting for
-terms allocated during the scope. Guards must be nested and dropped in reverse
-order; forgetting one violates the unsafe contract. Each heap also owns a
-liveness token. Heap teardown invalidates a leaked current pointer, and a nested
-guard refuses to restore a previous heap whose token has died. These checks fail
+Production already expresses slot exclusivity through `RunLease`, which owns
+the exact boxed resident and exclusively borrows `ResidentStore`. A lexical
+`&mut ProcessHeap` held by the arena guard would overlap the process mutation
+and exact root inventory that the same lease must expose, while a guard without
+that borrow cannot prove the resident heap remains alive. `Term` also carries
+no region lifetime. The unsafe contract therefore names the real obligations:
+one exact live lease, same-thread guard drop before lease disposition or heap
+reclamation, and complete Store and `ProcessState` root enumeration for terms
+allocated during the scope. Guards must be nested and dropped in reverse order;
+forgetting one violates the unsafe contract. Each heap also owns a liveness
+token. Heap teardown invalidates a leaked current pointer, and a nested guard
+refuses to restore a previous heap whose token has died. These checks fail
 closed after an integration bug; they do not replace the unsafe obligations.
 Safe callers cannot enter the raw arena.
 
@@ -553,9 +556,10 @@ heap: ordinary slot-boundary collection, hibernate collection, and taskless
 system-task collection. The non-distributed daemon therefore takes this
 thread-local snapshot on each stopped scheduler thread and can merge a complete
 runtime collection total. Async I/O producers do not own a `ProcessHeap` and do
-not contribute collection passes outside those snapshots. When a process
-migrates, later passes are attributed to its new scheduler thread; the merged
-total retains no process identity.
+not contribute collection passes outside those snapshots. Production residency
+is fixed, so a process's passes remain attributed to its owner scheduler. A
+future owner-granted transfer must end one lease before another owner can
+collect the resident. The merged total retains no process identity.
 
 This crate's root-slot total deliberately remains collection-wide: it includes
 ordinary running-process, hibernate, and taskless entries. The scheduler owns a

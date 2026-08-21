@@ -10,8 +10,9 @@
 //! Most application authors do not use this crate directly. The resource and
 //! owner-tracking types are consumed by the embedding facade (`dreamvm-native`)
 //! and by BIF, scheduler, and distribution crates. This crate is for runtime
-//! integrations that also own the scheduler drive loop and process table. The
-//! remaining modules are sans-I/O coordination state shared by those layers.
+//! integrations that also own the scheduler drive loop and process runtime.
+//! The remaining modules are sans-I/O coordination state shared by those
+//! layers.
 //!
 //! # Example
 //!

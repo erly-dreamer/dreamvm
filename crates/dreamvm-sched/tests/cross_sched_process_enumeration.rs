@@ -136,15 +136,13 @@ fn list_contains_pid(list: &Term, expected: &Pid) -> bool {
 fn enumeration_bifs_include_a_sibling_owned_resident() {
     let (mut schedulers, placement) = two_schedulers();
 
-    let sibling_pid = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let sibling_pid = schedulers[1].test_admit_resident(SpawnOpts::default());
     placement.lock().expect("placement lock poisoned").insert(
         local_pid_key(&sibling_pid, schedulers[1].vm_identity_domain()),
         1,
     );
-    assert!(schedulers[1].process_table().contains(&sibling_pid));
-    assert!(!schedulers[0].process_table().contains(&sibling_pid));
+    assert!(schedulers[1].test_contains_resident(&sibling_pid));
+    assert!(!schedulers[0].test_contains_resident(&sibling_pid));
 
     let listed = run_call(
         &mut schedulers[0],

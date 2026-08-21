@@ -192,7 +192,7 @@ comparison and the remaining deviation.
 
 `AwaitMailbox` supports the small set of internal protocols that wait for
 reply, monitor, or timer references. It is not a boxed future: a `Send +
-'static` future cannot borrow the process table's inbox.
+'static` future cannot borrow the resident mailbox.
 
 The interpreter installs `MailboxAwaitState` on the process. Its specification
 contains up to two watched refs and an optional deadline. `Inbox::take_matching`

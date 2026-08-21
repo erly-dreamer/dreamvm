@@ -3854,7 +3854,6 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
     assert_eq!(schedulers.len(), 2);
     for (expected_index, scheduler) in schedulers.iter().enumerate() {
         assert_eq!(scheduler["scheduler_index"], expected_index);
-        assert!(scheduler["fast_resume"].is_object());
         assert!(scheduler["scheduler_work"].is_object());
         assert!(scheduler["message_path"].is_object());
         assert!(scheduler["garbage_collection"].is_object());
@@ -3862,25 +3861,10 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         assert!(scheduler["trap_result_ownership"].is_object());
         assert!(scheduler["running_process_gc_roots"].is_object());
     }
-    let fast_resume = &report["fast_resume"];
-    let attempts = fast_resume["attempts"].as_u64().unwrap();
-    let accepts = fast_resume["accepts"].as_u64().unwrap();
-    let declines = fast_resume["declines"].as_u64().unwrap();
-    assert_eq!(attempts, accepts + declines);
-    let reasons = fast_resume["decline_reasons"].as_object().unwrap();
-    assert_eq!(
-        reasons.len(),
-        dreamvm_sched::fast_resume_observation::FastResumeDeclineReason::ALL.len()
-    );
-    assert!(reasons.contains_key("registered_socket"));
-    assert!(reasons.contains_key("native_message_delivery"));
-    assert!(reasons.contains_key("pending_port_message"));
-    assert!(reasons.contains_key("file_device_service"));
     let scheduler_work = &report["scheduler_work"];
     assert_eq!(
         scheduler_work["useful_process_slots"].as_u64().unwrap(),
         scheduler_work["normal_process_slots"].as_u64().unwrap()
-            + scheduler_work["inline_process_slots"].as_u64().unwrap()
     );
     let message_path = &report["message_path"];
     assert_eq!(

@@ -68,7 +68,7 @@ current release-build observation without treating it as a size promise.
 
 `ProcessKernel` is the native-only ownership point for:
 
-- the atom and process tables;
+- the atom table, `ProcessState`, and `ResidentStore`;
 - local routing, mailbox and lifecycle signals, links, monitors, and timers;
 - the VM-scoped native-resource owner registry and exit-time hook drain;
 - trusted and bounded host ingress;
@@ -88,11 +88,11 @@ an explicit OS sandbox policy.
 
 ## BEAM engine adapter
 
-The BEAM `Scheduler` contains `ProcessKernel`. The kernel owns its process
-table, host ingress, process queries, child-spawn queue, native hosts, timers,
-resource-owner capabilities, reply scope, and pending off-VM replies. The BEAM
-run loop uses that state and adds its interpreter pool, ports, distribution,
-ETS, code loading, and OTP controllers.
+The BEAM `Scheduler` contains `ProcessKernel`. The kernel owns `ProcessState`,
+`ResidentStore`, host ingress, process queries, child-spawn requests, native
+hosts, timers, resource-owner capabilities, reply scope, and pending off-VM
+replies. The BEAM run loop uses the Store-owned BEAM tasks and lanes and adds
+ports, distribution, ETS, code loading, and OTP controllers.
 
 Ingress batching, native signal folding, and native-host driving are shared by
 both feature modes. Applying an ingress operation remains engine-aware: the

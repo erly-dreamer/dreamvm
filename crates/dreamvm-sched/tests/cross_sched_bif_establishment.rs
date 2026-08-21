@@ -3,17 +3,17 @@
 //! # The bug class
 //!
 //! Same vein as chunk 5b (signal routing) / 5c (name registry) / 5e (alias table):
-//! a BIF that resolves a pid and then touches the TARGET's per-scheduler
-//! `ProcessTable` via a BARE lookup. At N=1 every local pid is self-owned so the
-//! bare lookup always hits; at N>1 the target may be owned by a sibling scheduler,
-//! absent from the caller's table, so the touch silently misses.
+//! a BIF that resolves a pid and then touches the target through a bare
+//! owner-local lookup. At N=1 every local pid is self-owned so that lookup hits;
+//! at N>1 the target may be owned by a sibling scheduler and absent from the
+//! caller's Store, so the touch silently misses.
 //!
 //! Two such BIFs were still bare after 5e:
 //!
-//! - `erlang:group_leader/2`: `table.get_mut(&target)` raised a spurious `badarg`
+//! - `erlang:group_leader/2`: a bare resident lookup raised a spurious `badarg`
 //!   (and never set the GL) for a live process homed on a sibling. The fix routes
 //!   `CrossSchedSignal::GroupLeader` so the owning scheduler applies a
-//!   `Signal::SetGroupLeader` under its own `&mut`.
+//!   `Signal::SetGroupLeader` under its exact resident authority.
 //!
 //! - `erlang:demonitor/1,2`: the observer-side `monitors_out` scrub is correct
 //!   (the observer is the caller, always self-owned), but the symmetric
@@ -45,8 +45,8 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-/// A module whose single 0-arity function parks forever in `receive` -- a live
-/// table entry with a mailbox + signal queue, never self-consuming.
+/// A module whose single 0-arity function parks forever in `receive`, leaving a
+/// live resident with a mailbox and signal queue that never self-consumes.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mod_name = atoms
         .intern(&format!("xbif_recv_{suffix}"))
@@ -132,10 +132,10 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
         SCHED_Q,
     );
 
-    assert!(scheds[SCHED_P].process_table().get(&p).is_some());
-    assert!(scheds[SCHED_P].process_table().get(&q).is_none());
-    assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
-    assert!(scheds[SCHED_Q].process_table().get(&p).is_none());
+    assert!(scheds[SCHED_P].test_contains_resident(&p));
+    assert!(!scheds[SCHED_P].test_contains_resident(&q));
+    assert!(scheds[SCHED_Q].test_contains_resident(&q));
+    assert!(!scheds[SCHED_Q].test_contains_resident(&p));
 
     (scheds, p, q)
 }
@@ -155,8 +155,8 @@ fn settle(sched: &mut Scheduler) {
 
 /// `group_leader(Leader, Q)` from a process on scheduler 0, where Q lives on
 /// scheduler 1, must set Q's group leader. With the pre-fix bare `get_mut(Q)`
-/// against scheduler 0's table, Q is absent -> the BIF raised `badarg` and Q's GL
-/// was never changed.
+/// against scheduler 0's Store, Q is absent, so the BIF raised `badarg` and Q's
+/// group leader was never changed.
 #[test]
 fn group_leader_2_reaches_sibling_scheduler_target() {
     let (mut scheds, p, q) = two_scheds_with_pinned_pair();
@@ -167,16 +167,14 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
     let q_term = Term::pid(q_pid);
     let p_caller = leader_pid.clone();
 
-    let result = {
-        let mut resident_ops =
-            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+    let result = scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::bif_group_leader_2_inner(
             &p_caller,
             Term::pid(leader_pid),
             q_term,
-            &mut resident_ops,
+            resident_ops,
         )
-    };
+    });
     assert!(
         result.is_ok(),
         "group_leader/2 to a sibling-owned target must not raise badarg; got {result:?}"
@@ -185,16 +183,16 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
     // Drain scheduler 1's inbox + run Q's slot so the queued SetGroupLeader applies.
     settle(&mut scheds[SCHED_Q]);
 
-    let q_proc = scheds[SCHED_Q]
-        .process_table()
-        .get(&q)
+    scheds[SCHED_Q]
+        .test_with_resident(&q, |q_proc| {
+            assert_eq!(
+                q_proc.group_leader.as_ref(),
+                Some(&p),
+                "group_leader/2 from a sibling scheduler must set Q's group leader; \
+                 the cross-scheduler routing dropped it"
+            );
+        })
         .expect("Q still alive on its scheduler");
-    assert_eq!(
-        q_proc.group_leader.as_ref(),
-        Some(&p),
-        "group_leader/2 from a sibling scheduler must set Q's group leader; \
-         the cross-scheduler routing dropped it"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -202,8 +200,8 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
 // ---------------------------------------------------------------------------
 
 /// `demonitor(Ref)` by an observer P on scheduler 0, monitoring Q on scheduler 1,
-/// must scrub Q's symmetric `monitors_in[ref]`. Pre-fix, `table.demonitor`'s
-/// dead-target arm (Q absent from scheduler 0's table) cleaned only P's side, so
+/// must scrub Q's symmetric `monitors_in[ref]`. Before the fix, the local
+/// dead-target arm (Q absent from scheduler 0's Store) cleaned only P's side, so
 /// Q retained a stale watcher record on scheduler 1.
 #[test]
 fn demonitor_scrubs_sibling_scheduler_target_half() {
@@ -216,69 +214,63 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
 
     // Seed the monitor halves directly: P (observer) records monitors_out[ref] = Q
     // on scheduler 0; Q (target) records monitors_in[ref] = P on scheduler 1.
-    {
-        let p_proc = scheds[SCHED_P]
-            .process_table_mut()
-            .get_mut(&p)
-            .expect("P on sched 0");
-        p_proc
-            .rare_mut()
-            .monitors_out
-            .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
-    }
-    {
-        let q_proc = scheds[SCHED_Q]
-            .process_table_mut()
-            .get_mut(&q)
-            .expect("Q on sched 1");
-        q_proc
-            .rare_mut()
-            .monitors_in
-            .insert(mref.clone(), p.clone());
-    }
+    scheds[SCHED_P]
+        .test_with_resident_mut_preserving_membership(&p, |p_proc| {
+            p_proc
+                .rare_mut()
+                .monitors_out
+                .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
+        })
+        .expect("P on sched 0");
+    scheds[SCHED_Q]
+        .test_with_resident_mut_preserving_membership(&q, |q_proc| {
+            q_proc
+                .rare_mut()
+                .monitors_in
+                .insert(mref.clone(), p.clone());
+        })
+        .expect("Q on sched 1");
 
-    // P demonitors. The BIF runs on scheduler 0's table; Q is sibling-owned.
+    // P demonitors through scheduler 0's resident callback; Q is sibling-owned.
     let p_caller = p.clone();
     let mref_term = Term::reference(mref.clone());
-    let result = {
-        let mut resident_ops =
-            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+    let result = scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::demonitor_impl(
             &p_caller,
             mref_term,
             false, // flush
             false, // info
-            &mut resident_ops,
+            resident_ops,
         )
-    };
+    });
     assert!(result.is_ok(), "demonitor must succeed; got {result:?}");
 
     // P's observer-side half is cleared locally (self-owned, always works).
-    let p_proc = scheds[SCHED_P]
-        .process_table()
-        .get(&p)
+    scheds[SCHED_P]
+        .test_with_resident(&p, |p_proc| {
+            assert!(
+                !p_proc
+                    .rare_opt()
+                    .is_some_and(|r| r.monitors_out.contains_key(&mref)),
+                "demonitor must clear the observer's monitors_out half"
+            );
+        })
         .expect("P still alive");
-    assert!(
-        !p_proc
-            .rare_opt()
-            .is_some_and(|r| r.monitors_out.contains_key(&mref)),
-        "demonitor must clear the observer's monitors_out half"
-    );
 
     // The cross-sched Demonitor must have routed onto scheduler 1's inbox; drain it.
     settle(&mut scheds[SCHED_Q]);
 
-    let q_proc = scheds[SCHED_Q]
-        .process_table()
-        .get(&q)
+    scheds[SCHED_Q]
+        .test_with_resident(&q, |q_proc| {
+            assert!(
+                !q_proc
+                    .rare_opt()
+                    .is_some_and(|r| r.monitors_in.contains_key(&mref)),
+                "demonitor of a sibling-owned target must scrub the target's monitors_in \
+                 half across schedulers; the cross-scheduler demonitor routing dropped it"
+            );
+        })
         .expect("Q still alive on its scheduler");
-    assert!(
-        !q_proc
-            .rare_opt()
-            .is_some_and(|r| r.monitors_in.contains_key(&mref)),
-        "demonitor of a sibling-owned target must scrub the target's monitors_in \
-         half across schedulers; the cross-scheduler demonitor routing dropped it"
-    );
 }
 
 /// `demonitor(Ref, [flush])` must inspect a `DOWN` that has reached the
@@ -296,76 +288,68 @@ fn demonitor_flush_scrubs_sibling_down_still_staged_in_producer() {
         .mint_ref([10, 0, 0])
         .expect("the monitor reference fits the scheduler VM");
 
-    {
-        let observer_process = scheds[SCHED_P]
-            .process_table_mut()
-            .get_mut(&observer)
-            .expect("observer on scheduler 0");
-        observer_process.rare_mut().monitors_out.insert(
-            monitor_ref.clone(),
-            OutgoingMonitorTarget::Pid(target.clone()),
-        );
-    }
-    {
-        let target_process = scheds[SCHED_Q]
-            .process_table_mut()
-            .get_mut(&target)
-            .expect("target on scheduler 1");
-        target_process
-            .rare_mut()
-            .monitors_in
-            .insert(monitor_ref.clone(), observer.clone());
-    }
+    scheds[SCHED_P]
+        .test_with_resident_mut_preserving_membership(&observer, |observer_process| {
+            observer_process.rare_mut().monitors_out.insert(
+                monitor_ref.clone(),
+                OutgoingMonitorTarget::Pid(target.clone()),
+            );
+        })
+        .expect("observer on scheduler 0");
+    scheds[SCHED_Q]
+        .test_with_resident_mut_preserving_membership(&target, |target_process| {
+            target_process
+                .rare_mut()
+                .monitors_in
+                .insert(monitor_ref.clone(), observer.clone());
+        })
+        .expect("target on scheduler 1");
 
     // The target exits on scheduler 1. Its DOWN is staged directly into the
     // observer's stable producer, but scheduler 0 has not consumed the Wake or
     // ingested that producer yet.
-    scheds[SCHED_Q]
-        .process_table_mut()
-        .exit_process(&target, ExitReason::Normal);
-    let observer_process = scheds[SCHED_P]
-        .process_table()
-        .get(&observer)
+    scheds[SCHED_Q].terminate_process(&target, ExitReason::Normal);
+    scheds[SCHED_P]
+        .test_with_resident(&observer, |observer_process| {
+            assert_eq!(
+                observer_process.inbox.pending_signal_len(),
+                1,
+                "precondition: the sibling DOWN is admitted"
+            );
+            assert_eq!(
+                observer_process.inbox.signal_len(),
+                0,
+                "precondition: the sibling DOWN is still staged, not in the inner queue"
+            );
+        })
         .expect("observer remains alive");
-    assert_eq!(
-        observer_process.inbox.pending_signal_len(),
-        1,
-        "precondition: the sibling DOWN is admitted"
-    );
-    assert_eq!(
-        observer_process.inbox.signal_len(),
-        0,
-        "precondition: the sibling DOWN is still staged, not in the inner queue"
-    );
 
     // Exercise the BEAM-facing BIF path before scheduler 0 processes the Wake.
-    let result = {
-        let mut resident_ops =
-            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+    let result = scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::demonitor_impl(
             &observer,
             Term::reference(monitor_ref.clone()),
             true,
             false,
-            &mut resident_ops,
+            resident_ops,
         )
-    };
+    });
     assert!(result.is_ok(), "demonitor/2 must succeed; got {result:?}");
 
     // A later ordinary scheduler ingest must not resurrect the flushed DOWN.
-    scheds[SCHED_P].process_table_mut().ingest(&observer);
-    let observer_process = scheds[SCHED_P]
-        .process_table()
-        .get(&observer)
+    scheds[SCHED_P].test_with_resident_ops(|residents| residents.ingest(&observer));
+    scheds[SCHED_P]
+        .test_with_resident(&observer, |observer_process| {
+            assert_eq!(
+                observer_process.inbox.pending_signal_len(),
+                0,
+                "flush must consume the staged DOWN as well as inner-queue signals"
+            );
+            assert_eq!(
+                observer_process.inbox.message_len(),
+                0,
+                "the flushed DOWN must never become a BEAM mailbox message"
+            );
+        })
         .expect("observer remains alive");
-    assert_eq!(
-        observer_process.inbox.pending_signal_len(),
-        0,
-        "flush must consume the staged DOWN as well as inner-queue signals"
-    );
-    assert_eq!(
-        observer_process.inbox.message_len(),
-        0,
-        "the flushed DOWN must never become a BEAM mailbox message"
-    );
 }

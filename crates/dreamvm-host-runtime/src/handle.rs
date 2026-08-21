@@ -49,7 +49,7 @@ use crate::task::{self, PgInbound};
 /// The scheduler-side channels and shared tables the pg host needs to give each
 /// scope a real resident process.
 ///
-/// Every pg scope is a process in the scheduler's `ProcessTable`: that is what
+/// Every pg scope is a scheduler resident: that is what
 /// makes its member monitors fire, its scope-name registration land, and its
 /// outbound protocol sends carry an authoritative sender (see the `task`
 /// module's construction notes). Building one therefore needs both the trusted
@@ -172,7 +172,7 @@ impl PgHostHandle {
         drop(outbound_tx);
 
         // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
-        // global/net_kernel/erpc), the pg host's BEAM-visible ProcessTable pid
+        // global/net_kernel/erpc), the pg host's BEAM-visible resident pid
         // is NOT minted here -- it is minted caller-side by wrapping this handle
         // in a `SupervisedPgHost` and calling `spawn_rust_process` AFTER
         // `spawn_in_domain()` returns and this task has already started. So there is no
@@ -577,7 +577,7 @@ impl PgHostHandle {
     /// (`PgHost::enable_peer_broadcast`).
     ///
     /// Call once per scope at host start, *after* the DREAM-side scope name is
-    /// registered in the `ProcessTable` so inbound REG_SEND to the scope name
+    /// registered in resident process state so inbound REG_SEND to the scope name
     /// reaches this host. Fire-and-forget: the discover/local_data exchange
     /// completes asynchronously over DREAM's distribution (inbound terms arrive
     /// via [`PgHostHandle::peer_message_in`]).
@@ -801,7 +801,7 @@ impl PgOutboundEvents {
 /// task's lifecycle.
 ///
 /// Spawned via `dreamvm_rust_process::spawn_rust_process`, this appears in the
-/// DREAM `ProcessTable` with a real pid. Its `RustProcessHost` drives it; when
+/// DREAM resident graph with a real pid. Its `RustProcessHost` drives it; when
 /// the host process exits (via `RustProcessHost::exit`, or the GC drop hook
 /// firing on the wrapping `Resource`), `Drop` sends a [`HostCommand::Shutdown`]
 /// so the async task stops and every scope's registry is dropped with it. That
@@ -822,9 +822,9 @@ impl SupervisedPgHost {
     /// Wrap an already-spawned host handle in a supervisable process.
     ///
     /// The returned value is passed to
-    /// `dreamvm_rust_process::spawn_rust_process` to register it in the
-    /// `ProcessTable` and obtain its supervising `RustProcessHost`. C7 then
-    /// registers the scope name to this process's pid in the `ProcessTable`, so
+    /// `dreamvm_rust_process::spawn_rust_process` to install it as a resident
+    /// and obtain its supervising `RustProcessHost`. The runtime then registers
+    /// the scope name to this process's pid in resident process state, so
     /// an inbound REG_SEND to the scope name lands in this process's mailbox and
     /// its `RustProcess` implementation forwards the message to the host.
     ///
@@ -859,7 +859,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 
     /// Forward an inbound pg protocol message into the host (C7 inbound path).
     ///
-    /// The scope name is registered in the `ProcessTable` -> this process's pid,
+    /// The scope name is registered to this resident process's pid,
     /// so `dreamvm_distribution::router` delivers an inbound REG_SEND to the
     /// scope name as a `MailboxEvent::Message` here. We convert the DREAM term
     /// to an `erly_etf::Term` and hand it to the host via the handle, which

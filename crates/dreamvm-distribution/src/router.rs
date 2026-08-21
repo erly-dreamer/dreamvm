@@ -9,7 +9,7 @@
 //! The receive path has one boundary: decoded wire messages are classified
 //! against the receiving inbox's exact VM identity domain and become retained
 //! [`DistEvent`] values. The scheduler later applies those events to its local
-//! process table. No second router rewrites visible node or creation fields.
+//! resident state. No second router rewrites visible node or creation fields.
 
 use std::sync::Arc;
 
@@ -458,7 +458,7 @@ fn summarize_global_arg(t: &erly_etf::Term) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// collect_dist_events -- push DistEvents without touching ProcessTable
+// collect_dist_events: push DistEvents without touching resident state
 // ---------------------------------------------------------------------------
 
 /// Thin wrapper around `etf_to_dream` for distribution frame decoding.
@@ -487,11 +487,11 @@ fn etf_to_dream_checked(
 }
 
 /// Push one decoded distribution message onto a [`DistInboxSender`] as a
-/// [`DistEvent`], without touching `ProcessTable`.
+/// [`DistEvent`], without touching resident state.
 ///
 /// All ETF-to-DREAM term conversion and identity classification happen here; the
 /// scheduler receives ready-to-apply values via the inbox and performs all
-/// `ProcessTable` mutations itself at slot entry.
+/// resident mutations itself at slot entry.
 ///
 /// # Stale-pid detection
 ///
@@ -511,18 +511,17 @@ fn etf_to_dream_checked(
 ///
 /// Per the design, the dist side STILL records `dist_links` / `dist_monitors`
 /// on the `PeerConnection` before pushing the `DistEvent` (the "option (a)"
-/// resolution). Only the `ProcessTable` writes move to the scheduler. Callers
+/// resolution). Only resident writes move to the scheduler. Callers
 /// that need connection-level recording (i.e. `PeerConnection::route_events`)
 /// perform that recording before calling this function.
 ///
 /// # Noproc MONITOR_P
 ///
 /// `collect_dist_events` pushes `DistEvent::MonitorP` without checking pid
-/// liveness (no `ProcessTable` here), even for stale pids (see above). The
-/// [`apply_events_to_table`] function handles the noproc case by synthesising
-/// a `MONITOR_P_EXIT noproc` reply. `Scheduler::apply_dist_events` queues
-/// the noproc reply onto `ProcessTable::pending_dist_sends` for the daemon
-/// to flush next loop iteration.
+/// liveness (no resident authority exists here), even for stale pids (see
+/// above). The standalone [`apply_events_to_table`] reference path handles the
+/// noproc case directly. Production `Scheduler::apply_dist_events` queues the
+/// reply in owner state for the daemon to flush on its next loop iteration.
 ///
 /// # REG_SEND name resolution
 ///
@@ -881,7 +880,7 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         // MONITOR_P (pid target) -- remote process monitors a local one.
         // Name-targeted monitors are forwarded as MonitorPName for the
-        // scheduler to resolve (collect_dist_events has no ProcessTable).
+        // scheduler to resolve because collection has no resident authority.
         // -------------------------------------------------------------------
         DistMessage::MonitorP { from, to, ref_ } => match to {
             MonitorTarget::Pid(target_pid) => {
@@ -907,7 +906,7 @@ pub fn collect_dist_events_for_recipient(
                 Ok(true)
             }
             MonitorTarget::Name(name) => {
-                // The collect path has no ProcessTable; pass the name
+                // The collect path has no resident authority; pass the name
                 // through as MonitorPName for the scheduler's drain.
                 //
                 // OTP: dist.c:2375-2378 -- `erts_whereis_name_to_id`
@@ -950,8 +949,9 @@ pub fn collect_dist_events_for_recipient(
                 Ok(true)
             }
             MonitorTarget::Name(name) => {
-                // The collect path has no ProcessTable; pass the name through as
-                // DemonitorPName for the scheduler's drain to resolve + remove.
+                // The collect path has no resident authority; pass the name
+                // through as DemonitorPName for the scheduler's drain to
+                // resolve and remove.
                 //
                 // OTP: dist.c:2440-2456 -- `is_atom(watched)` looks up the
                 // name-keyed monitor by ref and deletes it.
@@ -1135,9 +1135,9 @@ pub fn collect_dist_events_for_recipient(
         //
         // OTP 24+ alias delivery: the sender ships a message to an alias
         // `ErlRef` (created by `erlang:alias/1` or `monitor/3` with the
-        // `{alias,...}` option). The local `ProcessTable::alias_table` maps
-        // the ref to the owning pid. If the alias has been deregistered the
-        // message is silently dropped at apply time.
+        // `{alias,...}` option). The resident owner's alias registry maps the
+        // ref to the owning pid. If the alias has been deregistered the message
+        // is silently dropped at apply time.
         //
         // OTP citation: `dist.c:2555-2576` (receive handler).
         // -------------------------------------------------------------------
@@ -1477,8 +1477,9 @@ pub fn collect_dist_events_for_recipient(
                     });
                     Ok(true)
                 }
-                // Name-targeted exit: the collect path has no ProcessTable, so
-                // it cannot resolve the name. Push DistEvent::RegExit; the
+                // Name-targeted exit: the collect path has no resident
+                // authority, so it cannot resolve the name. Push
+                // DistEvent::RegExit; the
                 // scheduler drain resolves `name` via whereis and pushes the
                 // exit (or drops if the name names no live local pid -- OTP
                 // drops, no noproc reply). EXIT2 semantics (not link-propagated).
@@ -1541,10 +1542,11 @@ pub fn collect_dist_events_for_recipient(
 }
 
 // ---------------------------------------------------------------------------
-// apply_events_to_table -- apply a batch of DistEvents to ProcessTable
+// apply_events_to_table: standalone ProcessTable reference application
 // ---------------------------------------------------------------------------
 
-/// Outcome of applying a batch of [`DistEvent`]s to the local `ProcessTable`.
+/// Outcome of applying a batch of [`DistEvent`]s to a standalone
+/// `ProcessTable` reference backend.
 ///
 /// Carries both the wire-level reply messages that must be flushed back over
 /// the connection AND a count of events that produced an observable effect.
@@ -1563,8 +1565,8 @@ pub struct ApplyOutcome {
     /// `(local_child, remote_parent)` link pairs established by a
     /// `SPAWN_REQUEST` carrying the link option. The caller inserts each into
     /// the peer connection's `dist_links` so the reverse `DOP_EXIT` fires when
-    /// the local child exits (the process table has no handle to the
-    /// per-connection table).
+    /// the local child exits (the reference backend has no handle to the
+    /// per-connection state).
     pub spawn_links: Vec<(DreamPid, erly_symbols::Pid)>,
     /// `(spawn_ref, local_child, remote_watcher)` monitor triples established
     /// by a `SPAWN_REQUEST` carrying the monitor option. The caller inserts
@@ -1587,10 +1589,11 @@ pub struct ApplyOutcome {
     pub spawn_reply_actions: Vec<DistSpawnReplyAction>,
 }
 
-/// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
+/// Apply a batch of [`DistEvent`]s to a standalone `ProcessTable` reference
+/// backend.
 ///
 /// This is the receiving half of `collect_dist_events`: it performs
-/// `ProcessTable` mutations from retained `DistEvent` values rather than
+/// reference-backend mutations from retained `DistEvent` values rather than
 /// reinterpreting raw wire messages.
 ///
 /// # Return value
@@ -1651,7 +1654,7 @@ pub fn apply_events_to_table(
             } => {
                 // `to` retained exact-current provenance at collect time.
                 // `deliver_external_user` validates that wrapper against the
-                // process table and returns true when the pid is live -- false
+                // standalone table and returns true when the pid is live. False
                 // is a silent drop (dead pid) and does not count as routed.
                 //
                 // Inbound `DOP_SEND` (op 2) / `DOP_SEND_TT` (op 12) is a USER
@@ -1843,7 +1846,8 @@ pub fn apply_events_to_table(
                 let DistMonitorRecipient::Process(to) = recipient else {
                     // Off-VM completions are consumed by the scheduler-facing
                     // persistent-inbox path. This compatibility apply helper
-                    // has only a ProcessTable and therefore no channel owner.
+                    // has only a standalone ProcessTable and therefore no
+                    // channel owner.
                     continue;
                 };
                 // Exact-current locality was classified at collect time.
@@ -1998,7 +2002,8 @@ pub fn apply_events_to_table(
 
             // AliasSend -- deliver a message via a process alias.
             //
-            // Resolve `alias` in the ProcessTable's alias_table; deliver to
+            // Resolve `alias` in the standalone ProcessTable's alias registry;
+            // deliver to
             // the owning pid if found.  Silent drop if the alias was deregistered,
             // matching OTP `erts_proc_sig_send_alias_msg` (alias absent = no-op).
             //
@@ -2090,7 +2095,7 @@ pub fn apply_events_to_table(
 
                 // Transport-neutral application (shared with the sched
                 // inbox-drain path). Spawns the child locally without
-                // requiring the remote parent in the local table and records
+                // requiring the remote parent in the standalone table and records
                 // the link in the child's link set when requested.
                 let reply = match table.apply_dist_spawn_request(
                     &from_inner,
@@ -2112,8 +2117,8 @@ pub fn apply_events_to_table(
                         // legacy single-peer path (`route_events`) owns the
                         // PeerConnection's `dist_links`; it inserts the
                         // (child, remote_parent) pair from `ApplyOutcome` after
-                        // this returns (it cannot be reached from here -- the
-                        // process table has no handle to the connection table).
+                        // this returns because the standalone table has no
+                        // handle to the connection state.
                         // Bit 0 (link_setup) per `dist.h:185`
                         // ERTS_DIST_SPAWN_FLAG_LINK.
                         if link_setup {
@@ -2533,8 +2538,8 @@ fn deliver_nodeup(
 /// `{nodedown, Node}` messages (monitor_nodes subscribers) to `table`.
 ///
 /// Called from [`apply_events_to_table`] for `DistEvent::NodeDown` events.
-/// Mirrors the scheduler's `apply_nodedown_to_table`.
-// Mirrors every NodeDown event field at the direct ProcessTable compatibility
+/// Mirrors the scheduler's resident nodedown application.
+// Mirrors every NodeDown event field at the standalone ProcessTable reference
 // seam; grouping unrelated booleans only to shorten the signature obscures the
 // event contract.
 #[allow(clippy::too_many_arguments)]
@@ -3157,7 +3162,7 @@ mod tests {
     ///
     /// The apply side must not infer authority from the wrapper's visible node
     /// or creation. This test mints the event target from the same domain as the
-    /// process table and confirms delivery through the exact local capability.
+    /// standalone table and confirms delivery through the exact local capability.
     #[test]
     fn apply_events_to_table_does_not_double_strip() {
         use dreamvm_resources::DistEvent;
@@ -3627,7 +3632,7 @@ mod tests {
     ///
     /// OTP: `dist.c case DOP_LINK` -- `erts_proc_sig_send_link`.
     /// The local pid (`to`) retains its wire incarnation while the wrapper
-    /// carries the capability needed by the scheduler's process-table lookup.
+    /// carries the capability needed by the scheduler's resident lookup.
     #[test]
     fn collect_link_classifies_exact_current_local_target() {
         use dreamvm_resources::DistEvent;
@@ -3752,7 +3757,7 @@ mod tests {
     /// `MONITOR_P` with a name target pushes a `DistEvent::MonitorPName`.
     ///
     /// Name-targeted monitors are forwarded as `MonitorPName` for the
-    /// scheduler to resolve (collect_dist_events has no ProcessTable).
+    /// scheduler to resolve because collection has no resident authority.
     ///
     /// OTP `dist.c:2375-2378`: `is_atom(watched)` branch.
     #[test]
@@ -4039,7 +4044,7 @@ mod tests {
 
     /// ALTACT_SIG_SEND with is_exit=true + Name target pushes a
     /// `DistEvent::RegExit` carrying the name + sender + reason for the
-    /// scheduler drain to resolve (no ProcessTable in the collect path).
+    /// scheduler drain to resolve because collection has no resident authority.
     ///
     /// OTP: dist.c:2654-2683 (NAME flag -> whereis; EXIT flag ->
     /// erts_proc_sig_send_dist_exit).
@@ -4831,11 +4836,12 @@ mod tests {
     //
     // BEAM-compat regression: both SPAWN_REQUEST adapters used to call
     // `try_spawn_link(remote_parent, ...)`, which requires the parent in the
-    // LOCAL table and returned `Ok(None)` for a remote pid -- so a
+    // standalone local table and returned `Ok(None)` for a remote pid, so a
     // `spawn_link(Node, M, F, A)` from a C BEAM peer never linked, and the two
     // adapters even disagreed on the error (router `badarg` vs sched
     // `system_limit`). The fix routes both through
-    // `ProcessTable::apply_dist_spawn_request`.
+    // standalone `ProcessTable::apply_dist_spawn_request` reference path and
+    // the scheduler's resident operation.
     //
     // OTP: `erl_process.c::erl_create_process` creates the child + a DIST_PROC
     // link to the remote parent (~13061); the reply sets

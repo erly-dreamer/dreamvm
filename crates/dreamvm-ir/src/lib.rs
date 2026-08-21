@@ -398,7 +398,7 @@ impl ExtFunc {
     /// (for example `erlang:monitor/3`, `erlang:demonitor/2`, `erlang:self/0`).
     /// The interpreter consumes the index only after the ordered intercept
     /// chain, then dispatches through `ProcessBifTable` with the live caller
-    /// process and `ProcessTable` context.
+    /// process and scoped resident-operation context.
     pub fn process_bif_index(&self) -> Option<u32> {
         let raw = self.bif_slot?.get();
         if raw & Self::PROCESS_TAG != 0 {
@@ -1138,9 +1138,9 @@ pub enum Instruction {
     /// `erlang:send/2`). This is the instruction emitted for the `!` operator
     /// in compiled Erlang code.
     ///
-    /// Requires process-table access (via `ProcessBifCtx`); if `proc_ctx` is
-    /// `None` at dispatch time, the instruction is treated as an unresolvable
-    /// error.
+    /// Requires call-scoped resident operations via `ProcessBifCtx`; if
+    /// `proc_ctx` is `None` at dispatch time, the instruction is treated as an
+    /// unresolvable error.
     Send,
 
     /// `loop_rec {fail, dst}` -- receive-loop entry.
@@ -1181,7 +1181,7 @@ pub enum Instruction {
     /// `wait {start}` -- block the process until a message arrives.
     ///
     /// Suspends the current process. The scheduler parks the process; when a
-    /// message is delivered (via `ProcessTable::send`) the process is woken
+    /// message is delivered through resident process authority, the process is woken
     /// and jumps to `start` (the top of the receive loop).
     ///
     /// OTP reference: `msg_instrs.tab` `wait/1`.

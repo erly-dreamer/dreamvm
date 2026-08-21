@@ -58,9 +58,10 @@ fn install_io_host_registers_group_leader_additively() {
     // Drain the HostOp::Register so the name resolves.
     let _ = sched.run_one();
 
-    let resolved = sched
-        .process_table()
-        .whereis_name(&AtomIndex::pack(atom("group_leader"), 0, 0));
+    let resolved =
+        sched
+            .process_services()
+            .whereis_name(&AtomIndex::pack(atom("group_leader"), 0, 0));
     assert_eq!(
         resolved,
         Some(RegName::Pid(supervisor_pid.clone())),
@@ -75,7 +76,7 @@ fn install_io_host_registers_group_leader_additively() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
-        sched.process_table().get(&supervisor_pid).is_some(),
+        sched.test_contains_resident(&supervisor_pid),
         "the additive io device must stay alive across scheduler slots"
     );
 }

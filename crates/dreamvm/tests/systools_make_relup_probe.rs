@@ -407,29 +407,7 @@ fn systools_make_relup_term_bytes_match_c_beam() {
         "oracle relup bytes must be non-empty"
     );
 
-    // ---- Boot DREAM's kernel ----------------------------------------------
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the make_relup probe");
-
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "systools_make_relup_driver",
-        dreamvm_test_fixtures::fixture_bytes("systools_make_relup_driver"),
-    );
-
     // ---- Run make_relup on DREAM ------------------------------------------
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
     let to_arg = OffHeapTerm::detach(&charlist_from_str(to_stem.to_str().expect("to stem utf8")));
     let from_arg = OffHeapTerm::detach(&charlist_from_str(
         from_stem.to_str().expect("from stem utf8"),
@@ -441,6 +419,26 @@ fn systools_make_relup_term_bytes_match_c_beam() {
             .name("systools-make-relup-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the make_relup probe");
+
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "systools_make_relup_driver",
+                    dreamvm_test_fixtures::fixture_bytes("systools_make_relup_driver"),
+                );
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

@@ -2,21 +2,25 @@
 
 Status: Selected by the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+The production resident, lease, lane, root, and close cut is complete. Live
+resident transfer remains future work.
 
 ## Purpose
 
-This is the process half of the C0 runtime-authority inventory. It names every
-current production entry that can allocate, admit, locate, wake, inspect, move,
-close, or publish work for a BEAM process. Each entry is mapped to the C3 PID,
+This is the process half of the C0 runtime-authority inventory. It preserves
+the entry census used to cut every production path that could allocate, admit,
+locate, wake, inspect, close, or publish work for a BEAM process. Each entry is
+mapped to the C3 PID,
 `ArrivalCell`, boxed resident, `RunLease`, wake, close, and transfer authorities
 selected by
 [ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md).
-The contract is closed; production integration and bridge deletion remain.
+The resident integration and bridge-deletion cut is complete. Owner-granted
+movement and its transfer frontier and recovery ledger remain unintegrated.
 
-The inventory records current code and selected authority separately. A row is
-not evidence that C3 is implemented. A row leaves this file only when its
-current bridge is deleted or the entry is proved to be outside process
-authority and linked to its exact VM-level owner.
+The row-by-row `Current entries` and `Current authority` fields below preserve
+the pre-cut source census for accountability. They are not current production
+claims after the checkpoint in the next section. Rows remain here so future
+work cannot accidentally restore a deleted authority through an old entry.
 
 The term payload and native publication inventories have different owners.
 This page references, but does not repeat, the
@@ -27,35 +31,60 @@ or the publication and statepoint details in the
 selected state machines. This page supplies the concrete production frontier
 needed to adopt them.
 
+## Production C3 checkpoint
+
+`ProcessKernel` now owns one resident-independent `ProcessState` and one
+scheduler-local `ResidentStore`. The Store owns one stable slot and boxed
+`ResidentBody` per process, including its BEAM `Task` when present, plus the
+sole parked, queued, leased, or closing membership. Exact non-cloneable
+`RunLease` drives BEAM slots and scopes resident mutation, inspection, and GC
+root enumeration.
+
+Production has no `Pool`, `PriorityQueue`, task map, raw scheduler
+`ProcessTable` accessor, or table-backed `ResidentOps` bind. The standalone
+`ProcessTable` remains the process-layer reference backend and direct-test
+fixture. Native host and fiber residents remain parked and are exact-leased
+only while their attachment is driven; they never enter BEAM lanes.
+
+Exit, halt, construction rollback, and owner shutdown use composite terminal
+selection and close. Shutdown recovers an unwind-abandoned body, attempts every
+resident on its owner thread, and retains the first panic until attachment and
+external-owner cleanup, `Exited` publication, body destruction, directory
+death, and `+P` release are settled. The former inline continuation, raw
+fast-resume probes, and duplicate fiber-drive gates are deleted. Ordinary Store
+selection remains conservative until an exact expected-resident selector can
+prove its fairness.
+
 ## Reading the rows
 
 Every row has the same fields:
 
-- **Current entries** names concrete source files, types, functions, or enum
-  variants. A named enum followed by its variants is exhaustive at this
-  revision.
-- **Current authority** identifies the object which can mutate or publish the
-  state today.
+- **Current entries** is the historical field name for concrete pre-cut source
+  files, types, functions, or enum variants. A named enum followed by its
+  variants was exhaustive at the cut revision.
+- **Current authority** records the pre-cut object which could mutate or
+  publish the state. The production checkpoint above supersedes it.
 - **C3 authority** maps the entry to the selected PID lifecycle slot,
   `ArrivalCell`, scheduler-local stable slot and boxed-body cohort with one
   exhaustive execution kind, non-cloneable `RunLease`, monotonic wake frontier,
   or consuming close and transfer authority.
 - **Required law** records VM domain, PID and route generation, admission, and
   ordering requirements.
-- **Bridge or deletion** names what must disappear or become incapable of
-  bypassing the selected authority.
+- **Bridge or deletion** records the cut obligation. A `Cut result` field says
+  how production discharged it; otherwise the obligation belongs to later
+  movement or continuation work.
 - **VM and density risk** prevents a many-VM fix from taxing the common one-VM
   path or growing every lightweight process.
 - **Evidence** points to the exact implementation, design, or test surface
   which supports the current statement. It does not claim missing production
   proof.
 
-`MAPPED` means the target authority was already selected before ADR 0043 even
-though integration may be missing. `CONTRACT-CLOSED` means ADR 0043 now defines
-the exact logical join for a formerly open entry while its production consumer
-and bridge deletion remain missing. For VM, node, scheduler, or resource
-control, only the exact PID-targeted consequence enters per-PID authority; the
-non-PID owner remains separate.
+`MAPPED` and `CONTRACT-CLOSED` are selection-era labels. They identify whether
+the target authority predated ADR 0043 or the ADR closed a formerly open join;
+they no longer imply that resident integration is missing. For VM, node,
+scheduler, or resource control, only the exact PID-targeted consequence enters
+per-PID authority; the non-PID owner remains separate.
+`CUTOVER-COMPLETE` marks a row whose production resident bridge is deleted.
 
 ## PID allocation, admission, residency, and close
 
@@ -578,7 +607,7 @@ non-PID owner remains separate.
   separate environment, registry, distribution, or quiescence authority and
   may only emit PID consequences through arrival admission. ADR 0045 adds one
   exact-pid process-owned apply effect for a live native caller. It carries the
-  target, owned arguments, exception edge, parked parent attachment, and one
+  target, owned arguments, exception edge, process-owned parent continuation, and one
   terminal into that caller's resident. Off-VM and explicitly isolated eval
   remain VM-scoped operations which create a real process.
 - **Required law:** `HostOpSender` keeps its VM identity capability. Send and
@@ -977,8 +1006,9 @@ non-PID owner remains separate.
   That payload pins transfer and final-thread destruction when required, but
   only `RunLease` may mutate resident state. Explicit isolated completion still
   returns through exact arrival admission and wake. ADR 0045's ordinary fiber
-  apply instead publishes the fiber as the parked parent attachment and makes
-  BEAM the active mode of the same resident and pid.
+  apply requires a process-owned parent continuation before BEAM can become
+  the active mode of the same resident and pid; it does not install a parallel
+  resident attachment.
 - **Required law:** final-thread polling and drop remain enforced. Every route
   carries VM and PID generation. Completion, exception, cancellation, process
   exit, route loss, and VM teardown consume one owner. A pinned external fiber
@@ -1144,12 +1174,15 @@ non-PID owner remains separate.
   [owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md)
   and [owner/run-transfer lease tournament](../../perf/experiments/run-transfer-lease-tournament.md).
 
-### P15. Task, resident, queue, and execution ownership (`MAPPED`)
+### P15. Task, resident, queue, and execution ownership (`CUTOVER-COMPLETE`)
 
-- **Current entries:** `crates/dreamvm-process/src/table.rs`: `LocalPidMap` and
-  `ProcessTable`, including the resident access and iteration methods in P02;
-  `crates/dreamvm-sched/src/beam.rs`:
-  `DirectSpawnError` and `Scheduler::{process_table, process_table_mut}`;
+- **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
+  `ProcessKernel` and its exact resident selection and composite-close paths;
+  `crates/dreamvm-sched/src/resident_store.rs`:
+  `ResidentStore`, `ResidentBody`, `ResidentExecution`, `RunLease`, intrusive
+  run lanes, and exact close transactions;
+  `crates/dreamvm-sched/src/beam.rs`: `Scheduler`, `DirectSpawnError`, and the
+  scoped Store-backed test observations;
   `crates/dreamvm-sched/src/host_attachment.rs`:
   `HostAttachmentStore`, `HostAttachmentKey`, and
   `PreparedHostAttachment`;
@@ -1158,54 +1191,38 @@ non-PID owner remains separate.
   `crates/dreamvm-interp/src/lib.rs`: `ProcessBifCtx::resident_ops`;
   `crates/dreamvm-rust-process/src/host.rs`:
   `DriveRustProcess::drive` and the private ResidentOps-driven host core;
-  `crates/dreamvm-sched/src/pool.rs`: `Pool`, its `tasks`,
-  `in_queue`, and `run_queue` fields, and
-  `PreparedDirectTaskAdmission`, `SeatedDirectTask`, and
-  `PreparedPendingSpawnTaskAdmission`, `SeatedPendingSpawnTask`, and
-  `Pool::{prepare_direct_task_admission,
-  prepare_pending_spawn_task_admission, get_task_mut, split_task_gc_roots,
-  remove_task}`;
   `crates/dreamvm-sched/src/task.rs`: `Task`;
   `crates/dreamvm-sched/src/run_loop/mod.rs`:
-  `ReservedBeamProcess` and
+  `ReservedBeamProcess`, exact active-BEAM scopes, and
   `Scheduler::{try_spawn, try_spawn_module_arc, spawn, spawn_module_arc,
-  run_one}`;
-  shadow types in `pid_layout_tournament.rs`:
-  `ArrivalCellLayout`, `BoxedResidentEntryLayout`, and
-  `ResidentBodyLayout`; shadow types in `run_transfer_tournament.rs`:
-  `ShadowResidentBody`, `ResidentOwner`, and `RunLease`.
-- **Current authority:** `Process` and `Task` live by value in separate hash
-  maps. Runnable membership is a third store. A scheduler slot coordinates
-  mutable borrows by convention; no production `RunLease` exists. Scheduler
-  and native-kernel accessors still expose the whole process table. Process BIF
-  and scheduler-hosted Rust callbacks instead receive call-scoped
-  `ResidentOps`; native-host driving atomically takes an owned message and its
-  inline trace token without exposing storage. One concrete scheduler-local
-  `HostAttachmentStore` now owns opaque Rust hosts and their closed startup
-  gates under exact VM-validated PID, directory, and attachment generations.
-  It preserves insertion-order drive and terminal drop, while the remaining
-  gate map and native-fiber registry are fiber-only. This is a surviving
-  attachment owner for the later boxed resident, not the resident itself.
-  Ordinary direct admission
-  now composes move-only exact table, pool, joined publication-shard, and
-  optional static-placement reservations until a private task is ready. Its
-  no-error tail still installs those separate stores sequentially and therefore
-  is a foundation for, not completion of, the boxed-resident transaction.
-  Pending-spawn activation uses the same private-seat shape: exact directory
-  activation is generation-bound and precedes the `in_queue` claim plus
-  owner-queue token. Deterministic failpoint tests inspect both former
-  publication windows and find no externally removable token; abandonment
-  restores `Created` with no pool residue.
+  run_one}`.
+- **Current authority:** `ProcessKernel` owns `ProcessState` and one
+  scheduler-local `ResidentStore`. The Store owns each boxed `ResidentBody`,
+  its exhaustive execution kind, BEAM Task, exact queue membership, and
+  intrusive lane links. Every BEAM slot and every native drive or terminal
+  operation uses an exact `RunLease`. Process BIF and hosted Rust callbacks
+  receive only call-scoped `ResidentOps`; native-host driving takes an owned
+  message and trace token without exposing storage. Exact-generation host and
+  fiber registries own external payloads, while composite close validates and
+  consumes the Store, attachment, startup cleanup, directory, and `+P` join.
+  Raw scheduler table accessors, `Pool`, task-map lookup, and table-backed
+  callback binds are deleted.
+- **Cut result:** `ProcessKernel` now owns `ProcessState` and `ResidentStore`.
+  The Store owns the boxed body, exhaustive execution association, BEAM task,
+  pending indexes, and intrusive lane membership. Production raw table
+  accessors, `Pool`, `PriorityQueue`, task-map lookup, and table-backed
+  `ResidentOps` binds are deleted. Every BEAM slot is selected and driven by an
+  exact `RunLease`; native attachment drive leases a parked resident and
+  restores it without BEAM-lane admission.
 - **C3 authority:** one scheduler-local `ResidentStore` owns the complete
   process as one exact stable slot and boxed-body cohort with one exhaustive
   execution kind: post-seat `PendingSpawn`, `Taskless`, lazy out-of-line
   `Beam`, active `RustHost`, or active `Fiber`. Pending BEAM owns the moved
   `SpawnIntent`; pending Rust hosts and fibers own the exact attachment plus
-  their closed activation, generation, and cleanup baton. A BEAM-active
-  resident may retain at most its exact parked Rust-host or fiber parent
-  attachment. The real task owns async, yielding, native-recursion, generated,
-  and JIT resume state; there is no generic native or standalone continuation
-  arm. The local exact-generation cohort owns one queue membership. One
+  their closed activation, generation, and cleanup baton. The real task owns
+  async, yielding, native-recursion, generated, and JIT resume state; there is
+  no generic native, parked-parent attachment, or standalone continuation arm.
+  The local exact-generation cohort owns one queue membership. One
   non-cloneable thread-bound `RunLease` is the sole mutable
   execution, collection, inspection, close-preparation, and
   transfer-quiescence borrow. Exact-generation host or fiber attachment stores
@@ -1216,22 +1233,17 @@ non-PID owner remains separate.
   activation, GC, inspection, close, or transfer. Same-owner lookup avoids the
   shared directory. Public scheduler and BIF APIs receive narrow operation
   capabilities; none can turn a table borrow into an untracked resident lease.
-- **Bridge or deletion:** first extract a narrow `ProcessServices` boundary
-  from `ProcessTable`, `ProcessKernel`, and `Scheduler`, preserving registry,
-  timer, resource, distribution, host, code, and topology operations without
-  resident authority. Then replace both maps and independent membership with
-  one local resident index. Replace both `process_table_mut` accessors with
-  leased resident operations and those narrow services; keep read-only stopped
-  snapshots separate from live resident access. Replace the table-backed
-  `ResidentOps` bind behind process BIFs and native-host driving with the lease
-  projection, then remove compatibility authority mints after every execution
-  and GC caller requires `RunLease`.
+- **Bridge or deletion:** complete. The narrow service boundary and Store-backed
+  callback projections replace raw scheduler table access. The separate task
+  map, pool lanes, compatibility authority mints, parked-parent attachment
+  precursor, and compiled layout and transfer tournament kernels are deleted.
+  Read-only stopped snapshots remain separate from live resident authority.
 - **VM and density risk:** charge box allocation, local index buckets, queue
   membership, and first-destination cache or NUMA touches. Do not add stable
   shared-owner access to each local slot. Preserve lazy rare process state.
-- **Evidence:** the named production and shadow sources;
+- **Evidence:** the named production sources;
   `crates/dreamvm-sched/tests/gc_root_observation.rs`;
-  the two selected tournament documents cited in P14.
+  the two historical selection documents cited in P14.
 
 ### P16. Scheduler control and process-control signals (`CONTRACT-CLOSED`)
 
@@ -1338,7 +1350,7 @@ non-PID owner remains separate.
 
 ## Inspection, collection, close, and teardown
 
-### P18. Inspection and garbage collection (`MAPPED`)
+### P18. Inspection and garbage collection (`CUTOVER-COMPLETE`)
 
 - **Current entries:** `CrossSchedSignal::{IntrospectRequest,
   IntrospectReply, CheckProcessCode, SystemTask}` and `IntrospectReply` from
@@ -1402,6 +1414,12 @@ non-PID owner remains separate.
   owned PID and process-snapshot capture before resolving current functions
   from the task pool. This covers proc-info, process-killer, and multipart
   process-list consumers without changing their fanout authority.
+- **Cut result:** Store field-exhaustiveness and `ResidentBody` execution
+  exhaustiveness jointly mint root authority only while the exact resident is
+  leased. `ProcessState` contributes only its separately exhaustive detached
+  state and timer roots. Running BEAM, parked, taskless, diagnostic, and memory
+  consumers use scoped Store operations and return owned values; no task map,
+  raw table borrow, or alternate taskless mutation authority remains.
 - **C3 authority:** `RunLease` is the only authority for running and stopped
   inspection, root enumeration, GC, and taskless resident mutation. Reply
   publication returns through the requester's exact `ArrivalCell`.
@@ -1446,13 +1464,15 @@ non-PID owner remains separate.
   absent, and stale summary-query coverage; the resident-ops
   source guard.
 
-### P19. Process close and resource cleanup (`CONTRACT-CLOSED`)
+### P19. Process close and resource cleanup (`CUTOVER-COMPLETE`)
 
 - **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
-  `ProcessKernel::{terminate_native_home, exit_process, terminate_process,
-  remove_process_halted, reap_failed_process_home_spawn,
+  `ProcessKernel::{exit_process, terminate_process,
+  reap_failed_process_home_spawn,
   reap_failed_hosted_service_start}`; `crates/dreamvm-sched/src/beam.rs`:
-  `Scheduler::terminate_process`; `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
+  `Scheduler::{terminate_process, reap_failed_process_home_spawn,
+  reap_failed_hosted_service_start}`;
+  `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
   `close_owned_ports`, `close_owned_ports_with_reason`,
   `cleanup_owned_ets_tables`,
   `cleanup_owned_resources`, and `terminate_process_immediately`;
@@ -1461,13 +1481,20 @@ non-PID owner remains separate.
   `crates/dreamvm-process/src/table.rs`:
   `ProcessTable::{exit_process, remove_process_halted}` and producer closure
   from P04.
-- **Current authority:** process-table exit performs lifecycle relationships
-  and registry cleanup, while scheduler wrappers separately remove tasks,
-  routes, ports, sockets, ETS, resources, traps, timers, and native owners.
-  Failed native-home and hosted-service construction have additional rollback
-  methods. Port close, child-EOF removal, owner-close, immediate termination,
-  and rollback can each retire only part of that state. Low-level callers can
-  invoke table exit without the scheduler epilogue.
+- **Current authority:** production terminal selection belongs to
+  `ProcessKernel` and consumes one exact Store lease through the common
+  lifecycle walk and the attachment, startup, placement, and resource cleanup
+  joins. Scheduler entry points supply environment-owned cleanup before that
+  composite close. The standalone `ProcessTable` owns only its reference
+  backend rows and consumes the same common walk without becoming a production
+  scheduler authority.
+- **Cut result:** production has no table-only exit caller. One composite
+  terminal path prevalidates the exact attachment, resource owner, startup
+  ticket, and external cleanup, consumes the selected lease into close, marks
+  the process `Exited` before body destruction, and settles directory death and
+  `+P` release. It contains destructor panics until the lifecycle obligation is
+  complete. Standalone `ProcessTable` exit remains only the layer-6 reference
+  backend.
 - **C3 authority:** one terminal owner consumes close authority mutually
   exclusive with a live `RunLease` or resident flight. It closes arrival
   admission, waits for or classifies accepted reservations, drains or retires
@@ -1541,6 +1568,13 @@ non-PID owner remains separate.
   `ResidentExitWatch` into the decision. Shared live-set membership keeps local
   pending, active, and exiting publications and sibling residents pending until
   exact removal without retaining resident authority or state between polls.
+- **Cut result:** each scheduler owner recovers any unwind-abandoned resident,
+  snapshots its Store live set, and applies composite close to every resident
+  on the home thread. It retains the chronologically first panic until every
+  selected resident has been attempted. Host and fiber attachments are
+  terminalized and destroyed before the owner thread exits. VM-level service
+  fences and worker joins remain outside `RunLease` and keep their existing
+  facade-specific owners.
 - **C3 authority:** VM teardown consumes one VM terminal ledger. It closes new
   external ingress, drains the source and wake frontiers, consumes or recovers
   every outstanding resident-quiescence, owner-grant, flight, recovery, and
@@ -1584,17 +1618,15 @@ non-PID owner remains separate.
 
 ## Unsafe and feature-gate ledger
 
-These are the current unsafe process or resident seams which C3 must either
-retain with fresh ADR 0009 evidence or remove. Term-family and native-code
-emission unsafe are owned by their separate inventories.
+These are the unsafe process or resident seams after the C3 cut. Term-family
+and native-code emission unsafe are owned by their separate inventories.
 
 | Seam | Gate | Current safety claim | C3 disposition |
 | --- | --- | --- | --- |
-| `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves its process regions, raw terms, pool, and port table as one exclusive graph; it is not `Sync`. | Re-audit against the boxed resident and `RunLease`. Prefer a safe `Send` resident owner; retain only if the scheduler still contains a self-referential or raw-term ownership graph. |
-| `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The native kernel moves its table, regions, raw terms, hosts, and fibers as one exclusive graph; it is not `Sync`. | Re-audit or delete after native hosts and fibers attach to one resident lifecycle. It cannot certify a parallel process owner. |
-| `unsafe impl Send for FiberFuture` in `crates/dreamvm-fiber/src/future.rs` | Always compiled, locally allowed | Poll and drop stay on the final scheduler thread even though the unstarted owner can move. | Retain only for the external fiber stack owner, with the same thread-pin proof. It never grants resident mutation or migration. |
-| Arena resident construction and result installation in `dreamvm-process` and `dreamvm-sched` | `unsafe-arena` | Local annotations call process-arena allocation or install already-resident results while the scheduler owns the process graph. | C1 and C3 must expose these operations only under the exact heap authority and `RunLease`; replacement arena evidence is fresh, not inherited. |
-| `Pool::has_runnable_raw`, `SchedulerIo::cross_sched_quiet_raw`, `ProcessKernel::native_drivers_empty_raw`, and `fast_resume_scheduler_quiet_erased` | `unsafe-jit` | A worker-local raw pointer reads fields disjoint from the slot's mutable task, table, port, and halt borrows during native resume. The driver projection covers both resident Rust hosts and the nonresident file-device service. | Rebuild the quiet predicate from `RunLease` and explicit frontier capabilities. Delete raw projections if the resident join makes the disjoint borrows expressible safely. |
+| `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves `ProcessKernel`, `ResidentStore`, boxed tasks and their raw heap terms, I/O, ports, and attachments as one exclusive graph before the Store claims its home thread; it is not `Sync`. A claimed live graph never moves again. | Retained with the joined ownership graph and move-before-first-run tripwire. A fully drained empty fixture may return only after its owner thread joins. It grants no independent resident movement. |
+| `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The complete kernel moves its Store, raw term roots, and exact host and fiber attachment registries once before the Store claims its home thread; it is not `Sync`. | Retained for the complete graph only. Native owners cannot move independently or become a parallel resident owner. |
+| `unsafe impl Send for FiberFuture` in `crates/dreamvm-fiber/src/future.rs` | Always compiled, locally allowed | The complete unclaimed scheduler may move before first run. Store home claim then keeps fiber boot, poll, close, and drop on the final scheduler thread. | Retain only for the external fiber stack owner, with the same thread-pin proof. It never grants resident mutation or migration. |
+| Arena resident construction and result installation in `dreamvm-process` and `dreamvm-sched` | `unsafe-arena` | Local annotations call process-arena allocation or install already-resident results while the scheduler owns the process graph. | C3 exposes resident collection only under exact `RunLease` root authority. C1 replacement evidence remains fresh and separate. |
 
 The relevant feature boundaries are:
 
@@ -1603,49 +1635,35 @@ The relevant feature boundaries are:
 - `dreamvm-process/term-heap-kernel-migration` and
   `dreamvm-sched/term-heap-kernel-migration`, the temporary whole-stack term
   vertical rather than a per-process mode;
-- `dreamvm-sched/{balancing-tournament,pid-layout-tournament,
-  run-transfer-tournament}`, shadow evidence only and not production behavior;
-- `dreamvm-sched/unsafe-jit`, which installs the worker-local native-resume
-  probe and raw readers; and
+- `dreamvm-sched/balancing-tournament`, a direct-crate shadow only; the
+  completed PID-layout and run-transfer tournament kernels are deleted while
+  their durable reports remain;
+- `dreamvm-sched/unsafe-jit`, which does not restore the deleted raw
+  fast-resume or quiet-state probes; and
 - `fault-inject` and `test-observability`, which compile race hooks or counters
   out of ordinary production builds.
 
-## Contract-closed joins which block C3 implementation
+## Cut status and remaining work
 
-ADR 0043 closes the logical design for the formerly open joins below. They
-remain production integration and bridge-deletion work, not reasons to reopen
-PID, resident, wake, close, or transfer authority:
+The production cut closes the allocation transaction, typed host-child seat,
+Store-backed PID consequences, exact local timer application, host and fiber
+association, lease-scoped roots and inspection, and unified resident close.
+Raw table, task-map, run-queue, and partial terminal bridges are deleted.
 
-1. **Allocation transaction:** join process admission, non-wrapping PID
-   exhaustion, directory generation, `Reserved -> PendingSpawn -> Active`,
-   side-registry publication, and failure close in P01.
-2. **Non-PID fanout:** split host, distribution, OS-signal, port, scheduler,
-   and VM control from the exact PID consequences they emit in P07a, P07b,
-   P08, P10, P16, and P20. Every substrate query retains its classified
-   effect, lifecycle, service, inspection, or fanout authority and reply
-   terminal.
-3. **Host child transaction:** replace unrestricted child factories with one
-   typed reservation, seating, activation, initialization, reply, claim, and
-   close transaction in P07c.
-4. **Timer ownership:** retain either resident-local or VM-service physical
-   placement for non-receive timers, but make every target exact-generation,
-   fire through arrival admission, and close through one terminal in P09.
-5. **Fiber association:** implement the selected one-to-one exact-generation
-   association and close order between the `Fiber` resident, pinned external
-   stack attachment, bootstrap, and transient apply routes in P12.
-6. **Production owner grant:** seal the boxed resident as the generic transfer
-   payload and wire demand, consuming `ResidentQuiescence`, causal transfer
-   fences, recovery, routing, ingress reconciliation, and runnable publication
-   in P14.
-7. **Unified close and teardown:** make table-only exit incapable of bypassing
-   scheduler and subsystem cleanup, then prove the VM-wide terminal ledger in
-   P19 and P20.
+The remaining ADR 0043 work is owner-granted live movement. It must seal one
+complete boxed resident as the transfer payload and join demand, consuming
+resident quiescence, causal transfer fences, bounded recovery, routing, ingress
+reconciliation, and runnable publication from P14. A pinned host or fiber
+attachment remains ineligible until its final thread terminalizes it; generic
+recovery cannot take that payload.
 
-Every other row has a selected authority mapping. These joins are core C3
-implementation work. Physical directory layout, sender-lane queue algorithm,
-resident packing, attachment mobility, placement heuristics, NUMA policy,
-host-wide sharing, mailbox placement policy, and further scheduler tuning
-remain continuation work once the joins and deletion rows are closed.
+Broader VM teardown continues to own external service fences and worker joins
+outside `RunLease`. Its PID consequences use composite resident close, but this
+does not claim a universal policy object across every embedding facade.
+Physical directory layout, sender-lane algorithms, resident packing,
+attachment mobility, placement heuristics, NUMA policy, host-wide sharing,
+mailbox placement policy, and further scheduler tuning remain continuation
+work. None may restore a second resident or runnable-work authority.
 
 ## Maintenance rule
 

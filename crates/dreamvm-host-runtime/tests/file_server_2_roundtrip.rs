@@ -5,8 +5,8 @@
 //! the real-`.beam` differential round-trip -- that is C4). It exercises the
 //! full seam against the REAL pieces, no mocks:
 //!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so C2's
-//!   `drain_host_ops` runs end-to-end);
+//! - a real `dreamvm_sched::Scheduler` owning its resident Store and process
+//!   services (so host-operation delivery runs end to end);
 //! - the real erly `erly_file_host_core::FileHost` running `std::fs` against a
 //!   real `tempfile::TempDir` sandbox;
 //! - the real `dreamvm_node_substrate::DreamSubstrateTx` pushing `HostOp`s.
@@ -20,8 +20,8 @@
 //!    drains the register so `whereis_name(file_server_2)` resolves.
 //! 3. A synthetic caller mailbox receives the reply; we build the
 //!    `{'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}` envelope and
-//!    `ProcessTable::send` it to the supervisor pid (what `gen_server:call`
-//!    does after `whereis`).
+//!    scheduler message delivery sends it to the supervisor pid (what
+//!    `gen_server:call` does after `whereis`).
 //! 4. `RustProcessHost::drive` flushes the supervisor's mailbox ->
 //!    `handle_message` forwards the envelope to the drive task.
 //! 5. The drive task decodes the envelope, reads the file, and replies via the
@@ -38,8 +38,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
 use dreamvm_process::{RegName, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, Ref as ErlRef};
@@ -87,13 +86,16 @@ fn local_gen_call_to_file_server_2_round_trips() {
     // (1) Spawn the supervisor RustProcess into the table to get its pid --
     //     the identity file_server_2 will resolve to.
     let (supervised, inbound) = SupervisedFileHost::new();
-    let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "file-server-roundtrip"),
+        )
+        .expect("test process capacity");
 
     // (2) Register file_server_2 -> supervisor_pid and launch the drive task.
     //     The drive seeds the Tx with the resident supervisor pid, so every
-    //     reply carries a live process-table sender authority. The erly host's
+    //     reply carries a live resident sender identity. The erly host's
     //     own duplicate file_server_2 registration loses to this binding.
     // `start` returns the FileDeviceDriver for the `{open, ...}` streaming path;
     // this test exercises only the whole-file `{read_file, ...}` round-trip
@@ -120,7 +122,7 @@ fn local_gen_call_to_file_server_2_round_trips() {
     // (3) Resolve file_server_2 -> the supervisor pid (proves the name binding).
     let server_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
@@ -133,7 +135,7 @@ fn local_gen_call_to_file_server_2_round_trips() {
 
     // (4) A synthetic caller mailbox receives the reply. This fixture has no
     // interpreter task; runnable wake behavior has scheduler-level coverage.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // The gen_server:call tag: a bare monitor Ref (local path).
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
@@ -152,17 +154,13 @@ fn local_gen_call_to_file_server_2_round_trips() {
     // Deliver the envelope into the server's mailbox (what gen_server:call does
     // after whereis).
     assert!(
-        sched.process_table_mut().send(&server_pid, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(&server_pid, envelope)),
         "envelope must enqueue into file_server_2's mailbox"
     );
 
     // (5) Drive the supervisor's mailbox -> handle_message forwards to the
     //     tokio task; the task reads the file and pushes HostOp::Reply.
-    let replies = host.drive(sched.process_table_mut());
-    assert!(
-        replies.is_empty(),
-        "the file host replies via HostOp::Reply, never inline handle_message returns"
-    );
+    let _ = sched.run_one();
 
     // (6) Poll run_one until the reply drains into the caller's mailbox.
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
@@ -207,19 +205,13 @@ fn local_gen_call_to_file_server_2_round_trips() {
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
-                return msg;
-            }
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|_| true)
+            })
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
+            return msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

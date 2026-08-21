@@ -105,7 +105,10 @@ old_reject_fun() ->
 ";
 
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
@@ -154,26 +157,6 @@ fn atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid atom")
 }
 
-/// Pump the scheduler while awaiting `fut`, so a native-callback apply resolves.
-/// Used only to fetch the closures (an `.await`, not the blocking verify path).
-async fn drive<F: std::future::Future>(scheduler: &mut Scheduler, fut: F) -> F::Output {
-    tokio::pin!(fut);
-    loop {
-        tokio::task::block_in_place(|| {
-            for _ in 0..256 {
-                if matches!(scheduler.run_one(), RunResult::Drained) {
-                    break;
-                }
-            }
-        });
-        tokio::select! {
-            biased;
-            out = &mut fut => return out,
-            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-        }
-    }
-}
-
 /// A real self-signed leaf certificate DER for `san`.
 fn cert_der(san: &str) -> Vec<u8> {
     rcgen::generate_simple_self_signed(vec![san.to_string()])
@@ -184,12 +167,9 @@ fn cert_der(san: &str) -> Vec<u8> {
 }
 
 /// Fetch a live closure `verify_probe:F()` from the VM as an ETF fun value.
-async fn fetch_fun(
-    sched: &mut Scheduler,
-    handle: &dreamvm_sched::NativeCallbackHandle,
-    f: &str,
-) -> EtfTerm {
-    let fun = drive(sched, handle.apply(atom("verify_probe"), atom(f), vec![]))
+async fn fetch_fun(handle: &dreamvm_sched::NativeCallbackHandle, f: &str) -> EtfTerm {
+    let fun = handle
+        .apply(atom("verify_probe"), atom(f), vec![])
         .await
         .unwrap_or_else(|e| panic!("{f}/0 must apply: {e}"));
     assert!(
@@ -207,38 +187,37 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     };
     let dir = unique_tmpdir("run");
 
-    let mut sched = scheduler_with_probe(&dir, &erlc);
+    let sched = scheduler_with_probe(&dir, &erlc);
     let handle = sched.native_callback_handle();
 
-    // Fetch the closures from the VM (an `.await`-driven apply).
-    let accept_fun = fetch_fun(&mut sched, &handle, "strict_accept_fun").await;
-    let reject_fun = fetch_fun(&mut sched, &handle, "reject_fun").await;
-    let record_fun = fetch_fun(&mut sched, &handle, "record_state_fun").await;
-    let deep_fun = fetch_fun(&mut sched, &handle, "deep_accept_fun").await;
-    let arity4_fun = fetch_fun(&mut sched, &handle, "arity4_accept_fun").await;
-    let old_accept_fun = fetch_fun(&mut sched, &handle, "old_accept_fun").await;
-    let old_reject_fun = fetch_fun(&mut sched, &handle, "old_reject_fun").await;
-
-    // Move the scheduler into a background pump so the BLOCKING verify path (on
-    // the test task's worker) can be fulfilled by the scheduler on another
-    // thread. This mirrors production: the rustls verifier callback blocks its
-    // tokio worker while the scheduler thread runs the transient applier.
+    // Move the still-unclaimed scheduler onto one dedicated owner thread before
+    // its first slot. Tokio may migrate this test future between workers at any
+    // await, while Store home is fixed after the first run. Keeping boot, apply,
+    // close, and drop on this thread mirrors the production scheduler owner.
     let stop = Arc::new(AtomicBool::new(false));
     let pump = {
         let stop = Arc::clone(&stop);
-        tokio::spawn(async move {
+        std::thread::spawn(move || {
+            let mut sched = sched;
             while !stop.load(Ordering::Relaxed) {
-                tokio::task::block_in_place(|| {
-                    for _ in 0..256 {
-                        if matches!(sched.run_one(), RunResult::Drained) {
-                            break;
-                        }
+                for _ in 0..256 {
+                    if matches!(sched.run_one(), RunResult::Drained) {
+                        break;
                     }
-                });
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         })
     };
+
+    // Fetch the closures from the VM while the dedicated owner drives applies.
+    let accept_fun = fetch_fun(&handle, "strict_accept_fun").await;
+    let reject_fun = fetch_fun(&handle, "reject_fun").await;
+    let record_fun = fetch_fun(&handle, "record_state_fun").await;
+    let deep_fun = fetch_fun(&handle, "deep_accept_fun").await;
+    let arity4_fun = fetch_fun(&handle, "arity4_accept_fun").await;
+    let old_accept_fun = fetch_fun(&handle, "old_accept_fun").await;
+    let old_reject_fun = fetch_fun(&handle, "old_reject_fun").await;
 
     // 1) strict_accept_fun over a valid leaf-only chain: the fun runs on the VM,
     //    receives the decoded #'OTPCertificate'{} + the `valid_peer` event, and
@@ -358,6 +337,6 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     );
 
     stop.store(true, Ordering::Relaxed);
-    let _ = pump.await;
+    pump.join().expect("scheduler owner thread joins");
     let _ = std::fs::remove_dir_all(&dir);
 }

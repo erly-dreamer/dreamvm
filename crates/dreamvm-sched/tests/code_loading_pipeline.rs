@@ -46,7 +46,10 @@ dreamvm_nif::inventory::submit! {
 }
 
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
@@ -1717,8 +1720,8 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
     );
     let identity_domain = schedulers[0].vm_identity_domain().clone();
     let initial: HashSet<(u32, u32)> = schedulers[0]
-        .process_table()
-        .iter_pids()
+        .test_resident_pids()
+        .into_iter()
         .map(|pid| {
             pid.local_parts(&identity_domain)
                 .expect("an initial process belongs to this VM")
@@ -1737,7 +1740,7 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         // queued code operation nor steal the scheduler-local hook runner.
         let _ = schedulers[1].run_one();
         let _ = schedulers[0].run_one();
-        runner = schedulers[0].process_table().iter_pids().find(|pid| {
+        runner = schedulers[0].test_resident_pids().into_iter().find(|pid| {
             pid.local_parts(&identity_domain)
                 .is_some_and(|key| !initial.contains(&key))
         });
@@ -1748,7 +1751,7 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
     }
     let runner = runner.expect("explicit code operation did not start its on_load runner");
     assert!(
-        schedulers[0].process_table().get(&runner).is_some(),
+        schedulers[0].test_contains_resident(&runner),
         "runner belongs to the operation-owning scheduler"
     );
 
@@ -1757,8 +1760,8 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
         let _ = schedulers[0].run_one();
     }
     assert!(
-        schedulers[0].process_table().get(&runner).is_some()
-            && schedulers[1].process_table().get(&runner).is_none(),
+        schedulers[0].test_contains_resident(&runner)
+            && !schedulers[1].test_contains_resident(&runner),
         "the hook runner left its fixed transaction-owning scheduler"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -153,13 +153,14 @@ fn production_crates_expose_no_split_resident_movement() {
 #[test]
 fn queue_observation_cannot_remove_another_owners_token() {
     let root = workspace_root();
-    let queue = read(root.join("crates/dreamvm-sched/src/queue.rs"));
+    let store = read(root.join("crates/dreamvm-sched/src/resident_store.rs"));
     let scheduler_set = read(root.join("crates/dreamvm-sched/src/scheduler_set.rs"));
     let beam = read(root.join("crates/dreamvm-sched/src/beam.rs"));
 
-    assert!(queue.contains("pub struct RunQueueObserver"));
-    assert!(!queue.contains("pub struct StealHandles"));
-    assert!(!queue.contains("pub fn stealers("));
+    assert!(store.contains("pub(crate) struct ResidentRunQueueObserver"));
+    assert!(store.contains("queued_depth: Arc<AtomicUsize>"));
+    assert!(!store.contains("pub struct StealHandles"));
+    assert!(!store.contains("pub fn stealers("));
     assert!(!scheduler_set.contains("sibling_stealers"));
     assert!(!beam.contains("pub fn pool_stealers("));
 }
@@ -195,13 +196,17 @@ fn placement_override_is_static_admission_only() {
     );
     assert_eq!(
         token_sites(&sched, "migration_override.remove(&term_pid)"),
-        ["crates/dreamvm-sched/src/run_loop/exit_policy.rs"],
-        "the common process-exit boundary is the sole fixed-home removal writer"
+        [
+            "crates/dreamvm-sched/src/run_loop/exit_policy.rs",
+            "crates/dreamvm-sched/src/run_loop/mod.rs",
+        ],
+        "only ordinary and lease-held process-exit cleanup retire fixed homes"
     );
     assert_eq!(
-        token_sites(&sched, "static_placement_directory.remove(&pid)"),
+        token_sites(&sched, "placement.remove(&pid);"),
         ["crates/dreamvm-sched/src/process_kernel.rs"],
-        "root-name rollback must retire its unpublished-to-caller fixed home"
+        "failed hosted-service rollback has one exact placement writer; its \
+         post-selection ordering is covered by the composite rollback test"
     );
     assert!(
         token_sites(&sched, "override_dir.remove(").is_empty(),
@@ -218,7 +223,4 @@ fn placement_override_is_static_admission_only() {
         !production.contains("process_table_mut().spawn("),
         "production scheduler code must not bypass joined static placement"
     );
-    assert!(production.contains(
-        "Direct process admission through this low-level handle is valid only\n    /// before scheduler-set topology is installed."
-    ));
 }

@@ -164,25 +164,6 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
     // gen_server, cpu_sup, memsup, disksup, ...) are loadable.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    // The full BIF table includes os_mon's application callbacks. The public
-    // cpu_sup / memsup / disksup modules remain ordinary OTP bytecode and call
-    // the registered native services started below.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Preload the probe fixture so os_mon_callback_probe:run/0 is callable.
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("os_mon_callback_probe");
-    preload_bytes(&mut sched, "os_mon_callback_probe", probe_bytes);
-
-    // Build the packed kernel descriptor off the code path -- the same shape
-    // `daemon_cmd::run_start_apps` synthesizes at boot.
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for the os_mon probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-
     // Full boot sequence (the AC must be up before `application:ensure_all_started`
     // -- the same precondition dets / inets probes have):
     //   1. Start application_controller (real OTP gen_server -- registers
@@ -191,35 +172,6 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
     //   3. ensure_all_started(kernel).
     //   4. os_mon_callback_probe:run/0 -- starts :os_mon then runs the
     //      LiveDashboard os_mon_callback/0 MFA sequence.
-    let script = BootScript {
-        name: "os_mon_callback_probe".into(),
-        version: "1.0".into(),
-        instructions: vec![
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("application_controller"),
-                module: atom("application_controller"),
-                function: atom("start"),
-                args: vec![packed_kernel],
-            }),
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("logger"),
-                module: atom("logger_server"),
-                function: atom("start_link"),
-                args: vec![],
-            }),
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("application"),
-                function: atom("ensure_all_started"),
-                args: vec![EtfTerm::Atom(atom("kernel"))],
-            }),
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("os_mon_callback_probe"),
-                function: atom("run"),
-                args: vec![],
-            }),
-        ],
-    };
-
     // Multi-thread tokio runtime so any async prim_file BIFs the kernel boot
     // path triggers (pread/pwrite) can spawn their blocking tasks; the
     // boot-executor thread enters the handle so `Handle::try_current()`
@@ -229,7 +181,6 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
         .build()
         .expect("tokio runtime for os_mon probe");
     let handle = runtime.handle().clone();
-    dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
     // The application boot chain + os_mon supervisor start involve selective
     // receives (gen_server:call), which require the full interp stack.
@@ -239,6 +190,48 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
                 let _guard = handle.enter();
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                preload_bytes(
+                    &mut sched,
+                    "os_mon_callback_probe",
+                    dreamvm_test_fixtures::fixture_bytes("os_mon_callback_probe"),
+                );
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on the code path for the os_mon probe");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                let script = BootScript {
+                    name: "os_mon_callback_probe".into(),
+                    version: "1.0".into(),
+                    instructions: vec![
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("application_controller"),
+                            module: atom("application_controller"),
+                            function: atom("start"),
+                            args: vec![packed_kernel],
+                        }),
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("logger"),
+                            module: atom("logger_server"),
+                            function: atom("start_link"),
+                            args: vec![],
+                        }),
+                        BootInstruction::Apply(ApplyEntry {
+                            module: atom("application"),
+                            function: atom("ensure_all_started"),
+                            args: vec![EtfTerm::Atom(atom("kernel"))],
+                        }),
+                        BootInstruction::Apply(ApplyEntry {
+                            module: atom("os_mon_callback_probe"),
+                            function: atom("run"),
+                            args: vec![],
+                        }),
+                    ],
+                };
+                dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
                 BootExecutor::new(&mut sched).run(&script)
             })
             .expect("spawn os-mon-callback probe thread")

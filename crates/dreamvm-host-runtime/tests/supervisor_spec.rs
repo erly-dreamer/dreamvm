@@ -44,12 +44,10 @@ fn scheduler() -> Scheduler {
 fn scheduler_with_process_capacity(user_slots: u32) -> Scheduler {
     #[cfg(feature = "beam")]
     {
-        let mut scheduler = scheduler();
+        let scheduler = scheduler();
         let baseline =
-            u32::try_from(scheduler.process_table().len()).expect("test process count fits u32");
-        scheduler
-            .process_table_mut()
-            .set_max_processes(baseline + user_slots);
+            u32::try_from(scheduler.test_resident_count()).expect("test process count fits u32");
+        scheduler.set_max_processes(baseline + user_slots);
         scheduler
     }
     #[cfg(not(feature = "beam"))]

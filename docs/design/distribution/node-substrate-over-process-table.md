@@ -1,4 +1,4 @@
-# Node substrate over scheduler-owned process tables
+# Node substrate over scheduler-owned residents
 
 Status: implemented. [ADR 0015](../../decisions/0015-node-substrate-over-process-table.md)
 defines the host boundary; [ADR 0014](../../decisions/0014-multi-scheduler-runtime.md)
@@ -20,31 +20,32 @@ the same ownership rule; they are not additions to erly's trait.
 
 ## Ownership and data flow
 
-Each scheduler owns one `ProcessTable` by value. A Tokio task may not borrow
-that table or move it behind a shared lock. Work crosses the boundary as typed
-messages instead:
+Each scheduler owns one `ProcessState` and one `ResidentStore`. A Tokio task
+may not borrow either owner or move it behind a shared lock. Work crosses the
+boundary as typed messages instead:
 
 ```text
 BEAM or native process mailbox
     -> RustProcess bridge
     -> native host task
     -> DreamSubstrateTx
-       -- HostOp ----------> scheduler drain -> ProcessTable / timer / dist
-       -- SubstrateQuery --> owning scheduler -> one-shot reply
+       HostOp -> scheduler drain -> ProcessState / Store / dist
+       SubstrateQuery -> owning scheduler -> one-shot reply
 ```
 
 `HostOpSender` is the ordered effect lane. Production senders pair its
 `std::sync::mpsc` channel with the scheduler's idle notification, so work queued
 after the run loop parks wakes it promptly. The scheduler drains effects at a
-run-loop boundary and applies them under its own `&mut ProcessTable`. Local
-delivery, cross-scheduler delivery, migration forwarding, signals, wakeups, and
-distribution then use the same primitives as BEAM-originated work.
+run-loop boundary and applies them through one owner operation over its
+`ProcessState` and `ResidentStore`. Local delivery, cross-scheduler delivery,
+signals, wakeups, and distribution then use the same primitives as
+BEAM-originated work.
 
-`SubstrateQuery` is the read lane. Pid-scoped reads follow the target's current
-scheduler, including migration in progress. Node-wide reads fan out where the
-state is sharded and fail rather than returning a plausible partial answer when
-a required scheduler has stopped. Registered names and other genuinely shared
-state are read once from their node-wide owner.
+`SubstrateQuery` is the read lane. Pid-scoped reads follow the target's fixed
+owner through the current PID-directory route. Node-wide reads fan out where
+the state is sharded and fail rather than returning a plausible partial answer
+when a required scheduler has stopped. Registered names and other genuinely
+shared state are read once from their node-wide owner.
 
 The two lanes are intentionally separate. Channel order is preserved within
 one effect producer, but a query is not a fence for an effect sent on another
@@ -95,7 +96,7 @@ cannot expose a partial scheduler-side operation. Terms retained across a task
 or channel boundary never borrow a process heap.
 
 `NodeSubstrate::Mailbox` is the opaque `HostMailbox` marker. The actual mailbox
-and process slot remain in `ProcessTable`. Minting a pid through
+and process slot remain in `ResidentStore`. Minting a pid through
 `spawn_local` does not install a runnable process by itself: the host-runtime
 adapter must install the matching `RustProcess` or device driver and tie its
 lifecycle to that pid.
@@ -107,7 +108,7 @@ The scheduler maps host effects onto existing runtime operations:
 | Effect family | Runtime contract |
 | --- | --- |
 | Send and reply | Use ordinary local, alias, cross-scheduler, or distribution routing and the normal wake path. |
-| Registration | Update the VM-wide name registry through `ProcessTable`; duplicate names retain the existing owner. |
+| Registration | Update the VM-wide name registry through `ProcessState`; duplicate names retain the existing owner. |
 | Monitor, link, unlink, and exit | Use the same local, remote, and signal semantics as their BEAM counterparts. Name monitors retain the `{Name, Node}` DOWN object and an absent name produces `noproc`. |
 | Process teardown | `TerminateLocal` reclaims the slot and publishes lifecycle effects; `Exit` sends a possibly trappable exit signal. Hosted services may use the two-phase exit operations to clean up children before publishing DOWN. |
 | Timers | Route arm, read, and cancel operations to the owner's scheduler wheel and acknowledge the result to the host thread. |
@@ -231,10 +232,10 @@ The maintained coverage is split by owner:
 - `tests/conformance.rs` runs erly's shared substrate contract through a real
   scheduler drain;
 - `tests/substrate_query.rs` and `tests/native_timer_contract.rs` cover
-  authoritative reads, scheduler fan-out, migration, stopped siblings, and
-  timer ownership;
+  authoritative reads, scheduler fan-out, fixed-owner routing, stopped
+  siblings, and timer ownership;
 - `dreamvm-sched` tests effect and query drain behavior against real process,
-  signal, alias, timer, apply, migration, and distribution paths; and
+  signal, alias, timer, apply, fixed-owner, and distribution paths; and
 - `dreamvm-host-runtime` integration tests cover file, code, I/O, global,
   network-kernel, erpc, gen-server, and supervisor adapters.
 

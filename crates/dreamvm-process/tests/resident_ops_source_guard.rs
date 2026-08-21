@@ -122,11 +122,14 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/process_kernel.rs"));
     let scheduler_drive = function_body(&scheduler, "pub(crate) fn drive_rust_hosts_with(");
     assert_eq!(
-        scheduler_drive.matches("ResidentOps::bind").count(),
+        scheduler_drive
+            .matches("ResidentOps::with_callbacks")
+            .count(),
         1,
-        "the kernel must bind resident authority once per host drive"
+        "the kernel must scope resident authority once per host drive"
     );
-    assert!(scheduler_drive.contains("host.drive(&mut residents)"));
+    assert!(!scheduler_drive.contains("ResidentOps::bind("));
+    assert!(scheduler_drive.contains("|residents| host.drive(residents)"));
 
     let attachments = read(workspace_root().join("crates/dreamvm-sched/src/host_attachment.rs"));
     let drive = function_body(&attachments, "pub(crate) fn drive_with(");
@@ -165,18 +168,28 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn scheduler_emulator_logger_uses_semantic_resident_operations() {
     let source = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let resolver = function_body(&source, "fn resolve_system_logger_destination(");
+    assert!(
+        resolver.contains("with_resident_ops"),
+        "the destination resolver must enter resident storage through ResidentOps"
+    );
+    assert!(
+        !resolver.contains("self.kernel.table") && !resolver.contains("ResidentOps::bind"),
+        "the destination resolver must not name resident storage or bind it itself"
+    );
+
     for signature in [
         "fn resolve_system_logger(&mut self)",
         "fn emit_uncaught_error_report(",
     ] {
         let body = function_body(&source, signature);
         assert!(
-            body.contains("with_resident_ops"),
-            "{signature} must enter resident storage through ResidentOps"
+            body.contains("resolve_system_logger_destination"),
+            "{signature} must delegate captured destination resolution"
         );
         assert!(
             !body.contains("self.kernel.table") && !body.contains("ResidentOps::bind"),
-            "{signature} must not name resident storage or bind it itself"
+            "{signature} must not bypass the sole semantic resolver"
         );
     }
 }
@@ -244,13 +257,14 @@ fn scheduler_live_break_process_lists_use_one_owned_semantic_capture() {
         .expect("owned resident capture must finish before process rendering");
     let render_start = renderer
         .find("self.render_one_process")
-        .expect("process rendering must retain task-pool current functions");
+        .expect("process rendering must retain Store task current functions");
     assert!(owned_capture_end < render_start);
 
     let one_process = function_body(&source, "fn render_one_process(");
-    assert!(one_process.contains("self.pool.get_task(pid)"));
+    assert_eq!(one_process.matches("with_beam_task").count(), 1);
     assert!(!one_process.contains("self.kernel.table"));
     assert!(!one_process.contains("with_resident_ops"));
+    assert!(!one_process.contains("self.pool"));
 
     let drain = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     for (start, end, semantic_call) in [
@@ -313,14 +327,15 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     let owned_capture_end = snapshot
         .find("snapshots.sort_by_key")
         .expect("owned resident capture must finish before deterministic sorting");
-    let first_pool_read = snapshot
-        .find("self.pool")
-        .expect("wedge rendering must retain task-pool diagnostics");
+    let first_task_read = snapshot
+        .find("self.kernel.with_beam_task")
+        .expect("wedge rendering must retain Store task diagnostics");
     assert!(
-        owned_capture_end < first_pool_read,
-        "resident authority must end before task-pool rendering begins"
+        owned_capture_end < first_task_read,
+        "resident authority must end before Store task rendering begins"
     );
-    assert!(!snapshot[..owned_capture_end].contains("self.pool"));
+    assert!(!snapshot[..owned_capture_end].contains("with_beam_task"));
+    assert!(!snapshot.contains("self.pool"));
 
     let boot = read(workspace_root().join("crates/dreamvm-sched/src/controllers/boot_executor.rs"));
     assert!(boot.contains("fn drive_until_exit(\n    scheduler: &mut Scheduler,"));
@@ -553,7 +568,7 @@ fn production_only(source: &str) -> String {
     kept
 }
 
-/// The scheduler enters `ResidentOps` at exactly the sanctioned owners.
+/// The scheduler enters `ResidentOps` at exactly the sanctioned scoped owners.
 ///
 /// Every boundary consumer -- drain, cross-scheduler routing, introspection
 /// replies, diagnostic rendering, shutdown liveness -- goes through the
@@ -562,27 +577,33 @@ fn production_only(source: &str) -> String {
 /// store's cutover one body per owner instead of a rewrite of every consumer,
 /// and it is why the count is asserted rather than merely bounded.
 #[test]
-fn the_scheduler_binds_resident_authority_only_at_its_owners() {
+fn the_scheduler_scopes_resident_authority_only_at_its_owners() {
     let root = workspace_root();
-    for (relative, expected) in [
-        // The kernel's boundary accessor, the nonresident file-device
-        // context's, and the Rust-host drive, which hands one host its scope
-        // while the attachment store holds the rest of the kernel.
-        ("crates/dreamvm-sched/src/process_kernel.rs", 3),
-        // One run-slice binding, with the executing resident as its current.
-        ("crates/dreamvm-sched/src/run_loop/mod.rs", 1),
-        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0),
-        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0),
-        ("crates/dreamvm-sched/src/beam.rs", 0),
-        ("crates/dreamvm-sched/src/break_info.rs", 0),
-        ("crates/dreamvm-sched/src/crashdump.rs", 0),
-        ("crates/dreamvm-sched/src/host_attachment.rs", 0),
+    for (relative, expected_with, expected_backend) in [
+        // Kernel boundaries scope their concrete callback contexts through
+        // with_callbacks. The run slice builds one callback backend beside
+        // its disjoint interpreter and IO borrows, and the parked-signal fold
+        // uses one exact-current scope before its outer terminal policy runs.
+        ("crates/dreamvm-sched/src/process_kernel.rs", 7, 0),
+        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 1),
+        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0),
+        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0),
+        ("crates/dreamvm-sched/src/beam.rs", 0, 0),
+        ("crates/dreamvm-sched/src/break_info.rs", 0, 0),
+        ("crates/dreamvm-sched/src/crashdump.rs", 0, 0),
+        ("crates/dreamvm-sched/src/host_attachment.rs", 0, 0),
     ] {
         let production = production_only(&read(root.join(relative)));
         assert_eq!(
-            production.matches("ResidentOps::bind").count(),
-            expected,
-            "{relative} must bind resident authority exactly {expected} time(s) in production"
+            production.matches("ResidentOps::with_callbacks").count(),
+            expected_with,
+            "{relative} has an unexpected callback scope count"
         );
+        assert_eq!(
+            production.matches("ResidentOps::bind_callbacks").count(),
+            expected_backend,
+            "{relative} has an unexpected callback backend count"
+        );
+        assert!(!production.contains("ResidentOps::bind("));
     }
 }

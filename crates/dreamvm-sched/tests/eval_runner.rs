@@ -36,7 +36,10 @@ use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 

@@ -90,25 +90,25 @@ fn boot_preparation_precedes_the_single_publication_tail() {
         .find("DirectAdmissionFailpoint::BeforePublication")
         .expect("fault injection observes the prepared private candidate");
     let publish = spawn
-        .find("reserved.publish()")
+        .find("reserved\n            .publish(&mut self.kernel)")
         .expect("direct admission retains one publication tail");
 
     assert!(reserve < prepare);
     assert!(prepare < final_fault);
     assert!(final_fault < publish);
     assert!(prepare < publish);
-    assert_eq!(spawn.matches(".publish()").count(), 1);
+    assert_eq!(spawn.matches(".publish(&mut self.kernel)").count(), 1);
     assert!(!spawn.contains("ResidentOps"));
 
     let ordinary = rust_item(&run_loop, "pub fn try_spawn_module_arc(");
     assert!(ordinary.contains("reserve_direct_beam_process("));
-    assert!(ordinary.contains("reserved.publish()"));
+    assert!(ordinary.contains("reserved.publish(&mut self.kernel)"));
     assert!(!ordinary.contains("BootDriverPreparation"));
 
-    let reserve = rust_item(&run_loop, "fn reserve_direct_beam_process(");
+    let reserve = rust_item(&run_loop, "fn reserve_direct_beam_process<'placement>(");
     assert!(reserve.contains("Ok(ReservedBeamProcess"));
     assert!(!reserve.contains("DirectAdmissionFailpoint::BeforePublication"));
-    assert!(!reserve.contains(".publish()"));
+    assert!(!reserve.contains(".publish(&mut self.kernel)"));
 
     let table = read(root.join("crates/dreamvm-process/src/table.rs"));
     let prepare = rust_item(&table, "pub fn prepare_boot_driver(");

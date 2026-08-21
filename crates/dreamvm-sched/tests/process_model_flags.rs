@@ -189,7 +189,7 @@ fn unlink_then_kill_does_not_reach_caller() {
 
 #[test]
 fn max_heap_size_kill_terminates_process() {
-    // Unit-level: directly set max_heap_size on a process via the process table,
+    // Unit-level: set max_heap_size through scoped resident operations,
     // allocate beyond the limit, run GC, and verify the process is Exiting.
     //
     // The `.beam` fixture `max_heap_size_flag` exercises the same path via
@@ -225,11 +225,11 @@ fn max_heap_size_kill_terminates_process() {
     // `kill=true` (the default) means the process must exit when the limit is hit.
     // OTP source: `bif.c::process_flag_2` `am_max_heap_size` arm; default flags
     // include `MAX_HEAP_SIZE_KILL`.
-    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+    sched.test_with_resident_mut_preserving_membership(&pid, |proc| {
         proc.flags.max_heap_size = Some(8);
         proc.flags.max_heap_size_kill = true;
         proc.flags.max_heap_size_error_logger = false; // silence log noise in test output
-    }
+    });
 
     // Run some slots. The GC trigger fires at each slot boundary.
     // After the heap exceeds 8 words the process should be killed.
@@ -270,7 +270,7 @@ fn max_heap_size_kill_terminates_process() {
 #[test]
 fn max_heap_size_log_only_does_not_kill_process() {
     // Unit-level: set max_heap_size with `kill=false, error_logger=true` on a
-    // process directly via the process table. The process must NOT be killed by
+    // process through scoped resident operations. The process must not be killed by
     // the GC's heap-limit check; it must run to completion on its own.
     //
     // This exercises the OTP `reached_max_heap_size` `MAX_HEAP_SIZE_LOG` branch
@@ -307,11 +307,11 @@ fn max_heap_size_log_only_does_not_kill_process() {
     // Set a tight limit with kill=false so GC logs but must NOT kill.
     // OTP source: `bif.c:3804` -- `am_error_logger` key sets `MAX_HEAP_SIZE_LOG`
     // without `MAX_HEAP_SIZE_KILL`.
-    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+    sched.test_with_resident_mut_preserving_membership(&pid, |proc| {
         proc.flags.max_heap_size = Some(8); // very tight -- will be exceeded
         proc.flags.max_heap_size_kill = false;
         proc.flags.max_heap_size_error_logger = true;
-    }
+    });
 
     // Drive up to 5_000 slots. The process should run to completion (exit normally
     // from gc_stress) WITHOUT being forcibly killed by the heap limit.
@@ -357,9 +357,12 @@ fn max_heap_size_log_only_does_not_kill_process() {
         // Verify the process is not in Exiting state due to max_heap_size.
         use dreamvm_process::ProcessStatus;
         let still_alive = sched
-            .process_table()
-            .get(&pid)
-            .map(|p| !matches!(p.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited))
+            .test_with_resident(&pid, |process| {
+                !matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                )
+            })
             .unwrap_or(true); // already removed = exited normally, also acceptable
         assert!(
             still_alive,

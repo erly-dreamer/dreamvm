@@ -56,10 +56,9 @@ use crate::ProcessKernel;
 ///
 /// Every method here is a `ProcessState` operation. The outbound queues, the
 /// alias table, and the established-channel-monitor map are all
-/// resident-independent state, so this whole surface survives the resident
-/// storage cut unchanged: the kernel's state half is the same value whether
-/// residents live in a `ProcessTable` or a `ResidentStore`. The two
-/// distribution operations that do read residents -- process liveness and the
+/// resident-independent state, so this whole surface remains on the kernel's
+/// `ProcessState` half while residents live in `ResidentStore`. The two
+/// distribution operations that do read residents, process liveness and the
 /// `{nodedown, Node}` fan-out -- are deliberately not on this type; they are
 /// scheduler methods, because they need a resident visit and this does not.
 pub struct DistOutbox<'sched> {
@@ -132,7 +131,9 @@ impl DistOutbox<'_> {
     /// Claim the replies this scheduler owes peers whose inbound spawn
     /// requests it handled.
     pub fn take_spawn_replies(&mut self) -> Vec<PendingDistSpawnReply> {
-        self.kernel.state_mut().take_pending_dist_spawn_req_replies()
+        self.kernel
+            .state_mut()
+            .take_pending_dist_spawn_req_replies()
     }
 
     /// Claim successful distributed-spawn link outcomes awaiting connection

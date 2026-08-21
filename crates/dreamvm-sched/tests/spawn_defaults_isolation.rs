@@ -17,14 +17,11 @@ fn sibling_schedulers_share_spawn_defaults() {
     assert!(Arc::ptr_eq(&primary_defaults, &sibling_defaults));
 
     primary_defaults.with_mut(|defaults| defaults.min_heap_size = 777);
-    let pid = sibling.process_table_mut().spawn(SpawnOpts::default());
+    let pid = sibling.test_admit_resident(SpawnOpts::default());
     assert_eq!(
         sibling
-            .process_table()
-            .get(&pid)
-            .unwrap()
-            .flags
-            .min_heap_size,
+            .test_with_resident(&pid, |process| process.flags.min_heap_size)
+            .unwrap(),
         777
     );
 }
@@ -42,13 +39,10 @@ fn concurrent_independent_vm_mutation_and_spawn_do_not_cross_contaminate() {
             .spawn_defaults_store()
             .with_mut(|defaults| defaults.min_heap_size = 777);
         a_barrier.wait();
-        let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let pid = scheduler.test_admit_resident(SpawnOpts::default());
         scheduler
-            .process_table()
-            .get(&pid)
+            .test_with_resident(&pid, |process| process.flags.min_heap_size)
             .unwrap()
-            .flags
-            .min_heap_size
     });
 
     let b_thread = std::thread::spawn(move || {
@@ -57,13 +51,10 @@ fn concurrent_independent_vm_mutation_and_spawn_do_not_cross_contaminate() {
             .spawn_defaults_store()
             .with_mut(|defaults| defaults.min_heap_size = 999);
         barrier.wait();
-        let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let pid = scheduler.test_admit_resident(SpawnOpts::default());
         scheduler
-            .process_table()
-            .get(&pid)
+            .test_with_resident(&pid, |process| process.flags.min_heap_size)
             .unwrap()
-            .flags
-            .min_heap_size
     });
 
     assert_eq!(a_thread.join().unwrap(), 777);
@@ -86,20 +77,33 @@ fn independent_schedulers_have_independent_spawn_defaults() {
         defaults.backtrace_depth = 2;
     });
 
-    let a_pid = a.process_table_mut().spawn(SpawnOpts::default());
-    let b_pid = b.process_table_mut().spawn(SpawnOpts::default());
-    let a_process = a.process_table().get(&a_pid).unwrap();
-    let b_process = b.process_table().get(&b_pid).unwrap();
+    let a_pid = a.test_admit_resident(SpawnOpts::default());
+    let b_pid = b.test_admit_resident(SpawnOpts::default());
+    let a_flags = a
+        .test_with_resident(&a_pid, |process| {
+            (
+                process.flags.min_heap_size,
+                process.flags.fullsweep_after,
+                process.flags.max_heap_size,
+            )
+        })
+        .unwrap();
+    let b_flags = b
+        .test_with_resident(&b_pid, |process| {
+            (
+                process.flags.min_heap_size,
+                process.flags.fullsweep_after,
+                process.flags.max_heap_size,
+            )
+        })
+        .unwrap();
 
-    assert_eq!(a_process.flags.min_heap_size, 777);
-    assert_eq!(a_process.flags.fullsweep_after, Some(3));
-    assert_eq!(a_process.flags.max_heap_size, Some(10_000));
-    assert_eq!(
-        b_process.flags.min_heap_size,
-        SpawnDefaults::default().min_heap_size
-    );
-    assert_eq!(b_process.flags.fullsweep_after, None);
-    assert_eq!(b_process.flags.max_heap_size, None);
+    assert_eq!(a_flags.0, 777);
+    assert_eq!(a_flags.1, Some(3));
+    assert_eq!(a_flags.2, Some(10_000));
+    assert_eq!(b_flags.0, SpawnDefaults::default().min_heap_size);
+    assert_eq!(b_flags.1, None);
+    assert_eq!(b_flags.2, None);
     assert_eq!(
         b_defaults.get().backtrace_depth,
         SpawnDefaults::default().backtrace_depth

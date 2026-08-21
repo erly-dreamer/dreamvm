@@ -260,10 +260,7 @@ fn setup_recv_parked_with_mode(mode: &[u8]) -> (Scheduler, dreamvm_term::Pid, St
 
     // One slot to reach + trap on the recv.
     for _ in 0..5 {
-        if sched
-            .process_table()
-            .get(&receiver)
-            .map(|p| p.status.clone())
+        if sched.test_with_resident(&receiver, |p| p.status.clone())
             == Some(ProcessStatus::TrapWaiting)
         {
             break;
@@ -271,10 +268,7 @@ fn setup_recv_parked_with_mode(mode: &[u8]) -> (Scheduler, dreamvm_term::Pid, St
         sched.run_one();
     }
     assert_eq!(
-        sched
-            .process_table()
-            .get(&receiver)
-            .map(|p| p.status.clone()),
+        sched.test_with_resident(&receiver, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "receiver must be parked on the trapping recv before the test proceeds"
     );
@@ -303,7 +297,7 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
     // broadcast / gen_server cast shape: an ordinary atom message).
     let unrelated = Term::atom(erly_symbols::Atom::from_utf8(b"pubsub_broadcast").expect("atom"));
     assert!(
-        sched.process_table_mut().send(&receiver, unrelated.clone()),
+        sched.test_with_resident_ops(|residents| residents.send(&receiver, unrelated.clone())),
         "send to a live parked process must succeed"
     );
 
@@ -316,10 +310,7 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
             panic!("receiver woke early on an unrelated message and resumed with {val:?}");
         }
         assert_eq!(
-            sched
-                .process_table()
-                .get(&receiver)
-                .map(|p| p.status.clone()),
+            sched.test_with_resident(&receiver, |p| p.status.clone()),
             Some(ProcessStatus::TrapWaiting),
             "an unrelated message must NOT wake a trap-parked process"
         );
@@ -330,9 +321,7 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
     // `receive` would see it). Checked while still parked, before the process
     // resumes + exits and leaves the table.
     let buffered_while_parked = sched
-        .process_table()
-        .get(&receiver)
-        .map(|p| p.inbox.peek_all().contains(&unrelated))
+        .test_with_resident(&receiver, |p| p.inbox.peek_all().contains(&unrelated))
         .unwrap_or(false);
     assert!(
         buffered_while_parked,
@@ -434,21 +423,20 @@ fn monitor_down_does_not_wake_trap_parked_process() {
 
     // Spawn a victim and have the receiver monitor it (set up the monitor
     // directly via the table -- the receiver is already parked).
-    let victim = sched.process_table_mut().spawn(SpawnOpts::default());
+    let victim = sched.test_admit_resident(SpawnOpts::default());
     let mref = sched
         .vm_identity_domain()
         .mint_ref([42, 0, 0])
         .expect("the synthetic monitor reference fits the VM domain");
     sched
-        .process_table_mut()
-        .monitor(&receiver, &victim, mref)
+        .test_with_resident_ops(|residents| residents.monitor(&receiver, &victim, mref))
         .expect("monitor must register");
 
     // Kill the victim: exit_process enqueues a Signal::Down into the
     // receiver's signal queue.  The (pre-fix) direct-mailbox path would have
     // flipped the trap-parked receiver Runnable; the signal-queue path does
     // not (no wakeup is generated for TrapWaiting processes on signal arrival).
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &victim,
         dreamvm_process::ExitReason::Abnormal(Term::atom(
             erly_symbols::Atom::from_utf8(b"boom").expect("atom"),
@@ -463,10 +451,7 @@ fn monitor_down_does_not_wake_trap_parked_process() {
             panic!("receiver woke early on a monitor DOWN and resumed with {val:?}");
         }
         assert_eq!(
-            sched
-                .process_table()
-                .get(&receiver)
-                .map(|p| p.status.clone()),
+            sched.test_with_resident(&receiver, |p| p.status.clone()),
             Some(ProcessStatus::TrapWaiting),
             "a monitor DOWN must NOT wake a trap-parked process"
         );
@@ -476,9 +461,7 @@ fn monitor_down_does_not_wake_trap_parked_process() {
     // After the trap resumes and the process hits its next LoopRec, drain_signals
     // converts it to a {'DOWN', Ref, process, Pid, Reason} mailbox message.
     let down_queued = sched
-        .process_table()
-        .get(&receiver)
-        .map(|p| !p.inbox.signal_is_empty())
+        .test_with_resident(&receiver, |p| !p.inbox.signal_is_empty())
         .unwrap_or(false);
     assert!(
         down_queued,
@@ -652,7 +635,7 @@ fn exit_while_trap_parked_cancels_trap() {
     // Kill the trap-parked receiver. The abnormal exit sets Exiting (the kill
     // path is unconditional), which the scheduler drives to termination; the
     // exit cleanup cancels the dangling trap.
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &receiver,
         dreamvm_process::ExitReason::Abnormal(Term::atom(
             erly_symbols::Atom::from_utf8(b"killed").expect("atom"),
@@ -668,14 +651,9 @@ fn exit_while_trap_parked_cancels_trap() {
         }
     }
     assert!(
-        sched.process_table().get(&receiver).is_none()
-            || matches!(
-                sched
-                    .process_table()
-                    .get(&receiver)
-                    .map(|p| p.status.clone()),
-                Some(ProcessStatus::Exited)
-            ),
+        sched
+            .test_with_resident(&receiver, |p| p.status == ProcessStatus::Exited)
+            .unwrap_or(true),
         "the killed trap-parked receiver must be gone from the table"
     );
     assert!(
@@ -697,17 +675,17 @@ fn push_abnormal_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid) {
         erly_symbols::Atom::from_utf8(b"shutdown").expect("atom"),
     ));
     sched
-        .process_table_mut()
-        .get_mut(pid)
-        .expect("target must be in table")
-        .push_signal(dreamvm_process::signal_queue::Signal::Exit {
-            from,
-            reason,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(pid, |process| {
+            process.push_signal(dreamvm_process::signal_queue::Signal::Exit {
+                from,
+                reason,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
 }
 
 /// A2 (exit-interrupt narrowing, ADR 0030): an exit signal that lands after
@@ -740,11 +718,10 @@ fn exit_interrupt_delivers_completed_trap_result() {
     // The receiver survives the exit (trap_exit = true) -- the case where the
     // clobbered-result deviation was visible before A2.
     sched
-        .process_table_mut()
-        .get_mut(&receiver)
-        .expect("receiver in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("receiver resident");
 
     // The op completes: replace the (genuinely pending) recv future with an
     // already-Ready one. Dropping the real future cancels its I/O task, which
@@ -752,17 +729,15 @@ fn exit_interrupt_delivers_completed_trap_result() {
     let marker = OffHeapTerm::detach(&Term::atom(
         erly_symbols::Atom::from_utf8(b"a2_completed_result").expect("atom"),
     ));
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&receiver)
-            .expect("receiver in table");
-        assert!(
-            proc.pending_trap.is_some(),
-            "setup must leave a real trap installed"
-        );
-        proc.pending_trap = Some(Box::pin(async move { Ok(marker.into_term()) }));
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&receiver, |proc| {
+            assert!(
+                proc.pending_trap.is_some(),
+                "setup must leave a real trap installed"
+            );
+            proc.pending_trap = Some(Box::pin(async move { Ok(marker.into_term()) }));
+        })
+        .expect("receiver resident");
 
     push_abnormal_exit(&mut sched, &receiver);
     sched.wake_for_signal(receiver.clone());
@@ -789,11 +764,10 @@ fn exit_interrupt_adopts_completed_process_local_result() {
     let _enter = rt.enter();
     let (mut sched, receiver, _client) = setup_recv_parked();
     sched
-        .process_table_mut()
-        .get_mut(&receiver)
-        .expect("receiver in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("receiver resident");
 
     dreamvm_resources::async_bif::set_current_pid(receiver.clone());
     let outcome = dreamvm_bif_inet::trap_io_build(async { [7_i64, 8, 9] }, |values| {
@@ -807,10 +781,10 @@ fn exit_interrupt_adopts_completed_process_local_result() {
         panic!("expected process-local trap, got {outcome:?}");
     };
     sched
-        .process_table_mut()
-        .get_mut(&receiver)
-        .expect("receiver in table")
-        .pending_trap = Some(trap);
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.pending_trap = Some(trap);
+        })
+        .expect("receiver resident");
 
     push_abnormal_exit(&mut sched, &receiver);
     sched.wake_for_signal(receiver.clone());
@@ -845,11 +819,10 @@ fn exit_interrupt_abandons_pending_trap_with_error_closed() {
     let (mut sched, receiver, _client) = setup_recv_parked();
 
     sched
-        .process_table_mut()
-        .get_mut(&receiver)
-        .expect("receiver in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("receiver resident");
 
     push_abnormal_exit(&mut sched, &receiver);
     sched.wake_for_signal(receiver.clone());
@@ -890,24 +863,21 @@ fn exit_interrupt_delivers_completed_trap_exception() {
     // trap_exit = true so the queued exit signal alone cannot explain an
     // abnormal death: only the injected exception can produce the marker.
     sched
-        .process_table_mut()
-        .get_mut(&receiver)
-        .expect("receiver in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("receiver resident");
 
     let marker = OffHeapTerm::detach(&Term::atom(
         erly_symbols::Atom::from_utf8(b"a2_completed_exception").expect("atom"),
     ));
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&receiver)
-            .expect("receiver in table");
-        proc.pending_trap = Some(Box::pin(async move {
-            Err(dreamvm_error::Exception::exit(marker.into_term()))
-        }));
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&receiver, |proc| {
+            proc.pending_trap = Some(Box::pin(async move {
+                Err(dreamvm_error::Exception::exit(marker.into_term()))
+            }));
+        })
+        .expect("receiver resident");
 
     push_abnormal_exit(&mut sched, &receiver);
     sched.wake_for_signal(receiver.clone());
@@ -1176,13 +1146,13 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
             _ => {}
         }
         // The acceptor is parked (Waiting) the whole time -- never wedging.
-        if let Some(p) = sched.process_table().get(&acceptor) {
+        sched.test_with_resident(&acceptor, |p| {
             assert_ne!(
                 p.status,
                 ProcessStatus::Running,
                 "acceptor must not be stuck Running (would mean a wedge)"
             );
-        }
+        });
     }
 
     assert!(
@@ -1191,10 +1161,7 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
          parked on accept -- this is the no-wedge proof"
     );
     assert_eq!(
-        sched
-            .process_table()
-            .get(&acceptor)
-            .map(|p| p.status.clone()),
+        sched.test_with_resident(&acceptor, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "acceptor must be PARKED on the trapping accept, not running or exited"
     );
@@ -1305,10 +1272,7 @@ fn blocking_recv_parks_until_data_arrives() {
     }
     assert!(worker_exited, "worker runs while recv is parked");
     assert_eq!(
-        sched
-            .process_table()
-            .get(&receiver)
-            .map(|p| p.status.clone()),
+        sched.test_with_resident(&receiver, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "receiver must be parked on the trapping recv"
     );
@@ -1429,7 +1393,7 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
     // Every acceptor is parked, none Running or exited.
     for pid in &acceptors {
         assert_eq!(
-            sched.process_table().get(pid).map(|p| p.status.clone()),
+            sched.test_with_resident(pid, |p| p.status.clone()),
             Some(ProcessStatus::TrapWaiting),
             "each acceptor must be parked on its trapping accept"
         );
@@ -1554,10 +1518,7 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
         // The target must STILL be parked: serving the snapshot off-slot must
         // not have woken or resumed it (K1 -- only its trap may resume it).
         assert_eq!(
-            sched
-                .process_table()
-                .get(&receiver)
-                .map(|p| p.status.clone()),
+            sched.test_with_resident(&receiver, |p| p.status.clone()),
             Some(ProcessStatus::TrapWaiting),
             "serving introspection off-slot must NOT wake the trap-parked target"
         );
@@ -1630,10 +1591,7 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
     );
 
     assert_eq!(
-        sched
-            .process_table()
-            .get(&receiver)
-            .map(|p| p.status.clone()),
+        sched.test_with_resident(&receiver, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "serving the list form off-slot must NOT wake the trap-parked target"
     );

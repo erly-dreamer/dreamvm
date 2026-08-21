@@ -3,7 +3,7 @@
 //!
 //! [`DreamConformance`] owns a real scheduler and a `DreamSubstrateTx` wired to
 //! its host-effect channel. Mutations travel through the production `HostOp`
-//! drain. Read-back uses the authoritative process table, and a small signal
+//! drain. Read-back uses authoritative resident operations, and a small signal
 //! pump mirrors the interpreter work that a native test process cannot perform
 //! for itself. This exercises identity, registration, replies, sends, links,
 //! monitors, exits, and distributed spawn replies without substituting a fake
@@ -15,11 +15,12 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_etf::dream_to_etf;
+use dreamvm_ir::{AtomLowerer, lower};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, down_message_with_object};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SignalDispatch, SpawnOpts};
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{
     AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm, VmIdentityDomain,
 };
@@ -50,10 +51,10 @@ type TrackedSink = (DreamPid, ObservationSink);
 /// later drains with `ConformanceSubject::observe`.
 ///
 /// A substrate process runs no bytecode, so nothing drives its signal queue
-/// into its mailbox on its own. The harness's signal pump does that work under
-/// `&mut ProcessTable` (it has the table; `observe` does not) and mirrors each
+/// into its mailbox on its own. The harness's signal pump does that work through
+/// scoped resident projections (which `observe` does not have) and mirrors each
 /// resulting OTP-observable message into this shared sink. `observe` then
-/// drains the sink -- it never needs the table, satisfying the battery's
+/// drains the sink -- it never needs resident authority, satisfying the battery's
 /// `observe(&mut Mailbox)`-without-substrate-borrow contract.
 #[derive(Clone)]
 struct MailboxHandle {
@@ -65,8 +66,8 @@ struct MailboxHandle {
 // ===========================================================================
 
 /// A `NodeSubstrate` that drives DREAM's real `DreamSubstrateTx` + scheduler
-/// `drain_host_ops` round-trip, presenting the authoritative `ProcessTable`
-/// read-back the conformance battery asserts on.
+/// `drain_host_ops` round-trip, presenting authoritative resident read-back to
+/// the conformance battery.
 struct DreamConformance {
     sched: Scheduler,
     tx: DreamSubstrateTx,
@@ -89,7 +90,7 @@ impl DreamConformance {
     fn new() -> Self {
         let mut sched = named_scheduler();
         let identity_domain = sched.vm_identity_domain().clone();
-        let host_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let host_pid = sched.test_admit_resident(SpawnOpts::default());
         let tx = DreamSubstrateTx::with_self_pid(
             sched.host_op_sender(),
             sched.arc_pid_gen(),
@@ -113,18 +114,21 @@ impl DreamConformance {
         pid.local_parts(&self.identity_domain)
     }
 
-    /// Allocate a real `ProcessTable` slot and return its pid and mailbox
+    /// Admit a real taskless resident and return its pid and mailbox
     /// handle. The transmitter only mints the identity; the production host
     /// runtime allocates the slot. The harness does both so monitor, send, and
-    /// exit operations have a live target. The table and transmitter share one
+    /// exit operations have a live target. The scheduler and transmitter share one
     /// `Arc<PidGenerator>`, so the
-    /// table-allocated pid is as node-valid as a Tx mint -- `is_local_pid`
+    /// admitted pid is as node-valid as a Tx mint -- `is_local_pid`
     /// accepts it.
     fn spawn_slot(&mut self, trap_exit: bool) -> (DreamPid, MailboxHandle) {
-        let table = self.sched.process_table_mut();
-        let pid = table.spawn(SpawnOpts::default());
-        if trap_exit && let Some(p) = table.get_mut(&pid) {
-            p.flags.trap_exit = true;
+        let pid = self.sched.test_admit_resident(SpawnOpts::default());
+        if trap_exit {
+            self.sched
+                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.flags.trap_exit = true;
+                })
+                .expect("new conformance resident remains live");
         }
         let sink = Arc::new(Mutex::new(Vec::new()));
         let key = self
@@ -134,8 +138,8 @@ impl DreamConformance {
         (pid, MailboxHandle { sink })
     }
 
-    /// Run one scheduler slot (draining queued `HostOp`s under `&mut
-    /// ProcessTable`) then pump every known process's signal queue into its
+    /// Run one scheduler slot (draining queued `HostOp`s through the resident
+    /// owner) then pump every known process's signal queue into its
     /// mailbox + observation sink. This is the harness's stand-in for the
     /// interpreter's `LoopRec` signal drain, which a real BEAM process would
     /// run itself.
@@ -168,10 +172,10 @@ impl DreamConformance {
     /// Drain the next queued signal for `pid`. Returns `true` if it consumed
     /// one (so the caller loops). Mirrors the interpreter's per-signal handling.
     fn drain_one_process(&mut self, pid: &DreamPid) -> bool {
-        let signal = {
-            let table = self.sched.process_table_mut();
-            table.get_mut(pid).and_then(|p| p.next_signal())
-        };
+        let signal = self
+            .sched
+            .test_with_resident_mut_preserving_membership(pid, |process| process.next_signal())
+            .flatten();
         let Some(signal) = signal else {
             return false;
         };
@@ -193,14 +197,16 @@ impl DreamConformance {
                 by,
                 registered_name,
             } => {
-                if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.record_incoming_monitor(ref_id, by, registered_name);
-                }
+                self.sched
+                    .test_with_resident_mut_preserving_membership(pid, |process| {
+                        process.record_incoming_monitor(ref_id, by, registered_name);
+                    });
             }
             Signal::Link { from } => {
-                if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.rare_mut().links.insert(from);
-                }
+                self.sched
+                    .test_with_resident_mut_preserving_membership(pid, |process| {
+                        process.rare_mut().links.insert(from);
+                    });
             }
             // The remaining signal kinds (Unlink/UnlinkAck/SetGroupLeader/...)
             // are not exercised by the conformance battery; consume + ignore.
@@ -230,21 +236,32 @@ impl DreamConformance {
         } else {
             clone_reason(&reason, &at)
         };
-        let died = {
-            let table = self.sched.process_table_mut();
-            if link_exit
-                && table
-                    .get_mut(pid)
-                    .map(|p| !p.rare_mut().links.remove(&from))
-                    .unwrap_or(true)
-            {
+        if link_exit {
+            let stale_link = self
+                .sched
+                .test_with_resident_mut_preserving_membership(pid, |process| {
+                    !process.rare_mut().links.remove(&from)
+                })
+                .unwrap_or(true);
+            if stale_link {
                 // Stale link: no effect (interp `drain_signals` continue arm).
                 return;
             }
-            let Some(proc) = table.get_mut(pid) else {
-                return;
-            };
-            SignalDispatch::deliver_exit_signal(proc, &from, reason, link_exit, normal_kills, &at)
+        }
+        let Some(died) = self
+            .sched
+            .test_with_resident_mut_rescheduled(pid, |process| {
+                SignalDispatch::deliver_exit_signal(
+                    process,
+                    &from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    &at,
+                )
+            })
+        else {
+            return;
         };
         if died {
             // The process is dying: record the kill it observed (the battery
@@ -258,9 +275,7 @@ impl DreamConformance {
                 self.pid_key(pid)
                     .expect("a dying conformance pid belongs to this VM"),
             );
-            self.sched
-                .process_table_mut()
-                .exit_process(pid, cascade_reason);
+            self.sched.terminate_process(pid, cascade_reason);
         } else {
             // Trapping process survived: the `{'EXIT', From, Reason}` message is
             // now in its mailbox; fold it into the sink as Observed::Exit.
@@ -281,21 +296,21 @@ impl DreamConformance {
         let at = self.sched.arc_atom_table();
         let still_subscribed = self
             .sched
-            .process_table()
-            .get(pid)
-            .map(|p| {
-                p.rare_opt()
-                    .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
+            .test_with_resident(pid, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
             })
             .unwrap_or(false);
         if !still_subscribed {
             return;
         }
         let msg = down_message_with_object(&ref_id, object.into_term(), reason, &at);
-        if let Some(proc) = self.sched.process_table_mut().get_mut(pid) {
-            proc.push_with_token(msg, None);
-            proc.rare_mut().monitors_out.remove(&ref_id);
-        }
+        self.sched
+            .test_with_resident_mut_preserving_membership(pid, |process| {
+                process.push_with_token(msg, None);
+                process.rare_mut().monitors_out.remove(&ref_id);
+            });
         // The DOWN is now a mailbox message; `collect_mailbox_messages` folds it
         // into the sink as `Observed::Down` (classify recognizes the
         // `{'DOWN', Ref, process, Object, Reason}` shape). This arm handles the
@@ -312,16 +327,16 @@ impl DreamConformance {
         let pids: Vec<DreamPid> = self.sinks.values().map(|(pid, _)| pid.clone()).collect();
         for pid in pids {
             loop {
-                let msg = {
-                    let table = self.sched.process_table_mut();
-                    let Some(proc) = table.get_mut(&pid) else {
-                        break;
-                    };
-                    match proc.inbox.try_receive(|_| true) {
-                        RecvResult::Consumed(t) => t,
-                        _ => break,
-                    }
-                };
+                let msg = self
+                    .sched
+                    .test_with_resident_mut_preserving_membership(&pid, |process| {
+                        match process.inbox.try_receive(|_| true) {
+                            RecvResult::Consumed(term) => Some(term),
+                            _ => None,
+                        }
+                    })
+                    .flatten();
+                let Some(msg) = msg else { break };
                 let observed = classify_message(&msg);
                 self.record(&pid, observed);
             }
@@ -337,7 +352,7 @@ impl DreamConformance {
     /// OTP-compatible `register/2` validation the bare push-only Tx does not do
     /// (the Tx queues a `HostOp::Register` and the drain drops a conflict). The
     /// battery asserts these specific rejections, so the subject performs them
-    /// against the authoritative table before queuing the bind.
+    /// against authoritative scheduler state before queuing the bind.
     fn validate_register(&self, name: &Atom, pid: &DreamPid) -> Result<(), SubjectError> {
         if name.as_str() == "undefined" {
             return Err(SubjectError::InvalidName);
@@ -348,20 +363,24 @@ impl DreamConformance {
         if !self.is_alive(pid) {
             return Err(SubjectError::NotAlive);
         }
-        let table = self.sched.process_table();
-        if table.name_of_pid(pid).is_some() {
+        if self.sched.process_services().name_of_pid(pid).is_some() {
             return Err(SubjectError::AlreadyNamed);
         }
-        if table.whereis_name(&self.atom_idx(name.as_str())).is_some() {
+        let name_idx = self.atom_idx(name.as_str());
+        if self
+            .sched
+            .process_services()
+            .whereis_name(&name_idx)
+            .is_some()
+        {
             return Err(SubjectError::NameTaken);
         }
         Ok(())
     }
 
     fn is_alive(&self, pid: &DreamPid) -> bool {
-        self.pid_key(pid).is_some_and(|key| {
-            !self.dead.contains(&key) && self.sched.process_table().is_alive(pid)
-        })
+        self.pid_key(pid)
+            .is_some_and(|key| !self.dead.contains(&key) && self.sched.is_alive(pid))
     }
 
     /// Recover a retained local wrapper from the erly trait's projected value.
@@ -388,7 +407,7 @@ impl DreamConformance {
             let key = self
                 .pid_key(pid)
                 .expect("a tracked conformance pid belongs to this VM");
-            if !self.dead.contains(&key) && !self.sched.process_table().is_alive(pid) {
+            if !self.dead.contains(&key) && !self.sched.is_alive(pid) {
                 self.record(
                     pid,
                     Observed::Killed {
@@ -451,23 +470,20 @@ impl NodeSubstrate for DreamConformance {
     ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
         // OTP register/2's name-collision rule (the battery's collision
         // scenario): reject before allocating if the name is already taken.
+        let name_idx = self.atom_idx(name.as_str());
         if self
             .sched
-            .process_table()
-            .whereis_name(&self.atom_idx(name.as_str()))
+            .process_services()
+            .whereis_name(&name_idx)
             .is_some()
         {
             return Err(SubjectError::NameTaken);
         }
-        let name_idx = self.atom_idx(name.as_str());
         let (pid, mb) = self.spawn_slot(options.trap_exit);
-        // Bind the name in the authoritative table directly (the atomic
+        // Bind the name through the authoritative registry (the atomic
         // named-spawn: slot + name in one step, the `register_name` the drain's
         // HostOp::Register would do).
-        let _ = self
-            .sched
-            .process_table_mut()
-            .register_name(name_idx, pid.clone());
+        let _ = self.sched.register_name(name_idx, pid.clone());
         Ok((pid.to_erly(), mb))
     }
 
@@ -486,14 +502,16 @@ impl NodeSubstrate for DreamConformance {
         // OTP `Name ! Msg` to an unregistered local name is a badarg: the
         // battery pins that the send fails rather than silently dropping. The
         // Tx queues unconditionally, so check resolution here.
-        if let SendTarget::LocalName(name) = &target
-            && self
+        if let SendTarget::LocalName(name) = &target {
+            let name_idx = self.atom_idx(name.as_str());
+            if self
                 .sched
-                .process_table()
-                .whereis_name(&self.atom_idx(name.as_str()))
+                .process_services()
+                .whereis_name(&name_idx)
                 .is_none()
-        {
-            return Err(SubjectError::NameTaken); // reused as "no such name"
+            {
+                return Err(SubjectError::NameTaken); // reused as "no such name"
+            }
         }
         self.tx.send(target, message).map_err(SubjectError::Tx)?;
         self.pump();
@@ -560,14 +578,11 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn whereis(&self, name: &Atom) -> Option<ErlPid> {
-        // Authoritative read from the table the drain mutated (not the Tx
+        // Authoritative read from the registry the drain mutated (not the Tx
         // snapshot): the battery registers via `register`, whose HostOp lands in
-        // the table.
-        match self
-            .sched
-            .process_table()
-            .whereis_name(&self.atom_idx(name.as_str()))
-        {
+        // the scheduler.
+        let name_idx = self.atom_idx(name.as_str());
+        match self.sched.process_services().whereis_name(&name_idx) {
             Some(RegName::Pid(p)) => Some(p.to_erly()),
             _ => None,
         }
@@ -723,15 +738,15 @@ fn classify_message(msg: &DreamTerm) -> Observed {
 
 /// The identity / liveness / registry tier, end to end against the real
 /// scheduler round-trip. Every op queues a `HostOp`, the scheduler applies it,
-/// and read-back comes from the authoritative
-/// `ProcessTable`.
+/// and read-back comes from authoritative ProcessState and ResidentStore
+/// operations.
 ///
 /// Runs every identity scenario the substrate serves, including
 /// `stale_incarnation_classifies_not_local`: a same-node-name pid from a
 /// different incarnation (creation) must classify as non-local. `PidGenerator`
 /// stamps the live creation onto minted pids, and `is_local` compares both node
 /// and creation -- OTP's `(sysname, creation)`
-/// identity rule, `erl_node_tables.c`).
+/// identity rule in `erl_node_tables.c`).
 #[test]
 fn dream_substrate_passes_identity_tier() {
     let mut subject = DreamConformance::new();
@@ -749,7 +764,7 @@ fn dream_substrate_passes_identity_tier() {
 
 /// The reply tier: `reply_gen_call` (both Mref + Alias paths) and
 /// `reply_spawn_request` (Accepted + Refused) are infallible across all
-/// substrates -- the file-host shape, proven here against DREAM's Tx + drain.
+/// substrates. The file-host shape is proven here against DREAM's Tx and drain.
 #[test]
 fn dream_substrate_passes_reply_tier() {
     let mut subject = DreamConformance::new();
@@ -761,16 +776,16 @@ fn dream_substrate_passes_reply_tier() {
 /// send round-trip (Tx -> `HostOp` -> scheduler drain -> the harness signal
 /// pump that mirrors the interpreter's `LoopRec` drain).
 ///
-/// Runs every signal scenario the substrate serves -- the full pid-target exit /
+/// Runs every signal scenario the substrate serves: the full pid-target exit /
 /// link / monitor / kill / send surface (the file / code / io host shape), the
 /// registered-name paths (`send` by name, `demonitor` by name), and the two
 /// name-target `DOWN` object scenarios
 /// (`monitor_by_unregistered_name_fires_noproc`,
 /// `monitor_by_registered_name_fires_down_on_target_exit`). A host-driven
 /// monitor-by-name records the registered name on the target
-/// (`ProcessTable::monitor_by_name`), so the `DOWN`
-/// carries the OTP `{Name, node()}` object, and an unregistered name fires the
-/// synchronous `DOWN(noproc)` (`ProcessTable::deliver_immediate_named_down`).
+/// through the resident callback path, so the `DOWN` carries the OTP
+/// `{Name, node()}` object. An unregistered name fires the synchronous
+/// `DOWN(noproc)` through the same callback-backed authority.
 #[test]
 fn dream_substrate_passes_signal_tier() {
     use erly_node_substrate_conformance::{
@@ -787,7 +802,7 @@ fn dream_substrate_passes_signal_tier() {
     };
 
     // Each scenario gets a fresh subject: the battery's scenarios assume a
-    // clean process table (they register fixed names like
+    // clean resident registry (they register fixed names like
     // `conformance_send_target` that would collide across scenarios).
     monitor_down_on_terminate(&mut DreamConformance::new());
     monitor_down_on_exit(&mut DreamConformance::new());
@@ -818,9 +833,8 @@ fn dream_substrate_passes_signal_tier() {
 /// the resolved pid), and an
 /// unregistered-name monitor fires a synchronous `DOWN(noproc)`.
 ///
-/// The fix: the host-driven monitor-by-name path
-/// (`dreamvm-sched::apply_host_monitor`) calls `ProcessTable::monitor_by_name`,
-/// which records the registered name beside the monitor (`name_monitors_in`) so
+/// The host-driven monitor-by-name path records the registered name beside the
+/// monitor through the current resident callback (`name_monitors_in`), so
 /// the exit-walk delivers `{'DOWN', Ref, process, {Name, node()}, Reason}`; an
 /// unregistered name takes the `Err` arm and the drain calls
 /// `deliver_immediate_named_down`, which pushes the synchronous noproc DOWN with
@@ -919,7 +933,7 @@ const DIST_AC_SEAM_OPS: &[&str] = &[
 ];
 
 /// Drive a reduced `dist_ac` placement and failover exchange through the real
-/// scheduler and process table.
+/// scheduler and resident owner.
 ///
 /// The scenario is the dist_ac lifecycle reduced to its seam touches:
 ///
@@ -964,19 +978,20 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // `net_kernel:monitor_nodes(true)`; at the seam it is one bare
     // `MonitorNodesOpts` subscription on the subscriber, after which
     // `apply_dist_events` forwards nodeup/nodedown into its mailbox. Set it
-    // directly on the authoritative table -- the same state the
+    // directly through the authoritative resident projection -- the same state the
     // `monitor_nodes` BIF sets.
     let dist_ac_local = subject
         .retained_local_pid(&dist_ac)
         .expect("spawned dist_ac retains local VM authority");
     subject
         .sched
-        .process_table_mut()
-        .get_mut(&dist_ac_local)
-        .expect("dist_ac live")
-        .flags
-        .monitor_nodes
-        .push(dreamvm_process::MonitorNodesOpts::BARE);
+        .test_with_resident_mut_preserving_membership(&dist_ac_local, |process| {
+            process
+                .flags
+                .monitor_nodes
+                .push(dreamvm_process::MonitorNodesOpts::BARE);
+        })
+        .expect("dist_ac live");
 
     // (2) A peer joins. Drive the scheduler's nodeup forwarding path.
     let peer = "n2@127.0.0.1";
@@ -1045,9 +1060,9 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
 // ===========================================================================
 // Every arrival kind uses the same `Process::wake_eligible()` predicate.
 //
-// Every process-table arrival path uses `Process::wake_eligible()`. Missing a
+// Every resident arrival path uses `Process::wake_eligible()`. Missing a
 // path leaves a waiting process parked indefinitely, so these tests fire each
-// table-reachable arrival kind at a freshly parked process and assert the
+// resident-reachable arrival kind at a freshly parked process and assert the
 // `Waiting -> Runnable` transition and pending wakeup. The
 // scheduler-loop arrival kinds (host replies, system_monitor) share the same
 // predicate and are covered end-to-end by the battery above and the scheduler
@@ -1078,36 +1093,89 @@ fn wake_test_scheduler() -> Scheduler {
     named_scheduler()
 }
 
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+/// Spawn a genuine BEAM resident and drive it to the receive wait used by the
+/// wake tests. Queue membership is defined only for BEAM executions, so a
+/// taskless lifecycle resident cannot stand in for this assertion.
+fn spawn_waiting_beam(scheduler: &mut Scheduler) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse pinned-OTP waiting_suspend fixture");
+    let module = lower(
+        &repr,
+        &TableLowerer(scheduler.atom_table()),
+        &BifTable::new(),
+    )
+    .expect("lower pinned-OTP waiting_suspend fixture");
+    let function_name = scheduler
+        .atom_table()
+        .intern("watched")
+        .expect("intern waiter function");
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function: function_name,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+    assert_eq!(
+        scheduler.test_with_resident(&pid, |process| process.status.clone()),
+        Some(ProcessStatus::Waiting),
+        "the BEAM waiter must reach its receive before delivery"
+    );
+    pid
+}
+
 #[test]
 fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let pid = table.spawn(SpawnOpts::default());
+    let pid = sched.test_admit_resident(SpawnOpts::default());
 
-    let set = |table: &mut dreamvm_process::ProcessTable, s: ProcessStatus, bit: bool| {
-        let p = table.get_mut(&pid).unwrap();
-        p.status = s;
-        p.trap_wants_mailbox = bit;
+    let set = |sched: &mut Scheduler, status: ProcessStatus, bit: bool| {
+        sched
+            .test_with_resident_mut_rescheduled(&pid, |process| {
+                process.status = status;
+                process.trap_wants_mailbox = bit;
+            })
+            .expect("wake-test resident remains live");
     };
 
     // Only `Waiting` (any bit) and `TrapWaiting` with the reserved bit are
     // wake-eligible. A plain I/O `TrapWaiting` (bit clear) wakes only through
     // `resume_completed_traps`.
-    set(table, ProcessStatus::Waiting, false);
+    set(&mut sched, ProcessStatus::Waiting, false);
     assert!(
-        table.get(&pid).unwrap().wake_eligible(),
+        sched
+            .test_with_resident(&pid, |process| process.wake_eligible())
+            .unwrap(),
         "Waiting is eligible"
     );
 
-    set(table, ProcessStatus::TrapWaiting, false);
+    set(&mut sched, ProcessStatus::TrapWaiting, false);
     assert!(
-        !table.get(&pid).unwrap().wake_eligible(),
+        !sched
+            .test_with_resident(&pid, |process| process.wake_eligible())
+            .unwrap(),
         "a plain I/O trap must not be wake-eligible"
     );
 
-    set(table, ProcessStatus::TrapWaiting, true);
+    set(&mut sched, ProcessStatus::TrapWaiting, true);
     assert!(
-        table.get(&pid).unwrap().wake_eligible(),
+        sched
+            .test_with_resident(&pid, |process| process.wake_eligible())
+            .unwrap(),
         "a mailbox-await trap (reserved AwaitMailbox bit) must be wake-eligible"
     );
 
@@ -1118,9 +1186,11 @@ fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
         ProcessStatus::Hibernated,
         ProcessStatus::Suspended,
     ] {
-        set(table, s.clone(), false);
+        set(&mut sched, s.clone(), false);
         assert!(
-            !table.get(&pid).unwrap().wake_eligible(),
+            !sched
+                .test_with_resident(&pid, |process| process.wake_eligible())
+                .unwrap(),
             "{s:?} must not be wake-eligible"
         );
     }
@@ -1129,93 +1199,124 @@ fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
 #[test]
 fn send_wakes_a_waiting_process() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let pid = table.spawn(SpawnOpts::default());
-    table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+    let pid = spawn_waiting_beam(&mut sched);
 
     // `deliver_external` is the canonical outside-the-slot delivery path (the
     // inbound-dist / timer-fire shape) and carries the wake gate.
-    assert!(table.deliver_external(&pid, DreamTerm::from(1_i64)));
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.deliver_external(&pid, DreamTerm::from(1_i64))
+    }));
 
     assert_eq!(
-        table.get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "a message must wake a Waiting receiver"
     );
     assert!(
-        table.take_pending_wakeups().contains(&pid),
-        "the woken receiver must be queued for enqueue"
+        sched.has_runnable_work(),
+        "the woken receiver must enter the Store run lane"
     );
 }
 
 #[test]
 fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let pid = table.spawn(SpawnOpts::default());
+    let pid = spawn_waiting_beam(&mut sched);
 
     // Plain I/O trap: the message is delivered to the mailbox but the process
     // must not wake (only its trap future resumes it).
-    table.get_mut(&pid).unwrap().status = ProcessStatus::TrapWaiting;
-    assert!(table.deliver_external(&pid, DreamTerm::from(1_i64)));
+    sched
+        .test_with_resident_mut_rescheduled(&pid, |process| {
+            process.status = ProcessStatus::TrapWaiting;
+        })
+        .unwrap();
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.deliver_external(&pid, DreamTerm::from(1_i64))
+    }));
     assert_eq!(
-        table.get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::TrapWaiting,
         "a plain I/O trap must not wake on a message"
     );
     assert!(
-        table.take_pending_wakeups().is_empty(),
-        "no wakeup must be queued for a plain I/O trap"
+        !sched.has_runnable_work(),
+        "a plain I/O trap must remain outside the Store run lane"
     );
 
     // Same process flagged as a mailbox-await trap (reserved AwaitMailbox):
-    // the next message DOES wake it -- proving the future path has no missed
+    // the next message does wake it, proving the future path has no missed
     // gate.
-    table.get_mut(&pid).unwrap().trap_wants_mailbox = true;
-    assert!(table.deliver_external(&pid, DreamTerm::from(2_i64)));
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.trap_wants_mailbox = true;
+        })
+        .unwrap();
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.deliver_external(&pid, DreamTerm::from(2_i64))
+    }));
     assert_eq!(
-        table.get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "a mailbox-await trap must wake on a message"
     );
-    assert!(table.take_pending_wakeups().contains(&pid));
+    assert!(
+        sched.has_runnable_work(),
+        "the mailbox-await trap must enter the Store run lane"
+    );
 }
 
 #[test]
 fn receive_timeout_wakes_a_waiting_process() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let pid = table.spawn(SpawnOpts::default());
-    table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+    let pid = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_rescheduled(&pid, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .unwrap();
 
-    table.arm_receive_timer(&pid, 100, 42);
-    assert_eq!(table.expire_timers(100), 1, "the after-timer must fire");
+    sched.test_arm_receive_timer(&pid, 100, 42);
+    assert_eq!(
+        sched.test_expire_timers(100),
+        1,
+        "the after-timer must fire"
+    );
 
     assert_eq!(
-        table.get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "a receive-after timeout must wake the Waiting process"
     );
-    assert!(table.take_pending_wakeups().contains(&pid));
+    assert!(sched.test_pending_wakeup_nominations().contains(&pid));
 }
 
 #[test]
 fn link_exit_wakes_a_waiting_trapping_process() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let observer = table.spawn(SpawnOpts::default());
-    let target = table.spawn(SpawnOpts::default());
-    assert!(table.link(&observer, &target));
-    {
-        let p = table.get_mut(&observer).unwrap();
-        p.flags.trap_exit = true;
-        p.status = ProcessStatus::Waiting;
-    }
+    let observer = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
+    assert!(sched.test_with_resident_ops(|residents| residents.link(&observer, &target)));
+    sched
+        .test_with_resident_mut_rescheduled(&observer, |process| {
+            process.flags.trap_exit = true;
+            process.status = ProcessStatus::Waiting;
+        })
+        .unwrap();
 
-    table.exit_process(&target, ExitReason::Abnormal(DreamTerm::from(7_i64)));
+    sched.terminate_process(&target, ExitReason::Abnormal(DreamTerm::from(7_i64)));
 
     assert_eq!(
-        table.get(&observer).unwrap().status,
+        sched
+            .test_with_resident(&observer, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "a link-EXIT must wake a Waiting trapping linker"
     );
@@ -1224,25 +1325,27 @@ fn link_exit_wakes_a_waiting_trapping_process() {
 #[test]
 fn monitor_down_wakes_a_waiting_observer() {
     let mut sched = wake_test_scheduler();
-    let table = sched.process_table_mut();
-    let observer = table.spawn(SpawnOpts::default());
-    let target = table.spawn(SpawnOpts::default());
-    table
-        .monitor(
-            &observer,
-            &target,
-            table
-                .identity_domain()
-                .mint_ref([1, 0, 0])
-                .expect("valid monitor ref"),
-        )
+    let observer = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
+    let monitor_ref = sched
+        .vm_identity_domain()
+        .mint_ref([1, 0, 0])
+        .expect("valid monitor ref");
+    sched
+        .test_with_resident_ops(|residents| residents.monitor(&observer, &target, monitor_ref))
         .expect("monitor establishes");
-    table.get_mut(&observer).unwrap().status = ProcessStatus::Waiting;
+    sched
+        .test_with_resident_mut_rescheduled(&observer, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .unwrap();
 
-    table.exit_process(&target, ExitReason::Abnormal(DreamTerm::from(9_i64)));
+    sched.terminate_process(&target, ExitReason::Abnormal(DreamTerm::from(9_i64)));
 
     assert_eq!(
-        table.get(&observer).unwrap().status,
+        sched
+            .test_with_resident(&observer, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "a monitor-DOWN must wake a Waiting observer"
     );

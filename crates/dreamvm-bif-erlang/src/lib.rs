@@ -38,7 +38,7 @@
 //! shim, the reduction-cost function, and link-time registration. Three
 //! execution shapes exist: stateless BIFs (resolved through [`BifTable`]),
 //! process-aware BIFs (resolved through [`ProcessBifTable`], needing the caller
-//! pid or a mutable process table), and environment BIFs (needing the
+//! pid and a call-scoped resident capability), and environment BIFs (needing the
 //! interpreter-owned [`Env`](dreamvm_bif_traits::Env)). Every path returns a
 //! `NativeOutcome`: a value, an exception, a trap, or a mailbox wait.
 //!

@@ -60,7 +60,7 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 
 /// The `RustProcess` that supervises the `net_kernel` host drive task.
 ///
-/// Its `ProcessTable` pid is the identity `net_kernel` resolves to, so inbound
+/// Its resident pid is the identity `net_kernel` resolves to, so inbound
 /// `'$gen_call'` envelopes and scheduler-forwarded node-event sentinels land
 /// in this process's mailbox; its `RustProcess` implementation forwards each
 /// message to the Tokio task. On exit, dropping the process-side sender closes
@@ -269,7 +269,7 @@ impl SupervisedNetKernelHost {
         let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
-        let exit_route = Some(crate::supervise::HostExitRoute::new(
+        let exit_route = Some(crate::supervise::HostExitRoute::terminal_producer(
             supervisor_pid,
             host_op_tx.clone(),
         ));
@@ -414,7 +414,7 @@ pub fn install_net_kernel_host_with_lifecycle(
                 pid_gen: sched.arc_pid_gen(),
                 atom_table: sched.arc_atom_table(),
                 // Push-only: the net_kernel host answers from its own state snapshot,
-                // not the authoritative ProcessTable (no query hatch needed).
+                // not authoritative resident state (no query hatch needed).
                 query_tx: None,
             },
             node_name,

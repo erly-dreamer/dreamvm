@@ -651,8 +651,8 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   The binary is UTF-8 text; tools parse it by scanning for `=proc:`
         //   section headers and then reading named fields line-by-line.
         //
-        // DREAM: calls `ProcessTable::process_snapshot()` to collect the live
-        // process state and renders it with `build_procs_binary`. The field set
+        // DREAM: asks ResidentOps for owned live-process snapshots and renders
+        // them with `build_procs_binary`. The field set
         // is a well-formed subset of the OTP format; tools that parse ONLY the
         // documented fields (recon, observer) will not crash on a missing
         // field. Fields DREAM cannot faithfully supply (link lists, stack
@@ -673,8 +673,8 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //
         // OTP probe (29.0.5): `erlang:system_info(process_limit)` -> `1048576`.
         //
-        // `ProcessTable::DEFAULT_MAX_PROCESSES` is already 1048576 and the table
-        // enforces it at spawn time. Reading the live value here means `+P` wiring
+        // The process-limit default is already 1048576 and ProcessState
+        // enforces it at admission. Reading the live value here means `+P` wiring
         // and `system_info` stay in sync automatically.
         "process_limit" => Some(Term::from(ctx.resident_ops.process_limit() as i64)),
         // `schedulers` -- the fixed TOTAL normal-scheduler count (`+S`), never

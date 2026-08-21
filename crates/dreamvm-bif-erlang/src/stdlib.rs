@@ -979,7 +979,7 @@ pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
 }
 
 // erlang:node/0 lives in `process.rs` as a process-BIF so it can consult
-// the live node identity carried by the per-Scheduler ProcessTable's
+// the live node identity carried by the per-scheduler ProcessState's
 // PidGenerator. The previous plain-BIF returned the hardcoded
 // `nonode@nohost` sentinel even on a distributed daemon, which broke
 // pg.erl's `Node =:= node()` guard and every `{Mod, node()}` registered-

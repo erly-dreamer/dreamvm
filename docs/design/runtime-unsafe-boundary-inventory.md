@@ -503,29 +503,31 @@ Flags: `GATED`.
 
 ### U10: whole-runtime-owner unsafe `Send` assertions
 
-Flags: `UNGATED`, `OWNER-OPEN`.
+Flags: `UNGATED`.
 
 - Current operation and invariant: `ProcessKernel` and `Scheduler` each have an
   unconditional unsafe `Send`. Their soundness relies on moving the complete
-  ownership graph between threads without concurrent access, including raw
-  term-bearing pool state and process-table regions. Neither assertion grants
+  unclaimed ownership graph to one final owner without concurrent access. That
+  graph includes `ResidentStore`, boxed BEAM tasks and raw term roots, process
+  state, I/O, ports, and exact host and fiber attachments. The first run claims
+  Store home; a live claimed graph never moves again. Neither assertion grants
   `Sync`.
 - Current gate and default: both implementations compile in the default
   `dreamvm-sched` build; no feature gate exists.
-- Present owner and evidence: `dreamvm-sched` owns both types and documents
-  whole-owner relocation. Existing scheduler and fiber tests cover current
-  movement, but there is no isolated replacement packet.
-- Selected future owner or capability: C3 selects resident ownership and
-  `RunLease`, but current design does not yet say whether a whole scheduler or
-  kernel must remain cross-thread movable after decomposition. C3 must map each
-  surviving unsafe assertion to one exact final owner or delete it.
-- Fresh evidence required: prove no interior worker alias survives relocation,
-  all live fibers obey their pin, all resident grants are quiescent, and VM
-  teardown drains external owners. Any future owner-granted resident transfer
-  that needs unsafe code requires its own fresh ADR 0009 packet.
-- Deletion or recertification condition: revisit both implementations after
-  the resident and scheduler environment split. Delete broad assertions where
-  fields become independently owned; recertify only a final indivisible owner.
+- Present owner and evidence: `dreamvm-sched` owns both types. C3 joins Process,
+  BEAM Task, lane membership, and attachments under the scheduler owner. Fixed
+  home tests move only an unclaimed scheduler, then keep boot, drive, terminal
+  close, shutdown, and drop on that owner. Fully drained empty test fixtures may
+  return only after the owner thread joins.
+- Selected owner or capability: the complete `Scheduler` and its embedded
+  `ProcessKernel` are the final movable owners before home claim. `RunLease`
+  grants lexical resident access after claim but no movement authority.
+- Fresh evidence required: any relaxation that moves a live claimed scheduler,
+  independently moves a kernel or resident, or transfers a fiber requires a
+  fresh ADR 0009 packet with exact quiescence and same-thread destruction proof.
+- Deletion or recertification condition: delete either assertion if its owner no
+  longer crosses the preclaim thread boundary. Re-certify before splitting any
+  field into an independently movable owner.
 - Trust, multi-VM, and density risk: partial movement can leave raw state on the
   old thread or bind a scheduler to the wrong VM. Broad owners obscure which
   resident fields and queues account for per-process and per-worker memory.
@@ -539,10 +541,11 @@ Flags: `UNGATED`, `OWNER-OPEN`.
 Flags: `UNGATED`.
 
 - Current operation and invariant: `FiberFuture` unsafely asserts `Send` so an
-  unpolled future may enter scheduler-owned storage. After first poll, every
-  poll and drop must occur on the same OS thread; a wrong-thread drop leaks the
-  fiber instead of touching thread-affine coroutine state. The fiber body must
-  hold no borrowed process heap.
+  unpolled future may enter the complete unclaimed scheduler graph. Runtime
+  assembly moves that graph to its final owner before first run. After first
+  poll, every poll and drop must occur on that OS thread; a wrong-thread drop
+  leaks the fiber instead of touching thread-affine coroutine state. The fiber
+  body must hold no borrowed process heap.
 - Current gate and default: the implementation is unconditional. The crate
   intentionally uses `deny`, not `forbid`, solely for this assertion; no
   feature disables it.
@@ -571,44 +574,15 @@ Flags: `UNGATED`.
   owner-only queues and the absence of a resident transfer API keep the fiber
   on its admission scheduler.
 
-### U12: type-erased native fast-resume scheduler alias
+### Retired U12: type-erased native fast-resume scheduler alias
 
-Flags: `GATED`.
-
-- Current operation and invariant: `FastResumeProbe` stores a type-erased raw
-  scheduler pointer and reader callback. Scheduler readers dereference it to
-  inspect disjoint pool, IO, and Rust-host fields while generated native code
-  remains active. The scheduler must stay alive and pinned on the worker, and
-  no overlapping mutable borrow may touch those exact fields.
-- Current gate and default: the unsafe readers are under
-  `dreamvm-sched/unsafe-jit`, which enables `dreamvm-interp/unsafe-jit`. Direct
-  crate defaults are off; the shipped CLI default enables `unsafe-jit` under
-  ADR 0024.
-- Present owner and evidence: `dreamvm-interp` owns the inert probe carrier;
-  `dreamvm-sched` owns installation and unsafe dereference. ADR 0024 and the
-  current fast-resume tests certify only `LegacyOwningAbi12`.
-- Selected future owner or capability: C3's `RunLease` must own exclusive
-  resident execution, and C5's native activation must report quiescence through
-  typed execution state. The selected direction deletes the broad raw alias in
-  favor of a lease-scoped capability.
-- Fresh evidence required: prove alias disjointness or eliminate it, then test
-  runnable, IO, Rust-host, cancellation, generation-change, and close races.
-  Any remaining raw fast-resume optimization needs fresh ADR 0009 generated-ABI
-  evidence and sanitizer or equivalent coverage.
-- Deletion or recertification condition: delete the raw `FastResumeProbe` data
-  pointer and reader set when native state joins `RunLease`. If a typed
-  projection remains, recertify its exact fields and lifetime.
-- Trust, multi-VM, and density risk: a stale worker pointer or overlapping
-  mutation is UB. The probe must never observe another VM; avoiding a per
-  process atomic cannot justify an unaccounted broad alias.
-- Exact source evidence: `crates/dreamvm-interp/src/lib.rs`
-  (`FastResumeProbe`, install, and worker-local storage),
-  `crates/dreamvm-sched/src/run_loop/mod.rs`
-  (`fast_resume_scheduler_quiet_erased` and installation),
-  `crates/dreamvm-sched/src/pool.rs` (`has_runnable_raw`),
-  `crates/dreamvm-sched/src/io.rs`,
-  `crates/dreamvm-sched/src/process_kernel.rs`, and the two crates' Cargo
-  `unsafe-jit` features.
+The type-erased scheduler pointer, raw quiet readers, Pool probe, installation,
+and observation surface are deleted. ResidentStore authority gives the running
+slot ordinary mutable borrows of scheduler-owned attachment and I/O state, so
+the former disjointness proof no longer applied. Unsafe-JIT native execution
+now conservatively unwinds at its ordinary scheduler boundary. Any future
+inline continuation must use exact lease-scoped Store selection and requires
+fresh ADR 0009 evidence.
 
 ## Generated code, executable memory, and publication
 

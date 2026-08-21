@@ -128,7 +128,7 @@ impl PortWriteData<'_> {
 /// it (via `select!`) so the thread wakes immediately when port data arrives
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
-    /// VM identity shared with the owning process table and scheduler siblings.
+    /// VM identity shared with Store-backed scheduler siblings.
     identity_domain: VmIdentityDomain,
     /// Environment inherited by children spawned from this VM.
     environment: Arc<EnvStore>,
@@ -234,7 +234,7 @@ pub struct PortTable {
     ///
     /// OTP: `erts_suspend` fires `monitor_busy_port(c_p, prt->common.id)` at the
     /// suspend point; DREAM records the event here and emits the monitor
-    /// message from the scheduler where the monitor process table lives.
+    /// message from the scheduler where the monitoring resident lives.
     busy_suspends: Vec<(DreamPid, DreamPort)>,
     /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
     /// keyed by the port's numeric id. The target half of a port monitor; the

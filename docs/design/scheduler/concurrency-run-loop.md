@@ -1,9 +1,10 @@
 # Concurrency: scheduler run loops and trap-and-resume
 
-DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns its
-process table and run queues, while every scheduler in a VM shares the VM
-environment. Tokio runs asynchronous I/O and other work that must not block a
-scheduler.
+DREAM runs BEAM work on dedicated scheduler threads. Each scheduler's
+`ProcessKernel` owns one `ProcessState` and one `ResidentStore`, while every
+scheduler in a VM shares the VM environment. The Store owns resident bodies,
+BEAM tasks, and run lanes. Tokio runs asynchronous I/O and other work that must
+not block a scheduler.
 
 This page explains how one scheduler slice runs, how an asynchronous BIF parks
 and resumes its caller, and how the command-line and embedded runtimes drive a
@@ -78,10 +79,16 @@ Every physical worker repeatedly:
 
 - applies pending cross-scheduler, host, socket, port, timer, and async
   completions;
-- dispatches one bounded process slice;
+- dequeues one exact `RunLease` and dispatches one bounded process slice;
 - accounts for the reductions and state transitions from that slice; and
 - looks for local work before parking on its notification sources and nearest
   deadline.
+
+Every lease owns one withdrawn resident body for the slice and is consumed into
+one close, park, or queue disposition. Production does not use the deleted raw
+`ProcessTable`, task-pool, or priority-queue authorities. Inline same-process
+continuation is conservatively disabled until the Store can select that exact
+expected resident without recreating a second runnable-work authority.
 
 `schedulers_online` remains observable configuration state under the pinned
 fallback. A worker above that count still runs its complete local event loop;
@@ -108,7 +115,8 @@ Reduction-counted preemption is independent of scheduler count:
 
 - Each interpreted instruction charges its cost to the current slot budget.
   When the budget is exhausted, the interpreter yields and the scheduler puts
-  the process back on the appropriate priority queue.
+  the resident back on the appropriate Store lane through its lease
+  disposition.
 - A BIF charges its declared cost before its result is handled, so successful,
   raising, and trapping calls account for the work already performed.
 - Operations with data-dependent work add explicit charges. ETS scans, for

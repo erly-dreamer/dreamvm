@@ -158,16 +158,15 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let profiler_term = Term::pid(profiler.clone());
     let options = Term::cons(atom("scheduler"), Term::nil());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+    sched.test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             profiler_term,
             options,
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("system_profile(Profiler, [scheduler]) must register");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound countdown that spans many scheduler slots (20_000 recursions
@@ -199,24 +198,20 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
 
     // Clear the profiler so this process-global config does not leak.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+    sched.test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             atom("undefined"),
             Term::nil(),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("clearing system_profile must succeed");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched
-        .process_table_mut()
-        .get(&profiler)
-        .expect("profiler exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&profiler, |process| process.inbox.peek_all())
+        .expect("profiler exists");
 
     let sched_msgs: Vec<(String, i64)> = msgs.iter().filter_map(scheduler_profile).collect();
     let actives: Vec<i64> = sched_msgs

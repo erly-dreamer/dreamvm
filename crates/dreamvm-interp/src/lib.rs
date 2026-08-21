@@ -635,7 +635,7 @@ fn maybe_emit_call_trace(
     let process_dump = trace_ctx.backtrace();
     let tracee_identity = table
         .resident_pid(current_pid)
-        .expect("a running tracee is resident in its process table");
+        .expect("a running tracee is present in its resident Store");
     let env = dreamvm_ets::MatchEnv::for_caller(Term::pid(tracee_identity))
         .with_trace_context(caller_mfa, process_dump);
     let eval_ms = |ms_term: &Term, args_list: &Term| -> CallTraceDecision {
@@ -969,11 +969,12 @@ impl InitArgs {
 
 /// Scheduler-provided facts about the process currently running this slot.
 ///
-/// These are sampled once at schedule-in while the scheduler already holds the
-/// process table entry. The dispatcher can then take the ordinary no-work path
-/// without cloning its pid and reprobing `ProcessTable` at slot entry. `None`
+/// These are sampled once at schedule-in while the scheduler holds the exact
+/// resident lease. The dispatcher can then take the ordinary no-work path
+/// without cloning its pid and reprobing resident state at slot entry. `None`
 /// on `ProcessBifCtx` means "constructed/non-scheduler context"; in that case
-/// the dispatcher falls back to the table lookup for test and direct-call paths.
+/// the dispatcher uses the semantic resident-operation fallback for test and
+/// direct-call paths.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunningSlotContext {
     /// Whether this process had parked cross-process introspection work at
@@ -1002,15 +1003,15 @@ impl RunningSlotContext {
 /// Stable identity of the process running the current scheduler slot.
 ///
 /// The safe-Rust analog of OTP's `c_p`: the scheduler installs the running
-/// pid plus its packed local table key once at slot construction, and the hot
-/// receive/send ops read current-process state through short table-mediated
+/// pid plus its packed local key once at slot construction, and the hot
+/// receive/send ops read current-process state through short ResidentOps
 /// borrows keyed off this identity instead of re-deriving the pid and
 /// re-hashing the node atom on every op.
 ///
 /// No `&mut Process`, `&mut Inbox`, `NonNull`, or raw process pointer is
-/// cached here: the `ProcessTable` can rehash and move `Process` values
-/// mid-slot, so only the identity is stable. Every access re-borrows the
-/// process from the table by key (see `ProcessBifCtx::with_current_process`
+/// cached here: the scheduler's scoped resident capability owns the mutable
+/// borrow, so only the identity is stable here. Every access re-borrows the
+/// process through ResidentOps by key (see `ProcessBifCtx::with_current_process`
 /// and friends).
 ///
 /// The pid is held as a per-slot borrow, not an owned clone: the scheduler
@@ -1025,7 +1026,7 @@ pub struct CurrentProcessSlot<'a> {
     /// Full pid of the running process (node atom + id/serial/creation),
     /// borrowed from the scheduler for the slot's duration.
     pub pid: &'a dreamvm_term::Pid,
-    /// Packed local table key. Non-optional: a process running a scheduler slot
+    /// Packed local pid key. Non-optional: a process running a scheduler slot
     /// is always local to this node, so its key is always derivable -- the
     /// "no current process" case is the outer `Option<CurrentProcessSlot>` being
     /// `None` (constructed / non-scheduler contexts), not a missing key. Keeping
@@ -1041,9 +1042,9 @@ pub struct CurrentProcessSlot<'a> {
 /// send ([`dreamvm_process::FastSend`]): when the delivering path already found
 /// the target parked in `receive`, flipped it to `Runnable`, and read its
 /// scheduler priority, it records `Some(prio)` here so the scheduler enqueues it
-/// without re-entering the process table. `None` -- every non-fast wake producer
+/// without re-entering resident state. `None` means every non-fast wake producer
 /// (monitor / port / debugger / worker shims and the slow send path) -- leaves
-/// the drain to do the table lookup + `wake_eligible` check + status flip.
+/// the drain resolves eligibility and the status transition through the owner.
 ///
 /// A single ordered `Vec<Wake>` (rather than two parallel channels) keeps wake
 /// ordering byte-identical to the pre-classification `Vec<Pid>` drain: a slot
@@ -1197,7 +1198,7 @@ pub struct ProcessBifCtx<'a> {
     pub running_slot: Option<RunningSlotContext>,
     /// Table of process-aware BIF bodies.
     pub process_bif_table: &'a ProcessBifTable,
-    /// Atom table shared between the scheduler and the process table.
+    /// Atom table shared between the scheduler and ProcessState.
     ///
     /// Required by the signal drain loop to construct EXIT and DOWN message
     /// terms (`{'EXIT', From, Reason}` and `{'DOWN', Ref, process, Pid,
@@ -1215,16 +1216,16 @@ pub struct ProcessBifCtx<'a> {
     /// The scheduler drains this after each `run_one` slot and (re-)enqueues each
     /// entry: a preflipped [`Wake`] is enqueued directly (the delivering path
     /// already flipped it `Runnable`), a plain one is resolved via
-    /// `wake_eligible` first. This decouples send semantics (which only touches
-    /// `ProcessTable`) from pool scheduling (which lives in `dreamvm-sched`).
+    /// `wake_eligible` first. This decouples send semantics from Store lane
+    /// publication in `dreamvm-sched`.
     pub wakeups: Vec<Wake>,
     /// PIDs of processes whose signal queues received a new signal this slot.
     ///
     /// Signal arrival should wake a `Waiting` process just as message arrival
     /// does: a process parked on `receive` must be rescheduled when an exit
     /// signal or DOWN arrives, even if no message matches. The scheduler drains
-    /// this list after each `run_one` slot and calls `pool.wake(pid)` for each
-    /// entry whose process is in `Waiting` state.
+    /// this list after each `run_one` slot and nominates each eligible resident
+    /// whose process is in `Waiting` state.
     ///
     /// OTP: a Waiting process is transitioned `Waiting -> Runnable` by
     /// `erts_proc_notify_new_sig` when a non-message signal is enqueued in the
@@ -1252,7 +1253,7 @@ pub struct ProcessBifCtx<'a> {
     /// an absent one raises `undef`.
     ///
     /// Separate from `process_bif_table` because the context type is
-    /// `EtsRegistry` rather than `ProcessTable`. The V0.4 single-scheduler
+    /// `EtsRegistry` rather than ResidentOps. The V0.4 single-scheduler
     /// design makes this a simple `Option<&mut EtsRegistry>` -- no locking
     /// needed since the scheduler runs one process slot at a time.
     pub ets_bif_table: Option<&'a EtsBifTable>,
@@ -1536,11 +1537,10 @@ impl Default for SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 impl ProcessBifCtx<'_> {
-    /// The ctx-reachable half of the native-resume world-quiet gate (#25): the
-    /// facts that live behind the `&mut` borrows this ctx already holds, which a
-    /// scheduler-worker probe therefore may NOT read without aliasing them (see
-    /// [`FastResumeProbe`]). Returns `true` only when NONE of them would force
-    /// this worker onto the normal (unwinding) slot path:
+    /// The context-reachable half of the native-resume world-quiet check: the
+    /// facts that live behind the `&mut` borrows this context already holds.
+    /// Returns `true` only when none would force this worker onto the normal
+    /// unwinding slot path:
     ///
     /// - a DUE timer on this worker's wheel (`peek_earliest_deadline <= now`):
     ///   a far-future `gen_server:call` / receive-after timeout does NOT block,
@@ -1553,10 +1553,9 @@ impl ProcessBifCtx<'_> {
     /// - a pending halt code (`init:stop` / `init:reboot`), read through the
     ///   ctx's `&mut self.io.pending_halt` alias so the probe need not touch it.
     ///
-    /// This is exactly the subset of `Scheduler::fast_resume_world_quiet` whose
-    /// facts the ctx `&mut`-borrows; the disjoint remainder (run queue,
-    /// cross-scheduler inboxes, host routes, observability, halt drain/cell) is
-    /// the probe's job. Together they reconstitute the full gate.
+    /// Scheduler-owned facts are intentionally not read here. Until an exact
+    /// lease-scoped Store selection supplies them, the scheduler half returns
+    /// false and native execution unwinds at the ordinary slot boundary.
     #[cfg(feature = "unsafe-jit")]
     #[inline]
     pub fn fast_resume_ctx_quiet(&self) -> bool {
@@ -1603,7 +1602,7 @@ impl ProcessBifCtx<'_> {
     /// let `decide` choose its fate --
     /// [`SweepAction::Keep`] (stays put), [`SweepAction::Remove`] (excised), or
     /// [`SweepAction::Forward(to)`] (excised here, re-sent to `to`). FIFO order
-    /// is preserved by [`ProcessTable::sweep_self_mailbox`].
+    /// is preserved by the shared resident mailbox-sweep operation.
     ///
     /// The signal queue is drained **first** (the same `drain_signals` the
     /// `loop_rec` receive path runs before scanning the mailbox), so any
@@ -1993,23 +1992,23 @@ pub trait YieldStrategy: Send + Sync + 'static {
 /// can bind `type GcStrategy = DefaultGc` without an API change.
 pub trait GcStrategy: Send + Sync + 'static {}
 
-/// The complete per-pool scheduling policy.
+/// The complete per-process scheduling policy.
 ///
 /// Every associated constant is compile-time; every associated type is a
 /// zero-sized marker or a const-only trait. The dispatcher is generic over
-/// `P: SchedulingPolicy`; `Pool<P>` instantiates its own monomorphized copy.
+/// `P: SchedulingPolicy`; each interpreter process has a monomorphized copy.
 ///
 /// Zero-cost discipline: NEVER add runtime state to this trait. Policy is
 /// compile-time identity, not runtime data.
 pub trait SchedulingPolicy: Send + Sync + 'static {
-    /// Per-instruction cost model. Const-foldable per pool.
+    /// Per-instruction cost model. Const-foldable per process.
     type CostModel: CostModel;
 
     /// Yield-check strategy. Inlined at every call boundary; dead code when
     /// `ALLOW_PREEMPTION = false`.
     type YieldStrategy: YieldStrategy;
 
-    /// GC strategy for processes on this pool. Bind to [`DefaultGc`] for the
+    /// GC strategy for interpreter processes. Bind to [`DefaultGc`] for the
     /// standard generational collector.
     type GcStrategy: GcStrategy;
 
@@ -2592,8 +2591,8 @@ pub enum InterpError {
     ///
     /// Produced by `finalize_step` for `DispatchStep::HaltCaller`. Distinct from
     /// `Ok(return_value)` (which is produced for normal `DispatchStep::Halt` exits)
-    /// so the scheduler can handle the halt-caller's exit without calling
-    /// `ProcessTable::exit_process`, which would propagate DOWN and EXIT signals
+    /// so the scheduler can use the halt-specific resident-owner walk, which
+    /// does not propagate DOWN and EXIT signals
     /// to the halting process's monitors and links.
     ///
     /// OTP semantics: `erts_halt` / `erts_exit` in C BEAM bypass
@@ -2886,14 +2885,14 @@ pub struct ReturnTraceMark {
 
 /// A pending `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` event,
 /// staged by `raise_exception` as it unwinds past an `{exception_trace}`-armed
-/// frame and drained by the dispatcher once the process table (the trace
-/// router) is back in reach.
+/// frame and drained by the dispatcher once ResidentOps (the trace router) is
+/// back in reach.
 ///
-/// `raise_exception` has only `&mut ProcessImpl` (no `ProcessBifCtx`/table), so
+/// `raise_exception` has only `&mut ProcessImpl` (no `ProcessBifCtx`), so
 /// it cannot emit directly; it records the marks it abandons here and the two
 /// `raise_exception` call sites flush them through `emit_exception_from_event`.
 /// OTP fires these from `handle_error` while it still holds `c_p`; DREAM defers
-/// by one step to keep the table borrow off the unwind path.
+/// by one step to keep the resident borrow off the unwind path.
 #[derive(Debug, Clone)]
 pub struct PendingExceptionFrom {
     /// Callee module the exception is propagating out of.
@@ -3438,7 +3437,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// call site is a single field load with no table indirection.  DREAM mirrors
     /// this: at slot entry the scheduler copies `Process.flags.trace_flags` here;
     /// `maybe_emit_call_trace` checks this field first and skips the
-    /// `ProcessTable::get` HashMap lookup entirely when it is zero (the
+    /// ResidentOps lookup entirely when it is zero (the
     /// overwhelmingly common case).
     ///
     /// The cache is valid for the duration of one scheduler slot.  Trace-flag
@@ -3461,7 +3460,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// The `CallExt` / `CallExtOnly` dispatch sites check this field first to
     /// decide whether to push onto the `last_calls` ring buffer.  A `None`
     /// here costs a single `Option::is_none()` check -- zero pointer dereferences
-    /// into the process table.
+    /// into resident state.
     ///
     /// Updated by the scheduler at slot entry alongside `trace_flags`.  A change
     /// to `process_flag(save_calls, N)` takes effect on the next slot.
@@ -13135,7 +13134,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 /// the process dictionary.
 ///
 /// BIFs such as `rand:uniform/0` push `(key, value)` pairs onto
-/// the process table entry (the layer-6 `Process` struct accessed via
+/// the resident process record (the layer-6 `Process` struct accessed via
 /// `ctx.resident_ops`) rather than writing directly, because they cannot borrow the
 /// layer-7 `ProcessImpl`.  After each
 /// successful BIF dispatch the interpreter must drain those pairs into
@@ -13160,7 +13159,7 @@ fn drain_pending_pdict_writes<P: SchedulingPolicy>(
     }
 }
 
-/// Discard any deferred pdict writes accumulated in the process table entry
+/// Discard any deferred pdict writes accumulated in the resident process
 /// without applying them to the process dictionary.
 ///
 /// Call this:
@@ -13184,7 +13183,7 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
 /// Owned loaded-resource state for one linked process-BIF invocation.
 ///
 /// Resolution happens before the mutable call `Env` exists. The capability is
-/// owned so the code-server lock and process-table borrow can be released
+/// owned so the code-server lock and resident borrow can be released
 /// before user native code runs.
 struct LoadedResourceCallRoute {
     capability: dreamvm_resources::LoadedResourceCallCapability,
@@ -13935,9 +13934,9 @@ pub trait LeafJitHook {
     ///
     /// `fast_resume_ctx` is the running process's `ProcessBifCtx`, when the
     /// caller is a scheduled process (`None` for bench / standalone entries). A
-    /// self-tail region that spends its budget consults it plus the installed
-    /// [`FastResumeProbe`] to decide whether to keep running native (world quiet)
-    /// or unwind (#25 native-resume). A `None` ctx never batches.
+    /// self-tail region that spends its budget consults it plus the conservative
+    /// scheduler quiet check. That check currently returns false, so execution
+    /// unwinds at the ordinary slot boundary. A `None` context never batches.
     #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
@@ -14071,105 +14070,15 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// FastResumeProbe -- the scheduler-worker-local half of the native-resume gate
-// ---------------------------------------------------------------------------
-
-/// The scheduler-facing half of the native-resume world-quiet gate. The JIT's
-/// native-resume batch loops
-/// (`try_call` self-tail, `resume_native_recursion`) consult this before every
-/// `fcalls` re-arm to decide whether to keep running native or unwind to the
-/// scheduler.
-///
-/// # Why a type-erased probe
-///
-/// The gate reads state from the running interpreter, thread-local
-/// observability and code-reload state, and the worker's run queue,
-/// cross-scheduler inboxes, and host-operation routes. The first two are
-/// available in this crate. The scheduler state lives in `dreamvm-sched`, which
-/// is above the interpreter layer and cannot be named here. The scheduler
-/// therefore installs a raw pointer plus a monomorphic reader function, and
-/// the JIT loop calls [`fast_resume_scheduler_quiet`].
-///
-/// # Safety contract
-///
-/// The `data` pointer targets the installing worker's `Scheduler`. It is:
-/// - installed at worker start (`install_vm_globals`) and cleared at worker stop
-///   (the guard's `Drop`), so it never outlives the `Scheduler`;
-/// - dereferenced ONLY on the installing worker's own thread, and ONLY while
-///   that worker is blocked inside a native region (so no `&mut Scheduler`
-///   exists and the worker cannot race its own reads);
-/// - read exclusively through fields DISJOINT from every borrow the ctx holds
-///   (`table`, `port_table`, `pending_halt`) and from the `&mut Task` the slot
-///   holds (`pool.tasks`) -- the reader touches `pool.in_queue`, the io
-///   receivers/routes/halt-drain, and the shared `env`, none of which is
-///   `&mut`-aliased during a slot. The pointer is produced with
-///   `ptr::addr_of!` so intervening `&mut self` between install and deref does
-///   not invalidate it. Sibling schedulers may inspect the opaque run-queue
-///   observer and publish through the MPSC inboxes, but only the resident owner
-///   mutates the deque and the plain `in_queue` set this reads.
-///
-/// This lives behind the `unsafe-jit` feature (default-on) as part of the JIT
-/// hook path; the per-crate gate is satisfied by that feature.
-/// The actual `unsafe` (the raw-pointer deref) lives in the `dreamvm-sched`
-/// reader that populates `reader` -- this crate (`dreamvm-interp`) forbids
-/// `unsafe_code`, so it only STORES the pointer + safe callback and never
-/// dereferences the pointer itself.
-#[cfg(feature = "unsafe-jit")]
-#[derive(Clone, Copy)]
-pub struct FastResumeProbe {
-    data: *const (),
-    reader: fn(*const ()) -> bool,
-}
-
-#[cfg(feature = "unsafe-jit")]
-impl FastResumeProbe {
-    /// Build a probe from a type-erased `*const Scheduler` and the
-    /// scheduler-side reader that projects the run-queue / io / env facts from
-    /// it. The `reader` encapsulates the raw-pointer deref (in `dreamvm-sched`)
-    /// and honours the [`FastResumeProbe`] contract: `data` must remain a valid
-    /// `Scheduler` pointer while the probe is installed, and the reader must
-    /// touch only fields disjoint from the borrows a slot holds.
-    pub fn new(data: *const (), reader: fn(*const ()) -> bool) -> Self {
-        Self { data, reader }
-    }
-
-    #[inline]
-    fn scheduler_quiet(&self) -> bool {
-        (self.reader)(self.data)
-    }
-}
-
-#[cfg(feature = "unsafe-jit")]
-thread_local! {
-    /// This scheduler worker's installed fast-resume probe. `None` outside a
-    /// worker that installed one (bench / unit-test call paths), where the
-    /// native-resume loop conservatively declines to batch.
-    static FAST_RESUME_PROBE: std::cell::Cell<Option<FastResumeProbe>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Install this worker's fast-resume probe (called by the scheduler alongside
-/// the other VM-global installs at worker start).
-#[cfg(feature = "unsafe-jit")]
-pub fn install_fast_resume_probe(probe: FastResumeProbe) {
-    FAST_RESUME_PROBE.with(|cell| cell.set(Some(probe)));
-}
-
-/// Clear this worker's fast-resume probe (called at worker stop / guard drop).
-#[cfg(feature = "unsafe-jit")]
-pub fn clear_fast_resume_probe() {
-    FAST_RESUME_PROBE.with(|cell| cell.set(None));
-}
-
 /// Consult the scheduler-only half of the native-resume gate. Returns `true`
 /// only when this worker's run queue is empty and its cross-scheduler inboxes,
 /// host-op routes, halt latch, and observability features are all idle. Returns
-/// `false` when no probe is installed, so a caller without a scheduler
-/// (bench / unit test) never batches native work.
+/// `false` until those facts have a safe lease-scoped projection. The former
+/// raw worker probe could alias the Store lease and is intentionally retired;
+/// native code conservatively unwinds at its ordinary scheduler boundary.
 #[cfg(feature = "unsafe-jit")]
 pub fn fast_resume_scheduler_quiet() -> bool {
-    FAST_RESUME_PROBE.with(|cell| cell.get().is_some_and(|p| p.scheduler_quiet()))
+    false
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
@@ -20619,7 +20528,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `prim_file:list_dir/1` is an Env BIF: under +fnuw it sends the exact
         // OTP warning event to the registered `logger` process before skipping
         // an undecodable entry. Route the `file:*` convenience intercept
-        // through the process table so it does not bypass that side effect.
+        // through ResidentOps so it does not bypass that side effect.
         if func_name == "list_dir" && arity == 1 {
             let ctx = self.proc_ctx.as_mut()?;
             let idx = ctx.process_bif_table.lookup("prim_file", "list_dir", 1)?;
@@ -21332,7 +21241,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `ProcessBifFn` physically cannot answer them: its signature is
     /// `fn(&Pid, &[Term], &mut ResidentOps)`, which reaches the process side
     /// alone, while deciding a port `unlink`/`exit` needs the `PortTable` (is
-    /// the owner still linked? terminate the port) and the `ProcessTable` (whose
+    /// the owner still linked? terminate the port) and ResidentOps (whose
     /// signal queue does the exit land in?) in the same frame.
     /// [`ProcessBifCtx`] is the only frame holding both, which is why
     /// [`Self::try_intercept_monitor_port`] already lives here for
@@ -21442,11 +21351,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Intercept `erlang:monitor(port, PortOrName)`.
     ///
-    /// A port monitor needs both tables in `ProcessBifCtx`: the `PortTable` (to
+    /// A port monitor needs both authorities in `ProcessBifCtx`: the `PortTable` (to
     /// validate the target is a live port and record the observer half) and the
-    /// `ProcessTable` (to mint the ref, record the origin half on the caller,
+    /// ResidentOps (to mint the ref, record the origin half on the caller,
     /// and deliver an immediate `noproc` DOWN for a dead target). The generic
-    /// `monitor/2` BIF (dreamvm-bif-erlang) sees only the `ProcessTable` and
+    /// `monitor/2` BIF (dreamvm-bif-erlang) sees only ResidentOps and
     /// raises `badarg` for a `port` type, so this seam owns the port arm.
     ///
     /// Returns `None` for any `monitor/2` whose first argument is not the atom
@@ -25205,7 +25114,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `static_bif_hint` (from `ExtFunc::bif_ref`, populated at lower time)
         // is the cached resolution: `Some` => dispatch directly by index. A
         // direct process-BIF call site has `process_bif_hint`, so skip the
-        // static-table miss probe and fall through to the process table below.
+        // static-table miss probe and fall through to the process-BIF table below.
         // Dynamic sites (apply) have no hints and keep the real lookup.
         let static_bif_ref = static_bif_hint.or_else(|| {
             if process_bif_hint.is_some() {
@@ -29427,7 +29336,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// reach a `wait`).
     ///
     /// Requires ProcessBifCtx to access the self.process's mailbox and signal
-    /// queue via the ProcessTable. If self.proc_ctx is None (single-self.process
+    /// queue via ResidentOps. If self.proc_ctx is None (single-process
     /// mode without a scheduler), jump to fail unconditionally.
     /// Opcode helper for [`Instruction::LoopRec`].
     fn op_loop_rec(
@@ -32500,9 +32409,9 @@ pub fn call_function(
 
 /// Run a function by name and arity using a caller-specified policy.
 ///
-/// Policy-generic companion to [`call_function`]. `dreamvm-sched`'s `Pool<P>`
-/// uses it to invoke functions without going through the `LatencyPolicy`-fixed
-/// convenience entry.
+/// Policy-generic companion to [`call_function`]. A scheduler-owned
+/// interpreter task uses it to invoke functions without going through the
+/// `LatencyPolicy`-fixed convenience entry.
 ///
 /// No cross-module resolution context is seeded, so a body that calls or
 /// applies into another loaded module cannot resolve it (a cross-module closure
@@ -33354,7 +33263,8 @@ fn drain_signals_inner(
                     // `status == Waiting`, so a pre-flipped status is
                     // silently skipped). Push to ctx.signal_wakeups
                     // instead so the drain sees a Waiting receiver and
-                    // performs the flip + pool.wake atomically.
+                    // performs the status flip and resident-lane wake as one
+                    // owner operation.
                     if needs_wake {
                         ctx.signal_wakeups.push(from);
                     }
@@ -34536,8 +34446,8 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
 /// `current_location`), reading the *running* process's live call stack.
 ///
 /// These keys cannot be served from `dreamvm-bif-erlang` because the call
-/// stack lives in `ProcessImpl` (interp, layer 7), not in the `ProcessTable`
-/// (layer 6). The interpreter intercepts the self case here, where the stack
+/// stack lives in `ProcessImpl` (interp, layer 7), not in the resident Process
+/// record (layer 6). The interpreter intercepts the self case here, where the stack
 /// is in hand, and lets the generic BIF handle the cross-process case.
 ///
 /// `cur_module` / `cur_ip` is the running position: the function that *called*

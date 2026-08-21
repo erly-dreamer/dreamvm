@@ -100,7 +100,7 @@ Layer + integrity gates (wired into `just gate`):
   `--write` regenerates the page. Wired into `just gate`.
 - `check-process-exit-callers`: reject scheduler process-removal call
   sites that bypass owner revocation. Its roots are the layers that hold a
-  `ProcessKernel` or run against the table one owns: `dreamvm-sched`,
+  `ProcessKernel` or run against a standalone table one owns: `dreamvm-sched`,
   `dreamvm-interp`, `dreamvm-host-runtime`. A crate holding only a
   `&mut ProcessTable` is out of scope by construction rather than by oversight,
   because it has no registry to revoke against; the subcommand's own rustdoc

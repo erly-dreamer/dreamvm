@@ -55,7 +55,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Register};
-use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
+use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
 
@@ -139,21 +139,12 @@ fn nonparked_link_exit_before_later_message() {
     );
 
     // T traps exits, is linked to W, and is explicitly Runnable (non-parked).
-    {
-        let table = sched.process_table_mut();
-        let t_proc = table.get_mut(&t).expect("T in table");
-        t_proc.flags.trap_exit = true;
-        t_proc.rare_mut().links.insert(w.clone());
-        t_proc.status = ProcessStatus::Runnable;
-    }
-    // W's half of the link (so exit_process walks W -> T).
     sched
-        .process_table_mut()
-        .get_mut(&w)
-        .expect("W in table")
-        .rare_mut()
-        .links
-        .insert(t.clone());
+        .test_with_resident_mut_preserving_membership(&t, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("T is resident");
+    assert!(sched.test_with_resident_ops(|residents| residents.link(&t, &w)));
 
     // Step 1 (W exits): the link-EXIT lands in T's signal queue. Because T is
     // Runnable (not Waiting), exit_process takes the DEFERRED push_signal path
@@ -162,15 +153,13 @@ fn nonparked_link_exit_before_later_message() {
         let idx = sched.atom_table().intern("crashed").expect("intern");
         ExitReason::Abnormal(Term::atom_indexed(idx))
     };
-    sched.process_table_mut().exit_process(&w, crashed);
+    sched.terminate_process(&w, crashed);
 
     // Step 2 (S sends T a message): M arrives in T's mailbox AFTER the EXIT.
     let late_idx = sched.atom_table().intern("late_msg").expect("intern");
-    sched
-        .process_table_mut()
-        .get_mut(&t)
-        .expect("T in table")
-        .push_with_token(Term::atom_indexed(late_idx.clone()), None);
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.send(&t, Term::atom_indexed(late_idx.clone()))
+    }));
 
     // Step 3 (T runs): the drain folds the EXIT into the message queue at its
     // arrival slot (ahead of M), then matches the head. The first message T

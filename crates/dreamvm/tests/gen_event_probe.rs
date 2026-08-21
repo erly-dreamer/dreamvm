@@ -95,15 +95,6 @@ fn gen_event_full_lifecycle() {
     // transitive deps (gen, proc_lib, sys, lists, logger, ...) are loadable.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Preload the gen_event_probe fixture so gen_event_probe:run/0 is callable.
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("gen_event_probe");
-    preload_bytes(&mut sched, "gen_event_probe", probe_bytes);
-
     let script = BootScript {
         name: "gen_event_probe".into(),
         version: "1.0".into(),
@@ -125,7 +116,18 @@ fn gen_event_full_lifecycle() {
         std::thread::Builder::new()
             .name("gen-event-probe-bootexec".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                preload_bytes(
+                    &mut sched,
+                    "gen_event_probe",
+                    dreamvm_test_fixtures::fixture_bytes("gen_event_probe"),
+                );
+                BootExecutor::new(&mut sched).run(&script)
+            })
             .expect("spawn gen-event probe thread")
             .join()
             .expect("gen-event probe thread panicked")

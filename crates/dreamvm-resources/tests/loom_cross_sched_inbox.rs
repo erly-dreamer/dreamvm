@@ -147,7 +147,7 @@ fn cross_sched_inbox_no_loss_and_per_sender_fifo() {
 // Scenario (multi-scheduler R6): the N>1 routing fan-in made load-bearing.
 //
 // At R6 two sibling schedulers concurrently *route* a send to a third
-// scheduler's inbox (`ProcessTable::try_route_cross_sched` -> `Sender::send`)
+// scheduler's inbox (resident owner routing -> `Sender::send`)
 // while the owning scheduler drains its inbox inside `run_one`
 // (`drain_scheduler_inbox` -> `Receiver::drain`) on a SEPARATE thread. Harness
 // #1 above modelled the drain on the main thread; this models the drain on its

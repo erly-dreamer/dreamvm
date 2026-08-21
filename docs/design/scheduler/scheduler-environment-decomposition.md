@@ -19,9 +19,10 @@ VM:
 - VM environment, init settings, scheduler counts, halt state, and residency
   information shared by scheduler siblings.
 
-It does not own a scheduler's process table, run queue, port table, receiving
-channel halves, slot counters, or interpreter scratch state. Those values stay
-on the scheduler that is allowed to mutate them.
+It does not own a scheduler's `ProcessState`, `ResidentStore`, port table,
+receiving channel halves, slot counters, or interpreter scratch state. The
+Store owns resident bodies, BEAM tasks, and run-lane membership. Those values
+stay on the scheduler that is allowed to mutate them.
 
 ## Synchronization choices
 
@@ -89,9 +90,10 @@ cleanup use the directory write path. Code must not re-enter the interpreter
 while retaining the directory guard.
 
 Node-wide introspection follows the owner of the state it reports. Shared
-environment services can be sampled once. Process and port data must be
-collected from every scheduler-owned table and combined after all siblings
-reply; a partial response is an error, not a plausible VM snapshot.
+environment services can be sampled once. Process data is captured through
+owner-local Store operations, and port data through the scheduler-local port
+owner. Contributions are combined only after all siblings reply; a partial
+response is an error, not a plausible VM snapshot.
 
 ## Rules for new fields
 

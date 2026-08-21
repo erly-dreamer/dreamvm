@@ -114,7 +114,7 @@ the table with linked BIF families. Explicit extension protects the runtime
 from linker dead stripping while insert-or-skip behavior avoids duplicate
 registrations. The canonical table also includes the scheduler-owned fiber
 bootstrap BIF before lowering, so build-time native artifact identity and the
-scheduled process table have the same dense ABI inventory. The historical
+scheduled runtime have the same dense ABI inventory. The historical
 five-tuple extension remains conservative explicit/descriptor/normal metadata;
 families with meaningful cold metadata, currently `persistent_term`, use the
 structured extension path so it survives aggregation.

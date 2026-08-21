@@ -270,32 +270,6 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
     let rel_dir = work.join("releases");
     std::fs::create_dir_all(&rel_dir).expect("mkdir releases dir");
 
-    // ---- Boot the scheduler + kernel through the AC -----------------------
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the RELEASES-lifecycle probe");
-
-    // ---- Preload the driver (release_handler / lists / io / io_lib /
-    // application autoload from the OTP code path) -------------------------
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "r4_releases_lifecycle_driver",
-        dreamvm_test_fixtures::fixture_bytes("r4_releases_lifecycle_driver"),
-    );
-
-    // ---- Drive the lifecycle ----------------------------------------------
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
     let rel_dir_arg = OffHeapTerm::detach(&charlist_from_str(
         rel_dir.to_str().expect("rel_dir path utf8"),
     ));
@@ -305,6 +279,27 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
             .name("r4-releases-lifecycle-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the RELEASES-lifecycle probe");
+
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "r4_releases_lifecycle_driver",
+                    dreamvm_test_fixtures::fixture_bytes("r4_releases_lifecycle_driver"),
+                );
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {
@@ -410,31 +405,6 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
     let rel_dir = work.join("releases");
     std::fs::create_dir_all(&rel_dir).expect("mkdir releases dir");
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the rename/make_link smoke probe");
-
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "r4_releases_lifecycle_driver",
-        dreamvm_test_fixtures::fixture_bytes("r4_releases_lifecycle_driver"),
-    );
-
-    let smoke_fn = sched
-        .atom_table()
-        .intern("rename_and_link_smoke")
-        .expect("intern rename_and_link_smoke");
     let rel_dir_arg = OffHeapTerm::detach(&charlist_from_str(
         rel_dir.to_str().expect("rel_dir path utf8"),
     ));
@@ -444,6 +414,30 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
             .name("r4-rename-link-smoke".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the rename/make_link smoke probe");
+
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "r4_releases_lifecycle_driver",
+                    dreamvm_test_fixtures::fixture_bytes("r4_releases_lifecycle_driver"),
+                );
+                let smoke_fn = sched
+                    .atom_table()
+                    .intern("rename_and_link_smoke")
+                    .expect("intern rename_and_link_smoke");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

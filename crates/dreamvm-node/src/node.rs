@@ -434,7 +434,7 @@ impl std::error::Error for InboundAcceptorReattachError {
 pub struct DreamNode {
     /// The local node name.
     local_name: NodeName,
-    /// VM identity shared with the scheduler, process table, and native
+    /// VM identity shared with the scheduler, resident Store, and native
     /// boundaries for this node.
     identity_domain: VmIdentityDomain,
     /// Whether the first outbound peer assigns this node's identity.
@@ -448,7 +448,7 @@ pub struct DreamNode {
     /// changed after boot (`erlang:set_cookie/{1,2}`) reaches the wire. `None`
     /// pins [`Self::cookie`] for the node's lifetime.
     cookie_resolver: Option<Arc<dyn DistCookieResolver>>,
-    /// Shared atom table (shared with `ProcessTable` and `DistClient`).
+    /// Shared atom table (shared with scheduler process state and `DistClient`).
     atom_table: Arc<AtomTable>,
     /// VM-owned socket/distribution wire-byte totals.
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
@@ -1386,7 +1386,7 @@ impl DreamNode {
     /// host (the host probes the peer with `discover`), and a peer's nodedown
     /// fires `peer_disconnected` (the host drops that peer's overlay
     /// contribution). The caller is responsible for having already registered
-    /// the scope name -> the host process's pid in the `ProcessTable`, so
+    /// the scope name to the host process's resident pid, so
     /// inbound REG_SEND to the scope name reaches the host
     /// (`dreamvm_distribution::router`), and for calling
     /// `PgHostHandle::enable_peer_broadcast` once at start.
@@ -1461,7 +1461,7 @@ impl DreamNode {
     /// a `discover` / `local_data` / `update` term addressed to the scope name
     /// on `peer_node`, delivered as a REG_SEND over the pool's connection to
     /// that peer. The peer's `dreamvm_distribution::router` resolves the scope
-    /// name against its `ProcessTable` and delivers the term to its pg host
+    /// name against resident process state and delivers the term to its pg host
     /// process (which forwards it into `PgHost::handle_peer_message`).
     ///
     /// `from` is the local sender pid recorded in the REG_SEND (OTP's
@@ -3990,16 +3990,16 @@ impl DreamNode {
     ///
     /// This is the fused form, for a caller that owns a `ProcessTable` outright
     /// and has no scheduler: it completes the table lifecycle itself. Pass it a
-    /// standalone `ProcessTable`, never a scheduler's. A scheduler's table
-    /// belongs to a `ProcessKernel` that revokes resource-owner leases before
-    /// removing an entry, and this method cannot perform that revocation --
-    /// the registry is kernel-owned and exposed nowhere above it, so a lease
-    /// would outlive its pid with nothing to notice.
+    /// standalone `ProcessTable`, never scheduler-owned residents. A scheduler's
+    /// `ProcessKernel` joins `ProcessState`, `ResidentStore`, and resource-owner
+    /// revocation, and this method cannot perform that revocation. The registry
+    /// is kernel-owned and exposed nowhere above it, so a lease would outlive
+    /// its pid with nothing to notice.
     ///
     /// Scheduler-composed removal is two-phase instead, and every production
-    /// path uses it: `Scheduler::terminate_process` removes the process
-    /// (revoking first), `ProcessTable::exit_process` parks the peer work in
-    /// `pending_dist_link_exits`, and the driver's
+    /// path uses it: `Scheduler::terminate_process` retires the resident
+    /// (revoking first), the common owner walk parks peer work in
+    /// `ProcessState::pending_dist_link_exits`, and the driver's
     /// `flush_pending_dist_link_exits` drains it into
     /// [`flush_local_link_exit`](Self::flush_local_link_exit), which emits the
     /// same reverse frames and removes nothing.
@@ -4312,10 +4312,9 @@ impl DreamNode {
     ///    requirement and the single-scheduler model is preserved). Whichever
     ///    peer has bytes ready returns immediately; the quiet peers' tick-long
     ///    waits run in parallel and no longer gate the active peer.
-    /// 2. **Route (sequential, `ProcessTable`):** the gathered events are routed
-    ///    one peer at a time against the single `&mut ProcessTable` the scheduler
-    ///    owns ([`PeerConnection::route_events`]). Routing stays single-threaded;
-    ///    only the I/O wait is concurrent.
+    /// 2. **Route (sequential, inbox):** the gathered events are converted one
+    ///    peer at a time into `DistInbox` entries for the scheduler's resident
+    ///    owner. Routing stays single-threaded; only the I/O wait is concurrent.
     ///
     /// # Node-down handling
     ///
@@ -4522,8 +4521,9 @@ impl DreamNode {
     /// The symmetric twin of [`DreamNode::drain_busy_dist_suspends`]: where that
     /// routes the busy UP-crossings (park the sender), this routes the DOWN-
     /// crossings (a peer's outbound queue drained below `+zdbbl / 2`) so the
-    /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
-    /// returning every sender parked on that peer's port to the run queue.
+    /// scheduler's `apply_dist_events` resumes the senders through resident
+    /// process authority, returning every sender parked on that peer's port to
+    /// the run queue.
     ///
     /// Call this after [`DreamNode::drain_busy_dist_suspends`] and after giving
     /// queued writes a chance to flush. A peer that catches up can then release

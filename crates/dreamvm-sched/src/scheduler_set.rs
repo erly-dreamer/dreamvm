@@ -1,9 +1,10 @@
 //! Builds and wires the BEAM schedulers that belong to one VM.
 //!
-//! Each [`Scheduler`] owns its process table, task pool, run queues, timers, and
+//! Each [`Scheduler`] owns one process-state half, one resident Store
+//! containing resident processes, BEAM tasks and run lanes, timers, and
 //! scheduler-local I/O state. Siblings share the VM environment, identity
 //! generators, name and alias registries, and VM-wide live-process set. This
-//! module connects the owned schedulers without making their process tables
+//! module connects the owned schedulers without making resident storage
 //! concurrently mutable.
 //!
 //! [`SchedulerSet`] installs the shared topology:
@@ -36,7 +37,7 @@
 //! entries in the shared static-placement override directory.
 //! Process messages and signals use a stable per-process inbox producer, so
 //! delivery remains addressable while the lifecycle and interpreter records
-//! remain in their original scheduler-owned tables. Scheduler control work uses
+//! remain in their original scheduler-owned stores. Scheduler control work uses
 //! that fixed owner.
 //!
 //! # Invariants and errors
@@ -244,6 +245,10 @@ impl SchedulerSet {
         assert!(online <= n, "online schedulers cannot exceed total");
         if n <= 1 {
             primary.set_scheduler_counts(1, 1);
+            primary.install_run_queue_observer(vec![(
+                primary.resident_run_queue_observer(),
+                primary.async_bif_vm_state(),
+            )]);
             return Vec::new();
         }
 
@@ -280,13 +285,13 @@ impl SchedulerSet {
         // scheduler-ID order for VM-wide scheduler statistics.
         let mut rq_entries = Vec::with_capacity(n);
         rq_entries.push((
-            primary.pool_run_queue_observer(),
+            primary.resident_run_queue_observer(),
             primary.async_bif_vm_state(),
         ));
         rq_entries.extend(
             siblings
                 .iter()
-                .map(|s| (s.pool_run_queue_observer(), s.async_bif_vm_state())),
+                .map(|s| (s.resident_run_queue_observer(), s.async_bif_vm_state())),
         );
         primary.install_run_queue_observer(rq_entries);
         siblings
@@ -327,7 +332,7 @@ impl SchedulerSet {
         let entries = self
             .schedulers
             .iter()
-            .map(|s| (s.pool_run_queue_observer(), s.async_bif_vm_state()))
+            .map(|s| (s.resident_run_queue_observer(), s.async_bif_vm_state()))
             .collect();
         self.schedulers[0].install_run_queue_observer(entries);
     }
@@ -414,17 +419,17 @@ fn wire_scheduler_refs(
     // exact cell observation without mutably borrowing the owner, stages through
     // its stable producer, and posts the paired wake on the typed lane.
     // Scheduler-control traffic continues to use the raw per-scheduler inboxes.
-    let dist_spawn_cleanup = scheds[0].process_table().dist_spawn_cleanup_registry();
+    let dist_spawn_cleanup = scheds[0].process_state().dist_spawn_cleanup_registry();
     scheds[0]
-        .process_table()
+        .process_state()
         .set_dist_spawn_cleanup_scheduler_shards(n);
     for scheduler in scheds.iter_mut() {
         scheduler
-            .process_table_mut()
+            .process_state_mut()
             .install_dist_spawn_cleanup_registry(Arc::clone(&dist_spawn_cleanup));
     }
     if scheds.len() > 1 {
-        let pid_directory = scheds[0].process_table().pid_directory_handle();
+        let pid_directory = scheds[0].process_state().pid_directory_handle();
         let inbox_directory = pid_directory.enable_inbox_routes();
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
@@ -452,31 +457,21 @@ fn wire_scheduler_refs(
                 Box::new(move |pid| placement_override.get(pid)),
             );
             sched
-                .process_table_mut()
+                .process_state_mut()
                 .install_cross_sched_activity(Arc::clone(&cross_sched_activity));
             // Install the producer directory and publish processes that existed
             // before sibling wiring. Later spawns publish themselves. Directory
             // absence is the delivery path's liveness check, so every live
             // process needs an entry even when it lives at its default home.
             sched
-                .process_table_mut()
+                .process_state_mut()
                 .install_inbox_directory(Arc::clone(&inbox_directory));
-            let existing_pids: Vec<DreamPid> = sched.process_table().iter_pids().collect();
-            for pid in existing_pids {
-                if let Some(proc) = sched.process_table().get(&pid) {
-                    let generation = pid_directory
-                        .directory_generation(&proc.pid)
-                        .expect("a resident process retains a live directory generation");
-                    pid_directory
-                        .seed_initial_route(&proc.pid, generation, i, proc.inbox.producer())
-                        .expect("scheduler assembly seeds a live process route");
-                }
-            }
+            sched.publish_initial_resident_routes(i);
             // Wake a destination after queueing scheduler-control traffic so a
             // parked worker does not wait for its next I/O polling interval.
             let notifies_for_i = notifies.clone();
             sched
-                .process_table_mut()
+                .process_state_mut()
                 .set_cross_sched_waker(Box::new(move |home: usize| {
                     if let Some(n) = notifies_for_i.get(home) {
                         n.notify_one();
@@ -491,15 +486,9 @@ fn wire_scheduler_refs(
             if publish_residency {
                 let override_dir = sched.migration_override();
                 let domain = sched.vm_identity_domain().clone();
-                let existing: Vec<_> = sched.process_table().iter_pids().collect();
+                let existing = sched.resident_pids();
                 for pid in existing {
-                    let Some(pid_term) = sched
-                        .process_table()
-                        .get(&pid)
-                        .map(|process| process.pid.clone())
-                    else {
-                        continue;
-                    };
+                    let pid_term = pid;
                     if home_index(&pid_term, &domain, n) != Some(i) {
                         override_dir
                             .prepare_fresh_set(&pid_term, i)
@@ -524,6 +513,22 @@ mod tests {
 
     fn primary() -> Scheduler {
         Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    fn primary_with_cleanup_limit(
+        limit: dreamvm_process::DistributedSpawnCleanupLimit,
+    ) -> Scheduler {
+        Scheduler::with_shared_atom_table_logging_and_native_code_service(
+            Arc::new(AtomTable::default()),
+            BifTable::new(),
+            Arc::new(dreamvm_logging::Backend::new(16)),
+            None,
+            crate::SchedulerRuntimeLimits::new(
+                dreamvm_process::ProcessLimit::default(),
+                dreamvm_process::PendingWorkLimits::default(),
+                limit,
+            ),
+        )
     }
 
     #[test]
@@ -559,7 +564,7 @@ mod tests {
     fn n1_set_holds_only_primary_and_leaves_count_at_one() {
         let set = SchedulerSet::build(primary(), 1);
         assert_eq!(set.len(), 1);
-        // With no siblings, local delivery stays on the direct process-table path.
+        // With no siblings, local delivery stays on the direct resident path.
         assert_eq!(
             set.primary().scheduler_count(),
             1,
@@ -717,11 +722,9 @@ mod tests {
         let partial_primary = primary();
         let partial_env = partial_primary.arc_environment();
         let partial_identity = partial_primary.vm_identity_domain().clone();
-        let admitted = u32::try_from(partial_primary.process_table().len())
+        let admitted = u32::try_from(partial_primary.test_resident_count())
             .expect("startup process count fits +P");
-        partial_primary
-            .process_table()
-            .set_max_processes(admitted + 1);
+        partial_primary.set_max_processes(admitted + 1);
         let partial = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             SchedulerSet::build(partial_primary, 3)
         }));
@@ -783,24 +786,43 @@ mod tests {
 
     #[test]
     fn scheduler_siblings_share_configured_dist_spawn_cleanup_budget() {
-        let mut primary = primary();
         let limit =
             dreamvm_process::DistributedSpawnCleanupLimit::new(17).expect("non-zero cleanup limit");
-        primary
-            .process_table_mut()
-            .set_dist_spawn_cleanup_limit(limit);
-        let set = SchedulerSet::build(primary, 3);
-        let shared = set.schedulers[0]
-            .process_table()
-            .dist_spawn_cleanup_registry();
-
-        for scheduler in &set.schedulers {
-            assert_eq!(scheduler.process_table().dist_spawn_cleanup_limit(), limit);
-            assert!(Arc::ptr_eq(
-                &shared,
-                &scheduler.process_table().dist_spawn_cleanup_registry()
-            ));
+        let mut set = SchedulerSet::build(primary_with_cleanup_limit(limit), 3);
+        let domain = set.schedulers[0].vm_identity_domain().clone();
+        let requester = domain.mint_pid(1, 0).expect("valid local pid");
+        let peer = erly_symbols::NodeName::parse("peer@host").expect("valid peer node");
+        for id in 0..limit.get() {
+            let request_ref = domain.mint_ref([id + 1, 0, 0]).expect("valid local ref");
+            assert!(
+                set.schedulers[id as usize % 3].test_with_resident_ops(|residents| {
+                    residents.record_dist_spawn_cleanup(
+                        requester.clone(),
+                        request_ref,
+                        dreamvm_process::DistSpawnCleanupState {
+                            peer_node: peer.clone(),
+                            link: true,
+                            monitor: true,
+                            abandoned: true,
+                            exit_reason: None,
+                        },
+                    )
+                })
+            );
         }
+        assert!(!set.schedulers[1].test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_cleanup(
+                requester,
+                domain.mint_ref([99, 0, 0]).expect("valid local ref"),
+                dreamvm_process::DistSpawnCleanupState {
+                    peer_node: peer,
+                    link: true,
+                    monitor: true,
+                    abandoned: true,
+                    exit_reason: None,
+                },
+            )
+        }));
     }
 
     #[test]
@@ -808,11 +830,12 @@ mod tests {
         use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
         use erly_symbols::NodeName;
 
-        let mut primary = primary();
-        primary.process_table_mut().set_dist_spawn_cleanup_limit(
-            DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+        let mut set = SchedulerSet::build(
+            primary_with_cleanup_limit(
+                DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+            ),
+            3,
         );
-        let set = SchedulerSet::build(primary, 3);
         let domain = set.schedulers[0].vm_identity_domain().clone();
         let requester = domain.mint_pid(1, 0).expect("valid local pid");
         let peer = NodeName::parse("peer@host").expect("valid peer node");
@@ -823,38 +846,44 @@ mod tests {
             abandoned: true,
             exit_reason: None,
         };
-        assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
-            requester.clone(),
-            domain.mint_ref([1, 0, 0]).expect("valid local ref"),
-            cleanup(),
-        ));
-        assert!(
-            !set.schedulers[1].process_table().record_dist_spawn_cleanup(
+        assert!(set.schedulers[0].test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_cleanup(
+                requester.clone(),
+                domain.mint_ref([1, 0, 0]).expect("valid local ref"),
+                cleanup(),
+            )
+        }));
+        assert!(!set.schedulers[1].test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_cleanup(
                 requester,
                 domain.mint_ref([2, 0, 0]).expect("valid local ref"),
                 cleanup(),
             )
-        );
+        }));
 
-        for scheduler in set.schedulers.iter().take(2) {
-            scheduler
-                .process_table()
-                .drop_dist_spawn_cleanup_for_node(&peer);
+        for scheduler in set.schedulers.iter_mut().take(2) {
+            scheduler.apply_dist_events(vec![dreamvm_resources::DistEvent::NodeDown {
+                node: peer.clone(),
+                cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                is_hidden: false,
+                notify_node_observers: false,
+                link_pairs: vec![],
+                local_monitors: vec![],
+            }]);
             assert!(
-                scheduler
-                    .process_table()
-                    .dist_spawn_cleanup_peer_quarantined(&peer),
+                scheduler.dist_spawn_cleanup_peer_quarantined(&peer),
                 "a fresh connection must wait for the remaining scheduler shard"
             );
         }
-        set.schedulers[2]
-            .process_table()
-            .drop_dist_spawn_cleanup_for_node(&peer);
-        assert!(
-            !set.schedulers[0]
-                .process_table()
-                .dist_spawn_cleanup_peer_quarantined(&peer)
-        );
+        set.schedulers[2].apply_dist_events(vec![dreamvm_resources::DistEvent::NodeDown {
+            node: peer.clone(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            notify_node_observers: false,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        }]);
+        assert!(!set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer));
     }
 
     #[test]
@@ -882,28 +911,41 @@ mod tests {
     }
 
     #[test]
-    fn n4_set_routes_a_sibling_owned_send_off_the_local_table() {
-        // Each process table uses the same base resolver after wiring.
-        let set = SchedulerSet::build(primary(), 4);
-        // id 6 homes on scheduler index 2 (6 % 4 == 2).
-        let pid = set.schedulers[0]
-            .vm_identity_domain()
-            .mint_pid(6, 0)
-            .expect("valid local pid");
-        assert!(
-            !set.schedulers[0].process_table().home_is_local(&pid),
-            "scheduler 0 does not own pid id 6 (homes on 2)"
-        );
-        assert!(
-            set.schedulers[2].process_table().home_is_local(&pid),
-            "scheduler 2 owns pid id 6 (6 % 4 == 2)"
-        );
+    fn n4_set_routes_a_sibling_owned_send_off_the_local_owner() {
+        let mut set = SchedulerSet::build(primary(), 4);
+        for scheduler in &mut set.schedulers {
+            scheduler
+                .kernel
+                .claim_resident_home()
+                .expect("the routing fixture operates each Store on this thread");
+        }
+        let from = set.schedulers[0].test_admit_resident(Default::default());
+        let pid = set.schedulers[2].test_admit_resident(Default::default());
+        assert!(set.schedulers[0].test_try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::Link {
+                target: pid.clone(),
+                from: from.clone(),
+            }
+        ));
+        assert!(!set.schedulers[2].test_try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::Link { target: pid, from }
+        ));
     }
 
     #[test]
     fn build_siblings_for_wires_borrowed_primary_like_build() {
         let mut prim = primary();
-        let siblings = SchedulerSet::build_siblings_for(&mut prim, 4);
+        let mut siblings = SchedulerSet::build_siblings_for(&mut prim, 4);
+
+        prim.kernel
+            .claim_resident_home()
+            .expect("the borrowed primary operates on its Store home");
+        for sibling in &mut siblings {
+            sibling
+                .kernel
+                .claim_resident_home()
+                .expect("the borrowed sibling fixture operates on its Store home");
+        }
 
         assert_eq!(siblings.len(), 3, "n=4 yields 3 siblings");
         let ids: Vec<u32> = siblings.iter().map(|s| s.scheduler_id().get()).collect();
@@ -912,28 +954,24 @@ mod tests {
         // The borrowed primary observes the shared scheduler count.
         assert_eq!(prim.scheduler_count(), 4);
 
-        // The primary routes pids assigned to siblings through its outbox.
-        assert!(
-            prim.process_table().has_cross_sched_outbox(),
-            "the borrowed primary gets the cross-scheduler outbox installed"
-        );
-        let pid = prim
-            .vm_identity_domain()
-            .mint_pid(6, 0)
-            .expect("valid local pid"); // 6 % 4 == 2 -> not home on the primary
-        assert!(
-            !prim.process_table().home_is_local(&pid),
-            "primary does not own pid id 6 (homes on sibling index 2) after wiring"
-        );
-        // A pid assigned to the primary stays local (id 8 % 4 == 0).
-        let local = prim
-            .vm_identity_domain()
-            .mint_pid(8, 0)
-            .expect("valid local pid");
-        assert!(
-            prim.process_table().home_is_local(&local),
-            "primary owns pid id 8 (8 % 4 == 0)"
-        );
+        // The primary routes a published sibling resident through its outbox.
+        let source = prim.test_admit_resident(Default::default());
+        let pid = siblings[1].test_admit_resident(Default::default());
+        assert!(prim.test_try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::Link {
+                target: pid,
+                from: source,
+            }
+        ));
+        // A published primary resident stays local.
+        let local = prim.test_admit_resident(Default::default());
+        let from = prim.test_admit_resident(Default::default());
+        assert!(!prim.test_try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::Link {
+                target: local,
+                from,
+            }
+        ));
     }
 
     #[test]
@@ -941,9 +979,11 @@ mod tests {
         let mut prim = primary();
         let siblings = SchedulerSet::build_siblings_for(&mut prim, 1);
         assert!(siblings.is_empty(), "n=1 yields no siblings");
-        assert!(
-            !prim.process_table().has_cross_sched_outbox(),
-            "n=1 installs no cross-scheduler outbox"
-        );
+        let domain = prim.vm_identity_domain();
+        let target = domain.mint_pid(1, 0).expect("valid local target pid");
+        let from = domain.mint_pid(2, 0).expect("valid local source pid");
+        assert!(!prim.test_try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::Link { target, from }
+        ));
     }
 }

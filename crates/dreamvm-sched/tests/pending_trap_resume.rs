@@ -206,20 +206,20 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
         "expected Waiting after NativeOutcome::Trap; got {r1:?}"
     );
 
-    // Verify TrapWaiting status and pending_trap presence via process_table.
-    {
-        let table = sched.process_table();
-        let proc = table.get(&pid).expect("process must be alive after trap");
-        assert_eq!(
-            proc.status,
-            ProcessStatus::TrapWaiting,
-            "process must be TrapWaiting after installing a pending_trap future"
-        );
-        assert!(
-            proc.pending_trap.is_some(),
-            "pending_trap must be Some after NativeOutcome::Trap installation"
-        );
-    }
+    // Verify TrapWaiting status and pending_trap presence.
+    sched
+        .test_with_resident(&pid, |proc| {
+            assert_eq!(
+                proc.status,
+                ProcessStatus::TrapWaiting,
+                "process must be TrapWaiting after installing a pending_trap future"
+            );
+            assert!(
+                proc.pending_trap.is_some(),
+                "pending_trap must be Some after NativeOutcome::Trap installation"
+            );
+        })
+        .expect("process must be alive after trap");
 
     // Slot 2+: `run_one` calls `resume_completed_traps` which polls the future.
     // The future (`async { Ok(Term::from(42i64)) }`) is immediately ready, so
@@ -242,13 +242,10 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
     }
 
     // Verify pending_trap is cleared after resume.
-    {
-        let table = sched.process_table();
-        assert!(
-            table.get(&pid).is_none(),
-            "process must not be in table after clean exit"
-        );
-    }
+    assert!(
+        !sched.test_contains_resident(&pid),
+        "process must not be resident after clean exit"
+    );
 }
 
 /// A compound result built by the process-local trap constructor is already in
@@ -306,15 +303,13 @@ fn process_local_adoption_still_enforces_max_heap_size() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _entered = runtime.enter();
     let (mut sched, pid) = scheduler_with_trap_bif(large_process_local_trapping_bif as BifFn);
-    {
-        let process = sched
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("spawned process");
-        process.flags.max_heap_size = Some(128);
-        process.flags.max_heap_size_kill = true;
-        process.flags.max_heap_size_error_logger = false;
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.flags.max_heap_size = Some(128);
+            process.flags.max_heap_size_kill = true;
+            process.flags.max_heap_size_error_logger = false;
+        })
+        .expect("spawned process");
 
     assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
     let mut killed = false;

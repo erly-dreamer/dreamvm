@@ -35,7 +35,10 @@ use dreamvm_term::{ReprView, Term};
 
 /// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 28.3).
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 

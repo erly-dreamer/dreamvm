@@ -4,9 +4,9 @@
 //!
 //! The full seam against the REAL pieces, no mocks:
 //!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
-//!   `drain_host_ops` AND the C11 `forward_node_event_to_net_kernel` producer
-//!   both run end-to-end);
+//! - a real `dreamvm_sched::Scheduler` owning its resident Store and process
+//!   services (so `drain_host_ops` and the
+//!   `forward_node_event_to_net_kernel` producer both run end to end);
 //! - the real `dreamvm_host_runtime::SupervisedNetKernelHost` drive task on a
 //!   real tokio runtime;
 //! - the real `Scheduler::apply_dist_events` node-up/down producer path the
@@ -38,8 +38,7 @@ use dreamvm_host_runtime::{SubstrateWiring, SupervisedNetKernelHost};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_resources::connect_queue::ConnectReq;
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -140,7 +139,7 @@ fn send_gen_call(
         request,
     ]);
     assert!(
-        sched.process_table_mut().send(server, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
         "gen_call must enqueue into net_kernel's mailbox"
     );
 }
@@ -150,27 +149,21 @@ fn send_gen_call(
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-                // Only consume the {Mref, Reply} reply tuple, not a later
-                // {nodeup,_} fan-out message (the subscriber is the same pid).
-                matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|term| {
+                    // Only consume the {Mref, Reply} reply tuple, not a later
+                    // {nodeup,_} fan-out message (the subscriber is the same pid).
+                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
                     && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
-            }) {
-                let ReprView::Tuple(pair) = msg.view() else {
-                    panic!("reply must be a 2-tuple {{Mref, Reply}}, got {msg:?}");
-                };
-                return pair[1].clone();
-            }
+                })
+            })
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
+            let ReprView::Tuple(pair) = msg.view() else {
+                panic!("reply must be a 2-tuple {{Mref, Reply}}, got {msg:?}");
+            };
+            return pair[1].clone();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -182,22 +175,21 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usi
 /// host each iteration so a forwarded sentinel gets serviced.
 fn poll_for_node_message(
     sched: &mut Scheduler,
-    host: &mut dyn FnMut(&mut Scheduler),
     subscriber: &Pid,
     expect_tag: &str,
     tries: usize,
 ) -> String {
     for _ in 0..tries {
-        host(sched);
         let _ = sched.run_one();
-        let proc = sched
-            .process_table_mut()
-            .get_mut(subscriber)
-            .expect("subscriber alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+        let received = sched
+            .test_with_resident_mut_preserving_membership(subscriber, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
                 && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == expect_tag))
-        }) {
+                })
+            })
+            .expect("subscriber alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
             };
@@ -223,9 +215,12 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let net_ticktime_state = sched.net_ticktime_state();
-    let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "net-kernel-events"),
+        )
+        .expect("test process capacity");
 
     SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
@@ -246,7 +241,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let _ = sched.run_one();
     let server_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("net_kernel"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
@@ -258,15 +253,15 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     );
 
     // A caller/subscriber that parks on each reply.
-    let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+    let subscriber = sched.test_admit_resident(SpawnOpts::default());
 
     // --- Leg 1: {monitor_nodes, true} -> ok (host-layer subscribe) ---
     let mref1 = ErlRef::new(atom(NODE), NODE_EVENT_CREATION, &[1, 0, 0]).expect("ref");
     sched
-        .process_table_mut()
-        .get_mut(&subscriber)
-        .unwrap()
-        .status = ProcessStatus::Waiting;
+        .test_with_resident_mut_rescheduled(&subscriber, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("subscriber remains resident");
     send_gen_call(
         &mut sched,
         &server_pid,
@@ -274,7 +269,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
         &mref1,
         DreamTerm::tuple(vec![atom_term("monitor_nodes"), atom_term("true")]),
     );
-    let _ = host.drive(sched.process_table_mut());
+    let _ = sched.run_one();
     let reply1 = poll_for_reply(&mut sched, &subscriber, &mref1, 300);
     assert!(
         matches!(reply1.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
@@ -287,13 +282,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
         node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         connection_id: None,
     }]);
-    let mut drive_host = {
-        // Borrow the host across the poll loop to service the forwarded sentinel.
-        move |s: &mut Scheduler| {
-            let _ = host.drive(s.process_table_mut());
-        }
-    };
-    let up_node = poll_for_node_message(&mut sched, &mut drive_host, &subscriber, "nodeup", 300);
+    let up_node = poll_for_node_message(&mut sched, &subscriber, "nodeup", 300);
     assert_eq!(up_node, PEER, "subscriber must receive {{nodeup, peer}}");
 
     // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
@@ -305,8 +294,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
         link_pairs: Vec::new(),
         local_monitors: Vec::new(),
     }]);
-    let down_node =
-        poll_for_node_message(&mut sched, &mut drive_host, &subscriber, "nodedown", 300);
+    let down_node = poll_for_node_message(&mut sched, &subscriber, "nodedown", 300);
     assert_eq!(
         down_node, PEER,
         "subscriber must receive {{nodedown, peer}}"
@@ -327,9 +315,12 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let net_ticktime_state = sched.net_ticktime_state();
     net_ticktime_state.publish_stable(u64::from(NET_TICKTIME) * 1_000);
-    let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "net-kernel-state"),
+        )
+        .expect("test process capacity");
     SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
         inbound,
@@ -347,16 +338,20 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     let _ = sched.run_one();
     let server_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("net_kernel"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
             other => panic!("net_kernel must resolve, got {other:?}"),
         };
 
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
     let mref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[9, 0, 0]).expect("ref");
-    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    sched
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("caller remains resident");
     send_gen_call(
         &mut sched,
         &server_pid,
@@ -364,7 +359,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         &mref,
         atom_term("nodename"),
     );
-    let _ = host.drive(sched.process_table_mut());
+    let _ = sched.run_one();
     let reply = poll_for_reply(&mut sched, &caller, &mref, 300);
     assert!(
         matches!(reply.view(), ReprView::Atom(a) if a.atom().as_str() == NODE),
@@ -375,7 +370,11 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     // with the target. The common equal-value case is a real net_kernel
     // operation, not an unsupported mutation.
     let same_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[10, 0, 0]).expect("ref");
-    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    sched
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("caller remains resident");
     send_gen_call(
         &mut sched,
         &server_pid,
@@ -387,7 +386,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
             DreamTerm::from(60_000_i64),
         ]),
     );
-    let _ = host.drive(sched.process_table_mut());
+    let _ = sched.run_one();
     assert_eq!(
         reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::Unchanged),
         (60_000, 60_000)
@@ -401,7 +400,11 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     // A different value is admitted by the distribution owner and preserves
     // the native host's asynchronous gen-call reply authority.
     let changed_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[11, 0, 0]).expect("ref");
-    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    sched
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("caller remains resident");
     send_gen_call(
         &mut sched,
         &server_pid,
@@ -413,7 +416,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
             DreamTerm::from(60_000_i64),
         ]),
     );
-    let _ = host.drive(sched.process_table_mut());
+    let _ = sched.run_one();
     assert_eq!(
         reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::ChangeInitiated),
         (30_000, 60_000)

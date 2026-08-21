@@ -14,54 +14,54 @@
 //! native process boundaries. Tasks without a BEAM-visible pid remain
 //! log-only; DREAM does not invent an owner for them.
 
-use dreamvm_node_substrate::{HostOp, HostOpSender, ResidentHostEffects, ResidentHostOp};
+use dreamvm_node_substrate::{
+    HostOpSender, ResidentHostEffects, ResidentHostOp, SupervisedHostTaskOutcome,
+    SupervisedHostTaskRole,
+};
 use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
 
-/// How a supervised task's watcher translates a panic into a BEAM exit signal.
+/// Exact resident authority and lifecycle role for one supervised host task.
 ///
-/// Carries the BEAM pid the task backs plus the scheduler's host-effect channel.
-/// A task with no BEAM-visible pid passes `None` and keeps log-only behavior.
+/// A task with no BEAM-visible pid passes no route and keeps log-only behavior.
 pub(crate) struct HostExitRoute {
-    /// The BEAM pid to exit abnormally on a panic.
-    pub pid: dreamvm_term::Pid,
-    /// The scheduler's host-op effect channel.
-    effect: HostExitEffect,
-}
-
-enum HostExitEffect {
-    Trusted(HostOpSender),
-    Resident(ResidentHostEffects),
+    /// Exact resident-generation effect authority captured after admission.
+    effects: ResidentHostEffects,
+    /// Whether this task owns the service's terminal completion producer.
+    role: SupervisedHostTaskRole,
 }
 
 impl HostExitRoute {
-    pub(crate) fn new(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
+    pub(crate) fn terminal_producer(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
         Self {
-            pid,
-            effect: HostExitEffect::Trusted(host_op_tx),
+            effects: ResidentHostEffects::try_bind_current(host_op_tx, pid)
+                .expect("a supervised host task starts after exact resident publication"),
+            role: SupervisedHostTaskRole::TerminalProducer,
         }
     }
 
-    pub(crate) fn for_resident(effects: ResidentHostEffects) -> Self {
+    pub(crate) fn terminal_producer_for_resident(effects: ResidentHostEffects) -> Self {
         Self {
-            pid: effects.pid().clone(),
-            effect: HostExitEffect::Resident(effects),
+            effects,
+            role: SupervisedHostTaskRole::TerminalProducer,
         }
     }
 
-    fn terminate(self, reason: Option<dreamvm_term::OffHeapTerm>) {
-        match self.effect {
-            HostExitEffect::Trusted(host_op_tx) => {
-                let _ = host_op_tx.send(HostOp::TerminateLocal {
-                    pid: self.pid,
-                    reason,
-                });
-            }
-            HostExitEffect::Resident(effects) => {
-                let _ = effects.send(ResidentHostOp::TerminateSelf { reason });
-            }
+    pub(crate) fn auxiliary(effects: ResidentHostEffects) -> Self {
+        Self {
+            effects,
+            role: SupervisedHostTaskRole::Auxiliary,
         }
+    }
+
+    fn stopped(self, outcome: SupervisedHostTaskOutcome) {
+        let _ = self
+            .effects
+            .send(ResidentHostOp::SupervisedHostTaskStopped {
+                role: self.role,
+                outcome,
+            });
     }
 }
 
@@ -81,15 +81,14 @@ pub(crate) struct HostTaskPanic {
 /// Owns the task's `JoinHandle` in a sibling watcher task: when the task ends
 /// in a panic, [`report`] fires (a structured `error!` log, plus the test hook)
 /// rather than the panic vanishing into a dropped handle. Normal completion and
-/// runtime-shutdown cancellation stays log-quiet.
+/// runtime-shutdown cancellation stay log-quiet.
 ///
-/// When `exit_route` is `Some`, a panic also pushes
-/// [`HostOp::TerminateLocal`] carrying `{rust_panic, Msg}`, so the scheduler
-/// exits the backing BEAM pid abnormally and its linked or monitoring peers see
-/// a reason. `None` keeps the log-only behaviour. Normal completion never
-/// pushes an exit op. Cancellation with a backing pid requests immediate
-/// normal teardown because no future remains that could finish an orderly
-/// completion fence.
+/// When `exit_route` is `Some`, a panic or cancellation also pushes
+/// [`ResidentHostOp::SupervisedHostTaskStopped`] carrying the exact resident
+/// generation and the task's lifecycle role. A panic carries
+/// `{rust_panic, Msg}`; cancellation is a distinct typed outcome because no
+/// future remains that could finish an orderly completion fence. `None` keeps
+/// the log-only behaviour, and normal completion never pushes an exit op.
 pub(crate) fn spawn_supervised<F>(
     runtime: &Handle,
     service: &'static str,
@@ -116,8 +115,21 @@ pub(crate) fn spawn_supervised_tracked<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_supervised_tracked_inner(runtime, service, exit_route, fut).0
+}
+
+fn spawn_supervised_tracked_inner<F>(
+    runtime: &Handle,
+    service: &'static str,
+    exit_route: Option<HostExitRoute>,
+    fut: F,
+) -> (tokio::task::JoinHandle<()>, tokio::task::AbortHandle)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let handle = runtime.spawn(fut);
-    runtime.spawn(async move {
+    let abort = handle.abort_handle();
+    let watcher = runtime.spawn(async move {
         match handle.await {
             Ok(()) => {}
             Err(join_err) if join_err.is_panic() => {
@@ -136,11 +148,13 @@ where
                 // call site supplied the backing pid. `rust_panic_reason`
                 // builds the same `{rust_panic, Msg}` tuple the native-process
                 // tier routes through `exit_process`. A closed channel
-                // means the scheduler is already gone -- the host is inert
+                // means the scheduler is already gone. The host is inert
                 // anyway, so the failed push is a benign no-op.
                 if let Some(route) = exit_route {
                     let reason = dreamvm_resources::rust_panic_reason(&payload);
-                    route.terminate(Some(dreamvm_term::OffHeapTerm::detach(&reason)));
+                    route.stopped(SupervisedHostTaskOutcome::Panicked {
+                        reason: dreamvm_term::OffHeapTerm::detach(&reason),
+                    });
                 }
             }
             // Cancellation is not a callback fault, so it stays log-quiet. A
@@ -148,11 +162,26 @@ where
             // future remains which could send the orderly completion fence.
             Err(_cancelled) => {
                 if let Some(route) = exit_route {
-                    route.terminate(None);
+                    route.stopped(SupervisedHostTaskOutcome::Cancelled);
                 }
             }
         }
-    })
+    });
+    (watcher, abort)
+}
+
+/// Test-only abort handle for proving the watcher translates cancellation.
+#[cfg(all(test, feature = "beam"))]
+pub(crate) fn spawn_supervised_abortable<F>(
+    runtime: &Handle,
+    service: &'static str,
+    exit_route: Option<HostExitRoute>,
+    fut: F,
+) -> (tokio::task::JoinHandle<()>, tokio::task::AbortHandle)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_supervised_tracked_inner(runtime, service, exit_route, fut)
 }
 
 /// Surface a host-task panic loudly: a structured error log, plus the test hook

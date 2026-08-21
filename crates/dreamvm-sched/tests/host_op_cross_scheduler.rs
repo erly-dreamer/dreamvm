@@ -113,18 +113,8 @@ fn pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
         RECEIVER_SCHED,
     );
 
-    assert!(
-        schedulers[SENDER_SCHED]
-            .process_table()
-            .get(&receiver)
-            .is_none()
-    );
-    assert!(
-        schedulers[RECEIVER_SCHED]
-            .process_table()
-            .get(&receiver)
-            .is_some()
-    );
+    assert!(!schedulers[SENDER_SCHED].test_contains_resident(&receiver));
+    assert!(schedulers[RECEIVER_SCHED].test_contains_resident(&receiver));
     (schedulers, sender, receiver)
 }
 
@@ -187,13 +177,10 @@ fn owned(term: &Term) -> OffHeapTerm {
 }
 
 fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Term> {
-    scheduler.process_table_mut().ingest(receiver);
+    scheduler.test_with_resident_ops(|residents| residents.ingest(receiver));
     scheduler
-        .process_table()
-        .get(receiver)
+        .test_with_resident(receiver, |process| process.inbox.peek_all())
         .expect("receiver remains resident")
-        .inbox
-        .peek_all()
 }
 
 #[test]
@@ -257,8 +244,7 @@ fn host_exit_reaches_a_sibling_owned_process() {
     drain(&mut schedulers[RECEIVER_SCHED]);
     assert!(
         !schedulers[RECEIVER_SCHED]
-            .process_table()
-            .is_alive(&receiver),
+            .test_with_resident_ops(|residents| residents.is_alive(&receiver)),
         "the sibling owner must apply the fatal direct exit"
     );
 }
@@ -299,7 +285,7 @@ fn host_exit_to_remote_pid_queues_exit2() {
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)
     );
 
-    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    let pending = scheduler.dist_outbox().take_exits();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].from, sender);
     assert_eq!(pending[0].to, dreamvm_process::DistExitTarget::Pid(remote));
@@ -311,8 +297,9 @@ fn host_name_send_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
     let name = Atom::known("host_op_named_receiver");
     schedulers[RECEIVER_SCHED]
-        .process_table_mut()
-        .register_name(AtomIndex::pack(name.clone(), 0, 0), receiver.clone())
+        .test_with_resident_ops(|residents| {
+            residents.register_name(AtomIndex::pack(name.clone(), 0, 0), receiver.clone())
+        })
         .expect("register receiver name");
 
     queue_and_drain(
@@ -337,9 +324,9 @@ fn host_alias_send_reaches_a_sibling_owned_process() {
         .eval_handle()
         .mint_alias()
         .expect("mint live eval alias");
-    schedulers[SENDER_SCHED]
-        .process_table_mut()
-        .insert_alias(alias.clone(), receiver.clone());
+    schedulers[SENDER_SCHED].test_with_resident_ops(|residents| {
+        residents.insert_alias(alias.clone(), receiver.clone());
+    });
 
     queue_and_drain(
         &mut schedulers[SENDER_SCHED],
@@ -350,14 +337,16 @@ fn host_alias_send_reaches_a_sibling_owned_process() {
         },
     );
 
-    let table = schedulers[RECEIVER_SCHED].process_table_mut();
-    table.ingest(&receiver);
-    let process = table.get(&receiver).expect("receiver remains resident");
-    assert!(process.inbox.peek_all().is_empty());
-    match process.inbox.signal_iter().next() {
-        Some(Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, Term::int(126)),
-        other => panic!("host alias send did not reach the sibling inbox: {other:?}"),
-    }
+    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
+    schedulers[RECEIVER_SCHED]
+        .test_with_resident(&receiver, |process| {
+            assert!(process.inbox.peek_all().is_empty());
+            match process.inbox.signal_iter().next() {
+                Some(Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, Term::int(126)),
+                other => panic!("host alias send did not reach the sibling inbox: {other:?}"),
+            }
+        })
+        .expect("receiver remains resident");
 }
 
 #[test]
@@ -372,14 +361,13 @@ fn tokenless_host_send_marks_the_sibling_message_with_a_nil_token() {
         },
     );
 
-    let table = schedulers[RECEIVER_SCHED].process_table_mut();
-    table.ingest(&receiver);
+    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
     assert_eq!(
-        table
-            .get_mut(&receiver)
-            .expect("receiver remains resident")
-            .inbox
-            .consume_current_message(),
+        schedulers[RECEIVER_SCHED]
+            .test_with_resident_mut_preserving_membership(&receiver, |process| {
+                process.inbox.consume_current_message()
+            })
+            .expect("receiver remains resident"),
         Some(MsgToken::Nil)
     );
 }
@@ -392,11 +380,10 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
         ..Default::default()
     };
     schedulers[SENDER_SCHED]
-        .process_table_mut()
-        .get_mut(&sender)
-        .expect("sender remains resident")
-        .flags
-        .seq_trace_token = Some(token);
+        .test_with_resident_mut_preserving_membership(&sender, |process| {
+            process.flags.seq_trace_token = Some(token);
+        })
+        .expect("sender remains resident");
 
     queue_and_drain(
         &mut schedulers[SENDER_SCHED],
@@ -407,13 +394,12 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
         },
     );
 
-    let table = schedulers[RECEIVER_SCHED].process_table_mut();
-    table.ingest(&receiver);
-    match table
-        .get_mut(&receiver)
+    schedulers[RECEIVER_SCHED].test_with_resident_ops(|residents| residents.ingest(&receiver));
+    match schedulers[RECEIVER_SCHED]
+        .test_with_resident_mut_preserving_membership(&receiver, |process| {
+            process.inbox.consume_current_message()
+        })
         .expect("receiver remains resident")
-        .inbox
-        .consume_current_message()
     {
         Some(MsgToken::Token(token)) => assert_eq!(token.label, Term::int(88)),
         other => panic!("host send did not carry the sender token: {other:?}"),
@@ -423,9 +409,7 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
 #[test]
 fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
     let (mut schedulers, sender, receiver) = pinned_pair();
-    schedulers[RECEIVER_SCHED]
-        .process_table_mut()
-        .exit_process(&receiver, dreamvm_process::ExitReason::Normal);
+    schedulers[RECEIVER_SCHED].terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
 
     let (ack, rx) = ProcessEffectAck::channel();
     queue_and_drain(
@@ -443,11 +427,13 @@ fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
         Err(ProcessEffectError::NoProcess)
     );
     assert!(
-        !schedulers[SENDER_SCHED]
-            .process_table()
-            .get(&sender)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&receiver)),
+        schedulers[SENDER_SCHED]
+            .test_with_resident(&sender, |process| {
+                !process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&receiver))
+            })
+            .unwrap_or(true),
         "a rejected cross-scheduler link must not leave a source half"
     );
 }
@@ -465,14 +451,14 @@ fn sibling_exit_accounts_for_a_link_admitted_before_inbox_closure() {
         },
     );
 
-    schedulers[RECEIVER_SCHED].process_table_mut().exit_process(
+    schedulers[RECEIVER_SCHED].terminate_process(
         &receiver,
         dreamvm_process::ExitReason::Abnormal(Term::atom(Atom::known("boom"))),
     );
     drain(&mut schedulers[SENDER_SCHED]);
 
     assert!(
-        !schedulers[SENDER_SCHED].process_table().is_alive(&sender),
+        !schedulers[SENDER_SCHED].test_with_resident_ops(|residents| residents.is_alive(&sender)),
         "the target exit must propagate through the link admitted before closure"
     );
 }
@@ -496,16 +482,16 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
     );
     assert!(
         schedulers[SENDER_SCHED]
-            .process_table()
-            .get(&sender)
-            .and_then(|process| process.rare_opt())
-            .is_none_or(|rare| !rare.links.contains(&receiver)),
+            .test_with_resident(&sender, |process| {
+                process
+                    .rare_opt()
+                    .is_none_or(|rare| !rare.links.contains(&receiver))
+            })
+            .unwrap_or(true),
         "prepare must not publish a source half"
     );
 
-    schedulers[RECEIVER_SCHED]
-        .process_table_mut()
-        .exit_process(&receiver, dreamvm_process::ExitReason::Normal);
+    schedulers[RECEIVER_SCHED].terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
     queue_and_drain(
         &mut schedulers[SENDER_SCHED],
         HostOp::CommitLink {
@@ -516,7 +502,7 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
     drain(&mut schedulers[SENDER_SCHED]);
 
     assert!(
-        !schedulers[SENDER_SCHED].process_table().is_alive(&sender),
+        !schedulers[SENDER_SCHED].test_with_resident_ops(|residents| residents.is_alive(&sender)),
         "the committed race must deliver noproc to a non-trapping source"
     );
 }
@@ -561,19 +547,19 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
         .expect("scheduler holds the host-operation receiver");
     let _ = scheduler.run_one();
 
-    let source_process = scheduler
-        .process_table()
-        .get(&source)
+    scheduler
+        .test_with_resident(&source, |source_process| {
+            assert!(matches!(
+                source_process.inbox.signal_iter().next(),
+                Some(Signal::Exit {
+                    from,
+                    reason: dreamvm_process::ExitReason::Abnormal(reason),
+                    link_exit: true,
+                    ..
+                }) if from == &target && *reason == Term::atom(Atom::known("noproc"))
+            ));
+        })
         .expect("source has not drained the linked exit yet");
-    assert!(matches!(
-        source_process.inbox.signal_iter().next(),
-        Some(Signal::Exit {
-            from,
-            reason: dreamvm_process::ExitReason::Abnormal(reason),
-            link_exit: true,
-            ..
-        }) if from == &target && *reason == Term::atom(Atom::known("noproc"))
-    ));
 }
 
 #[test]
@@ -607,17 +593,21 @@ fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
 
     assert!(
         schedulers[SENDER_SCHED]
-            .process_table()
-            .get(&sender)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&receiver))
+            .test_with_resident(&sender, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&receiver))
+            })
+            .unwrap_or(false)
     );
     assert!(
         schedulers[RECEIVER_SCHED]
-            .process_table()
-            .get(&receiver)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&sender))
+            .test_with_resident(&receiver, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&sender))
+            })
+            .unwrap_or(false)
     );
 }
 
@@ -655,13 +645,14 @@ fn deferred_remote_link_publishes_only_when_committed() {
         Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
     );
     assert!(!scheduler.dist_outbox().has_pending_relationship_work());
-    assert!(scheduler.process_table().pending_dist_links.is_empty());
     assert!(
         scheduler
-            .process_table()
-            .get(&source)
-            .and_then(|process| process.rare_opt())
-            .is_none_or(|rare| !rare.links.contains(&remote))
+            .test_with_resident(&source, |process| {
+                process
+                    .rare_opt()
+                    .is_none_or(|rare| !rare.links.contains(&remote))
+            })
+            .unwrap_or(true)
     );
 
     queue_and_drain(
@@ -672,13 +663,15 @@ fn deferred_remote_link_publishes_only_when_committed() {
         },
     );
     assert!(scheduler.dist_outbox().has_pending_relationship_work());
-    assert_eq!(scheduler.process_table().pending_dist_links.len(), 1);
+    assert_eq!(scheduler.dist_outbox().take_links().len(), 1);
     assert!(
         scheduler
-            .process_table()
-            .get(&source)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&remote))
+            .test_with_resident(&source, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&remote))
+            })
+            .unwrap_or(false)
     );
 }
 
@@ -739,10 +732,7 @@ fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
 #[test]
 fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
     let (mut schedulers, sender, receiver) = pinned_pair();
-    let process_count_before: usize = schedulers
-        .iter()
-        .map(|scheduler| scheduler.process_table().memory_stats().process_count)
-        .sum();
+    let process_count_before: usize = schedulers.iter().map(Scheduler::test_resident_count).sum();
 
     queue_and_drain(
         &mut schedulers[SENDER_SCHED],

@@ -1,13 +1,13 @@
 # Multi-scheduler runtime
 
-Status: describes the implemented split-table runtime. ADR 0043 selects the C3
-PID, resident, ingress, wake, close, and transfer replacement, but production
-has not adopted it.
+Status: describes the implemented joined-resident runtime. Production has
+adopted ADR 0043's scheduler-local resident, lease, ingress, wake, and close
+authority. Live resident transfer remains future work.
 
-DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns its
-run queues and process table; all schedulers in one VM share the VM environment.
-Tokio remains a separate executor for asynchronous I/O and other work that must
-not block a scheduler.
+DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns one
+resident store and its run lanes; all schedulers in one VM share the VM
+environment. Tokio remains a separate executor for asynchronous I/O and other
+work that must not block a scheduler.
 
 This page describes the current runtime. [ADR 0014](../../decisions/0014-multi-scheduler-runtime.md)
 records the decision to use dedicated scheduler threads, and
@@ -27,8 +27,8 @@ owns the replacement contract and explicitly retains this thread topology.
           |                    |                    |
      Scheduler 1          Scheduler 2          Scheduler N
      OS thread            OS thread            OS thread
-     ProcessTable         ProcessTable         ProcessTable
-     run queues           run queues           run queues
+     ProcessKernel        ProcessKernel        ProcessKernel
+     ResidentStore        ResidentStore        ResidentStore
      SchedulerIo          SchedulerIo          SchedulerIo
           |                    |                    |
           +--------------------+--------------------+
@@ -39,10 +39,12 @@ owns the replacement contract and explicitly retains this thread topology.
 
 [`SchedulerSet`](../../../crates/dreamvm-sched/src/scheduler_set.rs) builds the
 schedulers over one `Arc<Environment>` and one pid generator. Each scheduler
-has a one-based `SchedulerId`, its own `ProcessTable`, run queues, I/O state,
-slot counters, caches, and profiling state. Atoms, code, ETS, persistent terms,
-native imports, resource registries, runtime metrics, scheduler counts, the
-halt latch, and the static placement directory are VM-wide.
+has a one-based `SchedulerId`, a `ProcessKernel`, I/O state, slot counters,
+caches, and profiling state. The kernel owns resident-independent
+`ProcessState` beside the `ResidentStore`; the Store owns boxed resident bodies
+and intrusive run lanes. Atoms, code, ETS, persistent terms, native imports,
+resource registries, runtime metrics, scheduler counts, the halt latch, and the
+static placement directory are VM-wide.
 
 The scheduler count comes from `+S`; without an explicit value, release builds
 use the host's available parallelism. `+S N:M` creates and drives `N` physical
@@ -59,38 +61,37 @@ threads. A shared halt latch carries `init:stop`, `init:reboot`, and
 
 ## Ownership
 
-A live BEAM process has two owned records:
+A live process has one boxed `ResidentBody` in exactly one scheduler's
+`ResidentStore`. The body owns its `Process`, execution association, detached
+resident roots, startup state, and resident-local monitor tags. A BEAM body
+also owns its `Task`; taskless, Rust-host, and fiber bodies are exhaustive
+execution variants rather than parallel process records. The Store separately
+owns the body's sole parked, queued, leased, or closing membership.
 
-- `Process`, in exactly one scheduler's `ProcessTable`, owns lifecycle state,
-  mailbox, heap, links, monitors, timers, and resources.
-- `Task`, in that scheduler's `Pool`, owns interpreter state and scheduling
-  metadata.
-
-Code that needs `&mut Process` runs on the owning scheduler. Another scheduler,
-an async task, a distribution driver, or a Rust host never reaches into that
-table. It sends a typed request or signal to the owner, which applies the work
-at a slot boundary.
+Code that needs mutable resident state runs under the owning scheduler's exact
+`RunLease`. Another scheduler, an async task, a distribution driver, or a Rust
+host never reaches into that Store. It sends a typed request or signal to the
+owner, which applies the work at a slot boundary.
 
 This keeps the interpreter hot path free of a per-process mutex. Shared VM
 tables synchronize internally, but per-scheduler and per-process execution
 state stays single-owner.
 
-ADR 0043's replacement retains that local-owner property while joining the
-records. Minting its `RunLease` consumes or withdraws the resident's one queue
-token; a same-owner effect cannot mutate an already runnable resident while it
-remains queued. Host child construction becomes a typed one-child admission
-transaction rather than a callback over `&mut Scheduler`. Substrate effects,
-lifecycle and service reads, exact resident inspection, and node-wide fanout
-also receive distinct generation-bound query and reply authority instead of
-routing by numeric scheduler home.
+Minting `RunLease` consumes or withdraws the resident's one membership token;
+a same-owner effect cannot mutate an already runnable resident while it remains
+queued. Host child construction uses a typed one-child admission transaction.
+Substrate effects, lifecycle and service reads, exact resident inspection, and
+node-wide fanout use narrow generation-bound operations rather than raw
+resident storage or numeric-home authority.
 
 The main ownership boundaries are:
 
 | State | Ownership and synchronization |
 | --- | --- |
 | `Environment` | Shared by `Arc`; mutable services provide their own narrow synchronization. |
-| `ProcessTable` and `Pool` | Owned by one scheduler thread; never concurrently mutated. |
-| Run queues | One owner-only FIFO queue set per scheduler; siblings cannot remove entries. |
+| `ProcessState` | Owned by one `ProcessKernel`; exposes resident-independent operations only. |
+| `ResidentStore` | Owned by one scheduler thread; owns bodies, tasks, lane membership, and exact leases. |
+| Run lanes | Intrusive owner-only FIFO lanes inside the Store; siblings cannot remove entries. |
 | Process mailbox and signal state | Owned with `Process`; remote producers stage through the process inbox. |
 | Scheduler inboxes | Multi-producer transport, single-consumer drain by the owning scheduler. |
 | `PortTable` | Owned by one scheduler; port-owning processes remain pinned. |
@@ -100,11 +101,11 @@ The scheduler crate's lock order is documented in its scope file. New shared
 state must fit that order rather than introducing an ad hoc path into a sibling
 table.
 
-## Run queues and process placement
+## Run lanes and process placement
 
-The run queue has separate max, high, and combined normal/low lanes. Each lane
-is owner-only and preserves FIFO behavior. Priority selection and the
-normal/low rotation remain DREAM policy above the queue.
+The Store has separate max, high, and combined normal/low lanes. Each lane is
+owner-only and preserves FIFO behavior. Priority selection and normal/low
+rotation remain DREAM policy in the Store.
 
 A child starts on the spawning scheduler and remains there. When that physical
 owner differs from the PID's base home, the scheduler publishes one static
@@ -116,6 +117,10 @@ Thread-bound continuations, fibers, ports, sockets, timers, and other resident
 state therefore remain with the same owner for their lifetime. Cross-scheduler
 producers route messages and controls to that fixed owner rather than changing
 residency.
+
+Rust-host and fiber residents stay parked when their external attachment is
+driven. Owner-local drive takes an exact lease, validates the attachment, and
+restores the resident without placing native execution in a BEAM lane.
 
 ## Fixed residency and future transfer
 
@@ -229,6 +234,11 @@ process that performs it. Exact reads do not stop sibling schedulers, so a
 cross-scheduler snapshot can observe neighboring slots at slightly different
 instants, as documented by the introspection surface.
 
+The former inline same-process continuation and raw fast-resume probes are
+deleted. Production conservatively returns to ordinary Store selection after a
+slot until an exact expected-resident selector can preserve fairness without a
+second queue or quiet-state authority.
+
 ## Asynchronous work and parking
 
 I/O futures and other genuine async operations run on Tokio, not inside a
@@ -254,18 +264,23 @@ event-driven wake. Correctness must not depend on waiting for the backstop.
 
 ## Correctness invariants
 
-- A process lives in exactly one scheduler table for its lifetime.
-- Only the owning scheduler mutates a process or task.
+- A process lives in exactly one scheduler Store for its lifetime.
+- Only the owning scheduler mutates a resident or its BEAM task, and it does so
+  under an exact lease or consuming terminal authority.
 - Atom, code, ETS, persistent-term, and identity state is shared consistently
   across the VM.
 - One sender's signals to one target reach its fixed owner in BEAM order;
   unrelated senders have no global wall-clock order.
-- A queue token is consumed exactly once. C3 lease minting will also withdraw
-  that token before any resident mutation and republish at most one afterward.
+- A membership token is consumed exactly once. Lease minting withdraws that
+  token before resident mutation and republishes at most one afterward.
 - Reduction-counted preemption and per-process accounting do not depend on the
   process's current scheduler.
 - Trap futures and fiber stacks never move after acquiring thread-bound state;
   their final thread terminalizes and destroys them before it exits.
+- Exit, halt, and owner shutdown use one composite close path. It retires
+  attachment state and external owners, marks the process exited before body
+  destruction, settles the directory and admission charge, and contains the
+  first destructor panic until all selected residents have been attempted.
 - A VM-wide halt, stop, or settle request reaches every physical worker without
   leaving a waiter blocked, regardless of its reported online state.
 - One-scheduler mode uses the same ownership and delivery rules without paying
@@ -286,7 +301,7 @@ The concurrency coverage includes:
 - concurrent producer/drain tests for loss, duplication, and per-sender order;
 - real-thread fixed-owner publication, reported-online, and serving tests;
 - process-placement and wakeup regression tests under shared Tokio runtimes;
-- node-wide introspection tests across sibling process tables;
+- node-wide introspection tests across sibling resident stores;
 - full application and distribution acceptance coverage at supported scheduler
   counts.
 
@@ -324,7 +339,7 @@ locking around state that is currently owned by one scheduler.
 Dedicated threads preserve the useful properties of the BEAM model:
 
 - reduction accounting is the only preemption authority;
-- a scheduler has direct mutable access to its process table and run queues;
+- a scheduler has direct mutable access to its Store and exact run lease;
 - slot-scoped VM context stays on one OS thread;
 - async I/O remains independently scalable on Tokio.
 

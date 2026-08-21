@@ -158,14 +158,16 @@ fn drive_entry(
                     eprintln!("  {r}");
                 }
                 // Print registered process names and their pids.
-                let reg = sched.process_table().registered_names();
+                let reg = sched.test_with_resident_ops(|residents| residents.registered_names());
                 eprintln!(
                     "[mnesia_smoke_probe] registered names at drain ({} total):",
                     reg.len()
                 );
                 for name_idx in &reg {
                     let name_str = name_idx.atom().as_str();
-                    if let Some(RegName::Pid(pid)) = sched.process_table().whereis_name(name_idx) {
+                    if let Some(RegName::Pid(pid)) =
+                        sched.test_with_resident_ops(|residents| residents.whereis_name(name_idx))
+                    {
                         eprintln!("  {} = <{}.{}>", name_str, pid.id(), pid.serial());
                     }
                 }

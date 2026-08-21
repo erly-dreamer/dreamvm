@@ -62,11 +62,16 @@ start() ->
 %% child Pid. The child is NOT linked to the coordinator -- the test installs the
 %% cross-node link explicitly via link_remote/1.
 spawn_target() ->
-    spawn(fun() ->
-        receive
-            {self_exit, Reason} -> exit(Reason)
-        end
-    end).
+    spawn(fun target_loop/0).
+
+target_loop() ->
+    receive
+        {link_barrier, From, Ref} ->
+            From ! {link_barrier, self(), Ref},
+            target_loop();
+        {self_exit, Reason} ->
+            exit(Reason)
+    end.
 
 %% Make a LOCAL target exit abnormally (run on the target's own node to drive the
 %% "remote process dies" half without needing the actor to issue exit/2).
@@ -118,7 +123,14 @@ coord_loop() ->
     receive
         {req, Ref, From, {link, Pid}} ->
             true = link(Pid),
-            From ! {reply, Ref, ok},
+            Barrier = make_ref(),
+            Pid ! {link_barrier, self(), Barrier},
+            Reply = receive
+                {link_barrier, Pid, Barrier} -> ok
+            after 10000 ->
+                {error, link_barrier_timeout}
+            end,
+            From ! {reply, Ref, Reply},
             coord_loop();
         {req, Ref, From, {unlink, Pid}} ->
             true = unlink(Pid),

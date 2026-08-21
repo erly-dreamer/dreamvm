@@ -4,7 +4,8 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-node-substrate` connects native host code to the VM-owned process
 runtime. It implements erly's synchronous `NodeSubstrate` trait without giving
-an off-VM task direct access to the scheduler or its `ProcessTable`.
+an off-VM task direct access to the scheduler, `ProcessState`, or
+`ResidentStore`.
 
 The crate also owns the typed messages and handles that cross this boundary.
 The scheduler consumes those messages; `dreamvm-host-runtime`, the public SDK,
@@ -31,22 +32,23 @@ erly's substrate operations into those requests.
 
 ## Ownership and data flow
 
-`ProcessTable` belongs to the scheduler. A Tokio task driving a native host
-cannot borrow it, and moving it behind a shared lock would weaken the runtime's
-ownership model. The boundary therefore has two directions:
+`ProcessState` and `ResidentStore` belong to the scheduler. A Tokio task driving
+a native host cannot borrow them, and moving either behind a shared lock would
+weaken the runtime's ownership model. The boundary therefore has two
+directions:
 
 ```text
 native host or SDK handle
-    -- HostOp --> scheduler drain --> ProcessTable, timer wheel, or distribution
-    <-- reply --- SubstrateQuery <-- scheduler-owned authoritative read
+    HostOp -> scheduler drain -> ProcessState, ResidentStore, or distribution
+    reply <- SubstrateQuery <- scheduler-owned authoritative read
 ```
 
 `DreamSubstrateTx` performs work that is safe off-thread, such as allocating a
 pid or reference and converting ETF values. State-changing operations become
 `HostOp` values. The scheduler drains them at the start of a run-loop turn and
-applies ordinary process-table, signal, send, timer, and distribution rules.
-Local deliveries use the same mailbox and wake paths as BEAM sends, including
-cross-scheduler delivery.
+applies ordinary resident-owner, signal, send, timer, and distribution rules.
+Local deliveries use the same Store mailbox and wake paths as BEAM sends,
+including cross-scheduler delivery.
 
 Scheduler-installed hosts bind their existing provenance-bearing DREAM pid
 directly. They do not erase it to an Erlang value and reclassify it when an
@@ -62,10 +64,11 @@ foreign incarnations remain external. Invalid exact-current identity fields
 fail conversion before any `HostOp` becomes visible.
 
 The `NodeSubstrate::Mailbox` associated type is `HostMailbox`, an opaque marker.
-Actual mailboxes and process slots live in `ProcessTable`; the host runtime
-installs native process drivers and forwards their messages. Hosts that create
-additional native processes, such as file devices, pair the substrate's pid
-allocation with the corresponding host-runtime lifecycle wiring.
+Actual mailboxes and process slots live in `ResidentStore`; resident-independent
+registries and timers live in `ProcessState`. The host runtime installs native
+process drivers and forwards their messages. Hosts that create additional
+native processes, such as file devices, pair the substrate's pid allocation
+with the corresponding host-runtime lifecycle wiring.
 
 ## Host effects
 
@@ -148,7 +151,7 @@ without moving the target or publishing a transient owner.
 The other variants ask about node state. `Whereis` and `Registered` read the
 shared node name registry, and `Nodes` reads shared connection state, so any
 scheduler can answer them. A memory query fans out to every scheduler, and the
-last process-table contribution completes the node-wide result. If any sibling
+last resident-store contribution completes the node-wide result. If any sibling
 has stopped, the aggregate fails instead of returning a plausible partial
 total. Break-menu process, process-killer, system-info, ETS, and port views use
 the same fail-closed rule. Process and port records come from their owning
@@ -165,7 +168,7 @@ Most host-facing trait reads degrade conservatively during shutdown: liveness
 assumes alive, an unresolved name becomes `None`, and collection reads become
 empty. `QueryHandle` instead returns `QueryError::SchedulerStopped`. Forwarding
 preserves that one-shot failure behavior: if the resident scheduler has
-stopped, the request is dropped rather than answered from the wrong table.
+stopped, the request is dropped rather than answered by the wrong owner.
 Break-menu queries use a finite wait so a stuck scheduler cannot strand the
 terminal.
 
@@ -186,7 +189,7 @@ it.
 `DreamSubstrateTx::new` has no authoritative query channel. It can resolve
 names registered through that same transmitter, while arbitrary liveness is a
 conservative `true`. Use this push-only form only for hosts whose behavior does
-not depend on wider process-table reads.
+not depend on wider resident or process-state reads.
 
 ## Eval, calls, and native callbacks
 
@@ -290,7 +293,7 @@ Scheduler integration appears only in dev-dependencies for end-to-end tests.
 The following concerns live elsewhere:
 
 - erly defines `NodeSubstrate` and the host behavior built on it;
-- `dreamvm-process` owns process-table, signal, alias, and timer semantics;
+- `dreamvm-process` owns lifecycle, signal, alias, and timer semantics;
 - `dreamvm-sched` owns drain ordering, cross-scheduler routing, and BEAM apply
   execution;
 - `dreamvm-host-runtime` owns native task supervision, mailbox forwarding, and

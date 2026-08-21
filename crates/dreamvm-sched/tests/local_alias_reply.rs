@@ -59,9 +59,7 @@ fn local_alias_reply_reaches_an_off_vm_channel_caller() {
 
     // The off-VM caller's channel alias (what Node::call registers).
     let (sender, mut rx) = reply_channel();
-    sched
-        .process_table_mut()
-        .insert_channel_alias(alias.clone(), sender);
+    sched.test_insert_channel_alias(alias.clone(), sender);
 
     // The server replies to the alias ref: the drain resolves the channel alias
     // and hands the term to the waiting caller.
@@ -84,14 +82,12 @@ fn local_alias_reply_after_timeout_unregister_drops_silently() {
         .expect("mint live eval alias");
 
     let (sender, mut rx) = reply_channel();
-    sched
-        .process_table_mut()
-        .insert_channel_alias(alias.clone(), sender);
+    sched.test_insert_channel_alias(alias.clone(), sender);
 
     // The caller's timeout fires: it unregisters the channel alias (taking the
     // sender drops it, closing the reply channel) -- the hygiene the old local
     // shortcut bypassed.
-    let taken = sched.process_table_mut().take_channel_alias(&alias);
+    let taken = sched.test_take_channel_alias(&alias);
     assert!(
         taken.is_some(),
         "the alias was registered before the timeout"

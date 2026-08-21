@@ -80,8 +80,9 @@ distribution queues, and the per-VM registries needed by process-aware BIFs.
 The context no longer exposes `ProcessTable`. `ResidentOps` supplies semantic
 resident, liveness, delivery, timer, and lifecycle effects plus owned
 observations for one call. It cannot dereference to raw storage, lend a
-resident or collection, cross a thread, or outlive the call. The mutable table
-remains its sole live backend until the boxed-resident switch.
+resident or collection, cross a thread, or outlive the call. Production binds
+those operations from the current `RunLease` and `ResidentStore`; a bare
+`ProcessTable` remains only the lower-layer reference backend.
 
 Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
 through this call-scoped service boundary before registry publication. The
@@ -160,16 +161,17 @@ the ordinary file-device protocol while tying cleanup and cache identity to
 the VM-owned resolver.
 
 Process-aware native BIFs send exit signals through the ordinary queued BEAM
-signal path. They never remove another process from `ProcessTable` directly;
-the target's scheduler drains the signal and owns terminal cleanup.
+signal path. They never remove another resident directly; the target's
+scheduler drains the signal and owns terminal cleanup through the consuming
+Store close transaction.
 
 Rustler's normal-call `Env::send` uses the distinct `BifProcess::nif_send`
 route. `ProcessImpl` supplies the current caller and enters the shared exact
 NIF-send executor. Dirty Rustler sends enter that executor from the caller's
 scheduler-owned synchronous effect drain. The executor delegates exact
-local-pid admission to `ProcessTable`, emits ordinary process send tracing only
-after a successful admission and before publishing the payload, then commits
-delivery.
+local-pid admission to the current resident owner, emits ordinary process send
+tracing only after a successful admission and before publishing the payload,
+then commits delivery.
 Rustler module-load callbacks enter the same executor through a separate,
 call-bounded adapter over the real process that invoked `load_nif/2`, matching
 OTP's `erts_pre_nif` setup. The adapter also projects only the atom, reference,
@@ -439,10 +441,10 @@ body-computed extra reductions before returning the outcome.
 
 `erlang:system_info(context_reductions)` reads
 `LatencyPolicy::SLOT_BUDGET` through the scheduled runtime intercept. The
-public answer and the slot initialized by `Pool<LatencyPolicy>` therefore have
-one compile-time authority. `ProcessBifCtx` needs no policy field, and its
-unconditional cross-crate layout remains unchanged across interpreter and
-scheduler feature combinations.
+public answer and the Store-owned task whose budget the run loop resets
+therefore have one compile-time authority. `ProcessBifCtx` needs no policy
+field, and its unconditional cross-crate layout remains unchanged across
+interpreter and scheduler feature combinations.
 
 The send family has an explicit split cost matching OTP: the Send instruction
 or external call costs one reduction, and a successful `do_send` costs four
@@ -567,11 +569,11 @@ runtime-intercept seam for both direct calls and external funs.
 
 `dreamvm:native_info/0` and continuation-form `native_info/1` are additive
 DREAM APIs with no OTP cost to copy. They charge one additional reduction per
-process-table entry the enumeration actually visits, under the active policy
+resident entry the enumeration actually visits, under the active policy
 multiplier. The point-lookup form also charges each dangling-import and
 NIF-interception entry copied into its node-wide metadata fields; a lookup that
 finds none keeps the call baseline. Pagination bounds the returned term but
-currently rescans the table on each continuation, so each page charges its own
+currently rescans the Store on each continuation, so each page charges its own
 complete scan.
 
 `erlang:apply/2,3` are specialised call instructions rather than ordinary
@@ -834,9 +836,9 @@ cannot construct a feature-mismatched scheduler context.
 
 ## Dependency boundaries
 
-The interpreter consumes lowered IR, terms, BIF registries, process tables,
-mailboxes, resources, ETS, ports, code loading, tracing, and configuration. It
-must not own those subsystems' identity or storage types.
+The interpreter consumes lowered IR, terms, BIF registries, process lifecycle
+operations, mailboxes, resources, ETS, ports, code loading, tracing, and
+configuration. It must not own those subsystems' identity or storage types.
 
 In particular:
 

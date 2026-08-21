@@ -49,7 +49,7 @@ pub struct SchedulerIo {
     /// Dist-to-scheduler event inbox: producer half.
     ///
     /// The dist coordinator clones this sender and pushes [`dreamvm_resources::DistEvent`]s
-    /// onto it without touching the `ProcessTable`. The scheduler drains the
+    /// onto it without touching resident storage. The scheduler drains the
     /// receiver at slot entry via `drain_dist_inbox`. The sender is exposed
     /// via `Scheduler::dist_inbox_sender`; callers clone it to fan out events
     /// from multiple dist threads to the single scheduler consumer.
@@ -57,7 +57,7 @@ pub struct SchedulerIo {
 
     /// Dist-to-scheduler event inbox: consumer half.
     ///
-    /// Drained at slot entry by `drain_dist_inbox`, before `pool.dequeue`.
+    /// Drained at slot entry by `drain_dist_inbox`, before Store dequeue.
     /// Never blocks (uses `std::mem::take` under the lock).
     pub dist_inbox_rx: DistInboxReceiver,
 
@@ -96,7 +96,7 @@ pub struct SchedulerIo {
     /// Raw cross-scheduler control and compatibility inbox: consumer half.
     ///
     /// Drained at slot entry by `drain_scheduler_inbox`, ordered alongside
-    /// `drain_dist_inbox` / `drain_host_ops` and before `pool.dequeue`.
+    /// `drain_dist_inbox` / `drain_host_ops` and before Store dequeue.
     /// Non-blocking: `drain` is a single lock + `std::mem::take`, returning an
     /// empty `Vec` when nothing is queued (every slot at N=1).
     pub sched_inbox_rx: CrossSchedReceiver<CrossSchedSignal>,
@@ -395,41 +395,6 @@ impl SchedulerIo {
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             eval_runners: HashMap::new(),
-        }
-    }
-
-    /// Raw-pointer read of the cross-scheduler / halt-drain quietness for the
-    /// JIT native-resume probe. Reads only the fields a running process's
-    /// `ProcessBifCtx` does not `&mut`-borrow (the inbox receivers, the
-    /// apply-result routes, and the halt drain) via narrow `addr_of!`
-    /// projections, never forming a
-    /// `&SchedulerIo` that would overlap the ctx's `&mut self.io.port_table` /
-    /// `&mut self.io.pending_halt`. The receivers are MPSC-safe to probe
-    /// concurrently with sibling senders; the other two are written only by
-    /// the owning scheduler thread.
-    ///
-    /// Returns `true` when all of them are idle.
-    ///
-    /// # Safety
-    /// `this` must point at a live `SchedulerIo` owned by the CURRENT thread,
-    /// called while that thread is blocked inside a native region (so
-    /// `port_table` / `pending_halt` are the only `&mut`-borrowed fields).
-    /// Upheld by [`dreamvm_interp::FastResumeProbe`]'s install contract.
-    #[cfg(feature = "unsafe-jit")]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn cross_sched_quiet_raw(this: *const Self) -> bool {
-        use std::ptr::addr_of;
-        // SAFETY: every projected field is disjoint from `port_table` /
-        // `pending_halt` (the ctx's `&mut` aliases); each read forms a `&Field`,
-        // never a `&SchedulerIo`.
-        unsafe {
-            (*addr_of!((*this).sched_inbox_rx)).is_empty()
-                && (*addr_of!((*this).routed_pid_inbox_rx)).is_empty()
-                && (*addr_of!((*this).dist_inbox_rx)).is_empty()
-                && (*addr_of!((*this).autoload_rx)).is_empty()
-                && (*addr_of!((*this).code_operation_rx)).is_empty()
-                && (*addr_of!((*this).apply_result_routes)).is_empty()
-                && (*addr_of!((*this).halt_drain)).is_none()
         }
     }
 }

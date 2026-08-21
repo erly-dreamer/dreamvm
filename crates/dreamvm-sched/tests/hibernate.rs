@@ -195,7 +195,7 @@ fn hibernate3_parks_then_resumes_via_mfa_on_message() {
         }
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::Waiting),
         "hibernate/3 must PARK the process (Waiting), not let it exit or undef"
     );
@@ -216,7 +216,7 @@ fn hibernate3_parks_then_resumes_via_mfa_on_message() {
     // scheduler is the sole authority on the Waiting -> Runnable transition).
     let msg = Term::atom(erly_symbols::Atom::from_utf8(b"ping").unwrap());
     assert!(
-        sched.process_table_mut().send(&pid, msg),
+        sched.test_with_resident_ops(|residents| residents.send(&pid, msg)),
         "send to the parked hibernated process must succeed"
     );
     sched.wake_for_signal(pid.clone());
@@ -385,7 +385,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
         }
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::Waiting),
         "hibernate/0 must park the process awaiting a message"
     );
@@ -393,7 +393,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
     // Wake it: it resumes after the call and returns `ok` -- the OTP-28 return
     // value -- proving the non-receive follow-on path is defined, not corrupt.
     let msg = Term::atom(erly_symbols::Atom::from_utf8(b"ping").unwrap());
-    assert!(sched.process_table_mut().send(&pid, msg));
+    assert!(sched.test_with_resident_ops(|residents| residents.send(&pid, msg)));
     sched.wake_for_signal(pid.clone());
 
     let result =

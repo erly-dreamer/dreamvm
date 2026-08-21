@@ -37,7 +37,7 @@ use crate::SubstrateWiring;
 
 /// The `RustProcess` that supervises the `code_server` query-host drive task.
 ///
-/// Its `ProcessTable` pid is the identity `code_server` is registered to, so
+/// Its resident pid is the identity `code_server` is registered to, so
 /// inbound `'$gen_call'` / `{code_call, ...}` terms land in this process's
 /// mailbox; its `RustProcess` implementation forwards each message to the
 /// Tokio task. Its lifecycle owns the task's: on exit,
@@ -130,7 +130,7 @@ impl SupervisedCodeHost {
         let drive_pid = supervisor_pid.clone();
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally if the task panics.
-        let exit_route = Some(crate::supervise::HostExitRoute::new(
+        let exit_route = Some(crate::supervise::HostExitRoute::terminal_producer(
             supervisor_pid,
             host_op_tx.clone(),
         ));

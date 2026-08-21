@@ -165,14 +165,12 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     );
 
     // Set the trace flags + tracer on the tracee before its first slot.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&tracee_pid)
-            .expect("tracee exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&tracee_pid, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("tracee exists");
     // Register the tracee in the default session's tracees map so the session
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
@@ -197,11 +195,8 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
 
     // Read the tracer's mailbox in order (it never consumed).
     sched
-        .process_table_mut()
-        .get(&tracer_pid)
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
 }
 
 /// Spawn a process that parks immediately (waits forever), so its mailbox
@@ -616,11 +611,8 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
     let b_pid = spawn_parked(&mut sched);
     assert_eq!(
         sched
-            .process_table_mut()
-            .get(&b_pid)
-            .expect("B exists")
-            .flags
-            .trace_flags,
+            .test_with_resident(&b_pid, |process| process.flags.trace_flags)
+            .expect("B exists"),
         0,
         "B must start with no trace flags"
     );
@@ -649,14 +641,12 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
         },
         SpawnOpts::default(),
     );
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&tracee_pid)
-            .expect("tracee exists");
-        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&tracee_pid, |proc| {
+            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("tracee exists");
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -679,11 +669,8 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
     // B gained exactly TRACE_CALLS from the cross-process enable_trace action.
     assert_eq!(
         sched
-            .process_table_mut()
-            .get(&b_pid)
-            .expect("B exists")
-            .flags
-            .trace_flags,
+            .test_with_resident(&b_pid, |process| process.flags.trace_flags)
+            .expect("B exists"),
         dreamvm_trace::flags::TRACE_CALLS,
         "enable_trace(B, call) must set TRACE_CALLS on B's PCB"
     );
@@ -943,14 +930,12 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
         SpawnOpts::default(),
     );
 
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&tracee_pid)
-            .expect("tracee exists");
-        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&tracee_pid, |proc| {
+            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("tracee exists");
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -973,11 +958,8 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
     }
 
     sched
-        .process_table_mut()
-        .get(&tracer_pid)
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
 }
 
 /// Assert `t` is `{trace, Pid, call, {trace_matchspec, boom, [Arg]}}`.

@@ -4,10 +4,10 @@
 //! snapshot:
 //!
 //! - `is_process_alive(pid)` for a pid the Tx never spawned, that is alive in
-//!   the real `ProcessTable` (snapshot would have no record) -> `true`; after
+//!   the scheduler's real resident set (snapshot would have no record) -> `true`; after
 //!   the scheduler reaps the pid -> `false` (the snapshot can never observe a
 //!   death it did not cause).
-//! - `whereis(name)` for a name registered directly in the table by another
+//! - `whereis(name)` for a name registered directly with the scheduler by another
 //!   producer (not via the Tx's `register`) -> resolves the pid (snapshot only
 //!   knows only the host's own names, so it would return `None`).
 //!
@@ -136,14 +136,12 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     let worker = std::thread::spawn(move || {
         let mut sched = scheduler();
 
-        // Spawn a real process in the table the Tx does not know about, and
-        // register a name directly in the table (not via the Tx). The push-only
+        // Admit a real resident the Tx does not know about, and register a name
+        // directly with the scheduler (not via the Tx). The push-only
         // snapshot would miss both.
-        let live_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let live_pid = sched.test_admit_resident(SpawnOpts::default());
         let name = Atom::from_utf8(b"directly_registered").expect("valid atom");
-        let _ = sched
-            .process_table_mut()
-            .register_name(AtomIndex::pack(name.clone(), 0, 0), live_pid.clone());
+        let _ = sched.register_name(AtomIndex::pack(name.clone(), 0, 0), live_pid.clone());
 
         // Hand the test everything it needs to build a query-wired Tx + the
         // pid/name to query.
@@ -165,9 +163,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
             sched.run_one();
             match ctl_rx.try_recv() {
                 Ok(Ctl::Kill(pid, ack)) => {
-                    sched
-                        .process_table_mut()
-                        .exit_process(&pid, ExitReason::Normal);
+                    sched.terminate_process(&pid, ExitReason::Normal);
                     // One more slot so any queued effect settles, then ack.
                     sched.run_one();
                     let _ = ack.send(());
@@ -193,22 +189,22 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
         Arc::clone(&atom_table),
     );
 
-    // --- whereis: the name was registered directly in the table, never via the
+    // --- whereis: the name was registered directly with the scheduler, never via the
     // Tx, so the push-only snapshot would return None. The authoritative query
     // resolves the pid. ---
     assert_eq!(
         tx.whereis(&name),
         Some(live_pid.to_erly()),
         "authoritative whereis must resolve a name registered directly in the \
-         table (the push-only snapshot would miss it)"
+         scheduler (the push-only snapshot would miss it)"
     );
 
-    // --- is_process_alive: the pid is alive in the table, and the Tx never
+    // --- is_process_alive: the pid is alive in the resident set, and the Tx never
     // spawned it, so the snapshot has no record -- the authoritative query reads
-    // the table and returns true. ---
+    // the scheduler owner and returns true. ---
     assert!(
         tx.is_process_alive(&live_pid.to_erly()),
-        "authoritative is_process_alive must read the live table (true)"
+        "authoritative is_process_alive must read the live resident (true)"
     );
 
     let remote = DreamPid::external(erly_symbols::Pid::new(Atom::known("peer@host"), 42, 0, 1));
@@ -255,7 +251,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
 
 /// Typed off-VM `registered()`, `process_summary()`, and `memory()` reads
 /// round-trip a `SubstrateQuery` to the scheduler drain and read the
-/// authoritative `ProcessTable` -- the same
+/// authoritative scheduler state -- the same
 /// scheduler-worker harness as above (a synchronous round-trip needs the
 /// answering side on a different thread).
 #[test]
@@ -266,12 +262,10 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
     let worker = std::thread::spawn(move || {
         let mut sched = scheduler();
         // Two live processes, one carrying a directly-registered name.
-        let named_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-        let _other = sched.process_table_mut().spawn(SpawnOpts::default());
+        let named_pid = sched.test_admit_resident(SpawnOpts::default());
+        let _other = sched.test_admit_resident(SpawnOpts::default());
         let name = Atom::from_utf8(b"summary_target").expect("valid atom");
-        let _ = sched
-            .process_table_mut()
-            .register_name(AtomIndex::pack(name.clone(), 0, 0), named_pid.clone());
+        let _ = sched.register_name(AtomIndex::pack(name.clone(), 0, 0), named_pid.clone());
 
         setup_tx
             .send((
@@ -341,21 +335,24 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
 fn pid_queries_follow_the_target_to_its_resident_scheduler() {
     let primary = scheduler();
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
-    let mut schedulers = set.into_schedulers();
-
-    let target = spawn_parked_receiver(&mut schedulers[1]);
-    let stale_target = schedulers[0]
-        .vm_identity_domain()
-        .mint_pid(target.id(), target.serial().wrapping_add(1))
-        .expect("a stale serial remains a valid local pid identity");
+    let schedulers = set.into_schedulers();
     let query_tx = schedulers[0].substrate_query_sender();
+    let identity_domain = schedulers[0].vm_identity_domain().clone();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let (target_tx, target_rx) = channel();
     let workers: Vec<_> = schedulers
         .into_iter()
-        .map(|mut scheduler| {
+        .enumerate()
+        .map(|(index, mut scheduler)| {
             let stop = Arc::clone(&stop);
+            let target_tx = target_tx.clone();
             std::thread::spawn(move || {
+                if index == 1 {
+                    target_tx
+                        .send(spawn_parked_receiver(&mut scheduler))
+                        .expect("send resident target");
+                }
                 while !stop.load(Ordering::Acquire) {
                     scheduler.run_one();
                     std::thread::yield_now();
@@ -363,6 +360,12 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
             })
         })
         .collect();
+    drop(target_tx);
+
+    let target = target_rx.recv().expect("resident worker sends target");
+    let stale_target = identity_domain
+        .mint_pid(target.id(), target.serial().wrapping_add(1))
+        .expect("a stale serial remains a valid local pid identity");
 
     let (summary_tx, summary_rx) = channel();
     query_tx
@@ -468,16 +471,9 @@ fn shared_name_queries_are_node_wide_without_pid_routing() {
     let primary = scheduler();
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
-    let sibling_key = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    let sibling_pid = schedulers[1]
-        .process_table()
-        .resident_pid(&sibling_key)
-        .expect("spawned sibling process remains resident");
+    let sibling_pid = schedulers[1].test_admit_resident(SpawnOpts::default());
     let name = Atom::from_utf8(b"sibling_registered").expect("valid atom");
     schedulers[1]
-        .process_table_mut()
         .register_name(AtomIndex::pack(name.clone(), 0, 0), sibling_pid.clone())
         .expect("register sibling-owned name");
 
@@ -522,15 +518,11 @@ fn memory_query_aggregates_every_scheduler_table() {
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
 
-    schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    schedulers[0].test_admit_resident(SpawnOpts::default());
+    schedulers[1].test_admit_resident(SpawnOpts::default());
 
-    let first = schedulers[0].process_table().memory_stats();
-    let second = schedulers[1].process_table().memory_stats();
+    let first = schedulers[0].test_with_resident_ops(|residents| residents.memory_stats());
+    let second = schedulers[1].test_with_resident_ops(|residents| residents.memory_stats());
     let (reply, reply_rx) = channel();
     schedulers[0]
         .substrate_query_sender()
@@ -595,12 +587,8 @@ fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
 
-    let first = schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    let second = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let first = schedulers[0].test_admit_resident(SpawnOpts::default());
+    let second = schedulers[1].test_admit_resident(SpawnOpts::default());
 
     let (proc_reply, proc_rx) = channel();
     schedulers[0]
@@ -751,15 +739,11 @@ fn system_info_sums_process_totals_without_multiplying_shared_state() {
     let primary = scheduler();
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|pid| pid.id() as usize % 2));
     let mut schedulers = set.into_schedulers();
-    schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    schedulers[0].test_admit_resident(SpawnOpts::default());
+    schedulers[1].test_admit_resident(SpawnOpts::default());
 
-    let first = schedulers[0].process_table().memory_stats();
-    let second = schedulers[1].process_table().memory_stats();
+    let first = schedulers[0].test_with_resident_ops(|residents| residents.memory_stats());
+    let second = schedulers[1].test_with_resident_ops(|residents| residents.memory_stats());
     let shared_once = schedulers[0].render_break_info(BreakInfoKind::SystemInfo);
 
     let (reply, reply_rx) = channel();
@@ -853,12 +837,8 @@ fn ets_and_port_break_views_follow_their_node_wide_ownership() {
     // Ports stay with their owning scheduler. Both tables allocate from the
     // same VM-wide sequence, and the aggregate restores OTP's ascending table
     // walk across those independently owned records.
-    let first_owner = schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    let second_owner = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let first_owner = schedulers[0].test_admit_resident(SpawnOpts::default());
+    let second_owner = schedulers[1].test_admit_resident(SpawnOpts::default());
     let first_port = schedulers[0]
         .port_table_mut()
         .register_ram_file(false, first_owner)

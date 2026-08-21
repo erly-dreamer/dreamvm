@@ -161,17 +161,14 @@ fn run_fixture(
 /// Run `function` on a scoped thread with the interpreter stack size (same
 /// posture as the R3 probe): the driver never recurses deeply, but the
 /// scheduler's slot loop is written assuming this stack budget.
-fn run_fixture_scoped(
-    sched: &mut Scheduler,
-    module: &DreamModule,
-    function: &'static str,
-) -> Result<Term, String> {
+fn run_fixture_scoped(root: &Path, function: &'static str) -> Result<Term, String> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("release-restart-intercept-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                run_fixture(sched, module, function)
+                let (mut sched, module) = scheduler_with_root(root);
+                run_fixture(&mut sched, &module, function)
                     .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn probe thread")
@@ -227,8 +224,7 @@ fn install_release_ancient_or_future_erts_fails_loud() {
     )
     .expect("write staged RELEASES");
 
-    let (mut sched, module) = scheduler_with_root(&work);
-    let result = run_fixture_scoped(&mut sched, &module, "install_release_bad_erts")
+    let result = run_fixture_scoped(&work, "install_release_bad_erts")
         .expect("install_release must return a value, not raise");
     assert_error_tuple(&result, "no_erts_upgrade_path");
 
@@ -244,8 +240,7 @@ fn install_release_ancient_or_future_erts_fails_loud() {
 fn install_release_unknown_vsn_falls_through_to_undef() {
     let work = unique_tmpdir("relup-restart-unknown-vsn");
     // No RELEASES entries staged at all -- Vsn "999" cannot match.
-    let (mut sched, module) = scheduler_with_root(&work);
-    let err = run_fixture_scoped(&mut sched, &module, "install_release_unknown_vsn")
+    let err = run_fixture_scoped(&work, "install_release_unknown_vsn")
         .expect_err("release_handler is not loaded; the call must raise, not return a value");
     assert!(
         err.contains("undef") || err.to_lowercase().contains("undef"),
@@ -268,8 +263,7 @@ fn install_release_unknown_vsn_falls_through_to_undef() {
 #[test]
 fn heart_set_cmd_is_a_harmless_ok_not_a_badarg_crash() {
     let work = unique_tmpdir("relup-restart-heart-set-cmd");
-    let (mut sched, module) = scheduler_with_root(&work);
-    let result = run_fixture_scoped(&mut sched, &module, "heart_set_cmd")
+    let result = run_fixture_scoped(&work, "heart_set_cmd")
         .expect("heart:set_cmd/1 must not raise badarg against the unregistered heart process");
     assert_atom(&result, "ok");
     let _ = std::fs::remove_dir_all(&work);
@@ -278,9 +272,8 @@ fn heart_set_cmd_is_a_harmless_ok_not_a_badarg_crash() {
 #[test]
 fn heart_get_cmd_returns_ok_empty_string() {
     let work = unique_tmpdir("relup-restart-heart-get-cmd");
-    let (mut sched, module) = scheduler_with_root(&work);
-    let result = run_fixture_scoped(&mut sched, &module, "heart_get_cmd")
-        .expect("heart:get_cmd/0 must not raise");
+    let result =
+        run_fixture_scoped(&work, "heart_get_cmd").expect("heart:get_cmd/0 must not raise");
     let ReprView::Tuple(t) = result.view() else {
         panic!("expected {{ok, Cmd}}; got {result:?}");
     };
@@ -297,9 +290,8 @@ fn heart_get_cmd_returns_ok_empty_string() {
 #[test]
 fn heart_clear_cmd_returns_ok() {
     let work = unique_tmpdir("relup-restart-heart-clear-cmd");
-    let (mut sched, module) = scheduler_with_root(&work);
-    let result = run_fixture_scoped(&mut sched, &module, "heart_clear_cmd")
-        .expect("heart:clear_cmd/0 must not raise");
+    let result =
+        run_fixture_scoped(&work, "heart_clear_cmd").expect("heart:clear_cmd/0 must not raise");
     assert_atom(&result, "ok");
     let _ = std::fs::remove_dir_all(&work);
 }

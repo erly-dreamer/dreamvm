@@ -158,7 +158,7 @@ impl Hibernate for Cached {
 // Scheduler-level call helpers.
 
 fn spawn_caller(sched: &mut Scheduler) -> DreamPid {
-    sched.process_table_mut().spawn(SpawnOpts::default())
+    sched.test_admit_resident(SpawnOpts::default())
 }
 
 /// Enqueue the exact `{'$gen_call', {From, Mref}, Req}` wire term that
@@ -179,7 +179,7 @@ fn send_gen_call(
         request,
     ]);
     assert!(
-        sched.process_table_mut().send(server, call),
+        sched.test_with_resident_ops(|residents| residents.send(server, call)),
         "the gen_call call must enqueue into the server's mailbox"
     );
 }
@@ -192,14 +192,15 @@ fn poll_for_reply(
 ) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let proc = sched
-            .process_table_mut()
-            .get_mut(caller)
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
+                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference == mref))
+                })
+            })
             .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r == mref))
-        }) {
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
             };
@@ -222,8 +223,7 @@ fn call_int(sched: &mut Scheduler, server: &DreamPid, request: &str, seq: u32) -
 fn call_term_int(sched: &mut Scheduler, server: &DreamPid, request: DreamTerm, seq: u32) -> i64 {
     let caller = spawn_caller(sched);
     let mref = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_ref([seq, 0, 0])
         .expect("valid test ref");
     send_gen_call(sched, server, &caller, &mref, request);

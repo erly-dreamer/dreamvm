@@ -26,11 +26,11 @@
 //! 1. **Well-behaved master** -- a process that enters `receive` and handles
 //!    any message exits normally after receiving the shutdown signal (trap_exit
 //!    is enabled so the `{'EXIT', From, shutdown}` arrives as a mailbox
-//!    message).  After `begin_shutdown_drain` + drain loop, the process table
+//!    message). After `begin_shutdown_drain` plus the drain loop, the resident Store
 //!    is empty.
 //!
 //! 2. **No-applications case** -- when no application masters are registered,
-//!    `begin_shutdown_drain` is a no-op and the process table stays empty.
+//!    `begin_shutdown_drain` is a no-op and Store run lanes stay empty.
 //!
 //! 3. **`shutdown_func` hook runs** -- when `kernel` env holds
 //!    `shutdown_func = {my_shutdown_hook, run}`, `apply_kernel_shutdown_hooks`
@@ -126,7 +126,7 @@ fn make_scheduler() -> Scheduler {
 fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Term) {
     sched.init_otp_ac_tab_ets();
     let atoms = sched.arc_atom_table();
-    let caller = sched.process_table().iter_pids().next().unwrap();
+    let caller = sched.test_resident_pids().into_iter().next().unwrap();
     let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
     let row_key = Term::tuple3(
         Term::atom_indexed(atoms.intern("env").unwrap()),
@@ -144,7 +144,7 @@ fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Term
 fn seed_application_master(sched: &mut Scheduler, app: &str, master: &dreamvm_term::Pid) {
     sched.init_otp_ac_tab_ets();
     let atoms = sched.arc_atom_table();
-    let caller = sched.process_table().iter_pids().next().unwrap();
+    let caller = sched.test_resident_pids().into_iter().next().unwrap();
     let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
     let row_key = Term::tuple2(
         Term::atom_indexed(atoms.intern("application_master").unwrap()),
@@ -186,11 +186,10 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
     // {'EXIT', From, shutdown} mailbox message instead of killing the
     // process unconditionally.  OTP application masters use trap_exit.
     sched
-        .process_table_mut()
-        .get_mut(&master_pid)
-        .expect("master must be in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&master_pid, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("master must be resident");
 
     seed_application_master(&mut sched, "testapp", &master_pid);
 
@@ -202,7 +201,9 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
         slot1
     );
     assert_eq!(
-        sched.process_table().get(&master_pid).unwrap().status,
+        sched
+            .test_with_resident(&master_pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "master must be Waiting before begin_shutdown_drain"
     );
@@ -212,7 +213,9 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
 
     // The master should now be Runnable (woken by the shutdown drain).
     assert_eq!(
-        sched.process_table().get(&master_pid).unwrap().status,
+        sched
+            .test_with_resident(&master_pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "master must be Runnable after begin_shutdown_drain woke it"
     );
@@ -235,12 +238,12 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
     }
 
     assert!(
-        exited || sched.is_process_table_empty(),
+        exited || sched.is_resident_store_empty(),
         "master must have exited after begin_shutdown_drain + drain loop"
     );
     assert!(
-        !sched.process_table().contains(&master_pid),
-        "master must be removed from the process table after teardown"
+        !sched.test_contains_resident(&master_pid),
+        "master must be removed from resident storage after teardown"
     );
 }
 
@@ -248,8 +251,8 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
 // Test 2: begin_shutdown_drain with no registered masters is a no-op.
 //
 // The scheduler always has a task-less runtime helper in the process
-// table, so `is_process_table_empty()` is never true on a fresh scheduler.
-// The observable effect of "no masters" is: the run pool stays empty
+// Store, so `is_resident_store_empty()` is never true on a fresh scheduler.
+// The observable effect of "no masters" is: the run lanes stay empty
 // (no runnable tasks), so `run_one()` returns `Drained` immediately.
 // ---------------------------------------------------------------------------
 
@@ -257,24 +260,24 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
 fn begin_shutdown_drain_with_no_masters_is_noop() {
     let mut sched = make_scheduler();
 
-    // No applications registered; the pool has no runnable tasks.
+    // No applications registered; the Store has no runnable residents.
     assert_eq!(
         sched.process_count(),
         0,
-        "run pool must be empty before begin_shutdown_drain (runtime helper is not runnable)"
+        "Store lanes must be empty before begin_shutdown_drain (runtime helper is not runnable)"
     );
 
     // Must not panic.
     sched.begin_shutdown_drain();
 
-    // Pool stays empty -- no masters were woken.
+    // Store lanes stay empty because no masters were woken.
     assert_eq!(
         sched.process_count(),
         0,
-        "run pool must still be empty after begin_shutdown_drain with no masters"
+        "Store lanes must still be empty after begin_shutdown_drain with no masters"
     );
 
-    // run_one on a drained pool returns Drained immediately.
+    // run_one with no queued resident returns Drained immediately.
     assert!(
         matches!(sched.run_one(), RunResult::Drained),
         "scheduler with no runnable tasks must return Drained after begin_shutdown_drain"
@@ -282,32 +285,32 @@ fn begin_shutdown_drain_with_no_masters_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: is_process_table_empty reflects user process presence.
+// Test 3: is_resident_store_empty reflects user process presence.
 //
 // A fresh scheduler holds the task-less runtime helper (spawned by
-// `Scheduler::new`), so `is_process_table_empty()` starts false. After the
-// user process is spawned, runs, parks, and then dies, the table still holds
-// the runtime helper, so `is_process_table_empty()` remains false.
-// `process_count()` (run-pool tasks) is the right signal for "no runnable
+// `Scheduler::new`), so `is_resident_store_empty()` starts false. After the
+// user process is spawned, runs, parks, and then dies, the Store still holds
+// the runtime helper, so `is_resident_store_empty()` remains false.
+// `process_count()` (queued BEAM residents) is the right signal for "no runnable
 // work".
 // ---------------------------------------------------------------------------
 
 #[test]
-fn is_process_table_empty_false_for_fresh_scheduler() {
+fn is_resident_store_empty_false_for_fresh_scheduler() {
     let sched = make_scheduler();
 
-    // The runtime helper is in the table but not runnable; the table
+    // The runtime helper is in the Store but not runnable; the Store
     // itself is not empty.
     assert!(
-        !sched.is_process_table_empty(),
-        "fresh scheduler process table must NOT be empty (holds the runtime helper)"
+        !sched.is_resident_store_empty(),
+        "fresh scheduler resident Store must NOT be empty (holds the runtime helper)"
     );
 
-    // But the pool has nothing runnable.
+    // But the Store has nothing runnable.
     assert_eq!(
         sched.process_count(),
         0,
-        "fresh scheduler run pool must be empty"
+        "fresh scheduler run lanes must be empty"
     );
 }
 
@@ -363,7 +366,7 @@ fn noop_shutdown_func_module(atom_table: &AtomTable, mod_name: &str) -> (DreamMo
 //
 // When `kernel` env holds `shutdown_func = {my_shutdown_hook, run}`, the hook
 // runner process is spawned, calls `run/1` with `shutdown`, and exits normally
-// before the drain begins.  After the call the run pool is empty (hook process
+// before the drain begins. After the call the Store lanes are empty (hook process
 // has completed).
 //
 // OTP reference: `application_controller:terminate/2` lines 1264-1270
@@ -391,18 +394,18 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
     assert_eq!(
         sched.process_count(),
         0,
-        "run pool must be empty before apply_kernel_shutdown_hooks"
+        "Store lanes must be empty before apply_kernel_shutdown_hooks"
     );
 
     // Apply hooks: must spawn and complete the shutdown_func process.
     let mut deadline = None::<u64>;
     sched.apply_kernel_shutdown_hooks(&mut deadline);
 
-    // The hook process ran and exited; the run pool is empty again.
+    // The hook process ran and exited; Store lanes are empty again.
     assert_eq!(
         sched.process_count(),
         0,
-        "run pool must be empty after shutdown_func hook completes"
+        "Store lanes must be empty after shutdown_func hook completes"
     );
 
     // `shutdown_timeout` was not set, so the deadline must remain None.

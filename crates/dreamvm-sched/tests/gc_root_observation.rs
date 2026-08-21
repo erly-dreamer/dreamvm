@@ -97,7 +97,7 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
         }
     }
     assert!(
-        !scheduler.process_table().contains(&pid),
+        !scheduler.test_contains_resident(&pid),
         "observed process must run to completion"
     );
 

@@ -158,9 +158,9 @@ fn logger_olp_uses_the_supervised_logger_and_lazy_timer() {
 
     // The first timer call should have started a live timer server.
     let timer_name = atoms.intern("timer_server").expect("atom");
-    match sched.process_table().whereis_name(&timer_name) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&timer_name)) {
         Some(RegName::Pid(pid)) => assert!(
-            sched.process_table().get(&pid).is_some(),
+            sched.test_contains_resident(&pid),
             "timer_server resolved to a pid but the process is not alive"
         ),
         other => panic!("timer_server must be a live pid after timer:apply_after/4; got {other:?}"),
@@ -170,7 +170,7 @@ fn logger_olp_uses_the_supervised_logger_and_lazy_timer() {
     let logger_sup = atoms.intern("logger_sup").expect("atom");
     assert!(
         matches!(
-            sched.process_table().whereis_name(&logger_sup),
+            sched.test_with_resident_ops(|residents| residents.whereis_name(&logger_sup)),
             Some(RegName::Pid(_))
         ),
         "logger_sup must remain registered after the probe"

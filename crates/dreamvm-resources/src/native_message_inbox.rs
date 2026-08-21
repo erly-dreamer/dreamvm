@@ -142,7 +142,7 @@ impl NativeMessageInbox {
 
     /// Push one message addressed to a local registered process.
     ///
-    /// The scheduler resolves `to` against its own VM's process table. This is
+    /// The scheduler resolves `to` against its own VM's name authority. This is
     /// the native equivalent of an emulator service sending to a registered
     /// system process; it never consults another VM's name table.
     pub fn push_registered(&self, to: Atom, msg: OffHeapTerm) {
@@ -362,13 +362,13 @@ pub fn drain() -> Vec<PidMessage> {
 ///
 /// This inbox is per-VM (one buffer shared by the `N` sibling scheduler
 /// threads of one VM), but the `prim_inet:async_accept/2` caller awaiting an
-/// `{inet_async, ...}` reply lives in exactly one scheduler's process table.
+/// `{inet_async, ...}` reply lives in exactly one scheduler's resident Store.
 /// A scheduler that drained a completion for a process it does not own would
-/// find the destination absent from its local table and drop the message --
+/// find the destination absent from its local Store and drop the message, so
 /// the accepted connection's reply is lost and the acceptor hangs.
 ///
 /// `keep` lets each scheduler take only its own completions
-/// (`ProcessTable::contains`), leaving every other completion queued for the
+/// (resident membership), leaving every other completion queued for the
 /// owning scheduler. At `N == 1` the call site passes `|_| true`, so the
 /// behaviour is byte-identical to [`drain`].
 ///

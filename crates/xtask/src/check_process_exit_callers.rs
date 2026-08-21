@@ -33,17 +33,18 @@ const FREE_FUNCTION_EXIT_NAMES: &[&str] = &["exit_process", "remove_process_halt
 
 /// Reject direct process-table removals in scheduler-owned runtime layers.
 ///
-/// `ProcessKernel` revokes every VM-scoped resource-owner lease immediately
-/// before delegating to `ProcessTable`. A direct call from the BEAM scheduler
-/// can otherwise leave a retained owner clone active after its pid is gone.
+/// `ProcessKernel` revokes every VM-scoped resource-owner lease before the
+/// common owner walk retires the resident from `ResidentStore`. A direct call
+/// from the BEAM scheduler can otherwise leave a retained owner clone active
+/// after its pid is gone.
 ///
 /// # Why these three roots, and not every crate that names the walk
 ///
 /// The roots are the layers that hold a `ProcessKernel`, or can reach one:
 /// `dreamvm-sched` (7) owns it, and `dreamvm-interp` (7) and
-/// `dreamvm-host-runtime` (8) run against the table it owns. Revocation is
-/// something those layers can perform and might forget, which is exactly what
-/// a guard is for.
+/// `dreamvm-host-runtime` (8) run through its scoped resident callbacks.
+/// Revocation is something those layers can perform and might forget, which
+/// is exactly what a guard is for.
 ///
 /// A crate that holds only a `&mut ProcessTable` is a different case. It has
 /// no registry to revoke against, so "route through the seam" is not advice it
@@ -71,9 +72,10 @@ const FREE_FUNCTION_EXIT_NAMES: &[&str] = &["exit_process", "remove_process_halt
 ///    a standalone `ProcessTable::new_in_domain(..)`. There is no kernel and no
 ///    registry anywhere on that path, so no lease outlives its pid.
 ///    The daemon's real distributed exit is two-phase and correct: the
-///    scheduler removes through `ProcessKernel::exit_process` (revoke, then
-///    walk), `ProcessTable::exit_process` parks `pending_dist_link_exits`, and
-///    the driver's `flush_pending_dist_link_exits` drains them into
+///    scheduler removes through `ProcessKernel::exit_process` (revoke, owner
+///    walk, then resident retirement), `ProcessState` parks
+///    `pending_dist_link_exits`, and the driver's
+///    `flush_pending_dist_link_exits` drains them into
 ///    `flush_local_link_exit`, which emits reverse `DOP_EXIT` frames and
 ///    removes nothing.
 /// 3. Adding the root was measured, and it makes the check worse. The patterns
@@ -129,7 +131,7 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
     Err(format!(
         "direct ProcessTable exit bypasses resource-owner revocation:\n{paths}\n\
          route removal through Scheduler::terminate_process, \
-         ProcessKernel::exit_process, or ProcessKernel::remove_process_halted"
+         ProcessKernel::exit_process, or ProcessKernel::terminate_process"
     ))
 }
 

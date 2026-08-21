@@ -30,7 +30,9 @@ use std::sync::Arc;
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
 use dreamvm_nif::OwnedTerm;
-use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_process::ExitReason;
+#[cfg(test)]
+use dreamvm_process::ProcessStatus;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -944,7 +946,7 @@ fn drive_until_exit(
                 // Every terminal snapshot below runs after `run_one` returned
                 // and while this drive loop still holds the scheduler's sole
                 // mutable borrow. No local slot can execute while the owned
-                // resident facts and task-pool diagnostics are captured.
+                // resident facts and Store-backed Task diagnostics are captured.
                 // A module-miss caller parks while code-path I/O, parsing, and
                 // lowering run off-thread. The typed completion is applied by
                 // the next `run_one`; an empty run queue during that interval
@@ -992,19 +994,13 @@ fn drive_until_exit(
                 //
                 // Without this retry a boot script that does async file I/O
                 // (e.g. `dets:open_file`) wedges: all processes wait on the
-                // trap result; the pool is empty; `Drained` exits the loop
+                // trap result; Store lanes are empty; `Drained` exits the loop
                 // before tokio delivers the result.
                 //
                 // A 1 ms sleep is sufficient: `spawn_blocking` tasks on local
                 // SSDs complete in microseconds; the sleep just yields the
                 // thread so the tokio thread-pool can do its work.
-                let has_trap_waiting = scheduler.process_table().iter_pids().any(|pid| {
-                    scheduler
-                        .process_table()
-                        .get(&pid)
-                        .map(|p| p.status == ProcessStatus::TrapWaiting)
-                        .unwrap_or(false)
-                });
+                let has_trap_waiting = scheduler.has_trap_waiting_resident();
                 // A sibling scheduler may still be computing while this run
                 // queue is empty and the target waits for its result. That wait
                 // gets its own, much larger budget, because a sibling may
@@ -1029,8 +1025,7 @@ fn drive_until_exit(
                 //
                 // So: a local trap picks the short interval and the sibling wait
                 // keeps its generous budget when both apply.
-                let sibling_may_compute = scheduler.process_table().has_cross_sched_outbox()
-                    && scheduler.process_table().get(target).is_some();
+                let sibling_may_compute = scheduler.sibling_may_compute_for(target);
                 if has_trap_waiting {
                     if sibling_may_compute {
                         if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
@@ -1124,7 +1119,7 @@ fn drive_until_exit(
                 // no deadline at all and still falls through to the quiescent
                 // wedge below, so nothing here removes the unwakeable-receive
                 // report.
-                if let Some(deadline) = scheduler.process_table_mut().next_timer_deadline() {
+                if let Some(deadline) = scheduler.next_process_timer_deadline() {
                     let now = dreamvm_timer::now_ms();
                     if deadline > now {
                         let mut wait_ms = (deadline - now).min(60_000);
@@ -1152,26 +1147,17 @@ fn drive_until_exit(
                 // the receive-cursor boundary when delivery and parking cross.
                 //
                 // Push every such process onto `pending_wakeups`; the next
-                // `run_one`'s `drain_table_signal_wakeups` flips it from
+                // `run_one`'s `drain_resident_signal_wakeups` flips it from
                 // `Waiting` to `Runnable`. Charge the retry budget so a process
                 // that repeatedly parks without consuming its message cannot
                 // spin forever.
-                let stuck_waiters: Vec<dreamvm_term::Pid> = scheduler
-                    .process_table()
-                    .iter_pids()
-                    .filter_map(|pid| {
-                        scheduler.process_table().get(&pid).and_then(|process| {
-                            (process.wake_eligible() && !process.inbox.message_is_empty())
-                                .then(|| process.pid.clone())
-                        })
-                    })
-                    .collect();
+                let stuck_waiters = scheduler.recoverable_stuck_waiters();
                 if !stuck_waiters.is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return wedged(scheduler, BootWaiter::StuckWaiter);
                     }
                     for pid in stuck_waiters {
-                        scheduler.process_table_mut().pending_wakeups.push(pid);
+                        scheduler.queue_resident_wakeup(pid);
                     }
                     // No sleep needed -- the wakeup is local and immediate; the
                     // next `run_one` drains `pending_wakeups` at slot entry. Spend
@@ -1353,7 +1339,7 @@ mod tests {
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
             .expect("dreamvm_user_io:ensure_kernel_io must register user");
         let user_idx = sched.atom_table().intern("user").expect("intern user");
-        match sched.process_table().whereis_name(&user_idx) {
+        match sched.test_with_resident_ops(|residents| residents.whereis_name(&user_idx)) {
             Some(dreamvm_process::RegName::Pid(pid)) => pid,
             other => panic!("user must be registered to a pid after bring-up, got {other:?}"),
         }
@@ -1409,7 +1395,7 @@ mod tests {
         // The user io server must still be alive (the child's io_request was
         // answered by it, not stranded on a dead pid).
         assert!(
-            sched.process_table().get(&user_pid).is_some(),
+            sched.test_contains_resident(&user_pid),
             "user io server must remain live after serving the boot child io_request"
         );
 
@@ -1534,7 +1520,9 @@ mod tests {
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         // Precondition: no `user` registered yet.
         assert!(
-            sched.process_table().whereis_name(&user_idx).is_none(),
+            sched
+                .test_with_resident_ops(|residents| residents.whereis_name(&user_idx))
+                .is_none(),
             "user must be unregistered before the bring-up boot"
         );
 
@@ -1545,7 +1533,7 @@ mod tests {
         // Postcondition: the bring-up registered `user`.
         assert!(
             matches!(
-                sched.process_table().whereis_name(&user_idx),
+                sched.test_with_resident_ops(|residents| residents.whereis_name(&user_idx)),
                 Some(dreamvm_process::RegName::Pid(_))
             ),
             "ensure_kernel_io must register user"
@@ -1597,10 +1585,11 @@ mod tests {
             .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
             .expect("ensure_init_relay must register init without registering user");
         let init_idx = sched.atom_table().intern("init").expect("intern init");
-        let init_pid = match sched.process_table().whereis_name(&init_idx) {
-            Some(dreamvm_process::RegName::Pid(pid)) => pid,
-            other => panic!("init must be registered to a pid after bring-up, got {other:?}"),
-        };
+        let init_pid =
+            match sched.test_with_resident_ops(|residents| residents.whereis_name(&init_idx)) {
+                Some(dreamvm_process::RegName::Pid(pid)) => pid,
+                other => panic!("init must be registered to a pid after bring-up, got {other:?}"),
+            };
 
         let module = load_beam(&mut sched, &dir, "gltest_gl_init");
         sched.register_module(Arc::new(module));
@@ -1615,7 +1604,7 @@ mod tests {
             .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
             .expect("ensure_init_relay must be idempotent");
         assert_eq!(
-            sched.process_table().whereis_name(&init_idx),
+            sched.test_with_resident_ops(|residents| residents.whereis_name(&init_idx)),
             Some(dreamvm_process::RegName::Pid(init_pid)),
             "a second ensure_init_relay must not replace the registered init"
         );
@@ -1632,8 +1621,7 @@ mod tests {
             .mint_port(7)
             .expect("valid VM-local user port");
         sched
-            .process_table_mut()
-            .register_port(user_idx, port)
+            .test_with_resident_ops(|residents| residents.register_port(user_idx, port))
             .expect("register user port");
 
         let script = apply_script("dreamvm_user_io", "ensure_kernel_io");
@@ -1642,10 +1630,8 @@ mod tests {
                 .expect("prepare boot driver");
         assert_eq!(
             sched
-                .process_table()
-                .get(&driver)
-                .expect("resident boot driver")
-                .group_leader,
+                .test_with_resident(&driver, |process| process.group_leader.clone())
+                .expect("resident boot driver"),
             None
         );
     }
@@ -1657,23 +1643,22 @@ mod tests {
         let driver =
             start_boot_driver(&mut sched, &script, None, &std::collections::HashMap::new())
                 .expect("prepare boot driver");
-        let process = sched
-            .process_table()
-            .get(&driver)
-            .expect("resident boot driver");
-        let (module, function, arity) = process
-            .initial_call
-            .as_ref()
+        let (module, function, arity) = sched
+            .test_with_resident(&driver, |process| process.initial_call.clone())
+            .flatten()
             .expect("fixed boot initial-call atoms are interned");
 
         assert_eq!(module.atom().as_str(), "erlang");
         assert_eq!(function.atom().as_str(), "apply");
-        assert_eq!(*arity, 2);
+        assert_eq!(arity, 2);
     }
 
-    /// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
+    /// Locate `erlc` in the pinned OTP test installation.
     fn erlc_path() -> Option<PathBuf> {
-        let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+        let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+            .ok()?
+            .executable("erlc")
+            .ok()?;
         erlc.is_file().then_some(erlc)
     }
 
@@ -1684,10 +1669,10 @@ mod tests {
     /// answers `{error, request}` -- a real `io:format` failure that a
     /// discard-the-reply io path would silently swallow.
     fn seed_otp_stdlib_code_path(sched: &Scheduler) {
-        let Ok(root) = dreamvm_test::otp_root() else {
+        let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
             return;
         };
-        let lib = root.join("lib");
+        let lib = otp.root().join("lib");
         let Ok(entries) = std::fs::read_dir(&lib) else {
             return;
         };
@@ -2051,9 +2036,7 @@ mod tests {
         for _ in 0..10_000 {
             let _ = sched.run_one();
             if sched
-                .process_table()
-                .get(&target)
-                .map(|p| p.status == ProcessStatus::Waiting)
+                .test_with_resident(&target, |process| process.status == ProcessStatus::Waiting)
                 .unwrap_or(false)
             {
                 parked = true;
@@ -2065,20 +2048,18 @@ mod tests {
         // Deliver directly into the mailbox and deliberately omit the wakeup
         // normally paired with this primitive.
         let woke = Term::atom(erly_symbols::Atom::from_utf8(b"woke").expect("atom"));
-        {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(&target)
-                .expect("target alive");
-            proc.push_with_token(woke, None);
-            assert_eq!(
-                proc.status,
-                ProcessStatus::Waiting,
-                "precondition: target Waiting with a delivered-but-unwoken message"
-            );
-        }
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.push_with_token(woke, None);
+                assert_eq!(
+                    process.status,
+                    ProcessStatus::Waiting,
+                    "precondition: target Waiting with a delivered-but-unwoken message"
+                );
+            })
+            .expect("target alive");
         assert!(
-            sched.process_table().pending_wakeups.is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "precondition: no pending wakeup queued for the target (the lost wakeup)"
         );
 
@@ -2554,9 +2535,9 @@ mod tests {
                 Some("slept"),
                 "the receive must time out normally"
             ),
-            DriveOutcome::Wedged { waiter, snapshot } => panic!(
-                "a scheduled timer wake was reported as a wedge on {waiter:?}:\n{snapshot}"
-            ),
+            DriveOutcome::Wedged { waiter, snapshot } => {
+                panic!("a scheduled timer wake was reported as a wedge on {waiter:?}:\n{snapshot}")
+            }
             other => panic!("expected a normal timeout, got {other:?}"),
         }
 

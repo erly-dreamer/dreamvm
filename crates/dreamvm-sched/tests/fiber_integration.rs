@@ -34,9 +34,7 @@ use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, ch
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
-use dreamvm_sched::{
-    ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler, SpawnChildRequest,
-};
+use dreamvm_sched::{ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -168,9 +166,10 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
     for _ in 0..200_000 {
         if !parked
             && sched
-                .process_table()
-                .get(&fiber_pid)
-                .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.fiber_park().is_some())
+                .test_with_resident(&fiber_pid, |p| {
+                    p.status == ProcessStatus::TrapWaiting && p.fiber_park().is_some()
+                })
+                .unwrap_or(false)
         {
             parked = true;
         }
@@ -231,23 +230,6 @@ impl Drop for CapturedDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
-}
-
-fn drive_child_transaction<T: Send + 'static>(
-    sched: &mut Scheduler,
-    transaction: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let transaction = std::thread::spawn(transaction);
-    for _ in 0..1_000 {
-        let _ = sched.run_one();
-        if transaction.is_finished() {
-            return transaction
-                .join()
-                .expect("the child transaction does not panic");
-        }
-        std::thread::yield_now();
-    }
-    panic!("the child transaction did not complete");
 }
 
 #[test]
@@ -313,72 +295,11 @@ fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
     assert!(matches!(sched.run_one(), RunResult::Yielded(pid) if pid == sibling));
     let fiber_pid = dropper.join().expect("reply dropper does not panic");
 
-    assert!(!sched.process_table().is_alive(&fiber_pid));
+    assert!(!sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)));
     assert!(
         dropped.load(Ordering::SeqCst),
         "reaping an unbootstrapped fiber must drop its captured resources"
     );
-}
-
-#[test]
-fn deferred_ready_receiver_loss_retires_the_unpolled_fiber() {
-    let (mut sched, _sibling_mod) = build_fiber_sched();
-    sched.set_defer_fiber_polls(true);
-    let baseline = sched.process_table().len();
-    let dropped = Arc::new(AtomicBool::new(false));
-    let captured = CapturedDrop(Arc::clone(&dropped));
-    let registration = erly_symbols::Atom::from_utf8(b"deferred_ready_lost").expect("test atom");
-    let name = sched
-        .atom_table()
-        .intern(registration.as_str())
-        .expect("the test name fits the atom table");
-    let plan = ChildPlan::new(
-        SpawnOpts::default(),
-        Box::new(move |admission, mut runtime_receiver| {
-            let coroutine = TestCoroutine::new(move |_yielder, ()| -> FiberOutcome {
-                let _runtime = runtime_receiver
-                    .take_if_active()
-                    .expect("the deferred body starts only after exact activation");
-                let _captured = captured;
-                Ok(atom(b"never_polled"))
-            });
-            admission.seat_fiber(
-                test_fiber(coroutine, "deferred-ready-lost"),
-                ChildConfig::new("deferred-ready-lost").registered(registration),
-            )
-        }),
-    );
-    let (request, reply) = SpawnChildRequest::new_blocking(plan);
-    sched
-        .spawn_child_sender()
-        .send(request)
-        .expect("the scheduler retains admission ingress");
-    let _ = sched.run_one();
-    let receipt = reply
-        .recv()
-        .expect("the owner delivers admission")
-        .expect("the exact fiber is admitted PendingSpawn");
-    let pid = receipt.pid().clone();
-    let active = drive_child_transaction(&mut sched, move || receipt.activate_blocking())
-        .expect("the exact fiber activates behind its deferred gate");
-    assert!(active.deferred_fiber_initialization());
-    let claim = drive_child_transaction(&mut sched, move || active.finish_ready_claim_blocking())
-        .expect("the deferred boot commits its early ready claim");
-    assert_eq!(claim.consume().expect("the caller accepts ready"), pid);
-    assert!(!dropped.load(Ordering::SeqCst));
-    assert_eq!(
-        sched.process_table().whereis_name(&name),
-        Some(dreamvm_process::RegName::Pid(pid.clone()))
-    );
-
-    sched.terminate_process(&pid, ExitReason::Kill);
-    assert!(
-        dropped.load(Ordering::SeqCst),
-        "teardown before the first poll drops the sealed receiver and fiber"
-    );
-    assert!(!sched.process_table().is_alive(&pid));
-    assert_eq!(sched.process_table().whereis_name(&name), None);
-    assert_eq!(sched.process_table().len(), baseline);
 }
 
 #[test]
@@ -408,9 +329,10 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
         let _ = sched.run_one();
         let entered = GUARD_ENTERED.load(Ordering::SeqCst);
         let parked = sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some());
+            .test_with_resident(&fiber_pid, |p| {
+                p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some()
+            })
+            .unwrap_or(false);
         if entered && parked {
             ready = true;
             break;
@@ -429,12 +351,10 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
     // THE REAL KILL PATH: exit_process removes the process, dropping its
     // pending_trap -> the FiberFuture -> the corosensei coroutine. Dropping a
     // suspended coroutine force-unwinds its stack, running the DropProbe.
-    sched
-        .process_table_mut()
-        .exit_process(&fiber_pid, ExitReason::Abnormal(atom(b"killed")));
+    sched.terminate_process(&fiber_pid, ExitReason::Abnormal(atom(b"killed")));
 
     assert!(
-        sched.process_table().get(&fiber_pid).is_none(),
+        !sched.test_contains_resident(&fiber_pid),
         "process must be gone after exit_process"
     );
     assert_eq!(
@@ -491,7 +411,7 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
         "panic must surface as {{rust_panic, Msg}}; got {reason:?}"
     );
     assert!(
-        sched.process_table().get(&fiber_pid).is_none(),
+        !sched.test_contains_resident(&fiber_pid),
         "panicked fiber process must be gone from the table"
     );
 }
@@ -534,7 +454,7 @@ fn fiber_missing_park_desire_is_isolated_as_process_exit() {
         "protocol fault must use the bounded native-fault reason; got {reason:?}"
     );
     assert!(
-        sched.process_table().get(&fiber_pid).is_none(),
+        !sched.test_contains_resident(&fiber_pid),
         "malformed fiber process must be removed"
     );
     let mut sibling_ran_after_fault = false;
@@ -569,24 +489,25 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         }
     });
     let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "receiver"));
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&fiber_pid)
-            .expect("fiber process exists");
-        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_preserving_membership(&fiber_pid, |proc| {
+            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("fiber process exists");
 
     // Drive until parked on recv-any.
     let mut parked = false;
     for _ in 0..2_000 {
         let _ = sched.run_one();
-        if sched.process_table().get(&fiber_pid).is_some_and(|p| {
-            p.status == ProcessStatus::TrapWaiting
-                && matches!(p.fiber_park(), Some(FiberPark::RecvAny { .. }))
-        }) {
+        if sched
+            .test_with_resident(&fiber_pid, |p| {
+                p.status == ProcessStatus::TrapWaiting
+                    && matches!(p.fiber_park(), Some(FiberPark::RecvAny { .. }))
+            })
+            .unwrap_or(false)
+        {
             parked = true;
             break;
         }
@@ -597,7 +518,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
     // that check finds nothing, the fiber must become event-driven.
     let _ = sched.run_one();
     assert!(
-        !sched.process_table().has_pending_trap_candidates(),
+        !sched.has_pollable_traps(),
         "an idle mailbox-parked fiber must leave the trap poll set until an event wakes it"
     );
     assert!(
@@ -608,7 +529,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
     // A real send lands in the fiber's mailbox.
     let msg = atom(b"hello_fiber");
     assert!(
-        sched.process_table_mut().deliver_routed(&fiber_pid, msg),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, msg)),
         "send to the parked fiber must succeed"
     );
 
@@ -630,11 +551,8 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         "fiber must echo the received message (bare term); got {val:?}"
     );
     let trace_events = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert!(
         trace_events.iter().any(|event| {
             matches!(event.view(), ReprView::Tuple(e)
@@ -673,9 +591,10 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
     for _ in 0..2_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|process| matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. })))
+            .test_with_resident(&fiber_pid, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+            })
+            .unwrap_or(false)
         {
             break;
         }
@@ -726,19 +645,18 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
             _ => {}
         }
         if sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|process| {
+            .test_with_resident(&fiber_pid, |process| {
                 process.status == ProcessStatus::TrapWaiting
                     && matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
             })
+            .unwrap_or(false)
         {
             second_park = true;
             break;
         }
     }
     assert!(
-        !fiber_exited && sched.process_table().is_alive(&fiber_pid),
+        !fiber_exited && sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)),
         "the first in-slot send ran the synthetic bytecode Return instead of resuming the fiber"
     );
     assert!(
@@ -808,9 +726,7 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
     for _ in 0..2_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|process| {
+            .test_with_resident(&fiber_pid, |process| {
                 matches!(
                     process.fiber_park(),
                     Some(FiberPark::RecvAny {
@@ -818,29 +734,27 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
                     })
                 )
             })
+            .unwrap_or(false)
         {
             break;
         }
     }
     let _ = sched.run_one();
-    assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&fiber_pid, atom(b"first"))
-    );
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.deliver_routed(&fiber_pid, atom(b"first"))
+    }));
 
     let mut second_park = false;
     for _ in 0..2_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|process| {
+            .test_with_resident(&fiber_pid, |process| {
                 matches!(
                     process.fiber_park(),
                     Some(FiberPark::RecvAny { deadline_ms: None })
                 )
             })
+            .unwrap_or(false)
         {
             second_park = true;
             break;
@@ -853,17 +767,15 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
     // Force the old deadline to the front without waiting a minute. Its ref
     // was cleared by the first message, so it must not publish the trap for
     // this unrelated, later receive.
-    assert_eq!(sched.process_table_mut().expire_timers(u64::MAX), 1);
+    assert_eq!(sched.test_expire_timers(u64::MAX), 1);
     assert!(
         !sched.has_pollable_traps(),
         "an expired stale timer must not wake the fiber's later mailbox park"
     );
 
-    assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&fiber_pid, atom(b"second"))
-    );
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.deliver_routed(&fiber_pid, atom(b"second"))
+    }));
     let mut result = None;
     for _ in 0..2_000 {
         if let RunResult::Exited(pid, ExitReason::Normal, value) = sched.run_one()
@@ -908,11 +820,14 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     let mut parked = false;
     for _ in 0..2_000 {
         let _ = sched.run_one();
-        if sched.process_table().get(&fiber_pid).is_some_and(|p| {
-            p.status == ProcessStatus::TrapWaiting
-                && matches!(p.fiber_park(), Some(FiberPark::RecvRefs))
-                && p.mailbox_await.is_some()
-        }) {
+        if sched
+            .test_with_resident(&fiber_pid, |p| {
+                p.status == ProcessStatus::TrapWaiting
+                    && matches!(p.fiber_park(), Some(FiberPark::RecvRefs))
+                    && p.mailbox_await.is_some()
+            })
+            .unwrap_or(false)
+        {
             parked = true;
             break;
         }
@@ -925,30 +840,25 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     // Trace the fiber through a selective receive. OTP emits ordinary receive
     // tracing when a message becomes visible in the mailbox, even when the
     // current receive expression does not match it.
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&fiber_pid)
-            .expect("fiber exists");
-        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_preserving_membership(&fiber_pid, |proc| {
+            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("fiber exists");
     assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&fiber_pid, Term::int(99)),
+        sched.test_with_resident_ops(|residents| {
+            residents.deliver_routed(&fiber_pid, Term::int(99))
+        }),
         "non-matching message delivery"
     );
     for _ in 0..10 {
         let _ = sched.run_one();
     }
     let events = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert_eq!(events.len(), 1, "the unmatched enqueue emits one event");
     assert!(
         matches!(events[0].view(), ReprView::Tuple(trace)
@@ -966,9 +876,9 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         atom(b"pong"),
     ]);
     assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&fiber_pid, reply.clone()),
+        sched.test_with_resident_ops(|residents| {
+            residents.deliver_routed(&fiber_pid, reply.clone())
+        }),
         "the watched reply must be delivered"
     );
 
@@ -994,11 +904,8 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         "fiber reply must carry the watched ref at element 0 (bare, unwrapped); got {val:?}"
     );
     let events = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert_eq!(
         events.len(),
         2,

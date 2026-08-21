@@ -64,12 +64,7 @@ impl DriveLedger {
     ///
     /// Plain integer adds plus one `HashMap` upsert per driven implementation.
     /// Native drivers are few, so this only runs when a driver exists.
-    pub(crate) fn record_driver(
-        &mut self,
-        type_name: &'static str,
-        messages: u32,
-        wall: Duration,
-    ) {
+    pub(crate) fn record_driver(&mut self, type_name: &'static str, messages: u32, wall: Duration) {
         let entry = self.by_type.entry(type_name).or_default();
         entry.drives = entry.drives.saturating_add(1);
         entry.reductions = entry.reductions.saturating_add(u64::from(messages));

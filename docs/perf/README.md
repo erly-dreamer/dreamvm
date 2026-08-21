@@ -260,14 +260,18 @@ DREAMVM_PERF_RUNTIME_JSON=/var/tmp/dream-runtime-observation.json \
 When the script builds the assembled host, the output selector enables and
 forwards the nondefault runtime observer feature. The run is rejected unless
 the daemon stops cleanly and the report contains one accounted snapshot for
-every scheduler. The deterministic packet joins fast-resume decisions,
-productive and empty slots, pull and push migration lifecycles, cross-home
-signals, message admissions, mailbox target states, and exact copy and detach
-operations. Alias staging, receiver revalidation and copying, monitor and alias
-lifecycle, receive timers, and selective-receive scans expose the protocol work
-that ordinary pid-send counters cannot see. The packet also reports runtime
-collection movement and passive socket-list construction. It retains merged
-totals and an ordered per-scheduler breakdown.
+every scheduler. The deterministic packet joins useful and normal process
+slots, park attempts, cross-home process signals, message admissions, mailbox
+target states, and exact copy and detach operations. Alias staging, receiver
+revalidation and copying, monitor and alias lifecycle, receive timers, and
+selective-receive scans expose the protocol work that ordinary pid-send
+counters cannot see. The packet also reports runtime collection movement,
+passive socket-list construction, every exact map-update backend, operation,
+source, outcome, and size bucket, plus every code-service operation, fallback,
+and terminal. A saturated or nonconserving code-service snapshot is invalid.
+The report retains merged totals and an ordered per-scheduler breakdown.
+Inline continuation is conservatively disabled, so the packet has no
+fast-resume decision section.
 Supplying `DREAM_BIN` requires an executable already built with that feature.
 The distributed daemon is outside this observer slice. Counter recording
 perturbs the observed paths, so use this report for attribution and retain a
@@ -280,31 +284,26 @@ fragment lifecycle that RA-2 has not implemented yet. It intentionally omits
 attach, integrate, retire, and manifest-release values until those transitions
 have explicit owners.
 
-The load-tolerant
+The completed
 [owner-granted balancing tournament](experiments/owner-granted-balancing-tournament.md)
-compares current victim-token movement with direct and reserved owner grants
-using exact shadow-protocol counters and Rust payload sizes. It selects the
-reservation handshake for a bounded proof while leaving production scheduling
-unchanged until record ownership has a concrete run-lease mapping.
+selected a reservation handshake for its bounded ownership proof. Production
+now uses the fixed-home `ResidentStore` and its exact `RunLease` without
+resident movement, and no compiled balancing candidate remains. The experiment
+document retains the historical counter and payload measurements.
 
-The load-tolerant
+The completed
 [PID-directory and resident-layout tournament](experiments/pid-directory-resident-layout-tournament.md)
-compares current maps with segmented boxed, stable leased, and split indexed
-residency using exact shadow-protocol counters and declared Rust layout bytes.
-It selects segmented stable ingress plus a scheduler-local boxed resident for
-the close/reuse proof while leaving production storage unchanged. Its
-one-GiB population is explicitly a known-layout byte-budget calculation, not a
-safe capacity.
+selected stable ingress plus the scheduler-local boxed `ResidentStore` now
+used in production. The candidate feature and example were deleted after
+selection. The experiment document retains the historical measurements and
+its one-GiB known-layout byte-budget calculation, which is not a safe capacity.
 
-The load-tolerant
+The completed
 [owner/run-transfer lease tournament](experiments/run-transfer-lease-tournament.md)
-joins those two selections without changing production. It proves a borrowing
-scheduler-local run lease, recoverable `Accepted -> InFlight` extraction, one
-move-only boxed resident through the real cross-scheduler channel, endpoint
-rerouting, terminal process cleanup, and exact ingress-before-runnable order.
-Its fixed packet compares the current 1,352-byte declared resident extent with
-an 8-byte owning pointer and charges every declared lock, atomic, queue,
-handoff, dereference, and first destination touch.
+selected the borrowing scheduler-local `RunLease` now used by production
+`ResidentStore`. Production rejected resident transfer and remains fixed-home.
+The candidate feature and example were deleted after selection; historical
+movement measurements remain only in the experiment document.
 
 The collection totals include scheduler-owned slot-boundary, hibernate, and
 taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`

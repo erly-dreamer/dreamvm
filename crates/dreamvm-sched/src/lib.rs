@@ -3,13 +3,13 @@
 //! Drive BEAM processes and native Rust processes on a shared scheduler that
 //! budgets work in reductions, parks processes that are waiting, and folds
 //! asynchronous effects (I/O, timers, distribution, host calls) back into the
-//! owning process table. [`Scheduler`] is the unit a runtime owner drives on a
+//! owning resident store. [`Scheduler`] is the unit a runtime owner drives on a
 //! dedicated OS thread; [`SchedulerSet`] wires the siblings that make up one VM.
 //!
 //! Most application authors do not use this crate directly. The application API
 //! called `Node` is provided by `dreamvm-native` and is obtained from
 //! `Vm::node()`. This crate is for runtime integrations that own the scheduler
-//! drive loop, the process table, and the distribution and host ingress. The
+//! drive loop, resident state, and the distribution and host ingress. The
 //! stock `dreamvm` executable is currently that integration.
 //!
 //! # Example
@@ -17,7 +17,7 @@
 //! A runtime owner constructs schedulers, moves each onto its own OS thread,
 //! and repeatedly calls [`Scheduler::run_one`] (or [`Scheduler::run`] to drive
 //! until the VM stops). One step runs at most one process for its reduction
-//! budget, folds boundary work into the process table, and reports the outcome
+//! budget, folds boundary work into resident state, and reports the outcome
 //! through [`RunResult`]:
 //!
 //! ```no_run
@@ -71,9 +71,8 @@
 //!   [`Arc`].
 //! - [`SchedulerIo`]: the per-scheduler I/O surface (ports, distribution inbox,
 //!   wake signals, pending wire replies, halt state).
-//! - [`Pool`] and [`Task`]: the run queue and per-process execution state.
-//! - [`PriorityQueue`] and [`Priority`]: the four BEAM priority levels
-//!   (`max`, `high`, `normal`, `low`).
+//! - [`Task`]: per-process interpreter state, co-owned with its process by the
+//!   scheduler's resident store.
 //! - [`BootExecutor`]: drives an OTP `.boot` script through the embedded boot
 //!   driver process.
 //! - [`ProcessKernel`]: the smaller native-process runtime used without the
@@ -83,8 +82,8 @@
 //!
 //! - `dreamvm-native`: the facade most applications depend on; obtains a
 //!   scheduler-driven `Node` from `Vm::node()`.
-//! - `dreamvm-process`: the process table, mailboxes, links, monitors, and
-//!   lifecycle state each scheduler owns.
+//! - `dreamvm-process`: process state, mailboxes, links, monitors, and the
+//!   lifecycle operations each scheduler owns.
 //! - `dreamvm-interp`: the bytecode interpreter a slot drives.
 //! - `dreamvm-node`: distribution coordination that feeds this scheduler's
 //!   distribution inbox.
@@ -95,8 +94,9 @@
 //! This crate is runtime-bound: [`Scheduler`] owns mutable state that may only
 //! be touched by its scheduler thread, and sibling schedulers coordinate
 //! through message passing rather than shared mutable tables. Schedulers are
-//! driven on dedicated OS threads; an OS thread may move only before any fiber
-//! is polled, via the explicit deferral protocol.
+//! driven on dedicated OS threads. Runtime assembly may move a complete
+//! unclaimed scheduler before its first run; Store home claim then fixes boot,
+//! process and fiber drive, terminal close, shutdown, and drop to that owner.
 //!
 //! The crate has two build shapes. The default `beam` feature provides the full
 //! BEAM scheduler: interpreter integration, code loading, ports, distribution,
@@ -117,11 +117,8 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 
 mod host_attachment;
 mod process_kernel;
-// The resident store is the scheduler's selected resident-ownership authority.
-// It is complete and unit-tested, but no production path reaches it yet: the
-// kernel still owns residents through `ProcessTable`. The cutover commit that
-// makes the store the production owner removes this allow with it.
-#[allow(dead_code)]
+// The resident store is the scheduler's selected resident-ownership and
+// runnable-lane authority.
 mod resident_store;
 mod spawn_child;
 
@@ -137,7 +134,7 @@ pub use spawn_child::{
     ChildReplyFuture, ChildReplyReceiver, ChildRequestSendError, ChildResult, ChildSeat,
     ChildSpawnError, ProcessLinkWitness, ResidentChildSpawner, ResidentRuntime,
     ResidentRuntimeInstaller, ResidentRuntimeReceiver, SpawnChildRequest, StartupCloseClaim,
-    resident_runtime_slot,
+    TestStartupCompletionObservation, resident_runtime_slot,
 };
 
 /// Scheduler-thread observer types used by the stopped runtime packet.
@@ -158,21 +155,6 @@ pub mod runtime_observation {
         CrossSchedulerActivitySnapshot, MigrationOverrideSnapshot,
     };
 }
-
-/// Private, counter-first RA-4 PID-directory and resident-layout tournament.
-///
-/// The module is a shadow kernel. It does not install a directory, change PID
-/// generation, or alter process and scheduler residency.
-#[cfg(all(feature = "beam", feature = "pid-layout-tournament"))]
-pub mod pid_layout_tournament;
-
-/// Private, counter-first RA-3/RA-4 run-transfer lease tournament.
-///
-/// The module joins the selected owner-grant and boxed-resident protocols in a
-/// safe shadow kernel. It does not alter production process storage, migration,
-/// routing, ingress, or execution.
-#[cfg(all(feature = "beam", feature = "run-transfer-tournament"))]
-pub mod run_transfer_tournament;
 
 #[cfg(feature = "beam")]
 include!("beam.rs");

@@ -59,7 +59,7 @@ decoder retains its active export-entry fallback: a trusted decode may stage a
 private helper's external-fun entry, and a later code-index commit makes that
 entry safe-decodable without making the helper callable or exported.
 
-Process BIF bodies cannot recover the mutable process table. `ResidentOps`
+Process BIF bodies cannot recover ProcessState or the resident Store. `ResidentOps`
 offers only the semantic operation needed by each BIF and returns owned
 snapshots for observation. The capability is exclusive to one call, is neither
 `Send` nor `Sync`, exposes no resident or collection borrow, and retains the
@@ -112,7 +112,7 @@ exact loaded-resource authority uses a separate hidden entry which moves that
 owned capability into the companion's admitted worker. The worker receives
 only its existing exact-VM atom/reference/ETF capability, narrow process
 queries/effects, and the resource scope consumed by Rustler codecs. It never
-receives `ProcessTable`, `EnvOps`, or a general resource-registry service.
+receives raw resident authority, `EnvOps`, or a general resource-registry service.
 
 The canonical table builder also marks module-keyed Rustler registrations as
 wrapper-required by exact BEAM module and native crate owner. This includes
@@ -172,10 +172,10 @@ OTP's file layout exactly:
   `erlang:display/1` discards a failed stdout write and returns `true`, while
   `erlang:display_string/2` retries interrupted or temporarily blocked writes
   and otherwise raises `badarg` with the POSIX cause in EEP-54 `error_info`.
-- `process` owns process-table operations such as spawn, send, links, monitors,
+- `process` owns process operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Every local
   BEAM spawn form constructs its detached execution intent before calling the
-  process table's typed BEAM admission path; no published child is retrofitted
+  scheduler owner's typed BEAM admission path; no published child is retrofitted
   with an intent. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
   bounded proper lists of byte integers, matching OTP's `intlist_to_buf`

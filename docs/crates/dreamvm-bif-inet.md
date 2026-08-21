@@ -35,7 +35,7 @@ Erlang entry points instead.
 
 Each `Vm` installs its own `TcpRegistry`, `UdpRegistry`, and
 `PrimSocketRegistry`. `PrimSocketRegistry::new` requires the same
-`VmIdentityDomain` as the VM's process table, so a socket created in one VM is
+`VmIdentityDomain` as the VM's ProcessState and resident Store, so a socket created in one VM is
 never found through another VM's registry. Production socket creation captures
 the calling process as the initial owner.
 

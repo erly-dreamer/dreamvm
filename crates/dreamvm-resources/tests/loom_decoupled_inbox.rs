@@ -99,8 +99,8 @@ fn stream_of(observed: &[(u32, u32)], producer: u32) -> Vec<u32> {
 //
 // `Status` is a stand-in for the subset of `ProcessStatus` a parked receiver
 // visits. The load-bearing fact under test is that this status lives in the
-// OWNING scheduler's `ProcessTable` and is only ever read or written by that ONE
-// thread -- so the wake-application (`drain_table_signal_wakeups`) reads it
+// OWNING scheduler's resident Store slot and is only ever read or written by
+// that ONE thread, so wake application (`drain_table_signal_wakeups`) reads it
 // serially with the dispatch that mutates it, never cross-thread.
 // ---------------------------------------------------------------------------
 
@@ -123,7 +123,7 @@ enum Status {
 ///     and runs a selective-receive scan; park `Waiting` on a miss).
 ///
 /// The crucial faithfulness point is that `status = Running` is set in the
-/// dispatch leg, after wakeups are applied and after `pool.dequeue`. This
+/// dispatch leg, after wakeups are applied and after resident dequeue. This
 /// one-thread slot can never observe its own receiver as
 /// `Running` at the wake-apply point -- exactly what scenario H proves under
 /// every interleaving of the cross-scheduler stage+wake.
@@ -173,7 +173,7 @@ fn owner_slot(
             _ => {}
         }
     }
-    // dispatch (`run_one` `pool.dequeue` + `status = Running`): only a `Runnable`
+    // dispatch (`run_one` resident dequeue + `status = Running`): only a `Runnable`
     // process runs a slot.
     if *status == Status::Runnable {
         *status = Status::Running;
@@ -632,8 +632,8 @@ fn coresidency_flip_mixed_message_then_signal_stays_ordered() {
 // This models that path faithfully against the REAL delivery ordering DREAM uses:
 //
 //   - The sender STAGES into the stable per-PID producer, then POSTS the wake
-//     (`ProcessTable::deliver_cross_sched_via_producer` -> `post_wake`: the
-//     stage-BEFORE-wake ordering, `Release` on the wake).
+//     through the resident delivery callback, which stages before posting the
+//     wake with `Release` ordering.
 //   - The owning scheduler, at each slot's top-of-loop, DRAINS the wake and
 //     `ingest()`s (`run_loop::drain` `CrossSchedSignal::Wake` arm: `table.ingest`
 //     + `pending_wakeups`), then the process's `loop_rec` `ingest()`s again
@@ -779,7 +779,7 @@ fn wake_before_stage_strands_parked_receiver_negative_control() {
 // parked receiver always ends up dispatched and consumes it -- the wake is never
 // swallowed. This holds because the wake-application and the dispatch that sets
 // `Running` are the same serial owner thread (`run_one`: the two
-// `drain_table_signal_wakeups` calls run before `pool.dequeue`/`status = Running`
+// `drain_table_signal_wakeups` calls run before resident dequeue / `status = Running`
 // and after the dispatch-result handler has already returned the receiver to
 // `Waiting`), so the receiver is `Waiting` -- never `Running` -- at every
 // wake-apply point. The negative control below forces the swallowed flip and

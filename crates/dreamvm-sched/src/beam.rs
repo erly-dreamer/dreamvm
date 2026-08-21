@@ -1,7 +1,7 @@
-// The BEAM execution component of `dreamvm-sched`. It owns the bytecode task
-// pool, reduction-budget preemption, interpreter dispatch, and BEAM runtime
-// services attached to the crate's process kernel. Lifecycle state remains in
-// `ProcessTable`; `Task` carries only interpreter execution state.
+// The BEAM execution component of `dreamvm-sched`. Its process kernel owns
+// resident Process state, boxed interpreter Tasks, and run-lane membership in
+// one ResidentStore. The surrounding Scheduler owns disjoint interpreter I/O,
+// services, and observations for each exact leased slot.
 
 pub mod affinity;
 #[cfg(feature = "test-observability")]
@@ -14,15 +14,11 @@ mod crashdump;
 mod dist_outbox;
 pub mod drive_ledger;
 mod environment;
-#[cfg(feature = "test-observability")]
-pub mod fast_resume_observation;
 pub mod fiber;
 #[cfg(feature = "test-observability")]
 pub mod gc_root_observation;
 mod io;
 mod module_registry;
-mod pool;
-pub mod queue;
 mod root_inventory;
 pub mod routing;
 mod run_loop;
@@ -64,8 +60,6 @@ pub use module_registry::ModuleRegistry;
 // lower-layer consumers can use it without depending on the scheduler crate.
 // Re-export it here as part of the scheduler's public surface.
 pub use dreamvm_node_substrate::{NativeCallbackError, NativeCallbackHandle};
-pub use pool::Pool;
-pub use queue::{Priority, PriorityQueue, RunQueueObserver};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
@@ -107,8 +101,8 @@ use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, NameRegError, PendingDistSend, ProcessStatus, ProcessTable,
-    RegName, ResidentOps,
+    DistMonitorTarget, ExitReason, NameRegError, PendingDistSend, ProcessStatus, RegName,
+    ResidentOps,
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -772,14 +766,12 @@ impl SlotContextCache {
     }
 }
 
-/// Top-level coordinator that drives a single `Pool<LatencyPolicy>`.
+/// Top-level coordinator that drives one fixed-home resident store.
 ///
 /// `ProcessKernel` owns common process state and native host ingress.
 /// `Environment` owns VM-wide services, while `SchedulerIo` and the remaining
 /// fields drive BEAM execution and per-scheduler I/O.
 pub struct Scheduler {
-    /// The single concrete latency pool.
-    pool: Pool<LatencyPolicy>,
     /// Common process ownership, native host ingress, and VM-local capability
     /// identity shared with the native-only runtime.
     kernel: ProcessKernel,
@@ -836,11 +828,9 @@ pub struct Scheduler {
     /// Vec (the in-slot BIF-output queue of message wakeups). Seeded into each
     /// slot's `ProcessBifCtx` via `mem::take`, drained (not dropped) at slot
     /// end, and handed back here so the capacity is reused across slots
-    /// instead of reallocating from zero each slot. Mirrors the
-    /// `ProcessTable::pending_wakeups` restore pattern (`drain_table_signal_wakeups`);
-    /// the two differ only in where the persistent capacity lives (there a
-    /// `ProcessTable` field, here on `Scheduler` because `ProcessBifCtx` owns
-    /// the Vec for the slot and has no field to hand back to).
+    /// instead of reallocating from zero each slot. It stays on `Scheduler`
+    /// because `ProcessBifCtx` owns the Vec for the slot and has no field to
+    /// hand back to.
     ///
     /// The Vec is empty between slots: the in-slot producers (`ctx.wakeups.push`)
     /// fill it, the post-dispatch wakeup loop drains it via `.drain(..)`
@@ -852,7 +842,7 @@ pub struct Scheduler {
     /// Each entry is a [`dreamvm_interp::Wake`] carrying an optional preflip
     /// hint (see the drain in `run_loop`): a resident-local fast send that flips
     /// a parked receiver to `Runnable` records the priority so the drain enqueues
-    /// it without re-entering the process table.
+    /// it without re-entering resident storage.
     wakeups_scratch: Vec<dreamvm_interp::Wake>,
 
     /// Per-scheduler scratch backing `ProcessBifCtx.signal_wakeups` (the
@@ -905,14 +895,6 @@ pub struct Scheduler {
     /// + the sentinel are both debug-only.
     #[cfg(debug_assertions)]
     wedge_detections: u64,
-
-    /// Scheduler-local fast-resume decision counters.
-    ///
-    /// The field and every recording statement are compile-time absent unless
-    /// the nondefault `test-observability` feature is enabled. A runtime owner
-    /// snapshots or takes the counters only after stopping this scheduler.
-    #[cfg(feature = "test-observability")]
-    fast_resume_observation: crate::fast_resume_observation::FastResumeCounters,
 
     /// Scheduler-local ordinary running-process GC root composition.
     ///
@@ -970,30 +952,6 @@ pub struct Scheduler {
     /// node-global id/pid and are correctly shared via `Environment`.
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
 
-    /// Whether this scheduler must defer fiber polling to preserve thread affinity.
-    ///
-    /// A [`dreamvm_fiber::FiberFuture`] pins to the OS thread of its FIRST poll
-    /// and hard-asserts every later poll (and its drop) lands on that same
-    /// thread -- the machine-checkable invariant the crate's one
-    /// `unsafe impl Send` rests on. A fiber is pinned to a `Scheduler`, which is
-    /// only the same claim if a `Scheduler` never changes OS thread. An
-    /// embedding host that deliberately relocates a scheduler must therefore
-    /// keep every fiber unstarted across the move.
-    ///
-    /// An UN-STARTED coroutine has an empty stack, so moving it is trivially
-    /// safe -- the invariant that actually has to hold is *the first poll
-    /// happens on the scheduler's final OS thread*. This flag buys that: while
-    /// set, `resume_completed_traps` SKIPS fiber processes entirely (they stay
-    /// `TrapWaiting`, their trap untouched), and the host clears it via
-    /// [`Self::claim_fiber_home_thread`] once the scheduler is on the thread it
-    /// will die on. The first poll then happens there and pins there.
-    ///
-    /// **Default `false`**: every other consumer (the embedding API, the
-    /// in-process tests, the CLI daemon, `dreamvm run`/`escript`) constructs a
-    /// `Scheduler` and drives it on one thread for its whole life, so deferral
-    /// would be pure latency for them. Only a host that relocates opts in.
-    defer_fiber_polls: bool,
-
     /// Fibers deposited for a synthetic bootstrap that has not run yet.
     ///
     /// The future itself lives in `dreamvm_fiber`'s scheduler-thread-local
@@ -1030,15 +988,15 @@ pub struct Scheduler {
     _identity_runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
 }
 
-// SAFETY: `Scheduler` is the narrow ownership boundary that can be certified
-// for thread relocation. Its `Pool` holds interpreter registers containing raw
-// `Term`s while its `ProcessTable` owns the corresponding process Regions; a
-// term in the former may point into an arena in the latter. Certifying either
-// field independently would be false because Rust could then move it without
-// its pointee owner. Starting a scheduler thread instead moves the whole graph,
-// including the port table, as one value; stopping and joining can move it back
-// only after that thread has ended. No API clones a scheduler or exposes
-// concurrent access to its raw terms.
+// SAFETY: `Scheduler` is the narrow ownership boundary certified for thread
+// relocation. Its ProcessKernel/ResidentStore owns each Process heap beside
+// the boxed BEAM Task whose interpreter registers may contain raw Terms into
+// that heap. The scheduler also owns the I/O and attachment registries joined
+// to those residents. Starting a scheduler thread moves this complete graph
+// once; the final thread claims the Store home before any resident is driven
+// or destroyed. Stopping joins that thread before the complete Scheduler may
+// move back. No API clones a scheduler or exposes concurrent access to its raw
+// terms.
 //
 // This impl deliberately does not certify `Sync`: the graph always has one
 // mutable owner. New Scheduler fields must be either part of this exclusive
@@ -1085,7 +1043,7 @@ impl SchedulerRuntimeLimits {
 
 /// Which subsystem owns one resident's execution.
 ///
-/// The wedge renderer needs this because "the task pool holds no task for this
+/// The wedge renderer needs this because "the resident has no BEAM task"
 /// pid" means opposite things per owner: for a BEAM process it is a real
 /// anomaly worth reporting, and for a Rust host or a native fiber it is the
 /// normal shape.
@@ -1101,9 +1059,8 @@ enum ExecutionOwner {
 
 /// Owned per-process facts for one wedge-report line.
 ///
-/// Captured while the resident bind holds the table and rendered after it is
-/// released, so the diagnostic never joins raw resident and execution
-/// authority.
+/// Captured through a scoped resident operation and rendered after that scope
+/// is released, so the diagnostic never exposes resident authority.
 struct ProcessSnapshotRow {
     listed_pid: dreamvm_term::Pid,
     resident_pid: Option<dreamvm_term::Pid>,
@@ -1131,9 +1088,9 @@ impl Scheduler {
             .configure_pool_size(pool_size);
     }
 
-    /// Create a new scheduler with empty pool and empty process table.
+    /// Create a new scheduler with an empty resident Store.
     ///
-    /// `atom_table` is wrapped in `Arc` and shared with the `ProcessTable`
+    /// `atom_table` is wrapped in `Arc` and shared with `ProcessState`
     /// so atom indices interned by either party are from the same table and
     /// compare correctly. This closes the atom-index disjoint-table bug that
     /// would arise if the two subsystems had separate tables.
@@ -1330,35 +1287,31 @@ impl Scheduler {
         // module registry exist.
         crate::fiber::register_fiber_bif(&mut bif_table);
         let export_registry = Arc::new(ExportRegistry::new());
-        let mut table = ProcessTable::new_with_runtime_limits(
+        let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
             Arc::clone(&atom_table),
             Arc::clone(&spawn_defaults),
             pending_work_defaults,
             process_limit,
         );
-        table.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
+        state.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
-        table.set_export_lookup(Arc::clone(&export_registry) as _);
-        table.set_trace_match_spec_validator(dreamvm_ets::validate_trace_match_spec);
+        state.set_export_lookup(Arc::clone(&export_registry) as _);
+        state.set_trace_match_spec_validator(dreamvm_ets::validate_trace_match_spec);
         // OTP ordinary `receive` tracing fires when a message becomes visible
-        // in the receiver's mailbox. The process table owns that visibility
+        // in the receiver's mailbox. The resident owner owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
-        table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
+        state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         bif_table.bind_rustler_dirty_vm(
             Arc::clone(&atom_table),
             Arc::clone(&export_registry),
-            table.identity_domain().clone(),
+            state.identity_domain().clone(),
         );
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
-        let runtime_helper_key = table.spawn(SpawnOpts::default());
-        let runtime_helper_pid = table
-            .get(&runtime_helper_key)
-            .map(|process| process.pid.clone())
-            .expect("runtime helper must be resident");
-        let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
+        let mut kernel = ProcessKernel::from_state(Arc::clone(&atom_table), state, 0);
+        let runtime_helper_pid = kernel.admit_runtime_helper();
 
         // Pre-register the DREAM-shipped support modules:
         //
@@ -1410,7 +1363,7 @@ impl Scheduler {
             kernel.state().identity_domain().clone(),
         );
         // Dirty workers submit read-only process queries through the scheduler
-        // owner rather than touching ProcessTable off-slot. Notify after every
+        // owner rather than touching resident storage off-slot. Notify after every
         // successful enqueue: the receiver may already be parked, and a worker
         // synchronously waiting for its reply must not depend on the idle
         // safety-net timeout. Dropping the scheduler receiver closes either
@@ -1492,7 +1445,6 @@ impl Scheduler {
             Arc::clone(&io.sched_inbox_notify),
         );
         let mut sched = Self {
-            pool: Pool::new(),
             kernel,
             env,
             native_resource_domain,
@@ -1518,8 +1470,6 @@ impl Scheduler {
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
-            fast_resume_observation: crate::fast_resume_observation::FastResumeCounters::default(),
-            #[cfg(feature = "test-observability")]
             gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters::default(
             ),
             #[cfg(feature = "test-observability")]
@@ -1535,10 +1485,6 @@ impl Scheduler {
             // Current-process attribution is scheduler-local, so each
             // scheduler receives a fresh slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
-            // Fibers are pollable immediately: a scheduler that is driven on the
-            // thread that built it never relocates. A host that DOES relocate
-            // opts in via `set_defer_fiber_polls`.
-            defer_fiber_polls: false,
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -1554,7 +1500,7 @@ impl Scheduler {
 
     /// Build a *sibling* scheduler that shares this scheduler's
     /// `Arc<Environment>`, `Arc<PidGenerator>`, and atomic port-ID sequence but
-    /// owns a distinct `ProcessTable` / `Pool` / `SchedulerIo` and carries the
+    /// owns a distinct `ProcessState` / `ResidentStore` / `SchedulerIo` and carries the
     /// supplied [`SchedulerId`].
     ///
     /// This is the cardinality constructor: the *primary* scheduler is built the
@@ -1564,11 +1510,11 @@ impl Scheduler {
     /// (atoms, frozen BIF tables, ETS, code server, persistent terms, VM
     /// registries, the halt cell, the scheduler-count) by `Arc::clone`. The
     /// shared identity generators keep every minted pid and port unique across
-    /// the N tables, so an identity allocated on any scheduler is distinct from
+    /// the N owners, so an identity allocated on any scheduler is distinct from
     /// every sibling allocation (the home-by-pid-id routing below relies on the
     /// pid half of that contract).
     ///
-    /// Each sibling gets a task-less runtime helper pid. The sibling's table
+    /// Each sibling gets a task-less runtime helper pid. The sibling's state
     /// shares the export registry so `function_exported/3` answers consistently
     /// across schedulers.
     ///
@@ -1577,12 +1523,10 @@ impl Scheduler {
     ///
     /// # Panics
     ///
-    /// Panics if the sibling's freshly spawned runtime-helper task is not
-    /// resident in the `ProcessTable` immediately after `table.spawn` returns
-    /// its key. `spawn` and the lookup happen back to back on a table this
-    /// call just created and no other thread can yet observe, so a miss here
-    /// means the table's own spawn/lookup invariant is broken, not that the
-    /// caller did anything wrong.
+    /// Panics if the sibling's freshly admitted runtime helper is not resident
+    /// immediately after publication. Admission and lookup happen back to back
+    /// on an owner no other thread can yet observe, so a miss is an internal
+    /// publication invariant failure.
     pub fn new_sibling(&self, id: SchedulerId) -> Self {
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
@@ -1592,43 +1536,43 @@ impl Scheduler {
         let pid_directory = self.kernel.state().pid_directory_handle();
         let atom_table = Arc::clone(&env.atom_table);
         let identity_domain = self.kernel.state().identity_domain().clone();
-        let mut table = ProcessTable::with_pid_directory_and_defaults_in_domain(
+        let mut state = dreamvm_process::ProcessState::with_pid_directory_and_defaults_in_domain(
             pid_directory,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.state().pending_work_defaults_store(),
             identity_domain.clone(),
         );
-        table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
+        state.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.state().export_lookup() {
-            table.set_export_lookup(Arc::clone(lookup));
+            state.set_export_lookup(Arc::clone(lookup));
         }
         if let Some(validator) = self.kernel.state().trace_match_spec_validator() {
-            table.set_trace_match_spec_validator(validator);
+            state.set_trace_match_spec_validator(validator);
         }
         if let Some(barrier) = self.kernel.state().trace_code_barrier() {
-            table.set_trace_code_barrier(barrier);
+            state.set_trace_code_barrier(barrier);
         }
-        table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
+        state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry. BEAM's
         // registered-name namespace is one node-global table; a name
         // registered by a process homed on any scheduler must be visible to a
         // `whereis` on any other. Without this, each sibling kept its own empty
         // registry -> a name registered on one scheduler read as `undefined` on
         // another, the kernel/mnesia startup-burst `{noproc}` race.
-        table.set_name_registry(self.kernel.state().name_registry_handle());
+        state.set_name_registry(self.kernel.state().name_registry_handle());
         // A peer connection stays coordinator-owned, but an inbound named
         // monitor may select a process on any sibling. Share only the compact
         // ref-to-selection index so demonitor, exit, and node-down converge on
         // the same relationship without sharing process records.
-        table.share_inbound_dist_name_monitors_with(&self.kernel.table);
+        state.share_inbound_dist_name_monitors_with(self.kernel.state());
         // Join the primary's node-global alias table. An alias ref carries no
         // home-scheduler encoding, so a send to an alias must resolve against
         // one shared table. Otherwise an alias-targeted send (Elixir
         // `Task.async`/`Task.await` replies to the task's alias `ref`) running on
         // a different scheduler than the alias owner dropped the message,
         // crashing parallel protocol consolidation in `mix compile` at N>1.
-        table.set_alias_registry(self.kernel.state().alias_registry_handle());
+        state.set_alias_registry(self.kernel.state().alias_registry_handle());
         // Join the primary's node-global live-pid set. A pid placed on a sibling
         // is absent from the caller's per-scheduler
         // process map, so a bare `is_process_alive` read reports a false `false`.
@@ -1637,12 +1581,8 @@ impl Scheduler {
         // node-local pid regardless of which scheduler owns it.
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
-        let runtime_helper_key = table.spawn(SpawnOpts::default());
-        let runtime_helper_pid = table
-            .get(&runtime_helper_key)
-            .map(|process| process.pid.clone())
-            .expect("runtime helper must be resident");
-        let mut kernel = ProcessKernel::from_table(atom_table, table);
+        let mut kernel = ProcessKernel::from_state(atom_table, state, (id.get() - 1) as usize);
+        let runtime_helper_pid = kernel.admit_runtime_helper();
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let io = SchedulerIo::new(
@@ -1677,7 +1617,6 @@ impl Scheduler {
             Arc::clone(&io.sched_inbox_notify),
         );
         let sched = Self {
-            pool: Pool::new(),
             kernel,
             env,
             native_resource_domain,
@@ -1703,8 +1642,6 @@ impl Scheduler {
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
-            fast_resume_observation: crate::fast_resume_observation::FastResumeCounters::default(),
-            #[cfg(feature = "test-observability")]
             gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters::default(
             ),
             #[cfg(feature = "test-observability")]
@@ -1719,12 +1656,9 @@ impl Scheduler {
             msacc_cycle_start: None,
             // Each sibling owns a distinct current-process attribution slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
-            // Not inherited from the primary: a sibling is built and moved onto
-            // its own OS thread in one step, and is never driven before that
-            // move -- so its final thread IS the thread of its first poll. It
-            // needs no deferral, and inheriting the primary's boot-time `true`
-            // would strand a fiber spawned on a sibling.
-            defer_fiber_polls: false,
+            // A sibling is built and moved onto its own OS thread before its
+            // first slot. Store home claim, fiber boot, poll, close, and drop
+            // therefore all occur on that final owner thread.
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -1909,13 +1843,13 @@ impl Scheduler {
     /// total_* | run_queues)` can take a live snapshot.
     ///
     /// `entries` is one `(RunQueueObserver, AsyncBifVmState)` pair per normal
-    /// scheduler in scheduler-id order (`1..=N`). The pool assembles it from
-    /// every scheduler's `Scheduler::pool_run_queue_observer` and
+    /// scheduler in scheduler-id order (`1..=N`). `SchedulerSet` assembles it
+    /// from every scheduler's resident run-queue observer and
     /// [`Scheduler::async_bif_vm_state`] once the set is wired. The installed
     /// closure reads, per scheduler:
     ///
-    ///   - `run_queue_len` = the summed length of the three crossbeam queue
-    ///     lanes (max + high + normal). The opaque observer uses lock-free atomic
+    ///   - `run_queue_len` = the summed depth of the Store's priority lanes.
+    ///     The opaque observer uses a lock-free atomic
     ///     read valid from any thread, so a snapshot taken on the scheduler
     ///     running `statistics/1` observes every sibling's live queue depth. The
     ///     currently-executing process has been popped off the queue, so this is
@@ -1926,11 +1860,11 @@ impl Scheduler {
     ///     `ERTS_RUNQ_FLG_EXEC` analogue that `active_tasks` adds on top of
     ///     `run_queue_len`.
     ///
-    /// Called once at pool build; a re-install replaces the prior observer.
-    pub fn install_run_queue_observer(
+    /// Called once during scheduler-set wiring; a re-install replaces the prior observer.
+    pub(crate) fn install_run_queue_observer(
         &self,
         entries: Vec<(
-            crate::queue::RunQueueObserver,
+            crate::resident_store::ResidentRunQueueObserver,
             Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
         )>,
     ) {
@@ -2085,6 +2019,63 @@ impl Scheduler {
             .unwrap_or(0)
     }
 
+    /// Return the configured late distributed-spawn cleanup budget.
+    ///
+    /// This owned scalar is test instrumentation for runtime-limit wiring. It
+    /// exposes neither ProcessState nor the shared cleanup registry.
+    #[doc(hidden)]
+    pub fn test_dist_spawn_cleanup_limit(&self) -> dreamvm_process::DistributedSpawnCleanupLimit {
+        self.kernel.state().dist_spawn_cleanup_registry().limit()
+    }
+
+    /// Replace the empty distributed-spawn cleanup registry for a test.
+    ///
+    /// ProcessState enforces the same assembly-time emptiness invariant as
+    /// runtime configuration; no registry handle escapes this operation.
+    #[doc(hidden)]
+    pub fn test_set_dist_spawn_cleanup_limit(
+        &mut self,
+        limit: dreamvm_process::DistributedSpawnCleanupLimit,
+    ) {
+        self.kernel.state_mut().set_dist_spawn_cleanup_limit(limit);
+    }
+
+    /// Count retained distributed-spawn cleanup records for a test.
+    #[doc(hidden)]
+    pub fn test_dist_spawn_cleanup_len(&self) -> usize {
+        self.kernel.state().dist_spawn_cleanup_len()
+    }
+
+    /// Queue one owned distributed-spawn request through ProcessState.
+    ///
+    /// This test instrument preserves the production DistOutbox drain
+    /// boundary without exposing the underlying queue or ProcessState.
+    #[doc(hidden)]
+    pub fn test_queue_dist_spawn_request(
+        &mut self,
+        request: dreamvm_process::PendingDistSpawnRequest,
+    ) {
+        self.kernel.state_mut().queue_dist_spawn_request(request);
+    }
+
+    /// Queue one owned distributed-spawn reply through ProcessState.
+    ///
+    /// This test instrument preserves the production DistOutbox drain
+    /// boundary without exposing the underlying queue or ProcessState.
+    #[doc(hidden)]
+    pub fn test_queue_dist_spawn_reply(&mut self, reply: dreamvm_process::PendingDistSpawnReply) {
+        self.kernel.state_mut().queue_dist_spawn_reply(reply);
+    }
+
+    /// Queue one owned distributed-spawn link through ProcessState.
+    ///
+    /// This test instrument preserves the production DistOutbox drain
+    /// boundary without exposing the underlying queue or ProcessState.
+    #[doc(hidden)]
+    pub fn test_queue_dist_spawn_link(&mut self, link: dreamvm_process::PendingDistSpawnLink) {
+        self.kernel.state_mut().queue_dist_spawn_link(link);
+    }
+
     /// Set the code-loading mode for this scheduler.
     ///
     /// The daemon calls this from `run_node` after activating the VM identity
@@ -2134,17 +2125,17 @@ impl Scheduler {
 
     /// Set the runtime BEAM-scheduler count (`+S`) that
     /// `erlang:system_info(schedulers / schedulers_online)` reports
-    /// across the VM. The scheduler set calls this when it builds the worker
-    /// pool, and every `system_info` reply reads the shared value. Takes `&self`
+    /// across the VM. The scheduler set calls this when it builds the workers,
+    /// and every `system_info` reply reads the shared value. Takes `&self`
     /// through the environment's interior atomics.
     pub fn set_scheduler_count(&self, n: u32) {
         self.set_scheduler_counts(n, n);
     }
 
-    /// Set the fixed total and initially-online scheduler counts at pool boot.
+    /// Set the fixed total and initially-online scheduler counts at VM boot.
     ///
     /// This is the `+S N:M` counterpart of [`Self::set_scheduler_count`]. The
-    /// pool still creates and drives all `N` scheduler workers. Workers with ids
+    /// runtime still creates and drives all `N` scheduler workers. Workers with ids
     /// above `M` retain complete local progress and admit local descendants under
     /// pinned residency even while reported offline.
     /// The dirty-CPU compatibility total and online readback are initialized
@@ -2154,7 +2145,7 @@ impl Scheduler {
     /// # Panics
     ///
     /// Panics if `total` is `0`, if `online` is `0`, or if `online` exceeds
-    /// `total`. These are caller-supplied pool-construction parameters, not
+    /// `total`. These are caller-supplied scheduler-set parameters, not
     /// values derived from BEAM code: the scheduler-set builder computes them
     /// once from `+S`/`+S N:M` at boot, before any process runs, so a
     /// violation here is a VM-configuration bug rather than something
@@ -2331,9 +2322,9 @@ impl Scheduler {
 
     /// Whether this scheduler has any runnable process on its run queue.
     ///
-    /// The public view of the pool's run-queue membership.
+    /// The public view of the Store's run-lane membership.
     pub fn has_runnable_work(&self) -> bool {
-        self.pool.has_runnable()
+        self.kernel.has_runnable_resident()
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.
@@ -2394,6 +2385,7 @@ impl Scheduler {
 
     /// Mirror a generation whose producer already committed its ETF table
     /// flip. Slot-end registration must not promote stubs staged afterward.
+    #[cfg(test)]
     pub(crate) fn register_module_mirror(&mut self, module: Arc<DreamModule>) {
         if let Err(error) = self.try_register_module_inner(module, false) {
             tracing::error!(error = %error, "module rejected by strict native import validation");
@@ -2577,7 +2569,7 @@ impl Scheduler {
     /// lazy `process.module` snapshot is the entry module only and was
     /// misleading on wedge paths after a process entered another module.
     ///
-    /// Registered names from the `ProcessTable` are shown when present so
+    /// Registered names from `ProcessState` are shown when present so
     /// `logger_server`, `code_server`, `kernel_sup` etc. are named without
     /// having to grep the disasm.
     ///
@@ -2587,7 +2579,7 @@ impl Scheduler {
     /// which read as "stuck runnable process" but is the placeholder's
     /// permanent state.
     ///
-    /// `kind` names the EXECUTION OWNER, not just "does the task pool hold a
+    /// `kind` names the execution owner, not just "does this resident hold a
     /// task": `native` for a Rust host, `fiber` for a native coroutine,
     /// `placeholder` for the internal helper, `task` for a BEAM process. Only
     /// the last of those is supposed to own an interpreter task, so
@@ -2607,14 +2599,14 @@ impl Scheduler {
     /// waiter.
     ///
     /// The caller must hold the stopped scheduler exclusively. Resident facts
-    /// become owned values before task-pool rendering begins, so the live
+    /// become owned values before task rendering begins, so the live
     /// diagnostic never joins raw resident and execution authority.
     /// Capturing [`dreamvm_process::ResidentInfoSnapshot`] clones broader
     /// process-control metadata than this renderer needs. That bounded work is
     /// accepted only on the terminal wedge path instead of introducing a
     /// parallel snapshot API or steady-state cache.
     ///
-    /// Resident and pool snapshots are by-pid scans, cost O(n_processes), and
+    /// Resident and Task snapshots are by-pid scans, cost O(n_processes), and
     /// are only emitted on the wedge path.
     pub fn render_process_snapshot(&mut self) -> String {
         use std::fmt::Write;
@@ -2703,37 +2695,31 @@ impl Scheduler {
             let (module_name, ip, kind) = match resident_pid
                 .as_ref()
                 .filter(|_| owner == ExecutionOwner::Beam)
-                .and_then(|pid| self.pool.get_task(pid))
-            {
-                Some(task) => {
-                    // dispatch_module is the actually-executing module (set
-                    // on every cross-module CallExt + on redirect); the
-                    // `module` field is the lazy first-entry snapshot.
-                    // Prefer dispatch_module so cross-module calls show their
-                    // real current module.
-                    let module = task
-                        .interp
-                        .dispatch_module
-                        .as_ref()
-                        .or(task.interp.module.as_ref());
-                    // `module:function/arity` rather than the bare module. A
-                    // module name plus a raw IP offset means grepping a disasm
-                    // to learn which function parked; the IR already knows, and
-                    // a wedge is exactly when that answer is needed.
-                    let m = match module {
-                        Some(module) => {
-                            let name = module.name.atom().as_str();
-                            match module.function_at_ip(task.interp.ip) {
-                                Some(func) => {
-                                    format!("{name}:{}/{}", func.name.atom().as_str(), func.arity)
+                .and_then(|pid| {
+                    self.kernel.with_beam_task(pid, |task| {
+                        let module = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .or(task.interp.module.as_ref());
+                        let module_name = match module {
+                            Some(module) => {
+                                let name = module.name.atom().as_str();
+                                match module.function_at_ip(task.interp.ip) {
+                                    Some(func) => format!(
+                                        "{name}:{}/{}",
+                                        func.name.atom().as_str(),
+                                        func.arity
+                                    ),
+                                    None => name.to_owned(),
                                 }
-                                None => name.to_owned(),
                             }
-                        }
-                        None => "<no-module>".to_string(),
-                    };
-                    (m, task.interp.ip, "task")
-                }
+                            None => "<no-module>".to_string(),
+                        };
+                        (module_name, task.interp.ip, "task")
+                    })
+                }) {
+                Some(location) => location,
                 None => {
                     // No BEAM task. That is a DEFECT only for a process whose
                     // execution owner is supposed to be the interpreter; for a
@@ -2796,8 +2782,7 @@ impl Scheduler {
             if let Some(callers) = resident_pid
                 .as_ref()
                 .filter(|_| owner == ExecutionOwner::Beam)
-                .and_then(|pid| self.pool.get_task(pid))
-                .map(Self::render_caller_frames)
+                .and_then(|pid| self.kernel.with_beam_task(pid, Self::render_caller_frames))
                 && !callers.is_empty()
             {
                 let _ = writeln!(out, "      callers={callers}");
@@ -2881,8 +2866,8 @@ impl Scheduler {
     pub fn has_pending_traps(&self) -> bool {
         let mut parked = false;
         self.kernel.visit_residents(|process| {
-            parked |= process.status == ProcessStatus::TrapWaiting
-                && process.pending_trap.is_some();
+            parked |=
+                process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some();
         });
         parked
     }
@@ -2931,26 +2916,6 @@ impl Scheduler {
         &self.drive_ledger
     }
 
-    /// Snapshot this scheduler's fast-resume decisions after its drive loop has
-    /// stopped.
-    ///
-    /// The counters are scheduler-local plain integers. Runtime owners merge
-    /// sibling snapshots with
-    /// [`FastResumeSnapshot::merge_from`](crate::fast_resume_observation::FastResumeSnapshot::merge_from)
-    /// only after joining or otherwise stopping every scheduler thread.
-    #[cfg(feature = "test-observability")]
-    pub fn fast_resume_observation(&self) -> crate::fast_resume_observation::FastResumeSnapshot {
-        self.fast_resume_observation.snapshot()
-    }
-
-    /// Take and reset this stopped scheduler's fast-resume decision counters.
-    #[cfg(feature = "test-observability")]
-    pub fn take_fast_resume_observation(
-        &mut self,
-    ) -> crate::fast_resume_observation::FastResumeSnapshot {
-        self.fast_resume_observation.take()
-    }
-
     /// Snapshot this scheduler's ordinary running-process GC root composition.
     ///
     /// Counters are scheduler-local plain integers. Runtime owners merge
@@ -2992,13 +2957,13 @@ impl Scheduler {
     /// Snapshot this stopped scheduler's physical authority-boundary work.
     ///
     /// This combines scheduler-owned routing and register-boundary counters
-    /// with the pool-owned run-queue membership authority.
+    /// with the Store-owned run-lane membership authority.
     #[cfg(feature = "test-observability")]
     pub fn scheduler_authority_observation(
         &self,
     ) -> crate::authority_observation::SchedulerAuthoritySnapshot {
         let mut snapshot = self.authority_observation.snapshot();
-        snapshot.merge_wake_membership(self.pool.wake_observation());
+        snapshot.merge_wake_membership(self.kernel.resident_wake_observation());
         snapshot
     }
 
@@ -3008,11 +2973,11 @@ impl Scheduler {
         &mut self,
     ) -> crate::authority_observation::SchedulerAuthoritySnapshot {
         let mut snapshot = self.authority_observation.take();
-        snapshot.merge_wake_membership(self.pool.take_wake_observation());
+        snapshot.merge_wake_membership(self.kernel.take_resident_wake_observation());
         snapshot
     }
 
-    /// Snapshot the stopped process table's lookup, activity, and wake posts.
+    /// Snapshot the stopped resident owner's lookup, activity, and wake posts.
     #[cfg(feature = "test-observability")]
     pub fn process_authority_observation(
         &self,
@@ -3020,7 +2985,7 @@ impl Scheduler {
         self.kernel.resident_authority_observation()
     }
 
-    /// Take and reset the stopped process table's physical authority counters.
+    /// Take and reset the stopped resident owner's physical authority counters.
     #[cfg(feature = "test-observability")]
     pub fn take_process_authority_observation(
         &mut self,
@@ -3030,15 +2995,13 @@ impl Scheduler {
 
     /// Snapshot this stopped scheduler's message-path counters.
     #[cfg(feature = "test-observability")]
-    pub fn message_observation(
-        &self,
-    ) -> dreamvm_process::message_observation::MessageSnapshot {
-        self.kernel.table.message_observation()
+    pub fn message_observation(&self) -> dreamvm_process::message_observation::MessageSnapshot {
+        self.kernel.resident_message_observation()
     }
 
     /// Snapshot shared source activity advances after every sibling stops.
     ///
-    /// The tracker includes process-table and host-operation routes. Read it
+    /// The tracker includes resident and host-operation routes. Read it
     /// once at the VM boundary and do not merge one snapshot per scheduler.
     #[cfg(feature = "test-observability")]
     pub fn cross_scheduler_activity_observation(
@@ -3104,26 +3067,350 @@ impl Scheduler {
         self.trap_result_observation.take()
     }
 
-    /// Borrow the `ProcessTable`.
-    ///
-    /// Process BIFs such as `spawn/3` and `send/2` use this to reach the table
-    /// through the scheduler during execution.
-    pub fn process_table(&self) -> &ProcessTable {
-        &self.kernel.table
-    }
-
     /// Borrow the VM services that do not require resident authority.
     #[doc(hidden)]
     pub fn process_services(&self) -> &dreamvm_process::ProcessServices {
         &self.kernel.services
     }
 
+    /// Count the VM's live aliases without exposing resident state.
+    ///
+    /// The host runtime samples this scalar while proving quiescence and
+    /// cancellation cleanup. It is the BEAM scheduler counterpart of the
+    /// native-only kernel observation with the same name.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn channel_alias_count_for_runtime_observation(&self) -> usize {
+        self.kernel.channel_alias_count_for_runtime_observation()
+    }
+
+    /// Run one storage-independent resident operation for an integration test.
+    ///
+    /// This is test instrumentation, not runtime resident authority. The
+    /// callback is the same scoped [`dreamvm_process::ResidentOps`] binding
+    /// used by production consumers, so no backend, resident body, task, or
+    /// queue borrow can escape the call.
+    #[doc(hidden)]
+    pub fn test_with_resident_ops<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(&mut dreamvm_process::ResidentOps<'scope>) -> R,
+    ) -> R {
+        self.claim_test_resident_home();
+        self.kernel.with_resident_ops(run)
+    }
+
+    /// Claim the current thread before compiled test instrumentation mutates
+    /// the resident graph. Tests may assemble and move an unclaimed scheduler,
+    /// but their first resident operation commits it to the operating thread
+    /// just like a production run entry.
+    fn claim_test_resident_home(&mut self) {
+        self.kernel
+            .claim_resident_home()
+            .expect("test resident operations run on the scheduler home thread");
+    }
+
+    /// Inspect one resident's process state for an integration test.
+    ///
+    /// The higher-ranked callback cannot return a borrow. It sees only the
+    /// [`dreamvm_process::Process`], never its execution payload or queue
+    /// membership.
+    #[doc(hidden)]
+    pub fn test_with_resident<R>(
+        &self,
+        pid: &DreamPid,
+        inspect: impl for<'scope> FnOnce(&'scope dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.kernel.with_resident(pid, inspect)
+    }
+
+    /// Mutate non-scheduling process state for an integration test.
+    ///
+    /// The store verifies that status and priority still imply the original
+    /// membership. Tests that intentionally change either must use
+    /// [`Self::test_with_resident_mut_rescheduled`].
+    #[doc(hidden)]
+    pub fn test_with_resident_mut_preserving_membership<R>(
+        &mut self,
+        pid: &DreamPid,
+        update: impl for<'scope> FnOnce(&'scope mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.claim_test_resident_home();
+        self.kernel.with_resident_mut(pid, update)
+    }
+
+    /// Set one resident's save-calls depth without exposing Task authority.
+    ///
+    /// This test instrument changes only process tracing state, so it preserves
+    /// the resident's run-lane membership.
+    #[doc(hidden)]
+    pub fn test_set_save_calls_depth(&mut self, pid: &DreamPid, depth: Option<usize>) -> bool {
+        self.claim_test_resident_home();
+        self.kernel
+            .with_resident_mut(pid, |process| process.flags.save_calls_depth = depth)
+            .is_some()
+    }
+
+    /// Mutate process state and derive its resulting membership for a test.
+    ///
+    /// This remains a scoped Process-only projection. The resident store
+    /// restores the exact body to the lane or parked state implied by the
+    /// status left by `update`.
+    #[doc(hidden)]
+    pub fn test_with_resident_mut_rescheduled<R>(
+        &mut self,
+        pid: &DreamPid,
+        update: impl for<'scope> FnOnce(&'scope mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.claim_test_resident_home();
+        self.kernel.with_rescheduled_resident_mut(pid, update)
+    }
+
+    /// Admit one parked taskless resident for an integration-test fixture.
+    #[doc(hidden)]
+    pub fn test_admit_resident(&mut self, opts: SpawnOpts) -> DreamPid {
+        self.kernel.spawn_resident(opts)
+    }
+
+    /// Try to admit one parked taskless resident for a limit test.
+    #[doc(hidden)]
+    pub fn try_test_admit_resident(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        self.kernel.try_spawn_resident(opts)
+    }
+
+    /// Whether this scheduler owns the exact resident named by `pid`.
+    #[doc(hidden)]
+    pub fn test_contains_resident(&self, pid: &DreamPid) -> bool {
+        self.kernel.contains_resident(pid)
+    }
+
+    /// Snapshot the resident pids owned by this scheduler for a test.
+    #[doc(hidden)]
+    pub fn test_resident_pids(&self) -> Vec<DreamPid> {
+        self.kernel.resident_pids()
+    }
+
+    /// Count every resident owned by this scheduler for a test.
+    #[doc(hidden)]
+    pub fn test_resident_count(&self) -> usize {
+        self.kernel.resident_count()
+    }
+
+    /// Snapshot wake nominations without consuming the production queue.
+    #[doc(hidden)]
+    pub fn test_pending_wakeup_nominations(&self) -> Vec<DreamPid> {
+        self.kernel.pending_wakeup_nominations().to_vec()
+    }
+
+    /// Expire due process timers through the production state owner for a test.
+    #[doc(hidden)]
+    pub fn test_expire_timers(&mut self, now: u64) -> usize {
+        self.claim_test_resident_home();
+        self.kernel.expire_timers(now)
+    }
+
+    /// Arm one resident receive timer through the production owner operation.
+    #[doc(hidden)]
+    pub fn test_arm_receive_timer(&mut self, pid: &DreamPid, deadline: u64, resume_ip: usize) {
+        self.claim_test_resident_home();
+        self.kernel.arm_receive_timer(pid, deadline, resume_ip);
+    }
+
+    /// Admit one parentless BEAM resident in its published PendingSpawn phase.
+    ///
+    /// This test instrument uses the production boundary admission and returns
+    /// no process-state or resident-store authority.
+    #[doc(hidden)]
+    pub fn test_admit_pending_beam(
+        &mut self,
+        opts: SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        self.kernel.test_admit_pending_beam(opts, intent)
+    }
+
+    /// Resolve one immutable route observation for an integration test.
+    ///
+    /// The owned observation may become stale immediately and cannot mutate
+    /// the shared PID directory.
+    #[doc(hidden)]
+    pub fn test_resolve_resident_route(
+        &self,
+        pid: &DreamPid,
+    ) -> Result<dreamvm_process::ResolvedPidRoute, dreamvm_process::PidMigrationError> {
+        self.kernel.test_resolve_resident_route(pid)
+    }
+
+    /// Copy the directory generation of one currently published resident.
+    ///
+    /// This scalar test observation remains available in a single-scheduler
+    /// fixture where cross-scheduler route resolution is intentionally absent.
+    #[doc(hidden)]
+    pub fn test_resident_generation(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::DirectoryGeneration> {
+        self.kernel.test_resident_generation(pid)
+    }
+
+    /// Issue one native-child request from an exact resident for a test.
+    ///
+    /// The scheduler withdraws the caller and binds its generation-backed
+    /// current-resident identity only for this operation. No resident, Store,
+    /// or PID-directory authority escapes the call.
+    #[doc(hidden)]
+    pub fn test_request_native_spawn(
+        &mut self,
+        caller: &DreamPid,
+        ty: &str,
+        init_args: dreamvm_term::OffHeapTerm,
+        name: Option<erly_symbols::Atom>,
+    ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
+        self.kernel
+            .test_request_native_spawn(caller, ty, init_args, name)
+    }
+
+    /// Install one channel alias in this scheduler owner's alias registry.
+    ///
+    /// This test instrument consumes the owned sender and exposes neither the
+    /// shared registry nor resident-state authority.
+    #[doc(hidden)]
+    pub fn test_insert_channel_alias(
+        &mut self,
+        alias: DreamRef,
+        sender: dreamvm_process::CompletionSender,
+    ) -> bool {
+        self.kernel.state_mut().insert_channel_alias(alias, sender)
+    }
+
+    /// Remove one exact channel alias from this scheduler owner's registry.
+    ///
+    /// Returning the owned sender preserves the production cancellation and
+    /// remote-demonitor cleanup performed by `ProcessState` without lending
+    /// the registry itself.
+    #[doc(hidden)]
+    pub fn test_take_channel_alias(
+        &mut self,
+        alias: &DreamRef,
+    ) -> Option<dreamvm_process::CompletionSender> {
+        self.kernel.state_mut().take_channel_alias(alias)
+    }
+
+    /// Route one owned typed signal through the production sibling router.
+    ///
+    /// This test instrument exposes the routing result, not the outbox or PID
+    /// directory that selected it.
+    #[doc(hidden)]
+    pub fn test_try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
+        self.kernel.try_route_cross_sched(signal)
+    }
+
+    /// Bind one owned child-spawn lane to an exact resident generation.
+    ///
+    /// The resulting capability revalidates its retained generation on every
+    /// send. This test instrument exposes neither the directory nor the local
+    /// key used to construct that capability.
+    #[doc(hidden)]
+    pub fn test_child_spawner_for(&self, parent: &DreamPid) -> Option<ResidentChildSpawner> {
+        let parent = self.kernel.resident_pid(parent)?;
+        let parent_key = dreamvm_process::LocalPidKey::validated(
+            self.kernel.state().identity_domain(),
+            &parent,
+        )?;
+        let directory = self.kernel.state().pid_directory_handle();
+        let generation = directory.directory_generation(&parent)?;
+        Some(ResidentChildSpawner::new(
+            self.kernel.spawn_child_sender(),
+            parent,
+            parent_key,
+            generation,
+            directory,
+        ))
+    }
+
+    /// Drain the exact published trap-candidate index once for a test.
+    ///
+    /// This delegates to the production owner operation and returns only its
+    /// owned PID batch, preserving the one-shot publication semantics.
+    #[doc(hidden)]
+    pub fn test_take_pending_trap_pids(&mut self) -> Vec<DreamPid> {
+        self.claim_test_resident_home();
+        self.kernel.pids_with_pending_traps()
+    }
+
+    /// Borrow resident-independent process state during stopped scheduler-set
+    /// assembly.
+    pub(crate) fn process_state(&self) -> &dreamvm_process::ProcessState {
+        self.kernel.state()
+    }
+
+    /// Mutably borrow resident-independent process state during stopped
+    /// scheduler-set assembly.
+    pub(crate) fn process_state_mut(&mut self) -> &mut dreamvm_process::ProcessState {
+        self.kernel.state_mut()
+    }
+
+    /// Publish initial routes for every resident that predates sibling wiring.
+    pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
+        let directory = self.kernel.state.pid_directory_handle();
+        for (pid, generation, producer) in self.kernel.residents.stopped_resident_routes() {
+            let directory_route = directory
+                .prepare_initial_route(&pid, generation, home, producer)
+                .expect("scheduler assembly preflights one exact directory route");
+            let resident_route = self
+                .kernel
+                .residents
+                .install_initial_route(&pid, generation, home)
+                .expect("scheduler assembly updates the same exact resident route");
+            directory_route.publish();
+            resident_route.commit();
+        }
+    }
+
+    pub(crate) fn resident_pids(&self) -> Vec<DreamPid> {
+        self.kernel.resident_pids()
+    }
+
+    pub(crate) fn has_trap_waiting_resident(&self) -> bool {
+        self.kernel.resident_pids().into_iter().any(|pid| {
+            self.kernel
+                .with_resident(&pid, |process| process.status == ProcessStatus::TrapWaiting)
+                .unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn sibling_may_compute_for(&self, pid: &DreamPid) -> bool {
+        self.kernel.state().has_cross_sched_outbox() && self.kernel.contains_resident(pid)
+    }
+
+    pub(crate) fn next_process_timer_deadline(&mut self) -> Option<u64> {
+        self.kernel.state_mut().next_timer_deadline()
+    }
+
+    pub(crate) fn recoverable_stuck_waiters(&self) -> Vec<DreamPid> {
+        self.kernel
+            .resident_pids()
+            .into_iter()
+            .filter(|pid| {
+                self.kernel
+                    .with_resident(pid, |process| {
+                        process.wake_eligible() && !process.inbox.message_is_empty()
+                    })
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    pub(crate) fn queue_resident_wakeup(&mut self, pid: DreamPid) {
+        self.kernel.queue_wakeup(pid);
+    }
+
     /// Capture one owned resident identity for boot-time native validation.
     ///
-    /// The current table-backed implementation preserves resident iteration
-    /// order and deliberately ends resident authority before the host runtime
-    /// borrows atom or ETS state. The resident-store cut changes only this
-    /// method's backing owner.
+    /// Resident iteration deliberately ends Store authority before the host
+    /// runtime borrows atom or ETS state.
     #[doc(hidden)]
     pub fn native_registration_validation_caller(&mut self) -> Option<DreamPid> {
         self.kernel
@@ -3155,18 +3442,15 @@ impl Scheduler {
 
     /// Terminate a process through the scheduler's complete lifecycle policy.
     ///
-    /// Runtime adapters use this hidden seam instead of removing an entry
-    /// through [`Self::process_table_mut`], which would skip native routing,
-    /// ports, ETS, resources, application policy, and exit tracing.
+    /// Runtime adapters use this hidden seam instead of naming resident
+    /// storage, which would skip ports, ETS, resources, application policy,
+    /// exit tracing, and the composite close tail.
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &DreamPid, reason: ExitReason) {
         if pid
             .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
-            return;
-        }
-        if !reason.is_kill() && self.kernel.begin_hosted_exit(pid, &reason) {
             return;
         }
         self.terminate_process_immediately(pid, reason);
@@ -3181,22 +3465,15 @@ impl Scheduler {
         {
             return;
         }
-        let host = self
-            .kernel
-            .take_unstarted_hosted_service(pid)
-            .expect("a failed hosted-service start retains one active attachment");
-        self.terminate_process_immediately(pid, ExitReason::Normal);
-        drop(host);
-    }
-
-    /// Mutable borrow of the `ProcessTable`.
-    ///
-    /// Direct process admission through this low-level handle is valid only
-    /// before scheduler-set topology is installed. Runtime process creation
-    /// must use the scheduler's joined admission APIs so a non-default fixed
-    /// home is published in the same transaction as the resident.
-    pub fn process_table_mut(&mut self) -> &mut ProcessTable {
-        &mut self.kernel.table
+        // A native child can be seated on a non-default static home before
+        // its drive task starts. Terminal prevalidation must succeed before
+        // its routing row disappears; the kernel then removes that optional
+        // row before the common halt walk and composite close.
+        self.kernel
+            .reap_failed_hosted_service_start_with_placement(
+                pid,
+                Some(&self.env.migration_override),
+            );
     }
 
     /// Set this VM's process-admission limit.
@@ -3205,6 +3482,11 @@ impl Scheduler {
     /// the current resident-storage backend.
     pub fn set_max_processes(&self, limit: u32) {
         self.kernel.state().set_max_processes(limit);
+    }
+
+    /// Return this VM's process-admission limit.
+    pub fn max_processes(&self) -> u32 {
+        self.kernel.state().max_processes()
     }
 
     /// Borrow of the `RwLock<EtsRegistry>`.
@@ -3276,7 +3558,9 @@ impl Scheduler {
 
     /// Whether `node` must stay disconnected until node-down cleanup lands.
     pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &erly_symbols::NodeName) -> bool {
-        self.kernel.state().dist_spawn_cleanup_peer_quarantined(node)
+        self.kernel
+            .state()
+            .dist_spawn_cleanup_peer_quarantined(node)
     }
 
     /// Whether one process homed on this scheduler is alive.
@@ -3315,11 +3599,7 @@ impl Scheduler {
     ///
     /// Returns [`NameRegError`] when the name or the process already holds a
     /// registration, or when the process is not observably alive.
-    pub fn register_name(
-        &mut self,
-        name: AtomIndex,
-        pid: DreamPid,
-    ) -> Result<(), NameRegError> {
+    pub fn register_name(&mut self, name: AtomIndex, pid: DreamPid) -> Result<(), NameRegError> {
         self.kernel
             .with_resident_ops(|residents| residents.register_name(name, pid))
     }
@@ -3376,7 +3656,7 @@ impl Scheduler {
     }
 
     /// Install this scheduler's idle-wake poke into the per-VM socket-delivery
-    /// registry, closing the reader-push -> scheduler-drain wakeup seam.
+    /// registry, closing the reader-push to scheduler-drain wakeup seam.
     ///
     /// Called once at construction. The registry (per-VM, shared across the N
     /// scheduler threads) keeps a fan-out list of these pokes; a socket reader
@@ -3387,8 +3667,7 @@ impl Scheduler {
     /// never a hang (the same conservative wakeup the cross-scheduler poke uses).
     ///
     /// The registry holds the poke type-erased (`Fn()`), so `dreamvm-resources`
-    /// (layer 5) never names tokio -- the same discipline as
-    /// `ProcessTable::set_cross_sched_waker`.
+    /// (layer 5) never names tokio, matching the other typed ingress lanes.
     fn register_socket_delivery_waker(&self) {
         let notify = Arc::clone(&self.io.socket_delivery_notify);
         self.env
@@ -3402,7 +3681,7 @@ impl Scheduler {
     /// [`dreamvm_node_substrate::DreamSubstrateTx`] around the returned
     /// sender, then pushes a [`dreamvm_node_substrate::HostOp`] for every
     /// state-mutating `NodeSubstrate` op. The scheduler drains them at slot
-    /// entry via `drain_host_ops`, applying each under its `&mut ProcessTable`.
+    /// entry via `drain_host_ops`, applying each through the owning kernel.
     ///
     /// Multiple clones may push concurrently; the backing `std::sync::mpsc`
     /// channel serialises them onto the single scheduler consumer. A successful
@@ -3459,7 +3738,7 @@ impl Scheduler {
     /// a bounded `tokio::sync::mpsc` lane, so a producer waits when the buffer is
     /// full instead of growing VM memory. Trusted first-party hosts keep the
     /// unbounded [`Self::host_op_sender`] lane. Both lanes are drained by the same
-    /// `drain_host_ops` pass under `&mut ProcessTable`, round-robined so neither
+    /// `drain_host_ops` pass under the owning kernel, round-robined so neither
     /// starves. The bound is owned by the process kernel.
     ///
     /// Calling this activates the external-ingress lane. Until the first
@@ -3612,7 +3891,8 @@ impl Scheduler {
     /// [`dreamvm_node_substrate::DreamSubstrateTx`] with `with_query` around a
     /// clone of this sender, pushes a
     /// [`dreamvm_node_substrate::SubstrateQuery`] carrying a one-shot reply, and
-    /// blocks on the reply. The scheduler answers it under `&mut ProcessTable`
+    /// blocks on the reply. The scheduler answers it through scoped resident
+    /// operations
     /// in `drain_substrate_queries`. Hosts that answer reads from their own
     /// snapshot (file / code / io) never clone this.
     pub fn substrate_query_sender(
@@ -3638,7 +3918,7 @@ impl Scheduler {
     /// [`Self::routed_pid_inbox_sender`] instead. This scheduler drains both
     /// lanes at slot entry.
     ///
-    /// `SchedulerSet` collects these senders and wires every process-table
+    /// `SchedulerSet` collects these senders and wires every ProcessState
     /// outbox to the full sibling vector. A one-scheduler runtime installs no
     /// outbox, so this inbox remains empty.
     pub fn cross_sched_inbox_sender(
@@ -3776,15 +4056,17 @@ impl Scheduler {
     }
 
     /// Clone this scheduler's opaque read-only run-queue observer.
-    pub(crate) fn pool_run_queue_observer(&self) -> crate::queue::RunQueueObserver {
-        self.pool.run_queue_observer()
+    pub(crate) fn resident_run_queue_observer(
+        &self,
+    ) -> crate::resident_store::ResidentRunQueueObserver {
+        self.kernel.resident_run_queue_observer()
     }
 
-    /// Install the cross-scheduler outbox on this scheduler's `ProcessTable`.
+    /// Install the cross-scheduler outbox on this scheduler's `ProcessState`.
     /// `home` is this scheduler's zero-based index; `senders`
     /// holds one inbox `Sender` per scheduler; `home_of` resolves a target pid
     /// to its home index. After install, a send/signal to a sibling-owned pid
-    /// routes onto that sibling's inbox instead of the local table. Called once
+    /// routes onto that sibling's inbox instead of local delivery. Called once
     /// per scheduler by [`SchedulerSet`].
     pub fn install_cross_sched_outbox(
         &mut self,
@@ -3797,7 +4079,8 @@ impl Scheduler {
         home_of: Box<dyn Fn(&DreamPid) -> usize + Send + Sync>,
     ) {
         self.kernel
-            .state_mut().install_cross_sched_outbox(home, senders, home_of);
+            .state_mut()
+            .install_cross_sched_outbox(home, senders, home_of);
     }
 
     /// Install the exact-route sibling lane after the raw coordination outbox.
@@ -3810,44 +4093,6 @@ impl Scheduler {
         self.kernel
             .state_mut()
             .install_routed_cross_sched_outbox(senders, placement_home);
-    }
-
-    /// Defer or resume fiber-trap polling on this scheduler.
-    ///
-    /// See the `defer_fiber_polls` field documentation for the thread-affinity
-    /// contract.
-    ///
-    /// A host that will move this `Scheduler` onto a different OS thread after
-    /// driving it sets this before the first slot and calls
-    /// [`Self::claim_fiber_home_thread`] on the final thread. In between, fiber
-    /// processes are spawned and bootstrapped as normal, but their coroutine is
-    /// never resumed -- so it stays un-started (empty stack) and the move is
-    /// trivially safe.
-    ///
-    /// A fiber's body therefore does not run during a deferred phase. That is
-    /// visible to code that spawns a fiber within that same phase. The
-    /// `dreamvm:spawn_native` bridge explicitly acknowledges such a child when
-    /// its pid/name/link exist rather than waiting for a body that cannot run.
-    /// Ordinary fiber spawns, including daemon boot actions, await the body init
-    /// acknowledgement off the scheduler thread.
-    pub fn set_defer_fiber_polls(&mut self, defer: bool) {
-        self.defer_fiber_polls = defer;
-    }
-
-    /// Declare that the current OS thread is the scheduler's final home and resume
-    /// fiber polling -- the release half of [`Self::set_defer_fiber_polls`].
-    ///
-    /// Called from inside the drive loop, on the thread that will own the
-    /// scheduler for the rest of its life. Any fiber deferred through boot takes
-    /// its first poll here and pins here.
-    /// Idempotent, and a no-op on a scheduler that never deferred.
-    pub fn claim_fiber_home_thread(&mut self) {
-        self.defer_fiber_polls = false;
-    }
-
-    /// Whether fiber-trap polling is currently deferred on this scheduler.
-    pub fn fiber_polls_deferred(&self) -> bool {
-        self.defer_fiber_polls
     }
 
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
@@ -3921,14 +4166,14 @@ impl Scheduler {
     }
 
     /// Return a clone of this node's `Arc<PidGenerator>`, the same generator
-    /// the owning `ProcessTable` spawns from.
+    /// the owning `ProcessState` spawns from.
     ///
     /// Feeds the in-process erly host seam: a `SubstrateWiring` built from this
-    /// hands `DreamSubstrateTx` the table's generator, so a host's minted
-    /// self-pid can never collide with a table-spawned pid.
+    /// hands `DreamSubstrateTx` the state's generator, so a host's minted
+    /// self-pid can never collide with a runtime-admitted pid.
     /// Mirrors [`Self::arc_atom_table`].
     pub fn arc_pid_gen(&self) -> Arc<dreamvm_process::PidGenerator> {
-        self.process_table().arc_pid_gen()
+        self.kernel.state().arc_pid_gen()
     }
 
     /// Return whether OTP's application controller reports `app` as running.
@@ -4326,15 +4571,15 @@ impl Scheduler {
         }
     }
 
-    /// Number of resident BEAM tasks owned by this scheduler's pool.
+    /// Number of resident BEAM tasks owned by this scheduler's Store.
     ///
     /// This includes parked tasks, not only tasks currently present on a run
     /// queue. Task-less runtime helpers and native processes are not counted.
     pub fn process_count(&self) -> usize {
-        self.pool.task_count()
+        self.kernel.beam_task_count()
     }
 
-    /// Whether `pid` has a resident BEAM task in this scheduler's pool.
+    /// Whether `pid` has a resident BEAM task in this scheduler's Store.
     ///
     /// The task may be runnable or parked. Task-less runtime helpers, native
     /// processes, and tasks resident on another scheduler return `false`.
@@ -4345,9 +4590,10 @@ impl Scheduler {
         {
             return false;
         }
-        self.kernel
-            .resident_pid(pid)
-            .is_some_and(|pid| self.pool.has_task(&pid))
+        matches!(
+            self.kernel.resident_execution_kind(pid),
+            Some(crate::resident_store::ResidentExecutionKind::Beam)
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -4358,7 +4604,7 @@ impl Scheduler {
     ///
     /// This synchronous convenience is intended for a scheduler that is
     /// quiescent on the calling thread, including single-scheduler tests. It
-    /// includes only this scheduler's process table, run queue, and port table.
+    /// includes only this scheduler's resident Store and port table.
     /// For a running VM, use [`Scheduler::crashdump_handle`]; that handle asks
     /// every scheduler owner for its local contribution without crossing the
     /// ownership boundary.
@@ -4390,16 +4636,16 @@ impl Scheduler {
         dump.schedulers = vec![dreamvm_logging::crashdump::SchedulerInfo {
             id: scheduler_id,
             current_process: None,
-            run_queue_len: Some(self.pool.runnable_count() as u64),
+            run_queue_len: Some(self.kernel.runnable_resident_count() as u64),
         }];
 
         // Per-process snapshot.
         //
         // `spawned_as`, `reductions`, and `stack_heap_words` come from the
-        // layer-6 `ProcessSnapshot` (populated in `ProcessTable::process_snapshot`
+        // layer-6 `ProcessSnapshot` (populated from Process and ProcessState
         // from `Process::initial_call`, `Process::reductions`, and the heap lens).
         //
-        // `current_function` is derived from the scheduler-side task pool: each
+        // `current_function` is derived from the resident's BEAM Task: each
         // process that has an active `Task<P>` carries a `ProcessImpl` with the
         // live program counter (`ip`) and the current module (`dispatch_module`).
         // `DreamModule::function_at_ip` maps the ip back to the `FunctionIr`
@@ -4579,22 +4825,11 @@ impl Scheduler {
         }
     }
 
-    /// Sync a task's scheduler-side priority from the process's current
-    /// `flags.priority`.
-    ///
-    /// `process_flag(priority, P)` updates `Process.flags.priority` in the
-    /// `ProcessTable` (the authoritative record), but the run-queue placement
-    /// is driven by `Task.priority`. C BEAM has no such split: priority lives
-    /// in the process state word and is read at scheduling time
-    /// (`erts_set_process_priority`, `erl_process.c:9456-9470`). DREAM closes
-    /// the gap by copying the current flag priority into the task right before
-    /// it is (re-)enqueued, so a priority change made while the process was
-    /// running or parked takes effect on its next scheduling decision.
     /// If `pid` was woken by a `receive ... after` timer firing, advance its
     /// interpreter IP to the post-receive `timeout` opcode so it runs the
     /// `after` clause on resume (A4).
     ///
-    /// `ProcessTable::take_receive_timeout_resume_ip` returns `Some(ip)` only
+    /// The process-state timeout projection returns `Some(ip)` only
     /// when `expire_timers` recorded a timeout for this process; a message
     /// arrival leaves it `None`, so the process resumes at the LoopRec IP that
     /// was stored when it parked. Idempotent: the IP is taken (cleared) here so
@@ -4606,30 +4841,20 @@ impl Scheduler {
     pub(crate) fn resume_after_timeout(&mut self, pid: &DreamPid) {
         if let Some(timeout_ip) = self.kernel.take_receive_timeout_resume_ip(pid)
             && let Some(resident_pid) = self
-                .kernel.with_resident(pid, |process| process.pid.clone())
-            && let Some(task) = self.pool.get_task_mut(&resident_pid)
+                .kernel
+                .with_resident(pid, |process| process.pid.clone())
         {
-            task.interp.ip = timeout_ip;
-        }
-    }
-
-    pub(crate) fn sync_task_priority(&mut self, pid: &DreamPid) {
-        let flag_prio = self.kernel.with_resident(pid, |p| p.flags.priority);
-        let resident_pid = self
-            .kernel.with_resident(pid, |process| process.pid.clone());
-        let task = resident_pid
-            .as_ref()
-            .and_then(|pid| self.pool.get_task_mut(pid));
-        if let (Some(prio), Some(task)) = (flag_prio, task) {
-            task.priority = Priority::from_process_priority(prio);
+            self.kernel.with_beam_task_mut(&resident_pid, |task| {
+                task.interp.ip = timeout_ip;
+            });
         }
     }
 
     /// Set a process's scheduling priority and reflect it in the run queue.
     ///
-    /// Updates the authoritative `Process.flags.priority` and syncs the
-    /// scheduler-side `Task.priority` so the next (re-)enqueue uses the new
-    /// level. This is the wiring point for `process_flag(priority, P)`.
+    /// Updates the authoritative `Process.flags.priority`. The Store reads it
+    /// when it republishes the resident's next run-lane membership. This is
+    /// the wiring point for `process_flag(priority, P)`.
     ///
     /// OTP: `erts_set_process_priority` (`erl_process.c:9456-9470`).
     pub fn set_process_priority(&mut self, pid: &DreamPid, prio: dreamvm_process::ProcessPriority) {
@@ -4642,7 +4867,6 @@ impl Scheduler {
         self.kernel.with_rescheduled_resident_mut(pid, |proc| {
             proc.flags.priority = prio;
         });
-        self.sync_task_priority(pid);
     }
 
     /// Re-enqueue a parked process that received a typed signal.
@@ -4650,17 +4874,18 @@ impl Scheduler {
     /// In production this transition is driven by the `signal_wakeups` drain
     /// inside `run_one` (populated by `ProcessBifCtx` when a BIF calls
     /// `push_signal` on a target during a slot). This method exposes the same
-    /// transition for integration tests that push signals directly via
-    /// `process_table_mut().get_mut(pid).push_signal(...)` without an active
-    /// BIF slot, including the production drain's `TrapWaiting` arm: a
-    /// trap-parked process with a fatal or direct exit is routed through
+    /// transition for integration tests that stage signals through scoped
+    /// resident operations without an active BIF slot, including the
+    /// production drain's parked arms. A `Suspended` process receives owner
+    /// signal service without publishing its saved task, while a
+    /// `TrapWaiting` process with a fatal or direct exit is routed through
     /// `interrupt_trap_with_exit_signal`, exactly as the in-slot drain routes
-    /// it. Without that arm mirrored here, this call would silently no-op for
-    /// `TrapWaiting` targets, a trap for test authors, since `wake_eligible()`
-    /// correctly refuses ordinary wakes for them.
+    /// it. Without those arms mirrored here, this call would silently no-op
+    /// for targets whose `wake_eligible()` correctly refuses an ordinary
+    /// wake.
     ///
     /// No-op if the process is not parked, has no interrupting exit while
-    /// trap-parked, or is not in the table.
+    /// trap-parked, or is not resident in this Store.
     ///
     /// OTP: mirrors `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`,
     /// which transitions the receiving process `Waiting -> Runnable` whenever
@@ -4670,12 +4895,16 @@ impl Scheduler {
             return;
         };
         let pid_key = pid.clone();
-        if self
-            .kernel.with_resident(&pid_key, Self::is_pending_spawn_process).unwrap_or(false)
-        {
+        if matches!(
+            self.kernel.resident_execution_kind(&pid),
+            Some(crate::resident_store::ResidentExecutionKind::PendingSpawn)
+        ) {
             return;
         }
-        if self.pool.get_task(&pid).is_none() {
+        if !matches!(
+            self.kernel.resident_execution_kind(&pid),
+            Some(crate::resident_store::ResidentExecutionKind::Beam)
+        ) {
             self.drain_taskless_process_work(&pid);
             // A fiber may have converted a lifecycle signal into a mailbox
             // message and become pollable. Runtime helpers and Rust hosts have
@@ -4684,21 +4913,29 @@ impl Scheduler {
             return;
         }
         if self
-            .kernel.with_resident(&pid_key, |p| p.wake_eligible())
+            .kernel
+            .with_resident(&pid_key, |p| p.wake_eligible())
             .unwrap_or(false)
         {
             self.kernel.with_rescheduled_resident_mut(&pid_key, |proc| {
                 proc.status = ProcessStatus::Runnable;
             });
-            self.sync_task_priority(&pid_key);
-            self.pool.wake(pid);
+            return;
+        }
+        if self
+            .kernel
+            .with_resident(&pid_key, |p| p.status == ProcessStatus::Suspended)
+            .unwrap_or(false)
+        {
+            self.service_suspended_process_signals(&pid);
             return;
         }
         // The production signal drain's TrapWaiting arm (`run_loop/drain.rs`):
         // fatal exits and direct exit/2 interrupt. A trapped linked exit waits
         // for the I/O result, preserving OTP's signal ordering.
         let interrupt = self
-            .kernel.with_resident(&pid_key, |p| {
+            .kernel
+            .with_resident(&pid_key, |p| {
                 matches!(p.status, ProcessStatus::TrapWaiting)
                     && p.has_pending_trap_interrupt_exit()
             })
@@ -4935,19 +5172,27 @@ impl Scheduler {
     /// (`application_controller.erl:1263`) which sends shutdown to every
     /// running master; and `init.erl:shutdown_pids/4` which drives the drain
     /// loop bounded by the `-shutdown_time` flag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an unwind-abandoned resident lease cannot be settled on the
+    /// Store's claimed home before shutdown starts.
     pub fn begin_shutdown_drain(&mut self) {
+        self.kernel
+            .settle_resident_recovery()
+            .expect("shutdown restores any unwind-abandoned resident lease");
         self.native_resource_domain.begin_stopping();
         self.deliver_node_teardown();
     }
 
-    /// Returns `true` when the process table holds no live processes.
+    /// Returns `true` when the resident Store holds no live processes.
     ///
     /// Note: `Scheduler::new` always spawns a task-less runtime helper, so this
     /// returns `false` on any freshly-constructed
     /// scheduler. To ask whether the scheduler can run a process now, use
     /// [`Self::has_runnable_work`] or inspect [`RunResult::Drained`] from
     /// [`Self::run_one`].
-    pub fn is_process_table_empty(&self) -> bool {
+    pub fn is_resident_store_empty(&self) -> bool {
         self.kernel.has_no_residents()
     }
 }
@@ -5026,8 +5271,7 @@ mod tests {
         let module = sched.atom_table().intern("erlang").unwrap();
         let function = sched.atom_table().intern("node").unwrap();
         let child = sched
-            .process_table_mut()
-            .try_spawn_beam(
+            .test_admit_pending_beam(
                 SpawnOpts::default(),
                 dreamvm_process::SpawnIntent::Mfa {
                     module,
@@ -5039,19 +5283,20 @@ mod tests {
 
         let reply = IntrospectReply::new();
         let req_ref = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_ref([9_003, 0, 0])
             .expect("valid pending-spawn introspection ref");
-        assert!(sched.process_table_mut().push_pending_introspect(
-            &child,
-            dreamvm_process::PendingIntrospect {
-                requester: child.clone(),
-                req_ref,
-                items: IntrospectItems::CurrentFunction,
-                reply: reply.clone(),
-            },
-        ));
+        assert!(sched.test_with_resident_ops(|residents| {
+            residents.push_pending_introspect(
+                &child,
+                dreamvm_process::PendingIntrospect {
+                    requester: child.clone(),
+                    req_ref,
+                    items: IntrospectItems::CurrentFunction,
+                    reply: reply.clone(),
+                },
+            )
+        }));
 
         sched.wake_for_signal(child.clone());
 
@@ -5060,23 +5305,19 @@ mod tests {
             "wake_for_signal must classify PendingSpawn before Taskless"
         );
         assert!(
-            !sched
-                .process_table()
-                .get(&child)
-                .unwrap()
-                .pending_introspect_is_empty(),
+            sched
+                .test_with_resident(&child, |process| !process.pending_introspect_is_empty())
+                .unwrap_or(false),
             "the child must retain its pending frame request"
         );
-        assert!(!sched.pool.has_task(&child));
 
         // An idle drive consumes the indexed intent. The joined activation
         // installs the Task before publishing Runnable and its queue token.
         assert!(matches!(sched.run_one(), RunResult::Drained));
         assert_eq!(
-            sched.process_table().get(&child).unwrap().status,
-            ProcessStatus::Runnable
+            sched.test_with_resident(&child, |process| process.status.clone()),
+            Some(ProcessStatus::Runnable)
         );
-        assert!(sched.pool.has_task(&child));
         assert!(reply.take().is_none());
 
         let result = sched.run_one();
@@ -5098,12 +5339,51 @@ mod tests {
     }
 
     #[test]
+    fn native_spawn_test_operation_rejects_missing_and_retired_callers() {
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let caller = sched.test_admit_resident(SpawnOpts::default());
+
+        assert!(matches!(
+            sched.test_request_native_spawn(
+                &caller,
+                "missing-native-type",
+                dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                None,
+            ),
+            Err(dreamvm_bif_traits::NativeSpawnError::NotSupported)
+        ));
+        assert!(sched.test_contains_resident(&caller));
+
+        sched.terminate_process(&caller, ExitReason::Kill);
+        assert!(!sched.test_contains_resident(&caller));
+        assert!(matches!(
+            sched.test_request_native_spawn(
+                &caller,
+                "missing-native-type",
+                dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                None,
+            ),
+            Err(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)
+        ));
+
+        let mut other = Scheduler::new(AtomTable::default(), BifTable::new());
+        let foreign = other.test_admit_resident(SpawnOpts::default());
+        assert!(matches!(
+            sched.test_request_native_spawn(
+                &foreign,
+                "missing-native-type",
+                dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                None,
+            ),
+            Err(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)
+        ));
+    }
+
+    #[test]
     fn sibling_process_exit_queues_resource_down_on_shared_vm_domain() {
         let mut primary = make_scheduler_with_atom_table(AtomTable::default());
         let mut sibling = primary.new_sibling(SchedulerId(2));
-        let target = sibling
-            .process_table_mut()
-            .spawn(dreamvm_process::SpawnOpts::default());
+        let target = sibling.test_admit_resident(dreamvm_process::SpawnOpts::default());
         let domain = primary.native_resource_domain();
         let mut transaction =
             dreamvm_resources::NativeResourceTransaction::new("down_module", "test");
@@ -5128,8 +5408,7 @@ mod tests {
             },
             set.lease_for::<SchedulerDownProbe>().unwrap(),
             primary
-                .process_table()
-                .identity_domain()
+                .vm_identity_domain()
                 .mint_ref([2, 0, 0])
                 .expect("active scheduler identity domain"),
         )
@@ -5175,8 +5454,7 @@ mod tests {
             },
             set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
             scheduler
-                .process_table()
-                .identity_domain()
+                .vm_identity_domain()
                 .mint_ref([1, 0, 0])
                 .expect("active scheduler identity domain"),
         )
@@ -5612,27 +5890,28 @@ mod tests {
     fn wedge_snapshot_preserves_owned_taskless_facts_and_message_order() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
         let placeholder = scheduler.runtime_helper_pid.clone();
-        let taskless = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let taskless = scheduler.test_admit_resident(SpawnOpts::default());
         assert!(placeholder.id() < taskless.id());
 
         let name = scheduler.atom_table().intern("wedge_named").unwrap();
         scheduler
-            .process_table_mut()
-            .register_name(name, taskless.clone())
+            .test_with_resident_ops(|residents| residents.register_name(name, taskless.clone()))
             .unwrap();
         scheduler
-            .process_table_mut()
-            .get_mut(&taskless)
-            .unwrap()
-            .status = ProcessStatus::Suspended;
+            .test_with_resident_mut_rescheduled(&taskless, |process| {
+                process.status = ProcessStatus::Suspended;
+            })
+            .unwrap();
         for value in [11_i64, 22] {
-            assert!(scheduler.process_table_mut().deliver_external(
-                &taskless,
-                Term::tuple(vec![
-                    Term::atom(erly_symbols::Atom::known("wedge_message")),
-                    Term::from(value),
-                ]),
-            ));
+            assert!(scheduler.test_with_resident_ops(|residents| {
+                residents.deliver_external(
+                    &taskless,
+                    Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::known("wedge_message")),
+                        Term::from(value),
+                    ]),
+                )
+            }));
         }
 
         let expected = format!(
@@ -5654,8 +5933,8 @@ mod tests {
     /// A wedge report must not describe a native (Rust-hosted) process as a
     /// BEAM task with no code.
     ///
-    /// The renderer's only execution-owner question used to be "does the task
-    /// pool hold a task for this pid?". A native host never has one, so every
+    /// The renderer's only execution-owner question used to be "does a BEAM
+    /// task exist for this pid?". A native host never has one, so every
     /// Rust-hosted process rendered `kind=task module=<no-task>` -- which reads
     /// as a BEAM process whose module went missing, i.e. as a VM bug, rather
     /// than as a process whose execution owner is a Rust host that the report
@@ -5712,16 +5991,16 @@ mod tests {
     #[test]
     fn wedge_snapshot_reports_a_queued_signal_instead_of_an_empty_mailbox() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
-        let parked = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let parked = scheduler.test_admit_resident(SpawnOpts::default());
+        let linker = scheduler.test_admit_resident(SpawnOpts::default());
 
         scheduler
-            .process_table_mut()
-            .get_mut(&parked)
-            .expect("freshly spawned resident")
-            .push_signal(dreamvm_process::Signal::Link {
-                from: linker.clone(),
-            });
+            .test_with_resident_mut_preserving_membership(&parked, |process| {
+                process.push_signal(dreamvm_process::Signal::Link {
+                    from: linker.clone(),
+                });
+            })
+            .expect("freshly spawned resident");
 
         let snapshot = Scheduler::render_process_snapshot(&mut scheduler);
         let line = snapshot
@@ -5796,7 +6075,7 @@ mod tests {
     #[test]
     fn abnormal_port_exit_revokes_the_non_trapping_owner_exactly_once() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let pid = sched.test_admit_resident(SpawnOpts::default());
         let owner = sched
             .capture_resource_owner(&pid)
             .expect("new process has an owner capability");
@@ -5811,7 +6090,7 @@ mod tests {
 
         sched.deliver_port_exit_signal(&port, &pid, reason);
 
-        assert!(!sched.process_table().is_alive(&pid));
+        assert!(!sched.is_alive(&pid));
         assert_eq!(
             down_rx
                 .recv_timeout(std::time::Duration::from_secs(1))
@@ -5853,11 +6132,11 @@ mod tests {
         let (down_tx, down_rx) = mpsc::channel();
         let resource =
             Resource::new_owned(PortOwnerProbe(down_tx), &owner).expect("track native host owner");
-        sched.process_table_mut().send(&pid, Term::from(1_i64));
+        sched.test_with_resident_ops(|residents| residents.send(&pid, Term::from(1_i64)));
 
         let _ = sched.run_one();
 
-        assert!(!sched.process_table().is_alive(&pid));
+        assert!(!sched.is_alive(&pid));
         assert_eq!(
             down_rx
                 .recv_timeout(std::time::Duration::from_secs(1))
@@ -5890,9 +6169,10 @@ mod tests {
             0,
             "fresh scheduler must have no runnable tasks"
         );
-        assert!(
-            !sched.process_table().is_empty(),
-            "process table hosts the internal ETS-owner pid on init"
+        assert_eq!(
+            sched.test_resident_count(),
+            1,
+            "the scheduler retains its internal ETS-owner resident"
         );
     }
 
@@ -5903,12 +6183,10 @@ mod tests {
 
         let clock = sched.enable_virtual_clock();
         clock.freeze();
-        let now = u64::try_from(
-            sched.env.vm_registries.virtual_clock.mono_ns().max(0) / 1_000_000,
-        )
-        .unwrap();
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-        sched.kernel.arm_receive_timer(&pid, now + 125, 0);
+        let now = u64::try_from(sched.env.vm_registries.virtual_clock.mono_ns().max(0) / 1_000_000)
+            .unwrap();
+        let pid = sched.test_admit_resident(SpawnOpts::default());
+        sched.test_arm_receive_timer(&pid, now + 125, 0);
 
         assert_eq!(
             sched.time_until_next_timer(),
@@ -5943,10 +6221,7 @@ mod tests {
         );
 
         assert_eq!(sched.process_count(), 1, "one task must be enqueued");
-        assert!(
-            sched.process_table().contains(&pid),
-            "pid must be in process table"
-        );
+        assert!(sched.test_contains_resident(&pid), "pid must be resident");
     }
 
     #[test]
@@ -5956,10 +6231,7 @@ mod tests {
         let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
         let mut schedulers = set.into_schedulers();
         let mut scheduler = schedulers.remove(0);
-        let home = scheduler
-            .process_table()
-            .scheduler_home()
-            .expect("the scheduler set installs a fixed home");
+        let home = scheduler.scheduler_id().get() as usize - 1;
 
         let placed = loop {
             let pid = scheduler.spawn(
@@ -6004,7 +6276,7 @@ mod tests {
         };
 
         for stage in [
-            DirectAdmissionFailpoint::AfterPoolCapacity,
+            DirectAdmissionFailpoint::BeforeProcessReservation,
             DirectAdmissionFailpoint::AfterProcessReservation,
             DirectAdmissionFailpoint::AfterPlacementReservation,
             DirectAdmissionFailpoint::BeforePublication,
@@ -6014,23 +6286,16 @@ mod tests {
             let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
             let mut schedulers = set.into_schedulers();
             let mut scheduler = schedulers.remove(0);
-            let baseline_live = scheduler.process_table().live_pids();
-            let baseline_admission = scheduler
-                .process_table()
-                .fault_inject_admitted_process_count();
+            let baseline_live = scheduler.test_resident_pids();
+            let baseline_admission = scheduler.test_resident_count() as u32;
             let baseline_tasks = scheduler.process_count();
-            let baseline_pending_limits = scheduler
-                .process_table()
-                .has_pending_work_limited_processes();
             let opts = SpawnOpts {
                 pending_work_limits: dreamvm_process::PendingWorkLimits::new()
                     .try_with_pending_messages(1)
                     .expect("one is a finite pending-message limit"),
                 ..SpawnOpts::default()
             };
-            scheduler
-                .process_table()
-                .set_max_processes(baseline_admission + 1);
+            scheduler.set_max_processes(baseline_admission + 1);
 
             arm_direct_admission_failpoint(stage);
             let error = scheduler
@@ -6045,51 +6310,32 @@ mod tests {
                 .expect_err("the selected direct-admission stage must stop");
             assert_eq!(error, DirectSpawnError::SystemLimit);
             assert_eq!(
-                scheduler
-                    .process_table()
-                    .fault_inject_admitted_process_count(),
+                scheduler.test_resident_count() as u32,
                 baseline_admission,
                 "{stage:?} must return exactly its +P reservation"
             );
             assert_eq!(
-                scheduler.process_table().live_pids(),
+                scheduler.test_resident_pids(),
                 baseline_live,
                 "{stage:?} must publish no live pid"
             );
             assert_eq!(scheduler.process_count(), baseline_tasks);
             assert!(!scheduler.has_runnable_work());
-            assert_eq!(
-                scheduler
-                    .process_table()
-                    .has_pending_work_limited_processes(),
-                baseline_pending_limits
-            );
-            assert!(
-                scheduler
-                    .process_table_mut()
-                    .pids_with_spawn_intents()
-                    .is_empty()
-            );
-
             if let Some(abandoned) = take_abandoned_direct_pid() {
-                assert!(!scheduler.process_table().contains(&abandoned));
-                assert!(!scheduler.process_table().is_alive(&abandoned));
-                assert_eq!(scheduler.process_table().inbox_owner(&abandoned), None);
-                assert!(!scheduler.has_task(&abandoned));
+                assert!(!scheduler.test_contains_resident(&abandoned));
+                assert!(!scheduler.is_alive(&abandoned));
+                assert!(scheduler.test_resolve_resident_route(&abandoned).is_err());
                 assert_eq!(scheduler.migration_override().get(&abandoned), None);
                 if matches!(
                     stage,
                     DirectAdmissionFailpoint::AfterPlacementReservation
                         | DirectAdmissionFailpoint::BeforePublication
                 ) {
-                    let home = scheduler
-                        .process_table()
-                        .scheduler_home()
-                        .expect("scheduler set installs a home");
+                    let home = scheduler.scheduler_id().get() as usize - 1;
                     assert_ne!(
                         crate::scheduler_set::home_index(
                             &abandoned,
-                            scheduler.process_table().identity_domain(),
+                            scheduler.vm_identity_domain(),
                             2,
                         ),
                         Some(home),
@@ -6097,7 +6343,7 @@ mod tests {
                     );
                 }
             } else {
-                assert_eq!(stage, DirectAdmissionFailpoint::AfterPoolCapacity);
+                assert_eq!(stage, DirectAdmissionFailpoint::BeforeProcessReservation);
             }
 
             // A successful admission under the one remaining slot proves the
@@ -6114,30 +6360,30 @@ mod tests {
                 )
                 .expect("the returned +P slot must be immediately reusable");
             assert_eq!(
-                scheduler
-                    .process_table()
-                    .fault_inject_admitted_process_count(),
+                scheduler.test_resident_count() as u32,
                 baseline_admission + 1
             );
-            let home = scheduler
-                .process_table()
-                .scheduler_home()
-                .expect("scheduler set installs a home");
-            assert!(scheduler.process_table().contains(&admitted));
-            assert!(scheduler.process_table().is_alive(&admitted));
-            assert_eq!(scheduler.process_table().inbox_owner(&admitted), Some(home));
-            assert!(scheduler.has_task(&admitted));
+            let home = scheduler.scheduler_id().get() as usize - 1;
+            assert!(scheduler.test_contains_resident(&admitted));
+            assert!(scheduler.is_alive(&admitted));
+            assert!(matches!(
+                scheduler
+                    .test_resolve_resident_route(&admitted)
+                    .expect("admitted process has a route")
+                    .state(),
+                dreamvm_process::ResolvedPidRouteState::Active { home: route_home }
+                    if route_home == home
+            ));
             assert!(scheduler.has_runnable_work());
             assert!(
                 scheduler
-                    .process_table()
-                    .has_pending_work_limited_processes()
+                    .test_with_resident(&admitted, |process| {
+                        !process.pending_work_limits().is_empty()
+                    })
+                    .unwrap_or(false)
             );
-            let base_home = crate::scheduler_set::home_index(
-                &admitted,
-                scheduler.process_table().identity_domain(),
-                2,
-            );
+            let base_home =
+                crate::scheduler_set::home_index(&admitted, scheduler.vm_identity_domain(), 2);
             assert_eq!(
                 scheduler.migration_override().get(&admitted),
                 (base_home != Some(home)).then_some(home)
@@ -6158,14 +6404,10 @@ mod tests {
         let atom_table = AtomTable::default();
         let (module, function) = trivial_module(&atom_table, "reserved_boot_driver", 42);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
-        let baseline_live = scheduler.process_table().live_pids();
-        let baseline_admission = scheduler
-            .process_table()
-            .fault_inject_admitted_process_count();
+        let baseline_live = scheduler.test_resident_pids();
+        let baseline_admission = scheduler.test_resident_count() as u32;
         let baseline_tasks = scheduler.process_count();
-        scheduler
-            .process_table()
-            .set_max_processes(baseline_admission + 1);
+        scheduler.set_max_processes(baseline_admission + 1);
 
         arm_direct_admission_failpoint(DirectAdmissionFailpoint::BeforePublication);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6183,19 +6425,13 @@ mod tests {
         );
         let abandoned = take_abandoned_direct_pid().expect("reserved pid was captured");
 
-        assert_eq!(scheduler.process_table().live_pids(), baseline_live);
-        assert_eq!(
-            scheduler
-                .process_table()
-                .fault_inject_admitted_process_count(),
-            baseline_admission
-        );
+        assert_eq!(scheduler.test_resident_pids(), baseline_live);
+        assert_eq!(scheduler.test_resident_count() as u32, baseline_admission);
         assert_eq!(scheduler.process_count(), baseline_tasks);
         assert!(!scheduler.has_runnable_work());
-        assert!(!scheduler.process_table().contains(&abandoned));
-        assert!(!scheduler.process_table().is_alive(&abandoned));
-        assert_eq!(scheduler.process_table().inbox_owner(&abandoned), None);
-        assert!(!scheduler.has_task(&abandoned));
+        assert!(!scheduler.test_contains_resident(&abandoned));
+        assert!(!scheduler.is_alive(&abandoned));
+        assert!(scheduler.test_resolve_resident_route(&abandoned).is_err());
         assert_eq!(scheduler.migration_override().get(&abandoned), None);
 
         let admitted = scheduler
@@ -6208,11 +6444,9 @@ mod tests {
                 SpawnOpts::default(),
             )
             .expect("prepared boot rollback returns its exact +P slot");
-        assert!(scheduler.process_table().contains(&admitted));
+        assert!(scheduler.test_contains_resident(&admitted));
         assert_eq!(
-            scheduler
-                .process_table()
-                .fault_inject_admitted_process_count(),
+            scheduler.test_resident_count() as u32,
             baseline_admission + 1
         );
     }
@@ -6240,6 +6474,11 @@ mod tests {
                 RunResult::Exited(_, ExitReason::Normal, ref value) if value.as_int() == Some(42)
             ));
             scheduler
+                .kernel
+                .test_shutdown_residents_contained()
+                .expect("the claimed scheduler thread drains its resident graph");
+            assert_eq!(scheduler.test_resident_count(), 0);
+            scheduler
         })
         .join()
         .expect("scheduler thread must not panic");
@@ -6266,7 +6505,7 @@ mod tests {
             SpawnOpts::default(),
         );
 
-        // run() drains the entire pool; always returns Drained.
+        // run() drains every Store lane; always returns Drained.
         let result = sched.run();
         assert!(
             matches!(result, RunResult::Drained),
@@ -6276,11 +6515,11 @@ mod tests {
         assert_eq!(
             sched.process_count(),
             0,
-            "pool must be empty after process exits"
+            "Store run lanes must be empty after process exits"
         );
         assert!(
-            !sched.process_table().contains(&pid),
-            "process must be removed from table on exit"
+            !sched.test_contains_resident(&pid),
+            "process must be removed on exit"
         );
     }
 
@@ -6311,27 +6550,25 @@ mod tests {
 
         // The timer target: a process we park in Waiting so it stays in the
         // table and does not run/exit before the timer fires.
-        let target_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let target_pid = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("target live")
-            .status = ProcessStatus::Waiting;
+            .test_with_resident_mut_rescheduled(&target_pid, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("target live");
 
         // Register a due-now timer targeting the parked process. Delay 0 means
         // `now_ms()` (any value) is already >= the deadline.
         let now = dreamvm_timer::now_ms();
-        let target = sched
-            .process_table()
-            .resident_pid(&target_pid)
-            .expect("timer target remains resident");
-        let timer_ref = sched.process_table_mut().timers_mut().start(
-            now,
-            0,
-            dreamvm_term::OffHeapTerm::detach(&Term::pid(target)),
-            dreamvm_term::OffHeapTerm::detach(&Term::from(99i64)),
-            dreamvm_timer::DeliveryKind::Wrapped,
-        );
+        let timer_ref = sched.test_with_resident_ops(|residents| {
+            residents.start_timer(
+                now,
+                0,
+                dreamvm_term::OffHeapTerm::detach(&Term::pid(target_pid.clone())),
+                dreamvm_term::OffHeapTerm::detach(&Term::from(99i64)),
+                dreamvm_timer::DeliveryKind::Wrapped,
+            )
+        });
 
         // Concurrent activity: a worker that runs and exits. Driving it calls
         // run_one, which expires the due timer.
@@ -6346,11 +6583,9 @@ mod tests {
         let _ = sched.run();
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
-        let proc = sched
-            .process_table()
-            .get(&target_pid)
+        let msgs = sched
+            .test_with_resident(&target_pid, |process| process.inbox.peek_all())
             .expect("target must still be live (it was parked, not run)");
-        let msgs = proc.inbox.peek_all();
         let msg = msgs.first().expect("timer must deliver a timeout message");
         match msg.view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
@@ -6375,9 +6610,12 @@ mod tests {
 
         // And the target must have been flipped Waiting -> Runnable by the
         // timeout delivery (the wakeup path).
-        assert_ne!(
-            proc.status,
-            ProcessStatus::Waiting,
+        assert!(
+            sched
+                .test_with_resident(&target_pid, |process| {
+                    process.status != ProcessStatus::Waiting
+                })
+                .expect("target remains resident"),
             "a delivered timeout must wake the parked target"
         );
     }
@@ -6522,7 +6760,11 @@ mod tests {
             "trivial process must exit cleanly; got: {:?}",
             result
         );
-        assert_eq!(sched.process_count(), 0, "pool must be empty after exit");
+        assert_eq!(
+            sched.process_count(),
+            0,
+            "Store lanes must be empty after exit"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -6578,10 +6820,8 @@ mod tests {
         );
 
         let reds = sched
-            .process_table()
-            .get(&pid)
-            .expect("yielded process is still live")
-            .reductions;
+            .test_with_resident(&pid, |process| process.reductions)
+            .expect("yielded process is still live");
         let budget = LatencyPolicy::SLOT_BUDGET as u64;
         assert!(
             reds > budget,
@@ -6836,7 +7076,7 @@ mod tests {
         let module_name = module.name.clone();
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let live_before = sched.process_table().live_pids();
+        let live_before = sched.test_resident_pids();
         let error = sched
             .try_spawn(
                 module,
@@ -6861,7 +7101,7 @@ mod tests {
             0,
             "undefined-function spawn must not enqueue a runnable task"
         );
-        assert_eq!(sched.process_table().live_pids(), live_before);
+        assert_eq!(sched.test_resident_pids(), live_before);
         assert!(matches!(sched.run_one(), RunResult::Drained));
     }
 
@@ -6960,13 +7200,12 @@ mod tests {
     /// A priority change made while a process is runnable takes effect on its
     /// next re-enqueue, matching C BEAM (`erts_set_process_priority` updates
     /// the state word; `enqueue_process` reads it on the next requeue --
-    /// `erl_process.c:9456-9470`, `:3953-3971`). DREAM syncs `Task.priority`
-    /// from the process flags at the yield/wake re-enqueue.
+    /// `erl_process.c:9456-9470`, `:3953-3971`). DREAM's Store reads the
+    /// process flag when it selects the yield or wake lane.
     ///
     /// Two Normal spinners round-robin in the Normal queue. Once spinner_a is
     /// raised to High, after its next yield it re-enqueues at High and is then
-    /// always picked before spinner_b. Without the flag->task sync, spinner_a
-    /// would stay in the Normal queue and keep round-robining with spinner_b.
+    /// always picked before spinner_b.
     #[test]
     fn priority_change_reflected_on_next_reenqueue() {
         use dreamvm_process::ProcessPriority;
@@ -7025,53 +7264,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn park_blocks_process_wake_unblocks_it() {
-        use dreamvm_interp::{LatencyPolicy, ProcessImpl};
-        let atom_table = AtomTable::default();
-        let mut pool: crate::pool::Pool<LatencyPolicy> = crate::pool::Pool::new();
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let pid = domain.mint_pid(42, 0).expect("active test VM domain");
-
-        // Build a minimal task and enqueue it at Normal priority.
-        let interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
-        let module = Arc::new({
-            let name = atom_table.intern("smoke").unwrap();
-            DreamModule::with_defaults(
-                name,
-                vec![],
-                vec![Instruction::Return],
-                dreamvm_ir::LabelOffsets::from_iter([(Label(1), 0)]),
-            )
-        });
-        let task = Task::new(pid.clone(), interp, module, Priority::Normal);
-        pool.enqueue(pid.clone(), task, Priority::Normal);
-
-        // Dequeue to simulate the scheduler picking the process.
-        let dequeued = pool.dequeue();
-        assert_eq!(dequeued, Some(pid.clone()), "process must be dequeued");
-
-        // Park it (it's been dequeued; task stays in map but not in run queue).
-        pool.park(&pid);
-
-        // Another dequeue must return None (nothing runnable).
-        assert!(
-            pool.dequeue().is_none(),
-            "parked process must not appear in run queue"
-        );
-
-        // Wake it: re-enqueues at stored priority.
-        pool.wake(pid.clone());
-
-        // Now it's runnable again.
-        assert_eq!(
-            pool.dequeue(),
-            Some(pid),
-            "woken process must be dequeued again"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // apply_dist_events tests (task #5 chunk 2 audit T1)
     // -----------------------------------------------------------------------
@@ -7093,25 +7285,22 @@ mod tests {
             .expect("valid reference in the scheduler VM")
     }
 
-    /// Spawn a process into the scheduler's process table and set its status to
+    /// Admit a process and set its status to
     /// `Waiting` so that `deliver_external` will flip it to `Runnable` and
     /// record a wakeup entry. Returns the spawned exact DREAM pid.
-    ///
-    /// Using `process_table_mut().spawn()` (not `Scheduler::spawn`) avoids
-    /// needing a full `DreamModule` just to get a pid into the table.
     fn spawn_waiting_pid(sched: &mut Scheduler) -> DreamPid {
         use dreamvm_process::{ProcessStatus, SpawnOpts};
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let pid = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("freshly spawned")
-            .status = ProcessStatus::Waiting;
+            .test_with_resident_mut_rescheduled(&pid, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("freshly admitted");
         pid
     }
 
-    /// Recover the authority-bearing identity for a process known to be
-    /// resident in this scheduler's table.
+    /// Clone the identity of a process known to be resident in this scheduler's
+    /// Store.
     fn resident_pid(_sched: &Scheduler, pid: &DreamPid) -> DreamPid {
         pid.clone()
     }
@@ -7123,8 +7312,7 @@ mod tests {
     /// the canonical node/creation fields.
     fn absent_local_pid(sched: &Scheduler, pid: &ErlPid) -> DreamPid {
         sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(pid.id(), pid.serial())
             .expect("active scheduler identity domain")
     }
@@ -7151,10 +7339,15 @@ mod tests {
             trace_token: None,
         }]);
 
-        let proc = sched.process_table().get(&pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "Send must land in mailbox");
+        assert_eq!(
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
+            1,
+            "Send must land in mailbox"
+        );
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "Send to Waiting process must record a wakeup"
         );
     }
@@ -7168,7 +7361,7 @@ mod tests {
 
         let dead = make_erl_pid_remote("nonode@nohost");
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: absent_local_pid(&sched, &dead),
@@ -7177,7 +7370,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "Send to dead pid must not record a wakeup"
         );
     }
@@ -7193,8 +7386,7 @@ mod tests {
         let pid = spawn_waiting_pid(&mut sched);
         let registered_pid = resident_pid(&sched, &pid);
         sched
-            .process_table_mut()
-            .register_name(name_idx, registered_pid)
+            .test_with_resident_ops(|residents| residents.register_name(name_idx, registered_pid))
             .unwrap();
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
@@ -7203,8 +7395,13 @@ mod tests {
             trace_token: None,
         }]);
 
-        let proc = sched.process_table().get(&pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "RegSend must land in mailbox");
+        assert_eq!(
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
+            1,
+            "RegSend must land in mailbox"
+        );
     }
 
     /// `apply_dist_events` with `DistEvent::RegSend` to an unregistered name
@@ -7215,7 +7412,7 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "nobody_registered_this".to_string(),
@@ -7223,9 +7420,9 @@ mod tests {
             trace_token: None,
         }]);
 
-        // No process table entry, no wakeup -- just a silent drop.
+        // No resident or wake nomination, just a silent drop.
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "RegSend to unknown name must not record a wakeup"
         );
     }
@@ -7256,8 +7453,11 @@ mod tests {
             trace_token: None,
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
-        let sig = proc.next_signal().expect("Exit signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.next_signal().expect("Exit signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(
                 sig,
@@ -7286,7 +7486,7 @@ mod tests {
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::Exit {
             to: absent_local_pid(&sched, &dead),
@@ -7297,7 +7497,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "Exit to dead pid must not record a wakeup"
         );
     }
@@ -7320,14 +7520,17 @@ mod tests {
             from: DreamPid::external(from),
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
-        let sig = proc.next_signal().expect("Link signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.next_signal().expect("Link signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(sig, Signal::Link { .. }),
             "DistEvent::Link must push Signal::Link; got {sig:?}"
         );
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "Link to Waiting process must record a wakeup"
         );
     }
@@ -7346,7 +7549,7 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::Link {
             to: absent_local_pid(&sched, &dead),
@@ -7354,13 +7557,11 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "Link to dead pid must not record a wakeup"
         );
         assert_eq!(
-            sched
-                .process_table_mut()
-                .take_pending_dist_relationship_noprocs(),
+            sched.dist_outbox().take_relationship_noprocs(),
             vec![PendingDistRelationshipNoproc::Link {
                 local: absent_local_pid(&sched, &dead),
                 remote: DreamPid::external(from),
@@ -7387,14 +7588,19 @@ mod tests {
             by: DreamPid::external(watcher),
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
-        let sig = proc.next_signal().expect("Monitor signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process
+                    .next_signal()
+                    .expect("Monitor signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(sig, Signal::Monitor { .. }),
             "DistEvent::MonitorP must push Signal::Monitor; got {sig:?}"
         );
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "MonitorP to Waiting process must record a wakeup"
         );
     }
@@ -7416,7 +7622,7 @@ mod tests {
         let ref_ = make_local_ref(&sched, 91);
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::MonitorP {
             to: absent_local_pid(&sched, &dead),
@@ -7427,7 +7633,7 @@ mod tests {
 
         // No wakeup (the dead pid has no process entry).
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "MonitorP to dead pid must not produce a wakeup"
         );
 
@@ -7475,7 +7681,7 @@ mod tests {
 
         assert!(
             sched.take_pending_dist_replies().is_empty(),
-            "a noproc reply from the old peer pool must not reach a new incarnation"
+            "a noproc reply from the old peer connection must not reach a new incarnation"
         );
     }
 
@@ -7494,9 +7700,9 @@ mod tests {
 
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 71);
-        let watched_node = sched.process_table().local_node();
+        let watched_node = sched.test_with_resident_ops(|residents| residents.local_node());
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPName {
             name: "no_such_name".to_string(),
@@ -7540,13 +7746,14 @@ mod tests {
         let target = spawn_waiting_pid(&mut sched);
         let registered_target = resident_pid(&sched, &target);
         sched
-            .process_table_mut()
-            .register_name(name_idx, registered_target)
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name_idx, registered_target)
+            })
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 72);
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPName {
             name: "live_server".to_string(),
@@ -7559,8 +7766,13 @@ mod tests {
             sched.take_pending_dist_replies().is_empty(),
             "a live name-target monitor must NOT push a noproc reply"
         );
-        let proc = sched.process_table_mut().get_mut(&target).unwrap();
-        let sig = proc.next_signal().expect("Monitor signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process
+                    .next_signal()
+                    .expect("Monitor signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(sig, Signal::Monitor { .. }),
             "MonitorPName to a live name must push Signal::Monitor; got {sig:?}"
@@ -7585,13 +7797,14 @@ mod tests {
         let target = spawn_waiting_pid(&mut sched);
         let registered_target = resident_pid(&sched, &target);
         sched
-            .process_table_mut()
-            .register_name(name_idx, registered_target)
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name_idx, registered_target)
+            })
             .unwrap();
         let from = make_erl_pid_remote("remote@host");
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "exit_target".to_string(),
@@ -7600,8 +7813,11 @@ mod tests {
             trace_token: None,
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&target).unwrap();
-        let sig = proc.next_signal().expect("Exit signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.next_signal().expect("Exit signal must be queued")
+            })
+            .unwrap();
         match sig {
             Signal::Exit {
                 link_exit, reason, ..
@@ -7638,15 +7854,14 @@ mod tests {
         let named = spawn_waiting_pid(&mut sched);
         let registered = resident_pid(&sched, &named);
         sched
-            .process_table_mut()
-            .register_name(name_idx, registered)
+            .test_with_resident_ops(|residents| residents.register_name(name_idx, registered))
             .unwrap();
 
         let owner = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 91);
-        sched
-            .process_table_mut()
-            .insert_alias(alias_ref.clone(), owner.clone());
+        sched.test_with_resident_ops(|residents| {
+            residents.insert_alias(alias_ref.clone(), owner.clone())
+        });
 
         let from = DreamPid::external(make_erl_pid_remote("remote@host"));
         let reason = || Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
@@ -7677,11 +7892,12 @@ mod tests {
 
         for (pid, what) in [(&named, "RegExit"), (&owner, "AliasExit")] {
             let sig = sched
-                .process_table_mut()
-                .get_mut(pid)
-                .expect("target resident")
-                .next_signal()
-                .unwrap_or_else(|| panic!("{what} must queue an Exit signal"));
+                .test_with_resident_mut_preserving_membership(pid, |process| {
+                    process
+                        .next_signal()
+                        .unwrap_or_else(|| panic!("{what} must queue an Exit signal"))
+                })
+                .expect("target resident");
             match sig {
                 Signal::Exit {
                     trace_token: Some(token),
@@ -7711,7 +7927,7 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "nobody".to_string(),
@@ -7721,7 +7937,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "RegExit to an unregistered name must not record a wakeup"
         );
         assert!(
@@ -7744,13 +7960,13 @@ mod tests {
 
         let owner = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 81);
-        sched
-            .process_table_mut()
-            .insert_alias(alias_ref.clone(), owner.clone());
+        sched.test_with_resident_ops(|residents| {
+            residents.insert_alias(alias_ref.clone(), owner.clone())
+        });
         let from = make_erl_pid_remote("remote@host");
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::AliasExit {
             alias: local_fixture_ref(&sched, &alias_ref),
@@ -7760,8 +7976,11 @@ mod tests {
             trace_token: None,
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&owner).unwrap();
-        let sig = proc.next_signal().expect("Exit signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&owner, |process| {
+                process.next_signal().expect("Exit signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(
                 sig,
@@ -7785,7 +8004,7 @@ mod tests {
         let alias_ref = make_local_ref(&sched, 82); // never inserted into alias_table
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::AliasExit {
             alias: local_fixture_ref(&sched, &alias_ref),
@@ -7796,7 +8015,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "AliasExit to an absent alias must not record a wakeup"
         );
     }
@@ -7810,9 +8029,9 @@ mod tests {
         let mut sibling = schedulers.remove(0);
         let owner = spawn_waiting_pid(&mut sibling);
         let alias_ref = make_local_ref(&sibling, 85);
-        sibling
-            .process_table_mut()
-            .insert_alias(alias_ref.clone(), owner.clone());
+        sibling.test_with_resident_ops(|residents| {
+            residents.insert_alias(alias_ref.clone(), owner.clone())
+        });
 
         primary.apply_dist_events(vec![DistEvent::AliasSend {
             alias: local_fixture_ref(&primary, &alias_ref),
@@ -7820,13 +8039,14 @@ mod tests {
             priority: false,
             trace_token: None,
         }]);
-        sibling.process_table_mut().ingest(&owner);
+        sibling.test_with_resident_ops(|residents| residents.ingest(&owner));
         let signal = sibling
-            .process_table_mut()
-            .get_mut(&owner)
-            .expect("sibling alias owner")
-            .next_signal()
-            .expect("alias reply routed through the owner producer");
+            .test_with_resident_mut_preserving_membership(&owner, |process| {
+                process
+                    .next_signal()
+                    .expect("alias reply routed through the owner producer")
+            })
+            .expect("sibling alias owner");
         assert!(matches!(signal, Signal::AliasMsg { .. }));
     }
 
@@ -7852,15 +8072,13 @@ mod tests {
         };
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.process_table_mut().insert_channel_alias(
+        sched.test_insert_channel_alias(
             alias.clone(),
             CompletionSender::new_monitored(move |outcome| {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
             }),
         );
-        sched
-            .process_table_mut()
-            .establish_off_vm_remote_channel_monitor(&call);
+        sched.dist_outbox().establish_off_vm_channel_monitor(&call);
         let reply = Term::from(42i64);
         let late = Term::from(99i64);
 
@@ -7893,9 +8111,7 @@ mod tests {
             "the first reply must complete the caller and later events must drop"
         );
         assert_eq!(
-            sched
-                .process_table_mut()
-                .take_pending_off_vm_remote_channel_demonitors(),
+            sched.dist_outbox().take_off_vm_channel_demonitors(),
             vec![PendingOffVmRemoteChannelDemonitor {
                 target_node: erly_symbols::NodeName::parse("remote@host").unwrap(),
                 ref_: alias,
@@ -7919,29 +8135,33 @@ mod tests {
         let replacement = spawn_waiting_pid(&mut sched);
         let registered_target = resident_pid(&sched, &target);
         sched
-            .process_table_mut()
-            .register_name(name_idx.clone(), registered_target)
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name_idx.clone(), registered_target)
+            })
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 83);
 
-        sched.process_table_mut().bind_inbound_dist_name_monitor(
-            erly_symbols::NodeName::parse("watcher@host").unwrap(),
-            ref_.clone(),
-            target.clone(),
-        );
-        sched
-            .process_table_mut()
-            .get_mut(&target)
-            .unwrap()
-            .rare_mut()
-            .monitors_in
-            .insert(ref_.clone(), DreamPid::external(watcher));
-        assert!(sched.process_table_mut().unregister_name(&name_idx));
+        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+            name: "mon_target".to_string(),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_: ref_.clone(),
+            by: DreamPid::external(watcher),
+        }]);
+        let monitor = sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process
+                    .next_signal()
+                    .expect("the original name target receives the monitor")
+            })
+            .unwrap();
+        assert!(matches!(monitor, dreamvm_process::Signal::Monitor { .. }));
+        assert!(sched.test_with_resident_ops(|residents| residents.unregister_name(&name_idx)));
         let registered_replacement = resident_pid(&sched, &replacement);
         sched
-            .process_table_mut()
-            .register_name(name_idx, registered_replacement)
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name_idx, registered_replacement)
+            })
             .unwrap();
 
         sched.apply_dist_events(vec![DistEvent::DemonitorPName {
@@ -7951,22 +8171,20 @@ mod tests {
         }]);
 
         let signal = sched
-            .process_table_mut()
-            .get_mut(&target)
-            .unwrap()
-            .next_signal()
-            .expect("original target receives the demonitor signal");
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process
+                    .next_signal()
+                    .expect("original target receives the demonitor signal")
+            })
+            .unwrap();
         assert!(matches!(
             signal,
             dreamvm_process::Signal::Demonitor { ref_id } if ref_id == ref_
         ));
         assert_eq!(
             sched
-                .process_table()
-                .get(&replacement)
-                .unwrap()
-                .inbox
-                .signal_len(),
+                .test_with_resident(&replacement, |process| process.inbox.signal_len())
+                .unwrap(),
             0,
             "replacement owner must not receive the old monitor's demonitor"
         );
@@ -7995,19 +8213,21 @@ mod tests {
         use dreamvm_process::SpawnOpts;
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
+        sched
+            .kernel
+            .claim_resident_home()
+            .expect("the direct distribution drain runs on its Store home");
 
-        let watched = sched.process_table_mut().spawn(SpawnOpts::default());
+        let watched = sched.test_admit_resident(SpawnOpts::default());
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 64);
 
-        // Pre-populate monitors_in as the MonitorP drain path would.
-        sched
-            .process_table_mut()
-            .get_mut(&watched)
-            .unwrap()
-            .rare_mut()
-            .monitors_in
-            .insert(ref_.clone(), DreamPid::external(watcher));
+        sched.apply_dist_events(vec![DistEvent::MonitorP {
+            to: resident_pid(&sched, &watched),
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            ref_: ref_.clone(),
+            by: DreamPid::external(watcher),
+        }]);
 
         sched.apply_dist_events(vec![DistEvent::DemonitorP {
             to: resident_pid(&sched, &watched),
@@ -8019,12 +8239,13 @@ mod tests {
         );
 
         assert!(
-            !sched
-                .process_table()
-                .get(&watched)
-                .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
+            sched
+                .test_with_resident(&watched, |process| {
+                    !process
+                        .rare_opt()
+                        .is_some_and(|r| r.monitors_in.contains_key(&ref_))
+                })
+                .unwrap_or(false),
             "DemonitorP must remove the monitors_in entry"
         );
     }
@@ -8069,13 +8290,14 @@ mod tests {
             by: watcher.clone(),
         }]);
 
-        sibling.process_table_mut().ingest(&resident_target);
+        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
         let signal = sibling
-            .process_table_mut()
-            .get_mut(&resident_target)
-            .expect("sibling monitor target")
-            .next_signal()
-            .expect("monitor routed through the target producer");
+            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
+                process
+                    .next_signal()
+                    .expect("monitor routed through the target producer")
+            })
+            .expect("sibling monitor target");
         assert!(matches!(
             signal,
             Signal::Monitor { ref_id, by, .. } if ref_id == ref_ && by == watcher
@@ -8125,10 +8347,11 @@ mod tests {
         let ref_ = make_local_ref(&primary, 94);
 
         sibling
-            .process_table_mut()
-            .get_mut(&target)
-            .expect("sibling target remains resident")
-            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+            .test_with_resident_mut_rescheduled(&target, |process| {
+                process
+                    .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+            })
+            .expect("sibling target remains resident");
         primary.io.dist_inbox_routes = None;
         primary.apply_dist_events(vec![DistEvent::MonitorP {
             peer_node: peer_node.clone(),
@@ -8145,11 +8368,8 @@ mod tests {
         assert_eq!(replies[0].ref_, ref_);
         assert_eq!(
             sibling
-                .process_table()
-                .get(&target)
-                .expect("closed target remains resident for the race")
-                .inbox
-                .signal_len(),
+                .test_with_resident(&target, |process| process.inbox.signal_len())
+                .expect("closed target remains resident for the race"),
             0,
             "failed producer admission must not install a monitor"
         );
@@ -8165,9 +8385,12 @@ mod tests {
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 95);
-        let local_node = primary.process_table().local_node();
+        let local_node = primary.test_with_resident_ops(|residents| residents.local_node());
 
-        assert_eq!(primary.process_table().whereis_name(&name), None);
+        assert_eq!(
+            primary.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
         primary.io.dist_inbox_routes = None;
         primary.apply_dist_events(vec![DistEvent::MonitorPName {
             peer_node: peer_node.clone(),
@@ -8187,17 +8410,8 @@ mod tests {
         ));
         assert_eq!(replies[0].ref_, ref_.clone());
         assert!(
-            primary
-                .process_table_mut()
-                .take_pending_dist_name_monitor_binds()
-                .is_empty()
-        );
-        assert_eq!(
-            primary
-                .process_table_mut()
-                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
-            None,
-            "an absent name cannot create a monitor binding"
+            primary.dist_outbox().take_name_monitor_binds().is_empty(),
+            "an absent name cannot publish a monitor binding"
         );
     }
 
@@ -8210,18 +8424,18 @@ mod tests {
         let name = primary.atom_table().intern("closing_server").unwrap();
         let target = spawn_waiting_pid(&mut sibling);
         sibling
-            .process_table_mut()
-            .register_name(name, target.clone())
+            .test_with_resident_ops(|residents| residents.register_name(name, target.clone()))
             .expect("the sibling target owns the shared name");
         sibling
-            .process_table_mut()
-            .get_mut(&target)
-            .expect("sibling target remains resident")
-            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+            .test_with_resident_mut_rescheduled(&target, |process| {
+                process
+                    .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+            })
+            .expect("sibling target remains resident");
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 96);
-        let local_node = primary.process_table().local_node();
+        let local_node = primary.test_with_resident_ops(|residents| residents.local_node());
 
         primary.io.dist_inbox_routes = None;
         primary.apply_dist_events(vec![DistEvent::MonitorPName {
@@ -8242,26 +8456,13 @@ mod tests {
         ));
         assert_eq!(replies[0].ref_, ref_.clone());
         assert!(
-            primary
-                .process_table_mut()
-                .take_pending_dist_name_monitor_binds()
-                .is_empty(),
+            primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "failed producer admission cannot queue a connection binding"
         );
         assert_eq!(
-            primary
-                .process_table_mut()
-                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
-            None,
-            "failed producer admission cannot retain a name-monitor binding"
-        );
-        assert_eq!(
             sibling
-                .process_table()
-                .get(&target)
-                .expect("closed target remains resident for the race")
-                .inbox
-                .signal_len(),
+                .test_with_resident(&target, |process| process.inbox.signal_len())
+                .expect("closed target remains resident for the race"),
             0,
             "failed producer admission must not install a monitor"
         );
@@ -8285,19 +8486,17 @@ mod tests {
             from: linker.clone(),
         }]);
 
-        sibling.process_table_mut().ingest(&resident_target);
+        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
         let signal = sibling
-            .process_table_mut()
-            .get_mut(&resident_target)
-            .expect("sibling link target")
-            .next_signal()
-            .expect("link routed through the target producer");
+            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
+                process
+                    .next_signal()
+                    .expect("link routed through the target producer")
+            })
+            .expect("sibling link target");
         assert!(matches!(signal, Signal::Link { from } if from == linker));
         assert!(
-            primary
-                .process_table_mut()
-                .take_pending_dist_relationship_noprocs()
-                .is_empty(),
+            primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"
         );
     }
@@ -8320,13 +8519,14 @@ mod tests {
             ref_: ref_.clone(),
         }]);
 
-        sibling.process_table_mut().ingest(&resident_target);
+        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
         let signal = sibling
-            .process_table_mut()
-            .get_mut(&resident_target)
-            .expect("sibling demonitor target")
-            .next_signal()
-            .expect("demonitor routed through the target producer");
+            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
+                process
+                    .next_signal()
+                    .expect("demonitor routed through the target producer")
+            })
+            .expect("sibling demonitor target");
         assert!(matches!(signal, Signal::Demonitor { ref_id } if ref_id == ref_));
     }
 
@@ -8353,14 +8553,17 @@ mod tests {
             reason: off(reason),
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&watcher_pid).unwrap();
-        let sig = proc.next_signal().expect("Down signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
+                process.next_signal().expect("Down signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(sig, Signal::Down { .. }),
             "DistEvent::MonitorPExit must push Signal::Down; got {sig:?}"
         );
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "MonitorPExit to Waiting process must record a wakeup"
         );
     }
@@ -8378,7 +8581,7 @@ mod tests {
         let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::Process(absent_local_pid(
@@ -8390,7 +8593,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "MonitorPExit to dead pid must not record a wakeup"
         );
     }
@@ -8407,7 +8610,7 @@ mod tests {
         let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.process_table_mut().insert_channel_alias(
+        sched.test_insert_channel_alias(
             ref_.clone(),
             CompletionSender::new_monitored(move |outcome| {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
@@ -8425,11 +8628,11 @@ mod tests {
             *outcomes.lock().expect("outcome lock"),
             vec![Err(off(reason))]
         );
-        assert!(!sched.process_table().has_channel_alias(&ref_));
+        assert!(!sched.has_channel_alias(&ref_));
         assert!(
             sched
-                .process_table_mut()
-                .take_pending_off_vm_remote_channel_demonitors()
+                .dist_outbox()
+                .take_off_vm_channel_demonitors()
                 .is_empty(),
             "a terminal monitor exit must not send a redundant demonitor"
         );
@@ -8439,33 +8642,28 @@ mod tests {
     fn nodedown_finishes_unestablished_remote_call_before_reconnect() {
         use std::sync::{Arc, Mutex};
 
-        use dreamvm_process::{
-            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
-        };
+        use dreamvm_process::CompletionSender;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let ref_ = make_local_ref(&sched, 90);
-        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
         let peer = "remote@host".parse::<erly_symbols::Atom>().expect("atom");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.process_table_mut().insert_channel_alias(
-            ref_.clone(),
-            CompletionSender::new_monitored(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(outcome)
-            }),
-        );
         sched
-            .process_table_mut()
-            .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
-                ref_: ref_.clone(),
-                wire_watcher: DreamPid::external(ErlPid::new(local, 0, 90, 0)),
-                target: OffVmRemoteChannelTarget::Pid(DreamPid::external(ErlPid::new(
+            .eval_handle()
+            .try_request_call(
+                ref_.clone(),
+                CompletionSender::new_monitored(move |outcome| {
+                    outcomes_w.lock().expect("outcome lock").push(outcome)
+                }),
+                dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(ErlPid::new(
                     peer, 9, 0, 0,
                 ))),
-                action: OffVmRemoteAction::Call(off(Term::from(90i64))),
-            });
+                off(Term::from(90i64)),
+            )
+            .expect("off-VM call enters the scheduler");
+        let _ = sched.run_one();
 
         sched.apply_dist_events(vec![DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("remote@host").unwrap(),
@@ -8484,8 +8682,8 @@ mod tests {
         );
         assert!(
             sched
-                .process_table()
-                .pending_off_vm_remote_channel_monitors
+                .dist_outbox()
+                .take_off_vm_channel_monitors()
                 .is_empty()
         );
     }
@@ -8530,9 +8728,13 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let ref_ = make_local_ref(&sched, 91);
         let name = AtomIndex::pack(erly_symbols::Atom::known("dead_named_target"), 0, 0);
-        let node = AtomIndex::pack(sched.process_table().local_node(), 0, 0);
+        let node = AtomIndex::pack(
+            sched.test_with_resident_ops(|residents| residents.local_node()),
+            0,
+            0,
+        );
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
             target: absent_local_pid(&sched, &dead),
@@ -8541,10 +8743,13 @@ mod tests {
             registered_name: Some(name.clone()),
         });
 
-        let proc = sched.process_table_mut().get_mut(&watcher).unwrap();
-        let sig = proc
-            .next_signal()
-            .expect("a noproc Down must be queued for the watcher");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                process
+                    .next_signal()
+                    .expect("a noproc Down must be queued for the watcher")
+            })
+            .unwrap();
         match sig {
             Signal::Down {
                 ref_id,
@@ -8563,7 +8768,7 @@ mod tests {
             other => panic!("expected Signal::Down for the dead-target monitor; got {other:?}"),
         }
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "the watcher must be woken to drain its noproc DOWN"
         );
         assert_eq!(
@@ -8584,16 +8789,7 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 92);
-        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let dead_local = absent_local_pid(&sched, &dead);
-        sched
-            .process_table_mut()
-            .remember_inbound_dist_name_monitor(
-                peer_node.clone(),
-                ref_.clone(),
-                dead_local.clone(),
-            );
-
         sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
             target: dead_local.clone(),
             from: DreamPid::external(watcher.clone()),
@@ -8602,21 +8798,12 @@ mod tests {
         });
 
         assert_eq!(
-            sched
-                .process_table_mut()
-                .take_pending_dist_relationship_noprocs(),
+            sched.dist_outbox().take_relationship_noprocs(),
             vec![PendingDistRelationshipNoproc::Monitor {
                 local: dead_local,
                 watcher: DreamPid::external(watcher),
                 ref_: ref_.clone(),
             }]
-        );
-        assert_eq!(
-            sched
-                .process_table_mut()
-                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
-            None,
-            "the noproc reply retires a registered-name selection immediately"
         );
     }
 
@@ -8642,14 +8829,17 @@ mod tests {
             id: 42,
         }]);
 
-        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
-        let sig = proc.next_signal().expect("Unlink signal must be queued");
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.next_signal().expect("Unlink signal must be queued")
+            })
+            .unwrap();
         assert!(
             matches!(sig, Signal::Unlink { .. }),
             "DistEvent::Unlink must push Signal::Unlink; got {sig:?}"
         );
         assert!(
-            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            !sched.test_pending_wakeup_nominations().is_empty(),
             "Unlink to Waiting process must record a wakeup"
         );
     }
@@ -8667,7 +8857,7 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
 
         // Drain any init-time wakeups before the test event.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::Unlink {
             to: absent_local_pid(&sched, &dead),
@@ -8676,7 +8866,7 @@ mod tests {
         }]);
 
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            sched.test_pending_wakeup_nominations().is_empty(),
             "Unlink to dead pid must not record a wakeup"
         );
     }
@@ -8696,17 +8886,15 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Spawn a process and subscribe it to monitor_nodes (bare form).
-        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+        let subscriber = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&subscriber)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts::BARE);
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
+            })
+            .unwrap();
 
         // Drain init-time wakeups.
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
@@ -8719,13 +8907,15 @@ mod tests {
         // queue). No wakeup is expected (deliver_external transitions Waiting ->
         // Runnable internally when the process is Waiting, but the process was
         // just spawned and is Runnable by default, so no separate wakeup entry).
-        let proc = sched.process_table().get(&subscriber).unwrap();
+        let messages = sched
+            .test_with_resident(&subscriber, |process| process.inbox.peek_all())
+            .unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            messages.len(),
             1,
             "monitor_nodes subscriber must receive one {{nodeup, Node}} message"
         );
-        match proc.inbox.peek_all()[0].view() {
+        match messages[0].view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
                 let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
@@ -8751,29 +8941,32 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         // Arm a subscriber exactly as `Env::trap_signal(Sig::Winch)` does.
-        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&sub)
-            .unwrap()
-            .flags
-            .arm_kernel(dreamvm_messaging::KernelMask::SIGNALS);
-        sched
-            .process_table_mut()
-            .subscribe_signal(sub.clone(), "sigwinch");
-        sched.process_table_mut().take_pending_wakeups();
+            .test_with_resident_mut_preserving_membership(&sub, |process| {
+                process
+                    .flags
+                    .arm_kernel(dreamvm_messaging::KernelMask::SIGNALS);
+            })
+            .unwrap();
+        sched.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(sub.clone(), "sigwinch")
+        });
+        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         // The OS watcher would push the signal name; inject it and run the drain.
         sched.vm_registries().os_signal_inbox.push("sigwinch");
         sched.deliver_async_io_messages();
 
-        let proc = sched.process_table().get(&sub).unwrap();
+        let messages = sched
+            .test_with_resident(&sub, |process| process.inbox.peek_all())
+            .unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            messages.len(),
             1,
             "the trap_signal subscriber must receive one {{notify, sigwinch}} message"
         );
-        match proc.inbox.peek_all()[0].view() {
+        match messages[0].view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let notify_idx = sched.env.atom_table().intern("notify").unwrap();
                 let sig_idx = sched.env.atom_table().intern("sigwinch").unwrap();
@@ -8788,10 +8981,6 @@ mod tests {
             }
             other => panic!("expected {{notify, Sig}} 2-tuple; got {other:?}"),
         }
-        assert!(
-            !sched.process_table().has_pending_signal_arms(),
-            "the drain serviced (drained) the watcher-arm request"
-        );
     }
 
     #[test]
@@ -8799,20 +8988,17 @@ mod tests {
         use dreamvm_process::SpawnOpts;
 
         fn subscribe(scheduler: &mut Scheduler) -> DreamPid {
-            let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-            scheduler
-                .process_table_mut()
-                .subscribe_signal(pid.clone(), "sigwinch");
+            let pid = scheduler.test_admit_resident(SpawnOpts::default());
+            scheduler.test_with_resident_ops(|residents| {
+                residents.subscribe_signal(pid.clone(), "sigwinch")
+            });
             pid
         }
 
         fn message_count(scheduler: &Scheduler, pid: &DreamPid) -> usize {
             scheduler
-                .process_table()
-                .get(pid)
+                .test_with_resident(pid, |process| process.inbox.message_len())
                 .expect("subscriber remains live")
-                .inbox
-                .message_len()
         }
 
         let mut vm_a = make_scheduler_with_atom_table(AtomTable::default());
@@ -8846,15 +9032,14 @@ mod tests {
         use dreamvm_process::SpawnOpts;
 
         fn install_server(scheduler: &mut Scheduler) -> DreamPid {
-            let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let pid = scheduler.test_admit_resident(SpawnOpts::default());
             let name = scheduler
                 .env
                 .atom_table()
                 .intern("erl_signal_server")
                 .unwrap();
             scheduler
-                .process_table_mut()
-                .register_name(name, pid.clone())
+                .test_with_resident_ops(|residents| residents.register_name(name, pid.clone()))
                 .unwrap();
             pid
         }
@@ -8875,19 +9060,13 @@ mod tests {
         vm_b.deliver_async_io_messages();
         vm_a.deliver_async_io_messages();
         assert_eq!(
-            vm_a.process_table()
-                .get(&server_a)
-                .unwrap()
-                .inbox
-                .message_len(),
+            vm_a.test_with_resident(&server_a, |process| process.inbox.message_len())
+                .unwrap(),
             1
         );
         assert_eq!(
-            vm_b.process_table()
-                .get(&server_b)
-                .unwrap()
-                .inbox
-                .message_len(),
+            vm_b.test_with_resident(&server_b, |process| process.inbox.message_len())
+                .unwrap(),
             0
         );
     }
@@ -8909,16 +9088,16 @@ mod tests {
         let sibling = primary.new_sibling(SchedulerId(2));
         let independent = make_scheduler_with_atom_table(AtomTable::default());
 
-        let domain = primary.process_table().identity_domain();
+        let domain = primary.vm_identity_domain();
         assert!(domain.same_vm(primary.io.port_table.identity_domain()));
         assert!(primary.kernel.reply_scope().belongs_to(domain));
         assert!(domain.same_vm(primary.eval_handle().vm_identity_domain()));
-        assert!(domain.same_vm(sibling.process_table().identity_domain()));
+        assert!(domain.same_vm(sibling.vm_identity_domain()));
         assert!(domain.same_vm(sibling.io.port_table.identity_domain()));
         assert!(sibling.kernel.reply_scope().belongs_to(domain));
         assert!(domain.same_vm(sibling.eval_handle().vm_identity_domain()));
         assert!(
-            !domain.same_vm(independent.process_table().identity_domain()),
+            !domain.same_vm(independent.vm_identity_domain()),
             "independently constructed VMs must not alias at nonode@nohost/0"
         );
     }
@@ -8929,8 +9108,8 @@ mod tests {
         let sibling = primary.new_sibling(SchedulerId(2));
         let primary_handle = primary.eval_handle();
         let sibling_handle = sibling.eval_handle();
-        let primary_domain = primary.process_table().identity_domain();
-        let sibling_domain = sibling.process_table().identity_domain();
+        let primary_domain = primary.vm_identity_domain();
+        let sibling_domain = sibling.vm_identity_domain();
         let primary_port_domain = primary.io.port_table.identity_domain();
         let sibling_port_domain = sibling.io.port_table.identity_domain();
         let primary_reply_scope = primary.kernel.reply_scope();
@@ -8962,8 +9141,8 @@ mod tests {
                 "sibling retained handle",
                 sibling_handle.vm_identity_domain(),
             ),
-            ("primary process table", primary_domain),
-            ("sibling process table", sibling_domain),
+            ("primary process kernel", primary_domain),
+            ("sibling process kernel", sibling_domain),
             ("primary port table", primary_port_domain),
             ("sibling port table", sibling_port_domain),
         ] {
@@ -8981,14 +9160,14 @@ mod tests {
         assert!(primary_reply_scope.belongs_to(primary_domain));
         assert!(sibling_reply_scope.belongs_to(primary_domain));
         assert_eq!(
-            primary.process_table().local_node().as_str(),
+            primary.vm_identity_domain().wire_identity().node().as_str(),
             wire.node().as_str()
         );
         assert_eq!(
-            sibling.process_table().local_node().as_str(),
+            sibling.vm_identity_domain().wire_identity().node().as_str(),
             wire.node().as_str()
         );
-        assert!(primary.process_table().is_alive(&existing_pid));
+        assert!(primary.is_alive(&existing_pid));
     }
 
     #[test]
@@ -9072,69 +9251,63 @@ mod tests {
         // emulator only adds `node_type` when the subscriber passed a
         // `node_type` option). OTP: `dist.c::send_nodes_mon_msgs`,
         // `net_kernel.erl::monitor_nodes/2`.
-        let map_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let map_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&map_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: true,
-                node_type: NodeTypeOpt::None,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&map_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: true,
+                    node_type: NodeTypeOpt::None,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
         // A `monitor_nodes(true, #{node_type => all})` subscriber. OTP delivers
         // `#{node_type => visible}` with NO `connection_id` key.
-        let nt_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let nt_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&nt_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::All,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&nt_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::All,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
         // A legacy LIST subscriber `monitor_nodes(true, [connection_id])`. OTP
         // delivers the proplist `[{connection_id, CId}]`.
-        let list_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let list_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&list_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: false,
-                conn_id: true,
-                node_type: NodeTypeOpt::None,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&list_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: false,
+                    conn_id: true,
+                    node_type: NodeTypeOpt::None,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
         // An empty-options subscriber `monitor_nodes(true, #{})`: info_map set,
         // no other key. OTP delivers the EMPTY map `{nodeup, Node, #{}}`.
-        let empty_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let empty_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&empty_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::None,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&empty_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::None,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| {
+            residents.take_pending_wakeups();
+        });
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
@@ -9150,13 +9323,17 @@ mod tests {
 
         // Read a subscriber's single nodeup Info map as a Vec of (key,value).
         let read_map_info = |sched: &Scheduler, pid: &DreamPid| -> Vec<(Term, Term)> {
-            let proc = sched.process_table().get(pid).unwrap();
-            assert_eq!(
-                proc.inbox.message_len(),
-                1,
-                "subscriber gets exactly one nodeup"
-            );
-            match proc.inbox.peek_all()[0].view() {
+            let messages = sched
+                .test_with_resident(pid, |process| {
+                    assert_eq!(
+                        process.inbox.message_len(),
+                        1,
+                        "subscriber gets exactly one nodeup"
+                    );
+                    process.inbox.peek_all()
+                })
+                .unwrap();
+            match messages[0].view() {
                 ReprView::Tuple(elems) if elems.len() == 3 => {
                     assert!(
                         matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
@@ -9220,13 +9397,17 @@ mod tests {
         );
 
         // --- LIST subscriber `[connection_id]`: `[{connection_id, 42}]`.
-        let list_proc = sched.process_table().get(&list_sub).unwrap();
-        assert_eq!(
-            list_proc.inbox.message_len(),
-            1,
-            "list subscriber gets one nodeup"
-        );
-        match list_proc.inbox.peek_all()[0].view() {
+        let list_messages = sched
+            .test_with_resident(&list_sub, |process| {
+                assert_eq!(
+                    process.inbox.message_len(),
+                    1,
+                    "list subscriber gets one nodeup"
+                );
+                process.inbox.peek_all()
+            })
+            .unwrap();
+        match list_messages[0].view() {
             ReprView::Tuple(elems) if elems.len() == 3 => match elems[2].view() {
                 ReprView::Cons(head, tail) => {
                     assert!(
@@ -9286,51 +9467,47 @@ mod tests {
 
         // visible-only (the DEFAULT, no node_type option) -- must NOT see a
         // hidden node up/down.
-        let visible_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let visible_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&visible_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::Visible,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&visible_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::Visible,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
         // hidden-only -- must see the hidden node, Info reports `hidden`.
-        let hidden_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let hidden_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&hidden_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::Hidden,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&hidden_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::Hidden,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
         // all -- must see the hidden node, Info reports the ACTUAL type `hidden`.
-        let all_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let all_sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&all_sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::All,
-                reason: false,
-            });
+            .test_with_resident_mut_preserving_membership(&all_sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::All,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| {
+            residents.take_pending_wakeups();
+        });
 
         // A HIDDEN peer joins.
         sched.apply_dist_events(vec![DistEvent::NodeUp {
@@ -9345,11 +9522,8 @@ mod tests {
         // visible-only subscriber: NO message for a hidden node.
         assert_eq!(
             sched
-                .process_table()
-                .get(&visible_sub)
-                .unwrap()
-                .inbox
-                .message_len(),
+                .test_with_resident(&visible_sub, |process| process.inbox.message_len())
+                .unwrap(),
             0,
             "a visible-only monitor_nodes subscriber must NOT see a hidden node's nodeup"
         );
@@ -9357,13 +9531,17 @@ mod tests {
         // Helper: read the single message's node_type Info value (a 3-tuple with
         // a flat-map Info).
         let read_node_type = |sched: &Scheduler, pid: &DreamPid| -> Term {
-            let proc = sched.process_table().get(pid).unwrap();
-            assert_eq!(
-                proc.inbox.message_len(),
-                1,
-                "subscriber gets exactly one message"
-            );
-            match proc.inbox.peek_all()[0].view() {
+            let messages = sched
+                .test_with_resident(pid, |process| {
+                    assert_eq!(
+                        process.inbox.message_len(),
+                        1,
+                        "subscriber gets exactly one message"
+                    );
+                    process.inbox.peek_all()
+                })
+                .unwrap();
+            match messages[0].view() {
                 ReprView::Tuple(elems) if elems.len() == 3 => {
                     let pairs: Vec<(Term, Term)> = match elems[2].view() {
                         ReprView::Map(sm) => sm.iter().cloned().collect(),
@@ -9409,11 +9587,8 @@ mod tests {
         // visible-only: STILL no message (neither nodeup nor nodedown).
         assert_eq!(
             sched
-                .process_table()
-                .get(&visible_sub)
-                .unwrap()
-                .inbox
-                .message_len(),
+                .test_with_resident(&visible_sub, |process| process.inbox.message_len())
+                .unwrap(),
             0,
             "a visible-only subscriber must NOT see a hidden node's nodedown either"
         );
@@ -9421,13 +9596,17 @@ mod tests {
         let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
         // hidden-only subscriber: now has 2 messages (nodeup + nodedown); the
         // second is the nodedown reporting node_type => hidden.
-        let hidden_proc = sched.process_table().get(&hidden_sub).unwrap();
-        assert_eq!(
-            hidden_proc.inbox.message_len(),
-            2,
-            "hidden-only subscriber sees both the nodeup and the nodedown"
-        );
-        match hidden_proc.inbox.peek_all()[1].view() {
+        let hidden_messages = sched
+            .test_with_resident(&hidden_sub, |process| {
+                assert_eq!(
+                    process.inbox.message_len(),
+                    2,
+                    "hidden-only subscriber sees both the nodeup and the nodedown"
+                );
+                process.inbox.peek_all()
+            })
+            .unwrap();
+        match hidden_messages[1].view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
                     matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
@@ -9467,7 +9646,7 @@ mod tests {
     /// `ConnectionClosed` / a tick cause. Both still deliver `noconnection` to
     /// links/monitors -- this `nodedown_reason` info-field is the ONLY observable
     /// that separates the two. This pins the mapping at the scheduler fan-out
-    /// (the real ProcessTable + real message synthesis, no VM mock).
+    /// (the real resident Store plus real message synthesis, no VM mock).
     ///
     /// OTP source: `lib/kernel/src/net_kernel.erl` `disconnect_ctrlr`
     /// (`exit(Ctrlr, disconnect)`) + `m:net_kernel#nodedown_reasons`.
@@ -9480,20 +9659,20 @@ mod tests {
 
         // One subscriber with `#{node_type => all, nodedown_reason => true}` --
         // the shape that opts into the `nodedown_reason` Info key.
-        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        let sub = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&sub)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::All,
-                reason: true,
-            });
-        sched.process_table_mut().take_pending_wakeups();
+            .test_with_resident_mut_preserving_membership(&sub, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::All,
+                    reason: true,
+                });
+            })
+            .unwrap();
+        sched.test_with_resident_ops(|residents| {
+            residents.take_pending_wakeups();
+        });
 
         // Fire a FORCED disconnect first, then a PASSIVE drop. A monitor_nodes
         // subscriber sees every nodedown regardless of node, so the one mailbox
@@ -9522,13 +9701,17 @@ mod tests {
         // Pull the `nodedown_reason` value out of the nth `{nodedown, Node, Info}`
         // message's flat-map Info.
         let read_reason = |sched: &Scheduler, pid: &DreamPid, n: usize| -> Term {
-            let proc = sched.process_table().get(pid).unwrap();
-            assert_eq!(
-                proc.inbox.message_len(),
-                2,
-                "subscriber sees both nodedowns"
-            );
-            match proc.inbox.peek_all()[n].view() {
+            let messages = sched
+                .test_with_resident(pid, |process| {
+                    assert_eq!(
+                        process.inbox.message_len(),
+                        2,
+                        "subscriber sees both nodedowns"
+                    );
+                    process.inbox.peek_all()
+                })
+                .unwrap();
+            match messages[n].view() {
                 ReprView::Tuple(elems) if elems.len() == 3 => {
                     let pairs: Vec<(Term, Term)> = match elems[2].view() {
                         ReprView::Map(sm) => sm.iter().cloned().collect(),
@@ -9590,24 +9773,28 @@ mod tests {
 
         // One process, two DISTINCT map subscriptions: connection_id-only and
         // node_type-only. Subscription order is conn_id first, then node_type.
-        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let flags = &mut sched.process_table_mut().get_mut(&sub).unwrap().flags;
-            flags.monitor_nodes.push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: true,
-                node_type: NodeTypeOpt::None,
-                reason: false,
-            });
-            flags.monitor_nodes.push(MonitorNodesOpts {
-                info_map: true,
-                conn_id: false,
-                node_type: NodeTypeOpt::All,
-                reason: false,
-            });
-        }
+        let sub = sched.test_admit_resident(SpawnOpts::default());
+        sched
+            .test_with_resident_mut_preserving_membership(&sub, |process| {
+                let flags = &mut process.flags;
+                flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: true,
+                    node_type: NodeTypeOpt::None,
+                    reason: false,
+                });
+                flags.monitor_nodes.push(MonitorNodesOpts {
+                    info_map: true,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::All,
+                    reason: false,
+                });
+            })
+            .unwrap();
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| {
+            residents.take_pending_wakeups();
+        });
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
@@ -9628,8 +9815,9 @@ mod tests {
             }
         };
 
-        let proc = sched.process_table().get(&sub).unwrap();
-        let msgs = proc.inbox.peek_all();
+        let msgs = sched
+            .test_with_resident(&sub, |process| process.inbox.peek_all())
+            .unwrap();
         assert_eq!(
             msgs.len(),
             2,
@@ -9697,23 +9885,23 @@ mod tests {
 
         // Spawn three local processes: a link-holder, a monitor watcher, and a
         // monitor_nodes subscriber.
-        let linker = sched.process_table_mut().spawn(SpawnOpts::default());
-        let watcher = sched.process_table_mut().spawn(SpawnOpts::default());
-        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+        let linker = sched.test_admit_resident(SpawnOpts::default());
+        let watcher = sched.test_admit_resident(SpawnOpts::default());
+        let subscriber = sched.test_admit_resident(SpawnOpts::default());
 
         // Subscribe `subscriber` to monitor_nodes (bare form).
         sched
-            .process_table_mut()
-            .get_mut(&subscriber)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts::BARE);
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
+            })
+            .unwrap();
 
         let remote = make_erl_pid_remote("gone@host");
         let monitor_ref = make_local_ref(&sched, 202);
 
-        sched.process_table_mut().take_pending_wakeups();
+        sched.test_with_resident_ops(|residents| {
+            residents.take_pending_wakeups();
+        });
 
         // Apply NodeDown: link (linker, remote), local-origin monitor (watcher
         // -> remote via monitor_ref).
@@ -9734,17 +9922,18 @@ mod tests {
         }]);
 
         // 1. linker must have a Signal::Exit in its queue.
-        let linker_proc = sched.process_table_mut().get_mut(&linker).unwrap();
-        let exit = {
-            let mut found = None;
-            while let Some(sig) = linker_proc.next_signal() {
-                if matches!(sig, Signal::Exit { .. }) {
-                    found = Some(sig);
-                    break;
+        let exit = sched
+            .test_with_resident_mut_preserving_membership(&linker, |process| {
+                let mut found = None;
+                while let Some(sig) = process.next_signal() {
+                    if matches!(sig, Signal::Exit { .. }) {
+                        found = Some(sig);
+                        break;
+                    }
                 }
-            }
-            found
-        };
+                found
+            })
+            .unwrap();
         let Signal::Exit {
             reason, link_exit, ..
         } = exit.expect("linker must get Signal::Exit")
@@ -9759,17 +9948,18 @@ mod tests {
         );
 
         // 2. watcher must have a Signal::Down in its queue.
-        let watcher_proc = sched.process_table_mut().get_mut(&watcher).unwrap();
-        let down = {
-            let mut found = None;
-            while let Some(sig) = watcher_proc.next_signal() {
-                if matches!(sig, Signal::Down { .. }) {
-                    found = Some(sig);
-                    break;
+        let down = sched
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                let mut found = None;
+                while let Some(sig) = process.next_signal() {
+                    if matches!(sig, Signal::Down { .. }) {
+                        found = Some(sig);
+                        break;
+                    }
                 }
-            }
-            found
-        };
+                found
+            })
+            .unwrap();
         let Signal::Down { reason, .. } = down.expect("watcher must get Signal::Down") else {
             panic!("expected Signal::Down");
         };
@@ -9779,13 +9969,17 @@ mod tests {
         );
 
         // 3. subscriber must have {nodedown, <<"gone@host">>} in its mailbox.
-        let sub_proc = sched.process_table().get(&subscriber).unwrap();
-        assert_eq!(
-            sub_proc.inbox.message_len(),
-            1,
-            "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
-        );
-        match sub_proc.inbox.peek_all()[0].view() {
+        let subscriber_messages = sched
+            .test_with_resident(&subscriber, |process| {
+                assert_eq!(
+                    process.inbox.message_len(),
+                    1,
+                    "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
+                );
+                process.inbox.peek_all()
+            })
+            .unwrap();
+        match subscriber_messages[0].view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
                 let gone_idx = sched.env.atom_table().intern("gone@host").unwrap();
@@ -9815,15 +10009,13 @@ mod tests {
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let watcher = sched.process_table_mut().spawn(SpawnOpts::default());
-        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+        let watcher = sched.test_admit_resident(SpawnOpts::default());
+        let subscriber = sched.test_admit_resident(SpawnOpts::default());
         sched
-            .process_table_mut()
-            .get_mut(&subscriber)
-            .expect("subscriber")
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts::BARE);
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
+            })
+            .expect("subscriber");
 
         let remote = make_erl_pid_remote("peer@host");
         let process_ref = make_local_ref(&sched, 203);
@@ -9831,15 +10023,15 @@ mod tests {
         let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.process_table_mut().insert_channel_alias(
+        assert!(sched.test_insert_channel_alias(
             channel_ref.clone(),
             CompletionSender::new_monitored(move |outcome| {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
             }),
-        );
+        ));
         sched
-            .process_table_mut()
-            .establish_off_vm_remote_channel_monitor(&PendingOffVmRemoteChannelMonitor {
+            .dist_outbox()
+            .establish_off_vm_channel_monitor(&PendingOffVmRemoteChannelMonitor {
                 ref_: channel_ref.clone(),
                 wire_watcher: DreamPid::external(ErlPid::new(local, 0, 204, 0)),
                 target: OffVmRemoteChannelTarget::Pid(DreamPid::external(remote.clone())),
@@ -9868,10 +10060,10 @@ mod tests {
 
         assert!(matches!(
             sched
-                .process_table_mut()
-                .get_mut(&watcher)
-                .expect("watcher")
-                .next_signal(),
+                .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                    process.next_signal()
+                })
+                .expect("watcher"),
             Some(Signal::Down { .. })
         ));
         let outcomes = outcomes.lock().expect("outcome lock");
@@ -9884,18 +10076,15 @@ mod tests {
         ));
         assert_eq!(
             sched
-                .process_table()
-                .get(&subscriber)
-                .expect("subscriber")
-                .inbox
-                .message_len(),
+                .test_with_resident(&subscriber, |process| process.inbox.message_len())
+                .expect("subscriber"),
             0,
             "connection replacement must not look like an observable nodedown"
         );
         assert!(
             sched
-                .process_table_mut()
-                .take_pending_off_vm_remote_channel_demonitors()
+                .dist_outbox()
+                .take_off_vm_channel_demonitors()
                 .is_empty(),
             "terminal cleanup does not emit a demonitor"
         );
@@ -9910,11 +10099,10 @@ mod tests {
     ///
     /// The scheduler exposes a `dist_inbox_sender()`, the caller pushes a
     /// `DistEvent::Send`, and `run_one` drains the inbox at slot entry and
-    /// delivers the message -- without the caller ever touching
-    /// `process_table_mut()`.
+    /// delivers the message without exposing resident mutation authority.
     ///
-    /// The process has no runnable task (it was spawned directly into the
-    /// `ProcessTable`, not via `Scheduler::spawn`), so `run_one` returns
+    /// The process has no runnable task (it was admitted as a parked resident,
+    /// not via `Scheduler::spawn`), so `run_one` returns
     /// `Drained` after the drain step.  That is intentional: the test asserts
     /// only that the drain ran, not that the process was scheduled.
     #[test]
@@ -9922,11 +10110,11 @@ mod tests {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Spawn a process directly in the ProcessTable and park it Waiting.
+        // Admit a parked resident and set it Waiting.
         let pid = spawn_waiting_pid(&mut sched);
         let dream_pid = resident_pid(&sched, &pid);
 
-        // Obtain the inbox sender without touching process_table_mut().
+        // Obtain the inbox sender without borrowing resident authority.
         let tx = sched.dist_inbox_sender();
 
         // Push through the same inbox sender used by distribution ingress.
@@ -9937,7 +10125,7 @@ mod tests {
         });
 
         // One run_one call: drain_dist_inbox fires at slot entry, delivers the
-        // message, then pool.dequeue finds no runnable tasks -> Drained.
+        // message, then Store selection finds no runnable resident -> Drained.
         let result = sched.run_one();
         assert!(
             matches!(result, RunResult::Drained),
@@ -9945,9 +10133,10 @@ mod tests {
         );
 
         // The message must be in the target's mailbox now.
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             1,
             "DistEvent::Send drained at run_one slot entry must land in mailbox"
         );
@@ -9963,7 +10152,7 @@ mod tests {
     /// `gen_server:call` reply.
     ///
     /// Mirrors `dist_inbox_drain_delivers_send_via_run_one`: the process is
-    /// spawned directly into the `ProcessTable` without a scheduler task, so
+    /// admitted as a parked resident without a scheduler task, so
     /// `run_one` returns `Drained` after the drain. The ordinary scheduler-task
     /// wakeup contract is covered separately.
     #[test]
@@ -9986,32 +10175,37 @@ mod tests {
         })
         .expect("scheduler holds the receiver");
 
+        assert!(
+            !sched.has_runnable_work(),
+            "taskless fixture stays parked before drain"
+        );
+
         let result = sched.run_one();
         assert!(
             matches!(result, RunResult::Drained),
             "no runnable task -> Drained; got {result:?}"
         );
 
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             1,
             "HostOp::Reply must enqueue the reply term into the caller's mailbox"
         );
-        // `spawn_waiting_pid` creates a process-table entry without a scheduler
+        // `spawn_waiting_pid` creates a taskless resident without a scheduler
         // task. The reply route is under test here; runnable scheduling is not.
-        // A real task is woken by `drain_table_signal_wakeups`, while a taskless
-        // entry deliberately remains outside the run queue.
+        // A real task is woken by `drain_resident_signal_wakeups`, while a taskless
+        // resident deliberately remains outside the run queue.
     }
 
     #[test]
     fn taskless_drain_checks_signal_limits_before_fold_and_message_limits_after() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let sender = sched.test_admit_resident(SpawnOpts::default());
         let sender_pid = resident_pid(&sched, &sender);
         let signal_limited = sched
-            .process_table_mut()
-            .try_spawn(SpawnOpts {
+            .try_test_admit_resident(SpawnOpts {
                 pending_work_limits: dreamvm_process::PendingWorkLimits::new()
                     .with_pending_signals(
                         dreamvm_process::PendingWorkLimit::new(1)
@@ -10021,24 +10215,23 @@ mod tests {
             })
             .unwrap();
         sched
-            .process_table_mut()
-            .get_mut(&signal_limited)
-            .unwrap()
-            .push_signal(dreamvm_process::Signal::Exit {
-                from: sender_pid.clone(),
-                reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
+            .test_with_resident_mut_preserving_membership(&signal_limited, |process| {
+                process.push_signal(dreamvm_process::Signal::Exit {
+                    from: sender_pid.clone(),
+                    reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .unwrap();
 
         sched.drain_taskless_process_work(&signal_limited);
-        assert!(!sched.process_table().is_alive(&signal_limited));
+        assert!(!sched.is_alive(&signal_limited));
 
         let message_limited = sched
-            .process_table_mut()
-            .try_spawn(SpawnOpts {
+            .try_test_admit_resident(SpawnOpts {
                 pending_work_limits: dreamvm_process::PendingWorkLimits::new()
                     .with_pending_messages(
                         dreamvm_process::PendingWorkLimit::new(1)
@@ -10047,19 +10240,22 @@ mod tests {
                 ..SpawnOpts::default()
             })
             .unwrap();
-        let process = sched.process_table_mut().get_mut(&message_limited).unwrap();
-        process.flags.trap_exit = true;
-        process.push_signal(dreamvm_process::Signal::Exit {
-            from: sender_pid,
-            reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        sched
+            .test_with_resident_mut_preserving_membership(&message_limited, |process| {
+                process.flags.trap_exit = true;
+                process.push_signal(dreamvm_process::Signal::Exit {
+                    from: sender_pid,
+                    reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .unwrap();
 
         sched.drain_taskless_process_work(&message_limited);
-        assert!(!sched.process_table().is_alive(&message_limited));
+        assert!(!sched.is_alive(&message_limited));
     }
 
     /// A `HostOp::Send { LocalPid }` lands in the target mailbox after one
@@ -10082,9 +10278,10 @@ mod tests {
 
         let _ = sched.run_one();
 
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             1,
             "HostOp::Send LocalPid must land in the target mailbox"
         );
@@ -10096,17 +10293,15 @@ mod tests {
         use dreamvm_term::ReprView;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
-        let target = sched.process_table_mut().spawn(SpawnOpts::default());
-        let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let process = sched
-                .process_table_mut()
-                .get_mut(&sender)
-                .expect("native sender exists");
-            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-            process.flags.tracer = Some(tracer.clone());
-        }
+        let sender = sched.test_admit_resident(SpawnOpts::default());
+        let target = sched.test_admit_resident(SpawnOpts::default());
+        let tracer = sched.test_admit_resident(SpawnOpts::default());
+        sched
+            .test_with_resident_mut_preserving_membership(&sender, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+                process.flags.tracer = Some(tracer.clone());
+            })
+            .expect("native sender exists");
 
         sched
             .host_op_sender()
@@ -10119,11 +10314,8 @@ mod tests {
         let _ = sched.run_one();
 
         let events = sched
-            .process_table()
-            .get(&tracer)
-            .expect("tracer exists")
-            .inbox
-            .peek_all();
+            .test_with_resident(&tracer, |process| process.inbox.peek_all())
+            .expect("tracer exists");
         assert!(
             events.iter().any(|event| {
                 matches!(event.view(), ReprView::Tuple(fields)
@@ -10143,17 +10335,15 @@ mod tests {
         use dreamvm_term::ReprView;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
-        let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-        let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
-        {
-            let process = sched
-                .process_table_mut()
-                .get_mut(&sender)
-                .expect("native sender exists");
-            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-            process.flags.tracer = Some(tracer.clone());
-        }
+        let sender = sched.test_admit_resident(SpawnOpts::default());
+        let caller = sched.test_admit_resident(SpawnOpts::default());
+        let tracer = sched.test_admit_resident(SpawnOpts::default());
+        sched
+            .test_with_resident_mut_preserving_membership(&sender, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+                process.flags.tracer = Some(tracer.clone());
+            })
+            .expect("native sender exists");
 
         let reply = Term::tuple2(Term::int(7), Term::int(42));
         sched
@@ -10167,11 +10357,8 @@ mod tests {
         let _ = sched.run_one();
 
         let events = sched
-            .process_table()
-            .get(&tracer)
-            .expect("tracer exists")
-            .inbox
-            .peek_all();
+            .test_with_resident(&tracer, |process| process.inbox.peek_all())
+            .expect("tracer exists");
         assert!(
             events.iter().any(|event| {
                 matches!(event.view(), ReprView::Tuple(fields)
@@ -10209,11 +10396,11 @@ mod tests {
         // Resolve through the scheduler's atom table: AtomIndex equality is on
         // the atom, so packing the canonical atom is sufficient to look it up.
         let name_idx = dreamvm_term::AtomIndex::pack(name, 0, 0);
-        let resolved = sched.process_table().whereis_name(&name_idx);
+        let resolved = sched.test_with_resident_ops(|residents| residents.whereis_name(&name_idx));
         assert_eq!(
             resolved,
             Some(RegName::Pid(pid)),
-            "HostOp::Register must bind the name in the scheduler's ProcessTable"
+            "HostOp::Register must bind the name in scheduler resident state"
         );
     }
 
@@ -10221,9 +10408,8 @@ mod tests {
     /// exits the host pid abnormally, so a linked trap_exit peer receives
     /// `{'EXIT', HostPid, {rust_panic, Msg}}` and a monitoring peer receives
     /// `{'DOWN', Ref, process, HostPid, {rust_panic, Msg}}`. This is the
-    /// scheduler-side half of the panic-to-peers path (the host-runtime watcher
-    /// builds the op; here we prove the drain propagates the reason to both link
-    /// and monitor peers via `exit_process`).
+    /// scheduler-side proof that the generic operation propagates its reason to
+    /// both link and monitor peers via `exit_process`.
     #[test]
     fn host_op_terminate_with_reason_propagates_rust_panic_to_peers() {
         use dreamvm_node_substrate::HostOp;
@@ -10236,18 +10422,20 @@ mod tests {
         let linked = spawn_waiting_pid(&mut sched);
         let monitor = spawn_waiting_pid(&mut sched);
 
-        dreamvm_process::SignalDispatch::process_flag_trap_exit(
-            sched.process_table_mut().get_mut(&linked).unwrap(),
-            true,
-        );
-        sched.process_table_mut().link(&host, &linked);
-        let mref = make_local_ref(&sched, 4242);
         sched
-            .process_table_mut()
-            .monitor(&monitor, &host, mref.clone())
-            .expect("monitor established on a live host");
+            .test_with_resident_mut_preserving_membership(&linked, |process| {
+                dreamvm_process::SignalDispatch::process_flag_trap_exit(process, true);
+            })
+            .unwrap();
+        let mref = make_local_ref(&sched, 4242);
+        sched.test_with_resident_ops(|residents| {
+            assert!(residents.link(&host, &linked));
+            residents
+                .monitor(&monitor, &host, mref.clone())
+                .expect("monitor established on a live host");
+        });
 
-        // The reason the host-runtime watcher builds on a panic (P4 shape).
+        // A structured native panic reason carried by the generic operation.
         let reason = dreamvm_resources::rust_panic_reason("kaboom");
 
         let tx = sched.host_op_sender();
@@ -10282,8 +10470,9 @@ mod tests {
         }
 
         // The linked peer observes the abnormal exit as {'EXIT', Host, Reason}.
-        let linked_proc = sched.process_table_mut().get_mut(&linked).unwrap();
-        let messages = linked_proc.inbox.peek_all();
+        let messages = sched
+            .test_with_resident(&linked, |process| process.inbox.peek_all())
+            .unwrap();
         let [message] = messages.as_slice() else {
             panic!("linked: expected one trapped EXIT message, got {messages:?}");
         };
@@ -10302,8 +10491,9 @@ mod tests {
         assert_rust_panic_reason(parts[2].view(), "linked EXIT reason");
 
         // The monitoring peer observes {'DOWN', Ref, process, Host, Reason}.
-        let monitor_proc = sched.process_table_mut().get_mut(&monitor).unwrap();
-        let messages = monitor_proc.inbox.peek_all();
+        let messages = sched
+            .test_with_resident(&monitor, |process| process.inbox.peek_all())
+            .unwrap();
         let [message] = messages.as_slice() else {
             panic!("monitor: expected one DOWN message, got {messages:?}");
         };
@@ -10342,7 +10532,7 @@ mod tests {
 
         let host = spawn_waiting_pid(&mut sched);
         let linked = spawn_waiting_pid(&mut sched);
-        sched.process_table_mut().link(&host, &linked);
+        assert!(sched.test_with_resident_ops(|residents| residents.link(&host, &linked)));
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::TerminateLocal {
@@ -10356,12 +10546,12 @@ mod tests {
         // A non-trapping peer consumes a normal linked exit without a message
         // or process death. Assert the public outcome after the scheduler has
         // applied and processed the operation, not the transient signal queue.
-        let linked_proc = sched
-            .process_table_mut()
-            .get_mut(&linked)
+        sched
+            .test_with_resident(&linked, |process| {
+                assert!(!process.has_pending_signals());
+                assert!(process.inbox.peek_all().is_empty());
+            })
             .expect("the peer survives a normal-exit link");
-        assert!(!linked_proc.has_pending_signals());
-        assert!(linked_proc.inbox.peek_all().is_empty());
     }
 
     /// An empty `HostOp` channel does not change a fresh scheduler's result.
@@ -10416,9 +10606,10 @@ mod tests {
 
         let _ = sched.run_one();
 
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             1,
             "an op on the bounded external-ingress lane must drain + deliver like a first-party op"
         );
@@ -10456,9 +10647,10 @@ mod tests {
 
         let _ = sched.run_one();
 
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             2,
             "one drain pass must service both the first-party and the external lane"
         );
@@ -10579,15 +10771,16 @@ mod tests {
         // Both external ops (op(1) drained above, op(3) buffered by the resumed
         // producer) reach the target across the two drains; op(2) was rejected.
         let _ = sched.run_one();
-        let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap(),
             2,
             "both accepted external-ingress ops must be delivered once drained"
         );
     }
 
-    /// An installed supervised host has its `ProcessTable` mailbox flushed
+    /// An installed supervised host has its resident mailbox flushed
     /// through `handle_message` once per `run_one`.
     ///
     /// This is the generic seam the `file_server_2` boot relies on: without the
@@ -10635,16 +10828,10 @@ mod tests {
 
         // Enqueue two messages into the host's mailbox (what a caller's send
         // does after resolving the host's registered name).
-        assert!(
-            sched
-                .process_table_mut()
-                .send(&host_pid, dreamvm_term::Term::int(1))
-        );
-        assert!(
-            sched
-                .process_table_mut()
-                .send(&host_pid, dreamvm_term::Term::int(2))
-        );
+        sched.test_with_resident_ops(|residents| {
+            assert!(residents.send(&host_pid, dreamvm_term::Term::int(1)));
+            assert!(residents.send(&host_pid, dreamvm_term::Term::int(2)));
+        });
 
         let _ = sched.run_one();
 
@@ -10694,13 +10881,11 @@ mod tests {
             )
             .expect("test process capacity");
 
-        for n in 0..3 {
-            assert!(
-                sched
-                    .process_table_mut()
-                    .send(&host_pid, dreamvm_term::Term::int(n))
-            );
-        }
+        sched.test_with_resident_ops(|residents| {
+            for n in 0..3 {
+                assert!(residents.send(&host_pid, dreamvm_term::Term::int(n)));
+            }
+        });
 
         let _ = sched.run_one();
 
@@ -10767,21 +10952,11 @@ mod tests {
             .expect("test process capacity");
 
         // Alpha gets one message, Beta gets two.
-        assert!(
-            sched
-                .process_table_mut()
-                .send(&alpha_pid, dreamvm_term::Term::int(1))
-        );
-        assert!(
-            sched
-                .process_table_mut()
-                .send(&beta_pid, dreamvm_term::Term::int(1))
-        );
-        assert!(
-            sched
-                .process_table_mut()
-                .send(&beta_pid, dreamvm_term::Term::int(2))
-        );
+        sched.test_with_resident_ops(|residents| {
+            assert!(residents.send(&alpha_pid, dreamvm_term::Term::int(1)));
+            assert!(residents.send(&beta_pid, dreamvm_term::Term::int(1)));
+            assert!(residents.send(&beta_pid, dreamvm_term::Term::int(2)));
+        });
 
         let _ = sched.run_one();
 
@@ -10857,8 +11032,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let target = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(1, 0)
             .expect("active scheduler identity domain");
         tx.push(DistEvent::Send {
@@ -10922,43 +11096,20 @@ mod tests {
         .expect("port data_notify must fire within 50 ms of port output");
     }
 
-    /// Verify that `park_until_next_timer` returns early when port data arrives,
-    /// rather than sleeping the full timer interval.
+    /// Verify that port data promptly notifies an idle scheduler waiter.
     ///
-    /// Sets up a 5-second timer deadline (simulating a `receive ... after 5000`),
-    /// then verifies that `park_until_next_timer` returns well within 5 seconds
-    /// once the port reader fires its notify.
-    ///
-    /// This is a timing test: it opens a `/bin/echo` port (which produces output
-    /// immediately), arms a 5-second timer, and checks that the method returns
-    /// within 500 ms -- showing the notify early-return path is taken rather than
-    /// the full sleep.
+    /// This focused timing test opens `/bin/echo`, waits directly on the port
+    /// table's notification, and bounds that wait. The scheduler's timer-aware
+    /// park composes this same notification with its deadline branch.
     #[tokio::test]
-    async fn park_until_next_timer_returns_early_on_port_data() {
+    async fn port_data_notifies_idle_waiter_promptly() {
         use dreamvm_port::PortConfig;
         use std::time::{Duration, Instant};
 
-        // Build a scheduler with a 5-second timer so park_until_next_timer
-        // has a real deadline to potentially sleep until.  We'll verify it
-        // returns early (< 500 ms) because the port notify fires.
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
         let mut sched = Scheduler::new(atom_table, bif_table);
 
-        // Register a 5-second receive-timeout timer on the AC placeholder pid
-        // so `next_timer_deadline()` returns Some(now + 5000ms).
-        // We do this by inserting a raw timer into the timer table via
-        // process_table.  The simplest path: spawn a dummy process and start
-        // a 5-second timer for it.
-        //
-        // Since the timer API is scheduler-private, arm it by using a
-        // 5-second `receive ... after` scenario by directly calling
-        // `table.start_timer_for_receive`:
-        // That method is not public, so we use a simpler approach:
-        // manually ensure next_timer_deadline returns Some value far in the
-        // future by inserting a timer via the public API.
-        // For this test we bypass the scheduler and directly verify timing
-        // through the port table's data_notify.
         let config = PortConfig {
             program: "/bin/echo".to_string(),
             args: vec!["hi".to_string()],
@@ -10975,9 +11126,6 @@ mod tests {
             .open_port(&config, owner, &handle)
             .expect("open /bin/echo port must succeed");
 
-        // Insert a 5-second timer by calling expire_timers with a far-future
-        // deadline. We can't easily arm the timer via public API without
-        // running BEAM code, so we verify the notify fires quickly directly:
         let notify = Arc::clone(sched.port_table_mut().data_notify());
         let start = Instant::now();
         // The echo port will fire the notify within a few ms.
@@ -10987,7 +11135,7 @@ mod tests {
         .await
         .expect("port data_notify must fire within 500 ms, proving early wakeup is possible");
         let elapsed = start.elapsed();
-        // The early wakeup should happen in well under 500 ms -- echo is fast.
+        // Echo is local, so the generous bound leaves room for CI jitter.
         assert!(
             elapsed < Duration::from_millis(500),
             "port notify fired after {elapsed:?}; should be < 500ms (early wakeup path)"
@@ -11007,7 +11155,7 @@ mod tests {
     /// OTP reference: `scheduler_wait` (`erl_process.c`) blocks until a pollset
     /// event wakes it when the run queue is empty and no timer is pending. DREAM's
     /// single-thread equivalent is `park_for_io` -- a notify-select bounded by
-    /// `max_wait_ms` so the scheduler re-checks the pool for liveness.
+    /// `max_wait_ms` so the scheduler re-checks Store lanes for liveness.
     #[tokio::test]
     async fn park_for_io_wakes_on_port_data() {
         use dreamvm_port::PortConfig;
@@ -11091,8 +11239,7 @@ mod tests {
 
         let registry = sched.socket_delivery_registry();
         let owner = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(7, 0)
             .expect("active scheduler identity domain");
         let socket_term =
@@ -11129,8 +11276,7 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let owner = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(8, 0)
             .expect("active scheduler identity domain");
         let socket_term =
@@ -11159,8 +11305,8 @@ mod tests {
     /// gate, so a kex packet landing while parked sat until the (multi-second)
     /// StateTimeout fired -> the handshake stalled / timed out.
     ///
-    /// Failing-first contract: a process is spawned and given a far-future
-    /// (5000 ms) receive-timer so `next_timer_deadline()` returns Some and the
+    /// Failing-first contract: a process is given a far-future timer-wheel
+    /// deadline so `next_timer_deadline()` returns Some and the
     /// park actually sleeps toward it. An armed socket registration makes
     /// `park_until_next_timer` take the async notify-select path. The registry's
     /// `waker()` is then fired (standing in for the reader task delivering the
@@ -11179,15 +11325,11 @@ mod tests {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Spawn a process and arm a far-future (5000 ms) receive-timer for it so
+        // Admit a process and arm a far-future timer-wheel entry for it so
         // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
         // toward that deadline rather than returning immediately.
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let pid = sched.test_admit_resident(SpawnOpts::default());
         let deadline = dreamvm_timer::now_ms() + 5000;
-        sched
-            .process_table_mut()
-            .arm_receive_timer(&pid, deadline, 0);
-
         // Arm a socket registration so `park_until_next_timer` takes the async
         // notify-select path (its gate requires an armed registration for a
         // pure-socket client with an empty port table).
@@ -11204,6 +11346,14 @@ mod tests {
         let waker = registry.waker();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
+            sched.test_with_resident_ops(|residents| {
+                residents.start_timer_abs(
+                    deadline,
+                    off(Term::pid(pid)),
+                    off(Term::nil()),
+                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
+                );
+            });
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -11236,8 +11386,8 @@ mod tests {
     /// timer's (up to 60 s) deadline fired -- a fresh arrival routed cross-
     /// scheduler could wait out the whole timer interval before being admitted.
     ///
-    /// Failing-first contract: a process is given a far-future (5000 ms)
-    /// receive-timer so `next_timer_deadline()` returns Some and the park sleeps
+    /// Failing-first contract: a process is given a far-future timer-wheel
+    /// deadline so `next_timer_deadline()` returns Some and the park sleeps
     /// toward it. A cross-scheduler outbox is installed (the N>1 marker) so the
     /// park takes the async notify-select path under the fix. The scheduler's
     /// `scheduler_inbox_notify()` is then fired (standing in for a sibling's
@@ -11255,15 +11405,11 @@ mod tests {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Spawn a process and arm a far-future (5000 ms) receive-timer for it so
+        // Admit a process and arm a far-future timer-wheel entry for it so
         // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
         // toward that deadline rather than returning immediately.
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let pid = sched.test_admit_resident(SpawnOpts::default());
         let deadline = dreamvm_timer::now_ms() + 5000;
-        sched
-            .process_table_mut()
-            .arm_receive_timer(&pid, deadline, 0);
-
         // Install a minimal cross-scheduler outbox (home 0, a single self-sender,
         // trivial resolver) so `has_cross_sched_outbox()` is true -- the N>1 marker
         // that makes the park take the async notify-select path and listen on the
@@ -11274,6 +11420,14 @@ mod tests {
         let inbox_notify = sched.scheduler_inbox_notify();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
+            sched.test_with_resident_ops(|residents| {
+                residents.start_timer_abs(
+                    deadline,
+                    off(Term::pid(pid)),
+                    off(Term::nil()),
+                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
+                );
+            });
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -11293,7 +11447,7 @@ mod tests {
 
     /// A final owner can disappear on any host thread after the scheduler has
     /// observed an empty finalizer queue. The resulting enqueue must wake a
-    /// scheduler that is already parked toward a long receive deadline.
+    /// scheduler that is already parked toward a long timer deadline.
     ///
     /// This test deliberately retains a finalizable allocation while entering
     /// the park with an empty queue. Dropping it only after the park starts
@@ -11305,12 +11459,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let pid = sched.test_admit_resident(SpawnOpts::default());
         let deadline = dreamvm_timer::now_ms() + 5000;
-        sched
-            .process_table_mut()
-            .arm_receive_timer(&pid, deadline, 0);
-
         let domain = sched.native_resource_domain();
         let mut transaction =
             dreamvm_resources::NativeResourceTransaction::new("finalizer_module", "park-test");
@@ -11337,22 +11487,39 @@ mod tests {
             },
             set.lease_for::<SchedulerFinalizerProbe>().unwrap(),
             sched
-                .process_table()
-                .identity_domain()
+                .vm_identity_domain()
                 .mint_ref([2, 0, 0])
                 .expect("active scheduler identity domain"),
         )
         .unwrap();
 
         let start = Instant::now();
+        let parked_domain = Arc::clone(&domain);
+        let parked_callbacks = Arc::clone(&callbacks);
         let park = tokio::task::spawn_blocking(move || {
+            sched.test_with_resident_ops(|residents| {
+                residents.start_timer_abs(
+                    deadline,
+                    off(Term::pid(pid)),
+                    off(Term::nil()),
+                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
+                );
+            });
             sched.park_until_next_timer();
+            let pending_before_drain = parked_domain.has_pending_finalizers();
+            let callbacks_before_drain =
+                parked_callbacks.load(std::sync::atomic::Ordering::Relaxed);
+            let drained = matches!(sched.run_one(), RunResult::Drained);
             sched
+                .kernel
+                .test_shutdown_residents_contained()
+                .expect("the claimed blocking thread drains its resident graph");
+            (pending_before_drain, callbacks_before_drain, drained)
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(resource);
 
-        let mut sched = park
+        let (pending_before_drain, callbacks_before_drain, drained) = park
             .await
             .expect("park_until_next_timer task must not panic");
         let elapsed = start.elapsed();
@@ -11361,10 +11528,10 @@ mod tests {
             "park_until_next_timer returned after {elapsed:?}; a late resource finalizer \
              must wake the timer-parked scheduler promptly"
         );
-        assert!(domain.has_pending_finalizers());
-        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(pending_before_drain);
+        assert_eq!(callbacks_before_drain, 0);
 
-        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert!(drained);
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
@@ -11378,8 +11545,8 @@ mod tests {
     /// time to push its data into the channel and `drain_port_messages` returns
     /// non-empty output.
     ///
-    /// Uses a synthetic owner pid that is NOT registered in the scheduler's
-    /// process table, so the port is not closed on process exit. This isolates
+    /// Uses a synthetic owner pid that is not resident in the scheduler's
+    /// Store, so the port is not closed on process exit. This isolates
     /// the mechanism under test (drain_port_messages + park_for_io) from the
     /// full scheduler lifecycle.
     ///
@@ -11514,7 +11681,7 @@ mod tests {
 
         // Process must be gone from the table after the undef exit.
         assert!(
-            !sched.process_table().contains(&pid),
+            !sched.test_contains_resident(&pid),
             "process must be removed from table after undef in Embedded mode"
         );
     }
@@ -11535,7 +11702,7 @@ mod tests {
     // appended the child to the BACK of the run queue.  The observer would then
     // see nil -- a noproc on the subsequent gen_server:call.
     //
-    // Fix: `drain_spawn_intents` now uses `pool.enqueue_front` so the child's
+    // `drain_spawn_intents` queues the child at the front so its
     // first slot runs before any process that was already runnable when the
     // spawn intent was drained.
     //
@@ -11603,8 +11770,7 @@ mod tests {
         // models the state after `bif_spawn_link` returns but before the
         // scheduler has drained the intent into a Task.
         let child_pid = sched
-            .process_table_mut()
-            .try_spawn_beam(
+            .test_admit_pending_beam(
                 SpawnOpts::default(),
                 dreamvm_process::SpawnIntent::Mfa {
                     module: child_mod_name_idx.clone(),
@@ -11663,8 +11829,7 @@ mod tests {
             SpawnOpts::default(),
         );
         let child = sched
-            .process_table_mut()
-            .try_spawn_beam(
+            .test_admit_pending_beam(
                 SpawnOpts::default(),
                 dreamvm_process::SpawnIntent::Mfa {
                     module: missing_module,
@@ -11680,7 +11845,7 @@ mod tests {
             "the resident task must run first; got {result:?}"
         );
         assert!(
-            !sched.process_table().contains(&child),
+            !sched.test_contains_resident(&child),
             "an unavailable spawn target must exit undef instead of running a matching function from another module"
         );
     }
@@ -11716,7 +11881,7 @@ mod tests {
     ///
     /// Setup:
     ///   - `driver` is in the run queue; B is behind it.
-    ///   - C1..C10 each have a `spawn_intent` (not yet in the task pool).
+    ///   - C1..C10 each have a `spawn_intent` (not yet active in Store lanes).
     ///
     /// Round 1:
     ///   - Slot 1: driver runs and exits; `drain_spawn_intents` fires and
@@ -11771,12 +11936,11 @@ mod tests {
             SpawnOpts::default(),
         );
 
-        // Create C1..C10 with spawn_intents (not yet in the task pool).
+        // Create C1..C10 with spawn_intents (not yet active in Store lanes).
         let mut child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched
-                .process_table_mut()
-                .try_spawn_beam(
+                .test_admit_pending_beam(
                     SpawnOpts::default(),
                     dreamvm_process::SpawnIntent::Mfa {
                         module: child_mod_name_idx.clone(),
@@ -11785,12 +11949,7 @@ mod tests {
                     },
                 )
                 .expect("pending BEAM child admission");
-            child_pids.push(
-                sched
-                    .process_table()
-                    .resident_pid(&pid)
-                    .expect("spawned child remains resident"),
-            );
+            child_pids.push(pid);
         }
 
         // ---- Round 1 -------------------------------------------------------
@@ -11821,7 +11980,7 @@ mod tests {
             );
             seen_children.insert(
                 ran_pid
-                    .local_parts(sched.process_table().identity_domain())
+                    .local_parts(sched.vm_identity_domain())
                     .expect("a completed child belongs to this VM"),
             );
         }
@@ -11842,8 +12001,7 @@ mod tests {
         let mut d_child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched
-                .process_table_mut()
-                .try_spawn_beam(
+                .test_admit_pending_beam(
                     SpawnOpts::default(),
                     dreamvm_process::SpawnIntent::Mfa {
                         module: d_mod_name_idx.clone(),
@@ -11852,12 +12010,7 @@ mod tests {
                     },
                 )
                 .expect("pending BEAM child admission");
-            d_child_pids.push(
-                sched
-                    .process_table()
-                    .resident_pid(&pid)
-                    .expect("spawned child remains resident"),
-            );
+            d_child_pids.push(pid);
         }
 
         // driver2 is enqueued AFTER B; it will be pushed back by the D batch.
@@ -11895,7 +12048,7 @@ mod tests {
             );
             seen_d.insert(
                 ran_pid
-                    .local_parts(sched.process_table().identity_domain())
+                    .local_parts(sched.vm_identity_domain())
                     .expect("a completed child belongs to this VM"),
             );
         }

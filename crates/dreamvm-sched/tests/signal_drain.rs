@@ -277,7 +277,9 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
         slot1
     );
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "process status must be Waiting after parking"
     );
@@ -290,17 +292,17 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
         ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .push_signal(Signal::Exit {
-            from,
-            reason: die_reason,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: die_reason,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
 
     // Re-enqueue the parked process as if the signal wakeup path fired.
     // In production this is driven by signal_wakeups from ProcessBifCtx;
@@ -308,7 +310,9 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
     sched.wake_for_signal(pid.clone());
 
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Runnable,
         "process must be Runnable after wake_for_signal"
     );
@@ -335,8 +339,8 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
 
     // The process must have been removed from the table by run_one's exit path.
     assert!(
-        !sched.process_table().contains(&pid),
-        "exited process must be removed from the process table"
+        !sched.test_contains_resident(&pid),
+        "exited process must be removed from resident storage"
     );
 }
 
@@ -372,11 +376,10 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
 
     // Enable trap_exit before the first slot.
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("target must be resident");
 
     // Slot 1: process parks -- trap_exit does not prevent parking (mailbox
     // is empty; the receive still blocks).
@@ -394,17 +397,17 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
         ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .push_signal(Signal::Exit {
-            from,
-            reason: die_reason,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: die_reason,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
 
     // Re-enqueue via the signal wakeup path.
     sched.wake_for_signal(pid.clone());
@@ -421,8 +424,8 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
     );
 
     assert!(
-        !sched.process_table().contains(&pid),
-        "normally-exited process must be removed from the process table"
+        !sched.test_contains_resident(&pid),
+        "normally-exited process must be removed from resident storage"
     );
 }
 
@@ -476,17 +479,17 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
         ExitReason::Abnormal(Term::atom_indexed(die_idx))
     };
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .push_signal(Signal::Exit {
-            from,
-            reason: die_reason,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: die_reason,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
     // The process is already Runnable (it yielded), so no wake is needed.
 
     // Drive bounded slots: the process must die at a reduction boundary.
@@ -508,8 +511,8 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
          abnormal Exit signal (A.15 reduction-boundary signal check)"
     );
     assert!(
-        !sched.process_table().contains(&pid),
-        "exited process must be removed from the process table"
+        !sched.test_contains_resident(&pid),
+        "exited process must be removed from resident storage"
     );
 }
 
@@ -547,19 +550,19 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
     // Push a NORMAL-reason exit signal -- a no-op for a non-trap process.
     let from = dummy_sender_pid(996);
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .push_signal(Signal::Exit {
-            from,
-            reason: ExitReason::Normal,
-            link_exit: false,
-            // exit(OtherPid, normal) to a non-trapping process is a no-op
-            // (NORMAL_KILLS is only set for the exit(self(), normal) quirk).
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: ExitReason::Normal,
+                link_exit: false,
+                // exit(OtherPid, normal) to a non-trapping process is a no-op
+                // (NORMAL_KILLS is only set for the exit(self(), normal) quirk).
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
 
     // The process must keep yielding, never dying.
     for _ in 0..4 {
@@ -574,7 +577,7 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
     }
 
     assert!(
-        sched.process_table().contains(&pid),
+        sched.test_contains_resident(&pid),
         "process must still be alive after a normal-reason exit signal"
     );
 }
@@ -635,14 +638,14 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // Both must now be Waiting.
     assert!(
         matches!(
-            sched.process_table().get(&requester_pid).map(|p| &p.status),
+            sched.test_with_resident(&requester_pid, |process| process.status.clone()),
             Some(dreamvm_process::ProcessStatus::Waiting)
         ),
         "requester must be parked (Waiting) before signal injection"
     );
     assert!(
         matches!(
-            sched.process_table().get(&target_pid).map(|p| &p.status),
+            sched.test_with_resident(&target_pid, |process| process.status.clone()),
             Some(dreamvm_process::ProcessStatus::Waiting)
         ),
         "target must be parked (Waiting) before signal injection"
@@ -654,16 +657,16 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let requester_term_pid = requester_pid.clone();
     sched
-        .process_table_mut()
-        .get_mut(&target_pid)
-        .expect("target must be in table")
-        .push_signal(Signal::SystemTask {
-            request_id: request_id.clone(),
-            requester: requester_term_pid,
-            kind: SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        });
+        .test_with_resident_mut_preserving_membership(&target_pid, |process| {
+            process.push_signal(Signal::SystemTask {
+                request_id: request_id.clone(),
+                requester: requester_term_pid,
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+            });
+        })
+        .expect("target must be resident");
 
     // Wake the target so it picks up the signal at its next LoopRec.
     sched.wake_for_signal(target_pid.clone());
@@ -682,19 +685,17 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     );
 
     // The requester must now have the OTP-shaped success notification.
-    let requester_proc = sched
-        .process_table()
-        .get(&requester_pid)
+    let (msg_count, all_msgs) = sched
+        .test_with_resident(&requester_pid, |process| {
+            (process.inbox.message_len(), process.inbox.peek_all())
+        })
         .expect("requester must still be alive");
-
-    let msg_count = requester_proc.inbox.message_len();
     assert_eq!(
         msg_count, 1,
         "requester must have exactly one pending GC result, got {msg_count}"
     );
 
     // Verify `{garbage_collect, 42, true}`.
-    let all_msgs = requester_proc.inbox.peek_all();
     let reply = all_msgs.into_iter().next().unwrap();
     if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 3, "reply tuple must have 3 elements");
@@ -761,38 +762,32 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
         .intern("module_without_old_generation")
         .unwrap();
     sched
-        .process_table_mut()
-        .get_mut(&target_pid)
-        .unwrap()
-        .push_signal(Signal::SystemTask {
-            request_id: Term::int(77),
-            requester: requester_pid.clone(),
-            kind: SystemTaskKind::CheckProcessCode {
-                module: checked_module,
-            },
-        });
+        .test_with_resident_mut_preserving_membership(&target_pid, |process| {
+            process.push_signal(Signal::SystemTask {
+                request_id: Term::int(77),
+                requester: requester_pid.clone(),
+                kind: SystemTaskKind::CheckProcessCode {
+                    module: checked_module,
+                },
+            });
+        })
+        .unwrap();
     sched.wake_for_signal(target_pid.clone());
 
     // First slot drains and yields; second owns the live frame scan and reply.
     sched.run_one();
     assert_eq!(
         sched
-            .process_table()
-            .get(&requester_pid)
-            .unwrap()
-            .inbox
-            .message_len(),
+            .test_with_resident(&requester_pid, |process| process.inbox.message_len())
+            .unwrap(),
         0,
         "a code-check result must not be acknowledged at signal drain"
     );
     sched.run_one();
 
     let messages = sched
-        .process_table()
-        .get(&requester_pid)
-        .unwrap()
-        .inbox
-        .peek_all();
+        .test_with_resident(&requester_pid, |process| process.inbox.peek_all())
+        .unwrap();
     assert_eq!(messages.len(), 1);
     let ReprView::Tuple(reply) = messages[0].view() else {
         panic!("code-check reply must be a tuple");
@@ -808,11 +803,11 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
 #[test]
 fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     let mut sched = make_scheduler();
-    // `ProcessTable::spawn` without `Scheduler::spawn` creates the same
-    // lifecycle-only shape as a runtime helper or Rust-side process: a live
-    // process record with no interpreter Task.
-    let requester = sched.process_table_mut().spawn(SpawnOpts::default());
-    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    // The test-only resident admission creates the same lifecycle-only shape
+    // as a runtime helper or Rust-side process: a live process record with no
+    // interpreter Task.
+    let requester = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
 
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let checked_module = sched
@@ -823,28 +818,26 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         Term::tuple2(Term::int(7), Term::int(8)),
         Term::cons(Term::int(9), Term::nil()),
     );
-    {
-        let process = sched.process_table_mut().get_mut(&target).unwrap();
-        process.push_with_token(retained_message.clone(), None);
-        process.push_signal(Signal::SystemTask {
-            request_id: Term::int(101),
-            requester: requester.clone(),
-            kind: SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        });
-        process.push_signal(Signal::SystemTask {
-            request_id: Term::int(102),
-            requester: requester.clone(),
-            kind: SystemTaskKind::CheckProcessCode {
-                module: checked_module,
-            },
-        });
-    }
     sched
-        .process_table_mut()
-        .pending_wakeups
-        .push(target.clone());
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.push_with_token(retained_message.clone(), None);
+            process.push_signal(Signal::SystemTask {
+                request_id: Term::int(101),
+                requester: requester.clone(),
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+            });
+            process.push_signal(Signal::SystemTask {
+                request_id: Term::int(102),
+                requester: requester.clone(),
+                kind: SystemTaskKind::CheckProcessCode {
+                    module: checked_module,
+                },
+            });
+        })
+        .unwrap();
+    sched.wake_for_signal(target.clone());
 
     let _ = sched.run_one();
 
@@ -860,16 +853,15 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         "taskless GC must not be labeled as running-process collection"
     );
     assert_eq!(
-        sched.process_table().get(&target).unwrap().inbox.peek_all(),
+        sched
+            .test_with_resident(&target, |process| process.inbox.peek_all())
+            .unwrap(),
         vec![retained_message],
         "task-less GC must retain and rewrite process-owned inbox roots"
     );
     let messages = sched
-        .process_table()
-        .get(&requester)
-        .unwrap()
-        .inbox
-        .peek_all();
+        .test_with_resident(&requester, |process| process.inbox.peek_all())
+        .unwrap();
     assert_eq!(messages.len(), 2);
     assert_system_task_reply(&messages[0], "garbage_collect", 101, "true");
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
@@ -887,7 +879,7 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
         ),
     ] {
         let mut sched = make_scheduler();
-        let target = sched.process_table_mut().spawn(SpawnOpts::default());
+        let target = sched.test_admit_resident(SpawnOpts::default());
         let (module, function) = request_system_task_module(sched.atom_table());
         let priority = sched.atom_table().intern("normal").expect("priority atom");
         let tag_atom = sched.atom_table().intern(tag).expect("request tag");
@@ -920,11 +912,8 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
             "the requester must remain live after issuing {tag}: {result:?}"
         );
         let messages = sched
-            .process_table()
-            .get(&requester)
-            .expect("requester remains parked")
-            .inbox
-            .peek_all();
+            .test_with_resident(&requester, |process| process.inbox.peek_all())
+            .expect("requester remains parked");
         assert_eq!(
             messages.len(),
             1,
@@ -933,10 +922,8 @@ fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
         assert_system_task_reply(&messages[0], tag, request_id, expected);
         assert_eq!(
             sched
-                .process_table()
-                .get(&target)
-                .expect("taskless target remains alive")
-                .pending_signal_len(),
+                .test_with_resident(&target, |process| process.pending_signal_len())
+                .expect("taskless target remains alive"),
             0,
             "the taskless target must drain the signal queued by {tag}"
         );
@@ -949,8 +936,7 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
     let erlang = sched.atom_table().intern("erlang").expect("erlang atom");
     let node = sched.atom_table().intern("node").expect("node atom");
     let child = sched
-        .process_table_mut()
-        .try_spawn_beam(
+        .test_admit_pending_beam(
             SpawnOpts::default(),
             SpawnIntent::Mfa {
                 module: erlang,
@@ -991,23 +977,20 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         ),
         "the requester must remain live after issuing the system task: {first:?}"
     );
-    let child_process = sched
-        .process_table()
-        .get(&child)
+    let (child_status, pending_signals) = sched
+        .test_with_resident(&child, |process| {
+            (process.status.clone(), process.pending_signal_len())
+        })
         .expect("spawn-intent activation keeps the child alive");
-    assert_eq!(child_process.status, ProcessStatus::Runnable);
+    assert_eq!(child_status, ProcessStatus::Runnable);
     assert_eq!(
-        child_process.pending_signal_len(),
-        1,
+        pending_signals, 1,
         "PendingSpawn must retain the system task for its installed interpreter task"
     );
     assert_eq!(
         sched
-            .process_table()
-            .get(&requester)
-            .expect("requester remains alive")
-            .inbox
-            .message_len(),
+            .test_with_resident(&requester, |process| process.inbox.message_len())
+            .expect("requester remains alive"),
         0,
         "PendingSpawn must not answer through the taskless fallback"
     );
@@ -1023,11 +1006,8 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         "the installed child task must run with its queued system task: {second:?}"
     );
     let replies = sched
-        .process_table()
-        .get(&requester)
-        .expect("requester remains alive")
-        .inbox
-        .peek_all();
+        .test_with_resident(&requester, |process| process.inbox.peek_all())
+        .expect("requester remains alive");
     assert_eq!(replies.len(), 1);
     assert_system_task_reply(&replies[0], "garbage_collect", 203, "true");
 }
@@ -1035,49 +1015,44 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
 #[test]
 fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
     let mut sched = make_scheduler();
-    let requester = sched.process_table_mut().spawn(SpawnOpts::default());
-    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let requester = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let shutdown = ExitReason::Abnormal(Term::atom(
         erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"),
     ));
-    {
-        let process = sched.process_table_mut().get_mut(&target).unwrap();
-        process.push_signal(Signal::Exit {
-            from: requester.clone(),
-            reason: shutdown,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
-        process.push_signal(Signal::SystemTask {
-            request_id: Term::int(103),
-            requester: requester.clone(),
-            kind: SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        });
-    }
     sched
-        .process_table_mut()
-        .pending_wakeups
-        .push(target.clone());
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.push_signal(Signal::Exit {
+                from: requester.clone(),
+                reason: shutdown,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+            process.push_signal(Signal::SystemTask {
+                request_id: Term::int(103),
+                requester: requester.clone(),
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+            });
+        })
+        .unwrap();
+    sched.wake_for_signal(target.clone());
 
     let _ = sched.run_one();
 
-    assert!(!sched.process_table().contains(&target));
+    assert!(!sched.test_contains_resident(&target));
     assert_eq!(
         sched.vm_registries().gc_accounting.totals().0,
         collections_before,
         "an older fatal exit must prevent the later GC task from running"
     );
     let messages = sched
-        .process_table()
-        .get(&requester)
-        .unwrap()
-        .inbox
-        .peek_all();
+        .test_with_resident(&requester, |process| process.inbox.peek_all())
+        .unwrap();
     assert_eq!(messages.len(), 1);
     assert_system_task_reply(&messages[0], "garbage_collect", 103, "false");
 }
@@ -1125,16 +1100,16 @@ fn system_task_reply_to_dead_requester_is_dropped() {
     let dead_requester = Pid::external(dead_erl);
 
     sched
-        .process_table_mut()
-        .get_mut(&requester_pid)
-        .expect("requester must be in table")
-        .push_signal(Signal::SystemTask {
-            request_id: Term::int(99),
-            requester: dead_requester,
-            kind: SystemTaskKind::GarbageCollect {
-                mode: GcRequest::Major,
-            },
-        });
+        .test_with_resident_mut_preserving_membership(&requester_pid, |process| {
+            process.push_signal(Signal::SystemTask {
+                request_id: Term::int(99),
+                requester: dead_requester,
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+            });
+        })
+        .expect("requester must be resident");
 
     // Wake the requester so it drains the signal at LoopRec.
     sched.wake_for_signal(requester_pid.clone());
@@ -1144,12 +1119,10 @@ fn system_task_reply_to_dead_requester_is_dropped() {
     sched.run_one();
 
     // The requester's mailbox must remain empty (no self-delivery).
-    let req_proc = sched
-        .process_table()
-        .get(&requester_pid)
-        .expect("requester still alive");
     assert_eq!(
-        req_proc.inbox.message_len(),
+        sched
+            .test_with_resident(&requester_pid, |process| process.inbox.message_len())
+            .expect("requester still alive"),
         0,
         "dead-requester system task must not put any message in the requester's mailbox"
     );
@@ -1192,11 +1165,10 @@ fn signal_drain_kill_bypasses_trap_exit() {
 
     // Enable trap_exit -- the Kill signal must bypass it.
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("target must be resident");
 
     // Slot 1: process parks -- trap_exit does not prevent parking.
     let slot1 = sched.run_one();
@@ -1209,17 +1181,17 @@ fn signal_drain_kill_bypasses_trap_exit() {
     // Push a Kill exit signal: reason `kill` atom -> ExitReason::Kill.
     let from = dummy_sender_pid(994);
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("target must be in table")
-        .push_signal(Signal::Exit {
-            from,
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
 
     sched.wake_for_signal(pid.clone());
 
@@ -1244,7 +1216,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
     }
 
     assert!(
-        !sched.process_table().contains(&pid),
-        "kill-signalled process must be removed from the process table"
+        !sched.test_contains_resident(&pid),
+        "kill-signalled process must be removed from resident storage"
     );
 }

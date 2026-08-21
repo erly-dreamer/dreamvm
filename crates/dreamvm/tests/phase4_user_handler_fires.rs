@@ -60,77 +60,64 @@ fn phase4_user_handler_fires_on_log_call() {
     ebins.extend(collect_elixir_ebin_dirs(&elixir_root));
     assert!(!ebins.is_empty(), "expected ebin dirs from OTP + Elixir");
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    let logging = sched.logging_backend();
-    for ebin in &ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Chain A #36 keystone: prepend the OTP-faithful AC kernelProcess directive
-    // so the real OTP `application_controller.beam` gen_server owns `ac_tab`
-    // (the make_logger_preamble below writes `kernel.logger` env via
-    // `ets:insert(ac_tab, ...)` which would badarg without an `ac_tab` to write to).
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for phase4 user-handler probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-
-    // The DREAM logger preamble (KernelProcess(logger_server) + suppress
-    // logger_std_h + add dreamvm_log_handler), followed by kernel boot and
-    // the probe log call. Helper from dreamvm_logging is the single source
-    // of truth for the preamble shape; see make_logger_preamble.
-    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
-        name: atom("application_controller"),
-        module: atom("application_controller"),
-        function: atom("start"),
-        args: vec![packed_kernel],
-    })];
-    instructions.extend(dreamvm_logging::make_logger_preamble(true));
-    instructions.extend([
-        // Boot kernel so logger infrastructure is up.
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("kernel"))],
-        }),
-        // The actual assertion driver: call logger:log/2 with a unique
-        // probe message. If the handler chain fires, the ring buffer
-        // receives this event. The primary level after kernel boot is
-        // notice or info; we use error which always passes the gate.
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("logger"),
-            function: atom("log"),
-            args: vec![
-                erly_etf::Term::Atom(atom("error")),
-                erly_etf::Term::Binary(
-                    b"probe: user handler fires via dreamvm_log_handler".to_vec(),
-                ),
-            ],
-        }),
-    ]);
-    let script = BootScript {
-        name: "phase4_user_handler_fires".into(),
-        version: "1.0".into(),
-        instructions,
-    };
-
-    // Retain the VM-owned backend across the boot driver's context boundary.
-    // Reading `backend::recent_events()` after the run would inspect the
-    // calling thread's standalone fallback, not this scheduler's ring.
-    let before_count = logging
-        .recent_events()
-        .iter()
-        .filter(|e| e.message.contains("probe: user handler fires"))
-        .count();
-
     // Chain A #36 keystone: run the boot driver on a scoped thread with
     // BEAM_INTERP_STACK_SIZE; the real-AC boot path recurses deeper through
     // apply_fun + Inspect.Algebra than the retired Rust-AC intercept.
-    let outcome = std::thread::scope(|s| {
+    let (outcome, before_count, after_count) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("phase4-user-handler-bootexec".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let logging = sched.logging_backend();
+                for ebin in &ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on the code path for phase4 user-handler probe");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+                    name: atom("application_controller"),
+                    module: atom("application_controller"),
+                    function: atom("start"),
+                    args: vec![packed_kernel],
+                })];
+                instructions.extend(dreamvm_logging::make_logger_preamble(true));
+                instructions.extend([
+                    BootInstruction::Apply(ApplyEntry {
+                        module: atom("application"),
+                        function: atom("ensure_all_started"),
+                        args: vec![erly_etf::Term::Atom(atom("kernel"))],
+                    }),
+                    BootInstruction::Apply(ApplyEntry {
+                        module: atom("logger"),
+                        function: atom("log"),
+                        args: vec![
+                            erly_etf::Term::Atom(atom("error")),
+                            erly_etf::Term::Binary(
+                                b"probe: user handler fires via dreamvm_log_handler".to_vec(),
+                            ),
+                        ],
+                    }),
+                ]);
+                let script = BootScript {
+                    name: "phase4_user_handler_fires".into(),
+                    version: "1.0".into(),
+                    instructions,
+                };
+                let count_events = || {
+                    logging
+                        .recent_events()
+                        .iter()
+                        .filter(|event| event.message.contains("probe: user handler fires"))
+                        .count()
+                };
+                let before_count = count_events();
+                let outcome = BootExecutor::new(&mut sched).run(&script);
+                let after_count = count_events();
+                (outcome, before_count, after_count)
+            })
             .expect("spawn phase4 user-handler boot driver thread")
             .join()
             .expect("phase4 user-handler boot driver thread panicked")
@@ -142,13 +129,6 @@ fn phase4_user_handler_fires_on_log_call() {
              (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}"
         );
     }
-
-    // Assert the log event reached the ring buffer via the handler chain.
-    let after_count = logging
-        .recent_events()
-        .iter()
-        .filter(|e| e.message.contains("probe: user handler fires"))
-        .count();
 
     assert!(
         after_count > before_count,

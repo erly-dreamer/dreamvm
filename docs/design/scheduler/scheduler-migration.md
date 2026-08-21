@@ -2,23 +2,24 @@
 
 Status: production uses fixed admission-home residency and performs no process
 movement. The former thief-selected split `Process` and `Task` handoff has been
-deleted. ADR 0043 selects the later C3 owner-granted replacement contract. The
-process layer already supplies fresh PID admission, `+P`, private directory
-generation, stable-cell publication, exact route resolution, route epochs, and
-movement capability precursors. The scheduler deliberately does not consume
-the movement capability until one complete boxed resident can enter bounded,
-recoverable flight. No production ordering frontier, final wake frontier,
-reclamation, or owner-granted transfer adoption is claimed here.
+deleted. Production now owns each complete process and execution association in
+one scheduler-local `ResidentStore` and drives it through `RunLease`. ADR 0043
+selects owner-granted movement as the later replacement contract. The process
+layer supplies fresh PID admission, `+P`, private directory generation,
+stable-cell publication, exact route resolution, route epochs, and movement
+capability precursors. The scheduler does not consume those movement
+capabilities yet. No production transfer fence, recovery path, or owner-granted
+transfer adoption is claimed here.
 
 ## Selected C3 boundary
 
 [ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
 retains dedicated scheduler threads, scheduler-local mutation, and
-owner-applied cross-thread work. It replaces the architectural endpoint of the
-current handoff with one generation-stamped admission transaction, stable
+owner-applied cross-thread work. Production implements its
+generation-stamped admission transaction, stable
 `ArrivalCell`, scheduler-local stable slot and boxed-body cohort, single
-queue-membership state, non-cloneable `RunLease`, consuming quiescence, and
-owner-granted transfer.
+queue-membership state, non-cloneable `RunLease`, and composite close.
+Consuming transfer quiescence and owner-granted flight remain unintegrated.
 
 The joined resident covers post-seat pending plans, lifecycle-only taskless
 processes, lazy out-of-line real BEAM tasks, Rust hosts, and fibers. Generated,
@@ -30,16 +31,17 @@ resident never enters the flight protocol. Its final thread terminalizes and
 destroys the attachment before exit; only then may movable cleanup transfer to
 another scheduler.
 
-The physical PID-directory segmentation and reclamation, arrival queue
-algorithm, resident hot and cold layout, attachment representation, and later
-balancing policy remain open to measured implementation.
+The physical PID-directory segmentation, later arrival-frontier algorithm,
+resident packing, attachment mobility, and balancing policy remain open to
+measured implementation.
 
 ## Current local-only residency
 
-Each scheduler owns its process table, task pool, run queue, and the residents
-admitted to that scheduler. Only the owning scheduler can dequeue, inspect, or
-mutate its queue tokens. Sibling schedulers receive an opaque read-only queue
-depth observer for VM statistics, never a removal handle.
+Each scheduler's `ProcessKernel` owns resident-independent `ProcessState` and
+one `ResidentStore`. The Store owns stable resident slots, boxed bodies, BEAM
+tasks, and intrusive run lanes. Only the owning scheduler can dequeue, lease,
+inspect, or mutate a resident. Sibling schedulers receive an opaque read-only
+lane-depth observer for VM statistics, never a removal handle.
 
 A process stays on its admission home for its complete lifetime. This applies
 to ordinary execution, a fresh child, a parked receiver, and a scheduler above
@@ -50,10 +52,9 @@ transfer can move a complete resident and its scheduler-local sources.
 
 This policy is intentionally conservative. The removed handoff transferred a
 `Process` and `Task` through separate storage authorities and could not preserve
-the later joined resident contract. Adapting it to the new `ProcessState` would
-have recreated the split authority. Local-only residency remains correct while
-the stable-slot `ResidentStore`, `RunLease`, and consuming owner-granted flight
-are integrated.
+the joined resident contract. Adapting it to `ProcessState` would have recreated
+the split authority. Local-only residency remains correct while the consuming
+owner-granted flight and recovery protocol remain unintegrated.
 
 The VM-shared `PidDirectory` still publishes each generation-stamped live cell
 and its stable producer route. `MigrationOverride` has a narrower compatibility
@@ -148,38 +149,36 @@ arithmetic; scheduler integration tests cover the real records, resources, and
 multi-scheduler drive loop. Those concerns remain separate evidence rather than
 being inferred from this bounded model.
 
-### Shadow PID-directory and resident-layout selection
+### PID-directory and resident-layout evidence
 
-The current production records and routing protocol above remain authority. A
-shadow-only RA-4 tournament selects the segmented stable-ingress plus local
-boxed-resident endpoint for the bounded owner/run-transfer proof below.
-Production C3-D1 now supplies a smaller hash-map precursor with a nonwrapping
+The current production records, routing protocol, and scheduler-local Store
+remain authority. The historical RA-4 tournament selected segmented stable
+ingress plus a local boxed resident for the bounded owner/run-transfer proof.
+Production C3-D1 supplies a smaller hash-map directory with a nonwrapping
 fresh PID, directory generation, stable cell, and migration-generation lease.
 The production C3-D2 process-layer route foundation adds a nonwrapping route
 epoch, coherent exact route resolution, an exact delivery-wake transport, and
 an exact
 `Active -> Moving -> Active(destination)` or `Active(source)` capability to
-that same cell. Its pending-spawn tail pins the exact generation, seats Task
-plus `Runnable` state
-privately, changes the cell to `Active`, and only then publishes membership
-plus the owner-only queue token. A deterministic queue-depth observer test
-finds no child at either pre-queue boundary. Scheduler-wired file devices
-additionally hold
+that same cell. Its pending-spawn tail now seats the complete Store resident,
+changes the cell to `Active`, and only then publishes Store membership. A
+deterministic lane-depth observer test finds no child at either pre-queue
+boundary. Scheduler-wired file devices additionally hold
 their synchronous PID result behind a scheduler publication acknowledgement,
 including when the eventual reply routes to another scheduler. The scheduler
-consumes exact delivery wakes but does not adopt the movement capability,
-selected segmentation, complete lifecycle, boxed resident, run lease,
-reclamation, or transfer protocol.
+consumes exact delivery wakes and owns the complete boxed resident and run
+lease, but does not adopt the movement capability, selected directory
+segmentation, or transfer recovery protocol.
 
 The selected candidate allocates 1,024-slot directory segments lazily across
 64 VM-local shards. Each live stable slot carries PID id and serial, directory
 generation, route generation, lifecycle state, and one stable arrival cell.
-The owning scheduler separately holds an exact-generation local entry whose
-`Box` contains the complete 832-byte `Process` and 568-byte `Task` in the
-production `unsafe-arena` configuration. Ordinary
-same-owner work follows that local entry without touching the stable directory
-or wake line. Migration transfers the box pointer and advances the route
-generation, rather than carrying the 1,400-byte resident extent by value.
+The owning scheduler holds an exact-generation Store entry whose `Box` owns the
+complete `Process` and optional BEAM `Task`. Ordinary same-owner work follows
+that local entry without touching the stable directory or wake line. The
+tournament's measured byte counts remain evidence from that revision, not a
+current layout promise. Future migration transfers one complete boxed body and
+advances the route generation rather than splitting its records.
 
 The production precursor's `ArrivalCell` value currently measures 48 bytes at
 8-byte alignment on 64-bit Linux, before its `Arc` allocation, control block,
@@ -190,8 +189,7 @@ not settle density; the existing 10K/100K layout and RSS packet remains open.
 The layout decision is not a minimum-byte decision. An inline stable leased
 cell uses fewer declared candidate bytes, but puts shared lease and stable-owner
 access on local send and run paths. A split indexed hot layout adds duplicate
-owners before the process, task, and register-bank split has an accepted
-protocol. The selected layout keeps the complete current resident control and
+owners. The selected layout keeps the complete current resident control and
 wins the fixed local-path and migration work. Its exact current-map bytes are
 only a strict lower bound because map buckets are opaque. Candidate
 one-GiB populations cover known layout bytes only and are not safe-capacity
@@ -270,10 +268,10 @@ generation exhaustion. The exact result and counter boundary are in the
 [owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md).
 
 The initial balancing model serializes record locations under one mutex. The
-following bounded proof models a concrete borrowing run lease and recoverable
-transfer mapping. Production still stores `Process` and `Task` separately and
-has not adopted either protocol. ADR 0043 additionally requires the owner to
-consume an exhaustive resident-quiescence capability and the applicable
+following bounded proof models a borrowing run lease and recoverable transfer
+mapping. Production has adopted the local `ResidentStore` and `RunLease` half,
+but not the grant or flight protocol. ADR 0043 additionally requires the owner
+to consume an exhaustive resident-quiescence capability and the applicable
 sender-target transfer fence. Recent-IPC evidence also needs a bounded measured
 source. A later production policy routes every eligible direction through the
 same grant and flight authority.
@@ -291,22 +289,22 @@ the density packet. Queue publication, resident eligibility, sealed exclusive
 resident construction, routing, wake policy, and production integration remain
 later work.
 
-### Shadow owner/run-transfer lease selection
+### Owner/run-transfer lease evidence
 
-The safe `run-transfer-tournament` kernel joins the exact RA-3
+The completed safe run-transfer packet joined the exact RA-3
 `Offered -> Accepted -> InFlight` handoff to ownership of one RA-4 boxed
-resident. Grant phase, execution phase, and physical box location are separate
-axes. A checked phase-to-location matrix admits one source slot, source-local
-extraction guard, flight owner, outbound envelope, channel payload, installer,
-destination slot, recovery owner, terminal cleanup owner, or completed drop at
-a time. The grant boundary itself exposes no guarded owner in `Accepted`.
+resident. Its compiled candidate kernel was deleted after production selected
+the fixed-home Store and borrowing local lease but rejected resident flight.
+The durable packet remains evidence for the historical phase-to-location and
+recovery analysis, not production movement authority.
 
-Ordinary execution uses a plain scheduler-local owner and a borrowing,
-non-cloneable `RunLease<'a>`. Minting it consumes or withdraws the one local
-queue-membership token, and release parks, closes, transfers, or republishes
-one token. It performs no shared atomic, lock, notification, or recovery
-operation. Same-owner delivery to an already runnable target either performs
-that withdrawal before mutation or stages locally until ordinary dequeue.
+The tournament established a plain scheduler-local owner and borrowing,
+non-cloneable `RunLease<'a>`. Production now uses that local execution shape:
+minting consumes or withdraws one membership token, and release parks, closes,
+or republishes at most one token. It performs no shared atomic, lock,
+notification, or recovery operation. Transfer is not a production lease
+disposition. Same-owner delivery to an already runnable target withdraws it
+before mutation or stages locally until ordinary dequeue.
 Extraction requires exact VM-domain, PID, directory, route, demand, and grant
 generations plus RA-6 root, effect, native, GC, and record-borrow quiescence. A
 source-local extraction guard feeds its sealed candidate and accepted grant
@@ -336,10 +334,11 @@ than an in-process recovery case. Only process close and VM teardown drop the
 resident. Failed or exhausted grant cells still permit local execution, and
 generation counters refuse wrap.
 
-This closes the bounded RA-3/RA-4 prerequisite, not production integration.
-The next movement surface must carry one complete boxed resident, provide
-bounded non-failing recovery, and reconcile every actual ingress and control
-frontier. It cannot restore the deleted split `Process` and `Task` transport.
+This evidence closes the bounded RA-3/RA-4 transfer prerequisite. Production
+integration currently stops at local lease and composite close. The next
+movement surface must carry one complete boxed resident, provide bounded
+non-failing recovery, and reconcile every actual ingress and control frontier.
+It cannot restore the deleted split `Process` and `Task` transport.
 RA-2 retains fragment and term-root authority. RA-6 retains activation and
 statepoint authority. The exact counters, Loom proof, safety boundary, and
 deletion requirements are in the
@@ -348,11 +347,11 @@ deletion requirements are in the
 ### Changing the online scheduler count
 
 When `schedulers_online` decreases, a worker above the reported count retains
-and services its existing residents. It continues to drain scheduler control, exact ingress,
-timers, finalizers, and local runnable work, and a resident running there can
-still spawn a local child. The count remains observable but does not suppress
-the physical worker. This prevents stranded work without inventing an
-incomplete transfer.
+and services its existing residents. It continues to drain scheduler control,
+exact ingress, timers, finalizers, and local runnable work, and a resident
+running there can still spawn a local child. The count remains observable but
+does not suppress the physical worker. This prevents stranded work without
+inventing an incomplete transfer.
 
 ## Spawn placement
 
@@ -364,8 +363,9 @@ complete resident and inherited-resource transfer boundary.
 
 ## Correctness invariants
 
-- A process's `Process`, `Task`, and queue membership have one scheduler owner.
-- No sibling can remove an owner's run-queue token.
+- A resident's `Process`, optional `Task`, and lane membership have one
+  scheduler Store owner.
+- No sibling can mint an owner's lease or remove its lane token.
 - A resident stays on its admission home until close or VM teardown.
 - Static routing overrides describe actual initial placement only.
 - Delivery never depends on an in-transit resident or migration buffer.
@@ -380,8 +380,8 @@ The current policy and selected later protocol are covered at several levels:
 
 - `pinned_residency_source_guard.rs` forbids the old request, payload, thief,
   pack, install, transit-buffer, and dynamic-override authorities.
-- queue tests prove that the cross-thread observer reports depth but cannot
-  remove a token.
+- Store-lane tests prove that the cross-thread observer reports depth but
+  cannot remove a token.
 - scheduler-online tests prove that a worker above the reported online count
   retains full timer, ingress, child-admission, and runnable progress without
   evacuation.

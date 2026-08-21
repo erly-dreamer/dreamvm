@@ -57,7 +57,7 @@ OTP semantics: sets the maximum number of simultaneously existing Erlang
 processes. OTP default: 1 048 576 (2^20). Valid range: 1 024 to 134 217 727
 (2^7 to 2^27); OTP rounds up to the next power-of-two boundary minus one.
 
-DREAM: parsed and wired into the process table cap. The stored value is
+DREAM: parsed and wired into the process-admission cap. The stored value is
 readable via `erlang:system_info(process_limit)`.
 
 **vm.args**

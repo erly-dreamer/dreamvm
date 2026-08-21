@@ -17,9 +17,10 @@
 //! path: with the default (cap off) the exact same flood drains normally and
 //! the process survives, exactly like C BEAM.
 //!
-//! These tests drive the REAL `ProcessTable` / scheduler signal path: a process
-//! is spawned, parked in a receive, then flooded via `Process::push_signal`
-//! (the same funnel every signal-producing BIF uses) and run through
+//! These tests drive the real resident-store and scheduler signal path: a
+//! process is spawned, parked in a receive, then flooded through a scoped
+//! process projection via `Process::push_signal` (the same process-local
+//! funnel every signal-producing BIF uses) and run through
 //! `Scheduler::run_one`. No mock.
 //!
 //! # Enforcement point
@@ -133,15 +134,15 @@ fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
 /// (it always inserts into the links set; nothing discards it on subscription
 /// state), so it cleanly grows the in-transit queue.
 fn flood_link_signals(sched: &mut Scheduler, pid: &DreamPid, count: u32) {
-    let proc = sched
-        .process_table_mut()
-        .get_mut(pid)
-        .expect("target must be in table");
-    for i in 0..count {
-        proc.push_signal(Signal::Link {
-            from: sender_pid(1000 + i),
-        });
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(pid, |process| {
+            for i in 0..count {
+                process.push_signal(Signal::Link {
+                    from: sender_pid(1000 + i),
+                });
+            }
+        })
+        .expect("target must be resident");
 }
 
 /// Assert the result is a 2-tuple `{Atom, Int}` and return `(atom_name, int)`.
@@ -178,7 +179,9 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     // slot. The slot-entry M5 check sees the 40-deep backlog and kills.
     flood_link_signals(&mut sched, &pid, 40);
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().inbox.signal_len(),
+        sched
+            .test_with_resident(&pid, |process| process.inbox.signal_len())
+            .unwrap(),
         40,
         "flood must have grown the in-transit signal queue to 40"
     );
@@ -202,8 +205,8 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     }
 
     assert!(
-        !sched.process_table().contains(&pid),
-        "the overflowed process must be removed from the table"
+        !sched.test_contains_resident(&pid),
+        "the overflowed process must be removed from resident storage"
     );
 }
 
@@ -230,20 +233,22 @@ fn signal_queue_cap_off_is_byte_for_byte_c_beam() {
         "with the cap off the flooded process must drain and re-park, not die; got {slot:?}"
     );
 
-    let proc = sched
-        .process_table()
-        .get(&pid)
+    let (signal_len, links) = sched
+        .test_with_resident(&pid, |process| {
+            (
+                process.inbox.signal_len(),
+                process.rare_opt().map_or(0, |rare| rare.links.len()),
+            )
+        })
         .expect("process must still be alive with the cap off");
     assert_eq!(
-        proc.inbox.signal_len(),
-        0,
+        signal_len, 0,
         "every flooded signal must have drained (no drop, no kill)"
     );
     // The 40 Link signals all inserted into the links set -- proof the signals
     // were genuinely processed, not silently discarded.
     assert_eq!(
-        proc.rare_opt().map_or(0, |r| r.links.len()),
-        40,
+        links, 40,
         "all 40 Link signals must have been applied to the links set"
     );
 }
@@ -271,16 +276,16 @@ fn signal_queue_cap_below_threshold_drains_normally() {
         "an under-cap signal burst must drain and re-park; got {slot:?}"
     );
 
-    let proc = sched
-        .process_table()
-        .get(&pid)
+    let (signal_len, links) = sched
+        .test_with_resident(&pid, |process| {
+            (
+                process.inbox.signal_len(),
+                process.rare_opt().map_or(0, |rare| rare.links.len()),
+            )
+        })
         .expect("under-cap process must survive");
-    assert_eq!(proc.inbox.signal_len(), 0, "under-cap signals must drain");
-    assert_eq!(
-        proc.rare_opt().map_or(0, |r| r.links.len()),
-        11,
-        "all 11 under-cap signals applied"
-    );
+    assert_eq!(signal_len, 0, "under-cap signals must drain");
+    assert_eq!(links, 11, "all 11 under-cap signals applied");
 }
 
 // ---------------------------------------------------------------------------
@@ -332,11 +337,13 @@ fn signal_queue_cap_one_under_boundary_survives() {
         "a queue length of cap-1 must survive; got {slot:?}"
     );
     assert!(
-        sched.process_table().contains(&pid),
+        sched.test_contains_resident(&pid),
         "the under-boundary process must remain alive"
     );
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "the survivor must have drained and re-parked"
     );

@@ -50,7 +50,7 @@ fn stdout_of(cmd: &mut Command) -> String {
 /// The `-eval` expression that prints `node()` and halts.
 const NODE_EVAL: &str = "io:format(\"~p~n\",[node()]),halt().";
 const LONGNAMES_EVAL: &str = "io:format(\"~p~n\",[net_kernel:longnames()]),halt().";
-const TICKTIME_EVAL: &str = "io:format(\"~p~n\",[{net_kernel:get_net_ticktime(),net_kernel:set_net_ticktime(20,0),net_kernel:get_net_ticktime()}]),halt().";
+const TICKTIME_EVAL: &str = "Poll=fun Loop(0)->case net_kernel:get_net_ticktime() of 20->20; Other->erlang:error({ticktime_transition_timeout,Other}) end; Loop(N)->case net_kernel:get_net_ticktime() of 20->20; {ongoing_change_to,20}->receive after 10->Loop(N-1) end; Other->erlang:error({unexpected_ticktime,Other}) end end,io:format(\"~p~n\",[{net_kernel:get_net_ticktime(),net_kernel:set_net_ticktime(20,0),Poll(200)}]),halt().";
 
 fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &str) {
     let mut otp = Command::new(otp_bin(otp_root, "erl"));

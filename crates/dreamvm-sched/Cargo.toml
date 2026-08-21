@@ -45,8 +45,8 @@ fault-inject = [
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
-# Compile scheduler-local fast-resume, running-process GC-root, and work
-# counters, then forward the process, GC, and socket-builder
+# Compile scheduler-local GC-root and work counters, then forward the process,
+# GC, and socket-builder
 # observers used by stopped runtime packets. All counters, recording statements,
 # and snapshot APIs are absent from ordinary builds.
 test-observability = [
@@ -56,12 +56,6 @@ test-observability = [
     "dreamvm-interp/test-observability",
     "dreamvm-process/test-observability",
 ]
-# Private RA-4 shadow kernel. It compares PID-directory and resident layouts
-# over deterministic logical work without changing production storage.
-pid-layout-tournament = ["beam"]
-# Private RA-3/RA-4 shadow kernel. It joins the selected owner-grant handoff
-# to exclusive boxed-resident ownership without changing production storage.
-run-transfer-tournament = ["beam"]
 # Forwards the arena collector through the scheduler stack. The feature is off
 # by default in this internal crate and enabled by the top-level facade. Without
 # it, the scheduler uses the safe snapshot collector behind the same API. See
@@ -83,13 +77,10 @@ term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
 ]
-# JIT native-resume gate (#25). Compiles the per-worker `FastResumeProbe`
-# install (in `install_vm_globals`) + the type-erased scheduler-quiet reader +
-# the raw run-queue / io accessors it uses. Forwards to the interp seam that
-# defines the probe. Default OFF; enabled transitively by the `dreamvm` /
-# `dreamvm-cli` `unsafe-jit` features (which also turn on the Cranelift hook that
-# consults the probe). With it off, the scheduler installs no probe and the
-# accessors are absent -- the default build is byte-identical.
+# Compile the unsafe-JIT interpreter integration. Inline native continuation is
+# conservatively disabled because the former type-erased scheduler probe could
+# alias an armed Store lease. Default off; enabled transitively by the
+# `dreamvm` and `dreamvm-cli` unsafe-jit features.
 unsafe-jit = ["beam", "dreamvm-interp/unsafe-jit"]
 
 [dependencies]
@@ -188,11 +179,9 @@ dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
-# Reuse the public OTP-root discovery rule in tests that must invoke the
-# reference compiler or inspect installed OTP application files.
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
-# Live differentials that execute `erl` must prove the resolved oracle is C
-# BEAM rather than DREAM's same-named compatibility entry.
+# Resolve the pinned reference compiler and OTP application paths without a
+# dependency back-edge through the default BEAM test facade. Live
+# differentials also use this leaf to prove the resolved oracle is C BEAM.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # v0.8 C2: the in-scheduler gen_call specialist proof (tests/gen_call_specialist.rs)
 # drives the messaging vocabulary (classify + ReplyTo wire) over the real A5
@@ -217,20 +206,9 @@ criterion = { workspace = true }
 name = "drive_pass"
 harness = false
 
-[[example]]
-name = "pid_layout_tournament_packet"
-required-features = ["pid-layout-tournament"]
-
-[[example]]
-name = "run_transfer_tournament_packet"
-required-features = ["run-transfer-tournament"]
-
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
-# crate installs the #25 native-resume probe: an audited handful of
-# `#[allow(unsafe_code)]` readers (`Pool::has_runnable_raw`,
-# `SchedulerIo::cross_sched_quiet_raw`, `fast_resume_scheduler_quiet_erased`)
-# that project run-queue / io / env facts through a worker-local raw
-# `*const Scheduler`. A crate cannot both inherit `[lints] workspace = true` and
+# crate installs the audited native interpreter kernel. A crate cannot both
+# inherit `[lints] workspace = true` and
 # override `unsafe_code`, so the workspace rust lints are inlined here with
 # `unsafe_code = "deny"` (the audited-kernel posture, mirroring `dreamvm-gc`).
 # The native process kernel also has one audited `Send` certification for its

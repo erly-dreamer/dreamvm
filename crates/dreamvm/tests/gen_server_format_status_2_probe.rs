@@ -114,33 +114,28 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    // The sys-message / get_status path can emit log events through
-    // logger:log_allowed/4 -> logger_config:get/2 (ets:lookup); seed the table
-    // so that lookup does not raise badarg without a live logger_server.
-    sched.init_otp_logger_ets();
-
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "gss_fs2_driver",
-        dreamvm_test_fixtures::fixture_bytes("gss_fs2_driver"),
-    );
-    preload_bytes(
-        &mut sched,
-        "gss_fs2_worker",
-        dreamvm_test_fixtures::fixture_bytes("gss_fs2_worker"),
-    );
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-
     let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("fs2-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                // The sys-message path can log through logger_config:get/2.
+                sched.init_otp_logger_ets();
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "gss_fs2_driver",
+                    dreamvm_test_fixtures::fixture_bytes("gss_fs2_driver"),
+                );
+                preload_bytes(
+                    &mut sched,
+                    "gss_fs2_worker",
+                    dreamvm_test_fixtures::fixture_bytes("gss_fs2_worker"),
+                );
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

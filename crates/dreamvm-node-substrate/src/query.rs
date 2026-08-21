@@ -5,9 +5,10 @@
 //! [`SubstrateQuery`]. The same request/reply lane carries narrowly scoped
 //! compatibility effects whose result must be known synchronously, such as a
 //! dirty Rustler NIF send. Each request carries a fresh one-shot reply; the
-//! scheduler runtime owns the process table operation and sends the answer from
-//! a later drain pass. Runtime code which needs effect-then-read ordering first
-//! uses the applied-quiescence fence on the ordinary effect lane.
+//! scheduler runtime owns the ProcessState or resident Store operation and
+//! sends the answer from a later drain pass. Runtime code which needs
+//! effect-then-read ordering first uses the applied-quiescence fence on the
+//! ordinary effect lane.
 //!
 //! Application-facing queries have async and blocking forms. Blocking queries
 //! must run on a host or application thread, never on the scheduler thread that
@@ -134,7 +135,7 @@ impl LargestProcessMemoryAggregation {
     ///
     /// `None` means the snapshotted process exited before its query reached the
     /// owner. Equal sizes use the lower pid, matching OTP's first-winner scan
-    /// over process-table order.
+    /// over process order.
     #[doc(hidden)]
     pub fn contribute(&self, pid: DreamPid, bytes: Option<usize>) {
         let mut state = self
@@ -385,7 +386,7 @@ impl SystemInfoShared {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SystemInfoProcessStats {
-    /// Live processes resident in one scheduler's process table.
+    /// Live processes resident in one scheduler's Store.
     pub process_count: u64,
     /// VM-tracked young and old heap words for those processes.
     pub process_heap_words: u64,
@@ -568,7 +569,7 @@ impl MemoryQueryAggregation {
         }
     }
 
-    /// Add one scheduler's process-table totals and reply after the last part.
+    /// Add one scheduler's resident totals and reply after the last part.
     #[doc(hidden)]
     pub fn contribute(&self, part: dreamvm_bif_traits::MemoryStats) {
         let mut state = self
@@ -611,11 +612,11 @@ pub enum QueryError {
 
 /// Cloneable handle for authoritative reads from a running scheduler.
 ///
-/// The scheduler owns its process table. This handle sends a query to that
-/// runtime and waits for the answer. In a multi-scheduler VM, pid-scoped reads
-/// follow the process to its resident scheduler. Async methods suspend the
-/// calling task; explicit `_blocking` methods park an application thread and
-/// must never run on the scheduler thread that answers them.
+/// The scheduler owns its ProcessState and resident Store. This handle sends a
+/// query to that runtime and waits for the answer. In a multi-scheduler VM,
+/// pid-scoped reads follow the process to its resident scheduler. Async methods
+/// suspend the calling task; explicit `_blocking` methods park an application
+/// thread and must never run on the scheduler thread that answers them.
 #[derive(Clone, Debug)]
 pub struct QueryHandle {
     tx: Sender<SubstrateQuery>,
@@ -714,7 +715,8 @@ impl QueryHandle {
 ///
 /// Each variant maps one-to-one onto a `do_break` info key: the keys that walk
 /// *live* VM state the SIGINT/break handler thread cannot reach directly because
-/// it does not own the `ProcessTable`, code server, or ETS registry. The handler
+/// it does not own ProcessState, the resident Store, code server, or ETS registry.
+/// The handler
 /// sends one of these over the [`SubstrateQuery`] channel and blocks on a
 /// one-shot reply the scheduler fills at its next slot boundary, the same
 /// cross-thread handshake the `IsProcessAlive` / `Whereis` reads use.
@@ -787,9 +789,9 @@ pub enum SubstrateQuery {
         reply: Sender<bool>,
     },
 
-    /// Is `pid` alive in the authoritative `ProcessTable`?
+    /// Is `pid` alive in the authoritative resident set?
     ///
-    /// The scheduler answers `ProcessTable::is_alive(pid)` for a local pid, or
+    /// The scheduler answers from its resident authority for a local pid, or
     /// `true` for a non-local pid (the owning node is authoritative for remote
     /// liveness, per the `global:where/1` contract). Mirrors the substrate's
     /// push-only process-liveness fallback, but reads the real table instead of
@@ -813,11 +815,11 @@ pub enum SubstrateQuery {
         reply: Sender<Option<DreamPid>>,
     },
 
-    /// What pid (if any) is `name` registered to in the authoritative table?
+    /// What pid (if any) is `name` registered to in ProcessState?
     ///
-    /// The scheduler answers `ProcessTable::whereis_name(name)`, resolving the
-    /// canonical name atom. `None` for an unregistered name or a non-pid
-    /// (port) registration. This is the authoritative analogue of the Tx's
+    /// The scheduler resolves the canonical name atom from ProcessState. `None`
+    /// means an unregistered name or a non-pid (port) registration. This is the
+    /// authoritative analogue of the Tx's
     /// own-name snapshot `whereis`; it sees names registered by any host or
     /// BEAM process, not just this host's.
     Whereis {

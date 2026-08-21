@@ -6,7 +6,7 @@
 //!   (`CLI flags > env > dream.toml > defaults`), reading an optional
 //!   `dream.toml` (`--config`) and projecting any OTP `vm.args`-style
 //!   forward-compat flags through `CliOverrides::from_vm_args`.
-//! - Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
+//! - Boots a [`Scheduler`] (the VM substrate: it owns ProcessState and the resident Store the
 //!   node routes incoming dist messages into, and the `ac_tab` the B2 seeders
 //!   write into), configures that VM's logging backend, and seeds `sys.config`
 //!   / `.app` env into that controller at boot order via B2's
@@ -4012,7 +4012,7 @@ async fn run_node(
         config
     };
 
-    // The scheduler is the VM substrate: it owns the ProcessTable the node
+    // The scheduler is the VM substrate: it owns ProcessState and ResidentStore the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
     //
     // Locally minted identities retain their VM provenance and follow the
@@ -4025,7 +4025,7 @@ async fn run_node(
     // mirrors this by extracting `+t` before constructing the scheduler.
     //
     // Daemon canonical table: the scheduler takes ownership and wraps it in Arc
-    // internally. All subsystems (DreamNode, ProcessTable, etc.) receive a clone
+    // internally. All subsystems receive a clone
     // of that Arc via `scheduler.arc_atom_table()` -- they share this one table.
     tracing::info!(
         atom_table_size = atom_table.capacity(),
@@ -4356,7 +4356,7 @@ async fn run_node(
     //
     // Unlike the native HOSTS installed further below (file_server_2, erpc, io,
     // code_server, global), this install spawns no process and registers no name
-    // -- it only sets an `Arc<dyn NativeSpawner>` hook on the ProcessTable -- so
+    // it only sets an `Arc<dyn NativeSpawner>` hook on ProcessState, so
     // it has no dependency on the kernel applications being up and nothing to
     // gain from waiting.
     dreamvm_host_runtime::install_native_spawner(
@@ -5077,11 +5077,11 @@ fn apply_resolved_capacity_limits(
     if let Some(limit) = config.scheduler.max_processes {
         let limit = u32::try_from(limit).map_err(|_| {
             DaemonError::usage(format!(
-                "max_processes must fit in the runtime process table, got {limit}"
+                "max_processes must fit in the runtime process limit, got {limit}"
             ))
         })?;
         scheduler.set_max_processes(limit);
-        tracing::info!(max_processes = limit, "process-table limit configured");
+        tracing::info!(max_processes = limit, "process limit configured");
     }
     if let Some(limit) = config.scheduler.max_ets_tables {
         scheduler
@@ -8281,7 +8281,7 @@ fn invalid_atom_table_size(requested: u64) -> DaemonError {
 ///
 /// | Flag       | Wired today?                                               |
 /// |------------|------------------------------------------------------------|
-/// | `+P`       | Yes. Wires into `ProcessTable::set_max_processes`.         |
+/// | `+P`       | Yes. Wires into the shared ProcessState admission limit.  |
 /// | `+Q`       | Yes. Wires into `PortTable::set_max_ports`.                |
 /// | `+S`       | Yes. Selects the runtime BEAM scheduler count.             |
 /// | `+t`       | Yes. Wired at scheduler construction via `extract_atom_table_size`. |
@@ -8341,12 +8341,12 @@ fn configure_vm_flags(
         );
     }
 
-    // +P: wire into the ProcessTable limit.
+    // +P: wire into the ProcessState admission limit.
     // OTP source: `erl_process.c::create_process` checks `erts_max_processes`.
     if let Some(n) = vm_flags.max_processes {
         let limit = n.min(u32::MAX as u64) as u32;
         scheduler.set_max_processes(limit);
-        tracing::info!(max_processes = limit, "+P: process-table limit set");
+        tracing::info!(max_processes = limit, "+P: process limit set");
     }
     // +Q: wire into the PortTable limit.
     // OTP source: `io.c::erts_init_io` sets `port_tab_size` from the +Q value.
@@ -9850,7 +9850,7 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
 ///    `crates/dreamvm/tests/file_io_server_probe.rs`).
 ///
 /// 2. **The native `SupervisedFileHost`** -- erly's Rust `FileHost` over the
-///    `NodeSubstrate`-over-`ProcessTable` seam. Serves the whole-file / stat /
+///    scheduler's NodeSubstrate and resident-operation boundary. Serves the whole-file / stat /
 ///    dir surface; the streaming `{open, ...}` device is a separate erly-side
 ///    lane.
 ///
@@ -11298,7 +11298,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
     // is drained and the shared application-master watch is empty.
     scheduler.begin_shutdown_drain();
 
-    if scheduler.is_process_table_empty() && cli_graceful_shutdown_complete(scheduler) {
+    if scheduler.is_resident_store_empty() && cli_graceful_shutdown_complete(scheduler) {
         return; // nothing to drain
     }
 
@@ -11356,8 +11356,8 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 ///  2. Drives the [`DistributionRuntime`]'s listener task. A handshake,
 ///     including TLS, runs to completion outside the scheduler budget and then
 ///     folds back into the single-threaded peer pool.
-///  3. Polls every peer once, routing incoming dist traffic into the scheduler's
-///     `ProcessTable`. **This is also where the dist net-tick fires** (erly's
+///  3. Polls every peer once, routing incoming dist traffic into ProcessState
+///     and the resident Store. **This is also where the dist net-tick fires** (erly's
 ///     `poll_events` services ticks + the dead-peer deadline every call), so it
 ///     runs every iteration regardless of inbound traffic -- see the idle-wait
 ///     note below.
@@ -12623,7 +12623,7 @@ fn arm_forced_shutdown_signal(mut signals: ShutdownSignals) {
 /// [`drive_scheduler_until_signal`] once the primary scheduler is built.
 ///
 /// The break handler runs on the tokio SIGINT task, which does not own the
-/// `ProcessTable` / code server / ETS registry (ADR 0014). To render the
+/// ProcessState, ResidentStore, code server, or ETS registry (ADR 0014). To render the
 /// state-dump info keys it round-trips a `SubstrateQuery::BreakInfo` to the
 /// scheduler thread over this sender and blocks on the reply -- the same
 /// authoritative-read hatch the global host's liveness reads use (ADR 0015
@@ -12787,7 +12787,7 @@ fn run_process_killer(write: &dyn Fn(&[u8]), deadline: std::time::Instant) {
 ///
 /// `v` (version) is static -- it needs no live VM state, so it renders here in
 /// the signal path exactly as OTP's `do_break` does. The state-dump info keys
-/// (`p`/`i`/`l`/`d`/`D`/`k`) all walk live VM state (process table, code server,
+/// (`p`/`i`/`l`/`d`/`D`/`k`) all walk live VM state (residents, code server,
 /// node, ETS) that this handler does not hold: it runs in the SIGINT path with
 /// the BEAM scheduler running on its own thread (ADR 0014). They round-trip a
 /// [`dreamvm_sched::SubstrateQuery::BreakInfo`] to the scheduler thread over the
@@ -18298,12 +18298,12 @@ mod tests {
     //   +t -> erl_init.c atom_table_size (pre-boot only)
     //   +A -> erlexec.c async_threads; DREAM maps to tokio workers
 
-    /// `+P N` via inline erl_flags wires through to `ProcessTable::max_processes`.
+    /// `+P N` via inline erl_flags wires through to the VM admission limit.
     ///
     /// OTP source: `erts/etc/common/erlexec.c` passes `-P N` to `beam.smp`;
     /// `erts/emulator/beam/erl_process.c::create_process` checks `erts_max_processes`.
     #[test]
-    fn configure_vm_flags_plus_p_sets_process_table_limit() {
+    fn configure_vm_flags_plus_p_sets_process_limit() {
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+P".to_string(), "32768".to_string()];
         let mut sched = test_scheduler();
@@ -18312,26 +18312,26 @@ mod tests {
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
-            sched.process_table().max_processes(),
+            sched.max_processes(),
             32_768,
-            "+P 32768 must wire into ProcessTable::max_processes"
+            "+P 32768 must wire into the VM process limit"
         );
     }
 
-    /// `+P` absent leaves the process table at its built-in OTP default.
+    /// `+P` absent leaves the VM process limit at its built-in OTP default.
     #[test]
     fn configure_vm_flags_plus_p_absent_leaves_default() {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
-        let before = sched.process_table().max_processes();
+        let before = sched.max_processes();
 
         configure_vm_flags(&mut sched, &args, None)
             .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
 
         assert_eq!(
-            sched.process_table().max_processes(),
+            sched.max_processes(),
             before,
-            "+P absent must not change the process table limit"
+            "+P absent must not change the VM process limit"
         );
     }
 
@@ -18430,7 +18430,7 @@ mod tests {
 
         apply_resolved_capacity_limits(&mut scheduler, &config).expect("resolved limits apply");
 
-        assert_eq!(scheduler.process_table().max_processes(), 32_768);
+        assert_eq!(scheduler.max_processes(), 32_768);
         assert_eq!(
             scheduler
                 .ets_registry()
@@ -18512,12 +18512,12 @@ mod tests {
             )
         });
 
-        // ProcessTable is unaffected (only +P touches it).
+        // The process-admission limit is unaffected (only +P touches it).
         let default_sched = test_scheduler();
         assert_eq!(
-            sched.process_table().max_processes(),
-            default_sched.process_table().max_processes(),
-            "stored-only flags must not alter the process table limit"
+            sched.max_processes(),
+            default_sched.max_processes(),
+            "stored-only flags must not alter the process-admission limit"
         );
     }
 
@@ -19052,7 +19052,7 @@ mod tests {
     }
 
     /// A custom-`epmd_module` node dials a mandatory peer THROUGH the daemon's
-    /// `wait_sync_nodes` barrier -- a POST-boot outbound dial -- and connects with
+    /// `wait_sync_nodes` barrier, a POST-boot outbound dial, and connects with
     /// NO `epmd` contacted. This is the regression guard for the serve-loop /
     /// sync-barrier pump wiring: `wait_sync_nodes` resolves the peer's port by
     /// applying `address_please/3` + `port_please/2` on the VM across the
@@ -19072,7 +19072,7 @@ mod tests {
     /// tests). `multi_thread` flavor is required: the pump uses `block_in_place`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn wait_sync_nodes_dials_custom_epmd_peer_through_barrier() {
-        use std::net::SocketAddr;
+        use std::net::{SocketAddr, TcpListener};
         use std::path::{Path, PathBuf};
         use std::process::Command;
         use std::sync::Arc;
@@ -19084,9 +19084,6 @@ mod tests {
         use dreamvm_node::DreamNode;
         use dreamvm_sched::Scheduler;
 
-        // Slot-3-distinct port + node names so a parallel run of the node crate's
-        // custom-epmd fixture (base 47810) never collides on the bind port.
-        const PORT: u16 = 47895;
         const COOKIE: &str = "serve_loop_epmd_cookie";
         const BOGUS_EPMD: SocketAddr =
             SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
@@ -19102,18 +19099,30 @@ mod tests {
             return;
         };
 
-        // A fixed-port `my_epmd`: listen binds PORT, register_node demands the
-        // exact bound port (proving the real port is passed) and assigns creation
-        // 42, address_please returns the IP, port_please returns PORT.
+        // Keep an OS-selected port reserved while the fixture is compiled and
+        // its nodes are constructed. Fixed per-slot ports collide when two
+        // worktrees run this test concurrently. Release the reservation only
+        // immediately before starting the listen handoff.
+        let port_reservation =
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserve listener port");
+        let port = port_reservation
+            .local_addr()
+            .expect("reserved listener address")
+            .port();
+
+        // A fixed-for-this-run `my_epmd`: listen binds `port`, register_node
+        // demands the exact bound port (proving the real port is passed) and
+        // assigns creation 42, address_please returns the IP, and port_please
+        // returns the reserved port.
         let src = format!(
             "-module(my_epmd).
 -export([start_link/0, listen_port_please/2, register_node/3, address_please/3, port_please/2]).
 start_link() -> ignore.
-listen_port_please(_Name, _Host) -> {{ok, {PORT}}}.
-register_node(_Name, {PORT}, _Family) -> {{ok, 42}};
+listen_port_please(_Name, _Host) -> {{ok, {port}}}.
+register_node(_Name, {port}, _Family) -> {{ok, 42}};
 register_node(_Name, _OtherPort, _Family) -> {{error, wrong_port}}.
 address_please(_Name, _Host, _Family) -> {{ok, {{127,0,0,1}}}}.
-port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
+port_please(_Name, _Ip) -> {{port, {port}, 6}}.
 "
         );
 
@@ -19165,14 +19174,15 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
         let mut node_a = build_node("sa3@127.0.0.1", &sched_a);
         let mut node_b = build_node("sb3@127.0.0.1", &sched_b);
 
-        // A listens (boot path -- pumped, the working example we mirror).
+        // A listens (the pumped boot path, which is the working example we mirror).
+        drop(port_reservation);
         let bound = pump_scheduler_until(
             &mut sched_a,
             node_a.listen(SocketAddr::from(([127, 0, 0, 1], 0))),
         )
         .await
         .expect("A.listen via my_epmd");
-        assert_eq!(bound, PORT, "listen_port_please must fix the bind port");
+        assert_eq!(bound, port, "listen_port_please must fix the bind port");
 
         // B dials A THROUGH the daemon barrier: A is a mandatory sync peer. The
         // barrier's outbound `node.connect` now pumps sched_b so the custom-epmd
@@ -19410,20 +19420,20 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
 
     #[test]
     fn cli_shutdown_waits_for_a_sibling_owned_application_master() {
-        use dreamvm_process::SpawnOpts;
+        use dreamvm_process::{ExitReason, SpawnOpts};
         use dreamvm_term::Term;
 
         let mut schedulers =
             dreamvm_sched::SchedulerSet::build(bare_scheduler(), 2).into_schedulers();
         let mut primary = schedulers.remove(0);
         let mut sibling = schedulers.remove(0);
-        let sibling_master = sibling.process_table_mut().spawn(SpawnOpts::default());
+        let sibling_master = sibling.test_admit_resident(SpawnOpts::default());
 
         primary.init_otp_ac_tab_ets();
         let atoms = primary.arc_atom_table();
         let caller = primary
-            .process_table()
-            .iter_pids()
+            .test_resident_pids()
+            .into_iter()
             .next()
             .expect("primary runtime helper");
         let table = Term::atom_indexed(atoms.intern("ac_tab").expect("intern ac_tab"));
@@ -19454,9 +19464,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             !cli_graceful_shutdown_complete(&mut primary),
             "primary-local drain must not finish while a sibling master is live"
         );
-        sibling
-            .process_table_mut()
-            .remove_process_halted(&sibling_master);
+        sibling.terminate_process(&sibling_master, ExitReason::Kill);
         assert!(
             cli_graceful_shutdown_complete(&mut primary),
             "exact sibling removal must release the CLI shutdown wait"
@@ -19469,12 +19477,12 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
         use erly_symbols::Atom;
         let atom = Atom::from_utf8(name.as_bytes()).expect("ascii name");
         let idx = AtomIndex::pack(atom, 0, 0);
-        let pid = match sched.process_table().whereis_name(&idx) {
+        let pid = match sched.process_services().whereis_name(&idx) {
             Some(RegName::Pid(p)) => p,
             other => panic!("{name}: expected a Pid registration after install, got {other:?}"),
         };
         assert!(
-            sched.process_table().get(&pid).is_some(),
+            sched.test_contains_resident(&pid),
             "{name} is registered but the supervisor process is not alive"
         );
     }
@@ -19508,7 +19516,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"code_server").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!("first install must register code_server; got {other:?}"),
             }
@@ -19522,7 +19530,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"code_server").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!(
                     "after second install code_server must still be registered; got {other:?}"
@@ -19562,7 +19570,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"global_name_server").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!("first install must register global_name_server; got {other:?}"),
             }
@@ -19575,7 +19583,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"global_name_server").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!("second install must not remove global_name_server; got {other:?}"),
             }
@@ -19617,7 +19625,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"net_kernel").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!("first install must register net_kernel; got {other:?}"),
             }
@@ -19631,7 +19639,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             use dreamvm_term::AtomIndex;
             use erly_symbols::Atom;
             let idx = AtomIndex::pack(Atom::from_utf8(b"net_kernel").unwrap(), 0, 0);
-            match sched.process_table().whereis_name(&idx) {
+            match sched.process_services().whereis_name(&idx) {
                 Some(RegName::Pid(p)) => p,
                 other => panic!("second install must not remove net_kernel; got {other:?}"),
             }

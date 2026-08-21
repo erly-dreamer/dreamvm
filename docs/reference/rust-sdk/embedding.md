@@ -448,8 +448,9 @@ ownership choice while the VM boots Elixir and reloads live code.
 ## Run multiple local VMs
 
 Multiple `Vm` instances can run concurrently in one process. Each has its
-own scheduler, process table, VM services, shutdown state, and, for a
-BEAM-capable build, code path, application controller, and BEAM environment.
+own scheduler workers, resident Stores, process services, shutdown state, and,
+for a BEAM-capable build, code path, application controller, and BEAM
+environment.
 
 Local pid values can collide between these VMs. Keep the `ProcessHandle`
 returned by a spawn and use it for calls and sends. The handle remembers its

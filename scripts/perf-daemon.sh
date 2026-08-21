@@ -5,13 +5,12 @@
 #
 # WHY THIS EXISTS
 #   `dream run` is hardwired N=1, so every single-process rig measures the
-#   single-scheduler fast path -- the R2 fast-resume seam's production
-#   payoff (same-process resume + switch-to-receiver firing under a real
-#   multi-scheduler config with service timers, unblocked by the R2c
-#   deadline-aware gate) is invisible there. This rig drives BOTH VMs
+#   single-scheduler execution shape. Scheduler-count scaling, sibling
+#   coordination, service timers, and fixed-home Store work are invisible
+#   there. This rig drives BOTH VMs
 #   through their `erl -noshell -eval` front door at matched `+S N`:
 #   DREAM's `erl` subcommand boots the non-distributed daemon substrate
-#   (real scheduler pool, the config users actually run), and OTP's `erl`
+#   (the real scheduler worker set users run), and OTP's `erl`
 #   is its obvious mirror. Same eval string both sides.
 #
 # MEASUREMENT RULES (docs/perf/ideal/README.md)
@@ -199,8 +198,8 @@ done
 
 echo
 echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
-echo "Read ins WITH cyc; the pingpong and mixed rows are the R2 seam gauges"
-echo "(same-process resume + switch-to-receiver under a real scheduler pool)."
+echo "Read ins WITH cyc; the pingpong and mixed rows measure resident dispatch"
+echo "and message-path scaling across the real scheduler worker set."
 echo "OTP +sbwt none at every S; DREAM default parking. REPEAT=$REPEAT."
 
 exit "$fail"

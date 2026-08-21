@@ -103,7 +103,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     let _ = sched.run_one();
     assert_eq!(
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0)),
         Some(RegName::Pid(supervisor_pid.clone())),
         "file_server_2 must register to the supervisor pid"
@@ -111,7 +111,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
 
     // The caller process: parks on every reply (the open reply, then each
     // io_reply). Its pid is the `From` the device sends io_replies to.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
     park(&mut sched, &caller_pid);
 
     // ---- Step 1: {open, "poem.txt", [read]} -> {ok, DevicePid} ------------
@@ -130,8 +130,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     ]);
     assert!(
         sched
-            .process_table_mut()
-            .send(&supervisor_pid, open_envelope),
+            .test_with_resident_ops(|residents| { residents.send(&supervisor_pid, open_envelope) }),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
@@ -142,7 +141,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     // The device pid must now have a real ProcessTable slot (the file-device
     // service created it) so the upcoming io_request lands.
     assert!(
-        sched.process_table().owns(&device_pid),
+        sched.test_contains_resident(&device_pid),
         "the device pid must have a live ProcessTable mailbox slot"
     );
 
@@ -185,7 +184,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
         atom_term("close"),
     ]);
     assert!(
-        sched.process_table_mut().send(&device_pid, close_req),
+        sched.test_with_resident_ops(|residents| residents.send(&device_pid, close_req)),
         "close request must enqueue into the device pid's mailbox"
     );
     let close_reply = poll_for_reply(&mut sched, &caller_pid, 400);
@@ -196,13 +195,13 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     // it and the scheduler reclaims the slot within a couple of slots.
     for _ in 0..50 {
         let _ = sched.run_one();
-        if !sched.process_table().owns(&device_pid) {
+        if !sched.test_contains_resident(&device_pid) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
-        !sched.process_table().owns(&device_pid),
+        !sched.test_contains_resident(&device_pid),
         "the device pid's slot must be reclaimed after close"
     );
 }
@@ -231,19 +230,18 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
     // Leave exactly one slot beyond the runtime processes the scheduler and
     // file host installed. The caller consumes it, so device admission must
     // fail regardless of how that runtime-owned baseline evolves.
-    let baseline = sched.process_table().len();
+    let baseline = sched.test_resident_count();
     let capped = u32::try_from(baseline + 1).expect("test process count fits u32");
-    sched.process_table_mut().set_max_processes(capped);
+    sched.set_max_processes(capped);
     let caller_pid = sched
-        .process_table_mut()
-        .try_spawn(SpawnOpts::default())
+        .try_test_admit_resident(SpawnOpts::default())
         .expect("caller uses the final process slot");
     park(&mut sched, &caller_pid);
 
     let open_mref = ErlRef::new(atom(NODE), DEVICE_LIMIT_CREATION, &[9, 0, 0]).expect("3-word ref");
     let supervisor_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
         {
             Some(RegName::Pid(pid)) => pid,
@@ -263,15 +261,14 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
     ]);
     assert!(
         sched
-            .process_table_mut()
-            .send(&supervisor_pid, open_envelope),
+            .test_with_resident_ops(|residents| { residents.send(&supervisor_pid, open_envelope) }),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
     let reply = poll_for_reply(&mut sched, &caller_pid, 400);
     assert_open_error(&reply, &open_mref, "system_limit");
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         baseline + 1,
         "a rejected open must not publish a file-device process"
     );
@@ -299,7 +296,7 @@ fn io_get_line(
         ]),
     ]);
     assert!(
-        sched.process_table_mut().send(device_pid, req),
+        sched.test_with_resident_ops(|residents| residents.send(device_pid, req)),
         "io_request must enqueue into the device pid's mailbox"
     );
     let reply = poll_for_reply(sched, caller, 400);
@@ -311,10 +308,10 @@ fn io_get_line(
 /// bytecode (it has none).
 fn park(sched: &mut Scheduler, pid: &Pid) {
     sched
-        .process_table_mut()
-        .get_mut(pid)
-        .expect("process alive")
-        .status = ProcessStatus::Waiting;
+        .test_with_resident_mut_rescheduled(pid, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("process alive");
 }
 
 /// `{Mref, {ok, DevicePid}}` -> the device pid.
@@ -447,19 +444,13 @@ fn charlist_to_string(term: &DreamTerm) -> String {
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
-                return msg;
-            }
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|_| true)
+            })
+            .expect("caller alive");
+        if let RecvResult::Consumed(msg) = received {
+            return msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

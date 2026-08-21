@@ -12,12 +12,12 @@
 //! is a cheap pointer-derived value.
 //!
 //! `ExportRegistry` implements the [`ExportLookup`] trait
-//! (`dreamvm-bif-traits`) so it can be installed on a
-//! `dreamvm-process::ProcessTable` as `Arc<dyn ExportLookup>` without forcing
-//! `dreamvm-process` to depend on this crate (both are at the same layer; a
-//! direct dep would create a same-layer cycle). Each `Scheduler` constructs
-//! one and shares it with its owned `ProcessTable`, so two `Scheduler`
-//! instances in the same process no longer share export state (the prior
+//! (`dreamvm-bif-traits`) so scheduler-owned process state can hold it as
+//! `Arc<dyn ExportLookup>` without forcing `dreamvm-process` to depend on this
+//! crate (both are at the same layer; a direct dep would create a same-layer
+//! cycle). Each `Scheduler` constructs one and shares it with its
+//! resident-independent process state, so two `Scheduler` instances in the
+//! same process no longer share export state (the prior
 //! process-wide `static` made `function_exported/3` on Scheduler B return
 //! `true` for modules only Scheduler A had loaded; surfaced only in multi-Vm
 //! test runs because production has one Scheduler per process).

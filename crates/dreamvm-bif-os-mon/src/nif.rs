@@ -288,7 +288,7 @@ pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
 /// OTP's `Worst` is `{WorstPid, Bytes}` (the live process holding the most
 /// memory) unless `memsup_system_only=true`, when it is the atom `undefined`.
 /// The worker supplies either value after consulting this VM's config and
-/// scheduler process table.
+/// scheduler resident state.
 pub fn memsup_memory_data_tuple(worst: Term) -> Term {
     match memory_total_alloc_bytes() {
         Some((total, alloc)) => Term::tuple(vec![Term::int(total), Term::int(alloc), worst]),

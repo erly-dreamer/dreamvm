@@ -143,7 +143,7 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
 }
 
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
-/// type name. This scans the process table; the caller pages the result.
+/// type name. This scans the resident set; the caller pages the result.
 fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, Atom)>, u32) {
     let visited = u32::try_from(ctx.resident_ops.resident_count()).unwrap_or(u32::MAX);
     let mut natives: Vec<(dreamvm_term::Pid, Atom)> = ctx

@@ -128,42 +128,6 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    // Seed the logger ETS table so `logger_config:get(Tid, _)` succeeds without
-    // a live `logger_server`. The sys-message and supervisor crash-report paths
-    // emit log events through `logger:log_allowed/4` -> `logger_config:get/2`
-    // (`ets:lookup`); without the seeded table that lookup raises `badarg`.
-    sched.init_otp_logger_ets();
-
-    // Preload the four composed fixtures: the driver + the worker, its named
-    // supervised variant, and the supervisor. (gen / proc_lib / sys /
-    // gen_server / supervisor autoload from the OTP code path.)
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "gss_composed_driver",
-        dreamvm_test_fixtures::fixture_bytes("gss_composed_driver"),
-    );
-    preload_bytes(
-        &mut sched,
-        "gss_worker",
-        dreamvm_test_fixtures::fixture_bytes("gss_worker"),
-    );
-    preload_bytes(
-        &mut sched,
-        "gss_worker_named",
-        dreamvm_test_fixtures::fixture_bytes("gss_worker_named"),
-    );
-    preload_bytes(
-        &mut sched,
-        "gss_sup",
-        dreamvm_test_fixtures::fixture_bytes("gss_sup"),
-    );
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-
     // The composed legs involve deep selective receives (every gen:call), so
     // spawn + drive on a large-stack thread (the R2 probe pattern).
     let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
@@ -171,6 +135,24 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
             .name("gss-composed-stress-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                sched.init_otp_logger_ets();
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "gss_composed_driver",
+                    dreamvm_test_fixtures::fixture_bytes("gss_composed_driver"),
+                );
+                for fixture in ["gss_worker", "gss_worker_named", "gss_sup"] {
+                    preload_bytes(
+                        &mut sched,
+                        fixture,
+                        dreamvm_test_fixtures::fixture_bytes(fixture),
+                    );
+                }
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

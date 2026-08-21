@@ -334,11 +334,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   capability. An admitted dirty call receives the caller pid and exact
   local-pid domain, while liveness and registered-name reads cross a narrow
   synchronous scheduler-query channel; it never receives `EnvOps` or a process
-  table borrow. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
+  authority borrow. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
   VM-level service; initialization receives one object-safe, process-bound
   exact-VM capability, and a dirty call borrows the same narrow reference
   service from its admitted VM.
-  All take the canonical node from the live process table and draw from
+  All take the canonical node from the live ProcessState and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
   synthesizes neither. Ordinary Rustler references use OTP's three-word
   counter mapping, while `ResourceArc` references add OTP's magic marker
@@ -365,7 +365,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `LocalPid` retains a lightweight opaque VM-domain allocation, so colliding
   visible pid values from independent in-process DREAM VMs remain distinct for
   equality, hashing, ordering, liveness, encoding, and sending. Holding it
-  retains no process table or registry. Within one domain its comparator
+  retains no resident authority or registry. Within one domain its comparator
   follows OTP `enif_compare_pids`/`pid_common`: serial, process number, node
   atom, then creation. It is `Clone` rather than upstream's `Copy` because
   DREAM owns its canonical node atom and domain identity.
@@ -390,7 +390,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   narrow view of the real `load_nif/2` caller, matching OTP's `erts_pre_nif`
   setup. Caller/local-pid codecs and liveness, atom admission/existing lookup,
   `whereis_pid`, `error_tuple`, `make_ref`, portable ETF, and local-pid send
-  work there without exposing `EnvOps`, a process table, or an ambient VM.
+  work there without exposing `EnvOps`, resident authority, or an ambient VM.
   Destructors and `down` callbacks use a fresh process-independent arena with
   those exact-VM operations except caller identity/timeslice. Their resource
   allocation capability receives the exact VM domain separately from the

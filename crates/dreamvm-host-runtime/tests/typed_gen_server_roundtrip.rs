@@ -252,6 +252,7 @@ struct StopDeferred;
 
 struct DeferredLifecycle {
     pending: Option<PendingProbe>,
+    termination_observer: Option<DreamPid>,
 }
 
 struct PendingProbe {
@@ -273,6 +274,14 @@ impl TypedGenServer for DeferredLifecycle {
     type Calls = calls![PanicDeferred, PendingDeferred, StopDeferred, Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut SvcCtx<'_>) {
+        if let Some(observer) = self.termination_observer {
+            context
+                .send(observer, 88_i64)
+                .expect("deferred lifecycle cleanup notification queues");
+        }
+    }
 }
 
 impl HandleCall<PanicDeferred> for DeferredLifecycle {
@@ -471,7 +480,7 @@ fn send_sys_get_state(sched: &mut Scheduler, server: &DreamPid, caller: &DreamPi
         atom_term("get_state"),
     ]);
     assert!(
-        sched.process_table_mut().send(server, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
         "the sys get_state message must enqueue into the server's mailbox"
     );
 }
@@ -482,7 +491,7 @@ fn send_sys_get_state(sched: &mut Scheduler, server: &DreamPid, caller: &DreamPi
 
 fn whereis(sched: &Scheduler, name: &str) -> DreamPid {
     match sched
-        .process_table()
+        .process_services()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
     {
         Some(RegName::Pid(p)) => p,
@@ -492,8 +501,12 @@ fn whereis(sched: &Scheduler, name: &str) -> DreamPid {
 
 /// A fresh caller parked `Waiting` so a reply wakes it.
 fn spawn_caller(sched: &mut Scheduler) -> DreamPid {
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    let caller = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("caller remains resident");
     caller
 }
 
@@ -516,14 +529,14 @@ fn send_gen_call(
         request,
     ]);
     assert!(
-        sched.process_table_mut().send(server, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
         "gen_call must enqueue into the server's mailbox"
     );
 }
 
 fn send_message(sched: &mut Scheduler, server: &DreamPid, message: DreamTerm) {
     assert!(
-        sched.process_table_mut().send(server, message),
+        sched.test_with_resident_ops(|residents| residents.send(server, message)),
         "the message must enqueue into the server's mailbox"
     );
 }
@@ -538,14 +551,15 @@ fn poll_reply(
 ) -> Option<DreamTerm> {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let proc = sched
-            .process_table_mut()
-            .get_mut(caller)
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
+                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference.to_erly() == *mref))
+                })
+            })
             .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
-        }) {
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
             };
@@ -557,11 +571,14 @@ fn poll_reply(
 }
 
 fn pop_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<DreamTerm> {
-    let process = sched.process_table_mut().get_mut(pid)?;
-    match process.inbox.try_receive(|_| true) {
-        dreamvm_mailbox::RecvResult::Consumed(message) => Some(message),
-        _ => None,
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(pid, |process| {
+            match process.inbox.try_receive(|_| true) {
+                dreamvm_mailbox::RecvResult::Consumed(message) => Some(message),
+                _ => None,
+            }
+        })
+        .flatten()
 }
 
 /// The `{add, A, B}` request term a hand-written Elixir/Erlang caller would send
@@ -677,8 +694,9 @@ fn termination_effects_finish_before_down_is_published() {
     let monitor_identity = common::local_ref(&sched, monitor.clone());
     assert!(
         sched
-            .process_table_mut()
-            .monitor(&observer, &pid, monitor_identity)
+            .test_with_resident_ops(|residents| {
+                residents.monitor(&observer, &pid, monitor_identity)
+            })
             .is_some(),
         "observer installs a live monitor"
     );
@@ -686,10 +704,7 @@ fn termination_effects_finish_before_down_is_published() {
     sched.terminate_process(&pid, ExitReason::Normal);
     assert!(
         matches!(
-            sched
-                .process_table()
-                .get(&pid)
-                .map(|process| &process.status),
+            sched.test_with_resident(&pid, |process| process.status.clone()),
             Some(ProcessStatus::Exiting(_))
         ),
         "orderly exit retains an Exiting process until terminate completes"
@@ -705,7 +720,7 @@ fn termination_effects_finish_before_down_is_published() {
         while let Some(message) = pop_message(&mut sched, &observer) {
             observed.push(message);
         }
-        if sched.process_table().get(&pid).is_none() && observed.len() >= 2 {
+        if !sched.test_contains_resident(&pid) && observed.len() >= 2 {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -726,8 +741,7 @@ fn termination_effects_finish_before_down_is_published() {
     );
     assert!(
         sched
-            .process_table_mut()
-            .access_native_timer(&timer, false)
+            .test_with_resident_ops(|residents| residents.access_native_timer(&timer, false))
             .is_none(),
         "termination cancellation is applied before DOWN becomes observable"
     );
@@ -747,7 +761,7 @@ fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
     .expect("spawn killed service");
     sched.terminate_process(&killed, ExitReason::Kill);
     assert!(
-        sched.process_table().get(&killed).is_none(),
+        !sched.test_contains_resident(&killed),
         "untrappable kill removes the process synchronously without waiting for terminate"
     );
 
@@ -761,13 +775,13 @@ fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
     sched.terminate_process(&panicking, ExitReason::Normal);
     for _ in 0..400 {
         let _ = sched.run_one();
-        if sched.process_table().get(&panicking).is_none() {
+        if !sched.test_contains_resident(&panicking) {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        sched.process_table().get(&panicking).is_none(),
+        !sched.test_contains_resident(&panicking),
         "a terminate panic takes the immediate contained-panic teardown path"
     );
 }
@@ -784,12 +798,12 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         rt.handle(),
     )
     .expect("spawn default-policy typed server");
-    let default_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let default_peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched.process_table_mut().link(&default_pid, &default_peer),
+        sched.test_with_resident_ops(|residents| residents.link(&default_pid, &default_peer)),
         "default-policy typed server and peer must link"
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &default_peer,
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
@@ -798,14 +812,11 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
     // Tokio-owned terminate callback queues the final removal. Yield between
     // scheduler slots so this wait covers both halves of that lifecycle.
     let deadline = Instant::now() + Duration::from_secs(1);
-    while sched.process_table().get(&default_pid).is_some() {
+    while sched.test_contains_resident(&default_pid) {
         assert!(
             Instant::now() < deadline,
             "typed gen_servers must use OTP's non-trapping default; status: {:?}",
-            sched
-                .process_table()
-                .get(&default_pid)
-                .map(|process| &process.status)
+            sched.test_with_resident(&default_pid, |process| process.status.clone())
         );
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(1));
@@ -818,24 +829,20 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         rt.handle(),
     )
     .expect("spawn trapping typed server");
-    let trapping_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let trapping_peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched
-            .process_table_mut()
-            .link(&trapping_pid, &trapping_peer),
+        sched.test_with_resident_ops(|residents| residents.link(&trapping_pid, &trapping_peer)),
         "trapping typed server and peer must link"
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &trapping_peer,
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
 
     let deadline = Instant::now() + Duration::from_secs(1);
     while sched
-        .process_table()
-        .get(&trapping_pid)
+        .test_with_resident(&trapping_pid, |process| process.has_pending_signals())
         .expect("trapping process survives its linked exit")
-        .has_pending_signals()
     {
         assert!(
             Instant::now() < deadline,
@@ -845,7 +852,7 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        sched.process_table().get(&trapping_pid).is_some(),
+        sched.test_contains_resident(&trapping_pid),
         "an explicit trap_exit opt-in must keep the typed server alive"
     );
 }
@@ -956,37 +963,76 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let observer = spawn_caller(&mut sched);
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("panicking_deferred"),
-        DeferredLifecycle { pending: None },
+        DeferredLifecycle {
+            pending: None,
+            termination_observer: Some(observer.clone()),
+        },
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn deferred lifecycle service");
-    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
-        .expect("scheduler runtime starts");
-    let service = vm
-        .node()
-        .try_assume_pid_scope(pid.to_erly())
-        .expect("spawned service PID belongs to this VM");
-    let waiter = service.clone();
-
-    // Register the lifecycle monitor before sending the call so both observers
-    // retain the service's real panic reason rather than seeing a later noproc.
-    let (wait_reason, call_result): (Result<OwnedTerm, _>, Result<i64, CallError>) = tokio::join!(
-        biased;
-        waiter.wait(),
-        service.call(PanicDeferred, Duration::from_secs(5)),
+    let monitor = ErlRef::new(atom(NODE), 0, &[95_500, 0, 0]).expect("monitor ref");
+    let monitor_identity = common::local_ref(&sched, monitor.clone());
+    assert!(
+        sched
+            .test_with_resident_ops(|residents| {
+                residents.monitor(&observer, &pid, monitor_identity)
+            })
+            .is_some(),
+        "observer installs a live monitor before the deferred reply starts"
+    );
+    let caller = spawn_caller(&mut sched);
+    let call_ref = ErlRef::new(atom(NODE), 0, &[95_501, 0, 0]).expect("call ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &caller,
+        &call_ref,
+        DreamTerm::tuple(vec![atom_term("panic_deferred")]),
     );
 
-    let wait_reason = wait_reason.expect("service monitor observes deferred panic");
-    let Err(CallError::ServerDown(call_reason)) = call_result else {
-        panic!("deferred panic must fail the call promptly, got {call_result:?}");
+    let mut observed = Vec::new();
+    for _ in 0..800 {
+        let _ = sched.run_one();
+        while let Some(message) = pop_message(&mut sched, &observer) {
+            observed.push(message);
+        }
+        if !sched.test_contains_resident(&pid) && observed.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    assert_eq!(
+        observed.len(),
+        2,
+        "terminate cleanup and monitor DOWN are the only observer messages: {observed:?}"
+    );
+    assert_eq!(
+        observed[0].as_int(),
+        Some(88),
+        "the live host terminal callback runs once and its cleanup precedes DOWN"
+    );
+    let ReprView::Tuple(fields) = observed[1].view() else {
+        panic!("the second observer message is DOWN: {observed:?}")
     };
-    assert_eq!(call_reason, wait_reason);
-    let (tag, message): (Atom, String) = call_reason.decode().expect("rust panic reason");
-    assert_eq!(tag.as_str(), "rust_panic");
-    assert_eq!(message, "deferred reply failed");
+    assert_eq!(fields.len(), 5);
+    assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN"));
+    assert!(matches!(fields[1].view(), ReprView::Ref(reference) if reference.to_erly() == monitor));
+    assert!(matches!(fields[3].view(), ReprView::Pid(found) if found == &pid));
+    let ReprView::Tuple(reason) = fields[4].view() else {
+        panic!("deferred reply panic retains a structured reason: {observed:?}")
+    };
+    assert_eq!(reason.len(), 2);
+    assert!(
+        matches!(reason[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "rust_panic")
+    );
+    assert!(
+        matches!(reason[1].view(), ReprView::Binary(message) if message == b"deferred reply failed")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1002,6 +1048,7 @@ async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
                 started: started_tx,
                 dropped: dropped_tx,
             }),
+            termination_observer: None,
         },
         &tokio::runtime::Handle::current(),
     )
@@ -1049,6 +1096,7 @@ async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
                 started: started_tx,
                 dropped: dropped_tx,
             }),
+            termination_observer: None,
         },
         &tokio::runtime::Handle::current(),
     )
@@ -1303,7 +1351,7 @@ fn beam_constructor_failures_leave_the_name_available_for_retry() {
         |_| Err(atom("bad_init")),
     );
     assert!(failed.is_err());
-    assert!(sched.process_table().whereis_name(&name_index).is_none());
+    assert!(sched.process_services().whereis_name(&name_index).is_none());
 
     let panicked = spawn_registered_typed_gen_server::<Calc, Vec<i64>, Atom, _>(
         &mut sched,
@@ -1313,7 +1361,7 @@ fn beam_constructor_failures_leave_the_name_available_for_retry() {
         |_| -> Result<Calc, Atom> { panic!("constructor exploded") },
     );
     assert!(panicked.is_err());
-    assert!(sched.process_table().whereis_name(&name_index).is_none());
+    assert!(sched.process_services().whereis_name(&name_index).is_none());
 
     spawn_typed_gen_server(&mut sched, name, Calc { foreign_count: 0 }, rt.handle())
         .expect("the same name can be used after both failed starts");
@@ -1505,7 +1553,7 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
     let bifs = BifTable::new();
     let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
-    let silent = sched.process_table_mut().spawn(SpawnOpts::default());
+    let silent = sched.test_admit_resident(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
         .expect("scheduler runtime starts");
     let process = vm
@@ -1531,12 +1579,17 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
     let bifs = BifTable::new();
     let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
-    let dead = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .exit_process(&dead, dreamvm_process::ExitReason::Normal);
-    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
-        .expect("scheduler runtime starts");
+    let dead = sched.test_admit_resident(SpawnOpts::default());
+    let boot_dead = dead.clone();
+    let vm = SchedulerRuntime::spawn_with_handle_and_service(
+        sched,
+        rt.handle().clone(),
+        move |scheduler, _runtime| {
+            scheduler.terminate_process(&boot_dead, dreamvm_process::ExitReason::Normal);
+            Ok::<_, std::convert::Infallible>(common::NoopRuntimeService)
+        },
+    )
+    .expect("scheduler runtime starts");
     let process = vm
         .node()
         .try_assume_pid_scope(dead.to_erly())

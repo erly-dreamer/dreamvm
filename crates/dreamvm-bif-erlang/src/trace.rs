@@ -5814,7 +5814,7 @@ pub fn emit_send_event(
 /// for both entries.
 ///
 /// Rustler compatibility seam. DREAM-native sends should use
-/// [`emit_send_event`] and the ordinary process-table delivery path.
+/// [`emit_send_event`] and ordinary scoped resident delivery.
 #[doc(hidden)]
 pub fn emit_prepared_nif_send_event(
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -5834,7 +5834,7 @@ pub fn emit_prepared_nif_send_event(
 /// Admit, trace, and commit one Rustler `enif_send(env, pid, NULL, message)`.
 ///
 /// Both normal and dirty Rustler calls enter here while the caller's scheduler
-/// owns its authoritative process table. Keeping the three phases together
+/// owns its authoritative resident state. Keeping the three phases together
 /// preserves ERTS's trace-before-payload ordering and the null-message-env
 /// undefined-token behavior across both scheduling classes.
 #[doc(hidden)]
@@ -5876,7 +5876,7 @@ pub fn execute_nif_send(
 
 /// Emit a `{trace, Pid, 'receive', Msg}` event to the tracer.
 ///
-/// Called from the process table's scheduler-installed enqueue hook when a
+/// Called from the scheduler-installed resident enqueue hook when a
 /// message becomes visible in the mailbox and `TRACE_RECEIVE` is set.
 /// Suppressed when the reporting session's `'receive'` pattern is off, the
 /// check OTP's `trace_receive` makes on `session->receive_tracing`.
@@ -5909,8 +5909,8 @@ pub fn emit_recv_event(
 ///
 /// OTP fires this from `handle_message_enqueued_tracing`, not from the receive
 /// expression that later removes a matching message. Keeping this callback in
-/// the trace crate lets [`dreamvm_process::ProcessTable`] own the visibility point without
-/// depending upward on trace term construction or tracer routing.
+/// the trace crate lets resident process authority own the visibility point
+/// without depending upward on trace term construction or tracer routing.
 pub fn emit_receive_on_enqueue(
     table: &mut dreamvm_process::ResidentOps<'_>,
     receiver: &DreamPid,
@@ -6003,7 +6003,7 @@ pub fn emit_spawned_event(
 
 /// Emit a `{trace, Pid, exit, Reason}` event to the tracer.
 ///
-/// Called from the scheduler before `ProcessTable::exit_process` when
+/// Called from the scheduler before the common resident exit walk when
 /// `TRACE_PROCS` is set on the exiting process.
 ///
 /// `tracer` is the tracer PID read from the process's PCB before the process

@@ -70,7 +70,7 @@
 //! # Runtime stance
 //!
 //! [`TimerWheel`] is a sans-I/O data structure: no clock reads, no I/O, no
-//! locks, no threads. DREAM keeps one wheel per scheduler-owned process table;
+//! locks, no threads. DREAM keeps one wheel in each scheduler's ProcessState;
 //! mutation requires `&mut TimerWheel`, so the owning scheduler's exclusive
 //! access is the synchronization. Cross-scheduler reads and cancellations are
 //! routed to the scheduler encoded in the timer reference
@@ -249,7 +249,7 @@ impl PartialOrd for HeapSlot {
 ///
 /// The wheel is a sans-I/O data structure. It does not validate destinations,
 /// read the clock, deliver messages, or wake processes. DREAM normally keeps
-/// one wheel in each scheduler-owned process table.
+/// one wheel in each scheduler's ProcessState.
 #[derive(Debug)]
 pub struct TimerWheel {
     /// Min-heap of `(deadline, seq, ref)`, soonest deadline on top.
@@ -1339,7 +1339,7 @@ mod tests {
     #[test]
     fn receive_timeout_kind_round_trips_through_expire() {
         // The wheel is delivery-kind agnostic: a `ReceiveTimeout` timer fires
-        // in deadline order and reports its kind so the process table can
+        // in deadline order and reports its kind so the process owner can
         // resume (rather than deliver) the target. The payload is unused for
         // this kind; `Repr::Nil` is the placeholder the table ignores.
         let mut w = timer_wheel();
@@ -1387,7 +1387,7 @@ mod tests {
 
     /// `send_after` timers must carry `DeliveryKind::Bare` and fire the raw
     /// message (not wrapped in `{timeout, Ref, Msg}`). The distinction is
-    /// recorded in the fired value; the caller (scheduler/process table)
+    /// recorded in the fired value; the caller (scheduler or standalone owner)
     /// uses it to decide the message shape.
     #[test]
     fn send_after_bare_delivery_kind_is_preserved() {

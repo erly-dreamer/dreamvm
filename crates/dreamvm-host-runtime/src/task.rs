@@ -23,21 +23,21 @@
 //! `join`, it is registered under its scope name, and peers address it at its
 //! own `self_pid` -- that pid rides in the `Peer` field of the outbound
 //! `discover` / `local_data` / `update` terms, so a peer's reply comes straight
-//! back to it. Each of those jobs needs a pid the scheduler's `ProcessTable`
-//! actually knows about:
+//! back to it. Each of those jobs needs a pid in the scheduler's resident
+//! graph:
 //!
 //! - `apply_host_monitor` bails on `!is_alive(from)`, so a monitor taken from a
 //!   non-resident identity is dropped and the `MonitorDown` that reaps a dead
 //!   member never fires;
-//! - `ProcessTable::register_name` answers `ProcessNotAlive` for a non-resident
+//! - resident name registration answers `ProcessNotAlive` for a non-resident
 //!   pid, and the drain discards the error, so the scope name never binds;
 //! - `apply_host_send` resolves `from` through `local_pid_key`, so an outbound
 //!   protocol send from a non-resident identity is dropped;
 //! - and a peer replying to that pid addresses a process with no mailbox.
 //!
 //! A scheduler-wired [`DreamSubstrateTx::spawn_local`] returns a private joined
-//! PID reservation in its mailbox marker, but does not itself seat a
-//! `ProcessTable` record. `PgHost::with_substrate` has no path to transfer that
+//! PID reservation in its mailbox marker, but does not itself install a
+//! resident body. `PgHost::with_substrate` has no path to transfer that
 //! reservation back to the scheduler, so it is still the wrong constructor
 //! here. Each scope instead spawns a real [`PgScopeProcess`] through the
 //! scheduler's [`SpawnChildRequest`] round-trip (which is what makes scope
@@ -145,7 +145,7 @@ impl PgInbound {
 
 /// The resident DREAM process backing one pg scope.
 ///
-/// Its `ProcessTable` pid is the identity the scope name resolves to, the
+/// Its resident pid is the identity the scope name resolves to, the
 /// identity `PgHost` monitors members from, and the `Peer` a remote scope
 /// replies to. Its only job is to forward mail to the host task: inbound peer
 /// protocol terms (a `REG_SEND` to `{Scope, Node}`), `{'DOWN', ...}` signals
@@ -576,8 +576,8 @@ async fn scope_mut<'a>(
 /// Spawn a scope's resident process and build the registry and substrate bound
 /// to it.
 ///
-/// Ordering is load-bearing: the pid exists in the `ProcessTable` before either
-/// the substrate or the registry names it, so the monitors the registry takes
+/// Ordering is load-bearing: the pid is resident before either the substrate or
+/// the registry names it, so the monitors the registry takes
 /// and the sends it makes have an authoritative origin from the first
 /// operation.
 async fn create_scope(
@@ -597,8 +597,8 @@ async fn create_scope(
         pid.clone(),
     );
     // `HostMailbox` is the substrate's placeholder mailbox token: DREAM's real
-    // mailbox is the scheduler-owned process table, drained through the scope
-    // process rather than through `PgHost::mailbox`.
+    // mailbox is in the scheduler-owned resident Store, drained through the
+    // scope process rather than through `PgHost::mailbox`.
     let pg = PgHost::<HostMailbox>::with_pid(pid.to_erly(), HostMailbox::resident(), scope.clone());
 
     // Bind the scope name to the resident pid so a peer's REG_SEND to

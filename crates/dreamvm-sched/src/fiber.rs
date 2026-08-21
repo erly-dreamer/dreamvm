@@ -28,7 +28,7 @@ use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffs
 use dreamvm_process::{DirectoryGeneration, ProcessStatus, SpawnOpts};
 use dreamvm_term::Term;
 
-use crate::{EntryPoint, Priority, Scheduler, Task};
+use crate::{EntryPoint, Scheduler, Task};
 
 /// The synthetic module + BIF module name (Erlang-visible: `dreamvm_fiber`).
 pub const FIBER_MODULE: &str = "dreamvm_fiber";
@@ -149,15 +149,15 @@ pub fn spawn_fiber_with_opts(
     mut opts: SpawnOpts,
 ) -> dreamvm_term::Pid {
     let install_identity_domain = fiber.identity_domain_setter();
-    install_identity_domain(sched.process_table().identity_domain().clone());
+    install_identity_domain(sched.vm_identity_domain().clone());
     let module = installed_fiber_module(sched);
     let token = dreamvm_fiber::deposit_pending_fiber(fiber);
     let boot_fn = sched
         .atom_table()
         .intern(FIBER_BOOT_FN)
         .expect("atom table cap: fiber boot");
-    let pid = sched.spawn(
-        (*module).clone(),
+    let pid = sched.spawn_beam_fiber_entry(
+        module,
         EntryPoint {
             function: boot_fn,
             args: vec![Term::int(token)],
@@ -167,49 +167,19 @@ pub fn spawn_fiber_with_opts(
             opts
         },
     );
-    pid.local_parts(sched.process_table().identity_domain())
+    pid.local_parts(sched.vm_identity_domain())
         .expect("fiber process must belong to this VM");
-    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-        proc.flags.is_fiber = true;
-    }
     sched.track_pending_fiber_bootstrap(pid.clone(), token);
     pid
 }
 
 impl Scheduler {
-    pub(crate) fn stage_pending_child_fiber(
-        &mut self,
-        pid: dreamvm_term::Pid,
-        generation: DirectoryGeneration,
-        fiber: dreamvm_fiber::FiberFuture,
-        drive_gate: crate::spawn_child::ChildDriveGate,
-    ) {
-        let install_identity_domain = fiber.identity_domain_setter();
-        install_identity_domain(self.process_table().identity_domain().clone());
-        let token = dreamvm_fiber::deposit_pending_fiber(fiber);
-        let process = self
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("a staged fiber retains its PendingSpawn resident");
-        assert_eq!(process.status, ProcessStatus::Created);
-        process.flags.is_fiber = true;
-        self.track_pending_fiber_bootstrap(pid.clone(), token);
-        self.kernel
-            .install_fiber_drive_gate(pid, generation, drive_gate);
-    }
-
     pub(crate) fn activate_pending_child_fiber(
         &mut self,
         pid: &dreamvm_term::Pid,
         generation: DirectoryGeneration,
+        expected_gate: &crate::spawn_child::ChildDriveGate,
     ) -> Result<(), crate::ChildAdmissionError> {
-        let key = pid
-            .local_parts(self.process_table().identity_domain())
-            .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
-        let token = *self
-            .pending_fiber_bootstraps
-            .get(&key)
-            .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
         let module = installed_fiber_module(self);
         let boot_fn = self
             .atom_table()
@@ -218,30 +188,44 @@ impl Scheduler {
         let entry_ip = module
             .resolve_function(&boot_fn, 1)
             .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
+        let directory = self.kernel.state().pid_directory_handle();
+        let mut lease = self
+            .kernel
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?
+            .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
+        let directory_activation = match directory.prepare_pending_spawn_activation(pid, generation)
+        {
+            Ok(activation) => activation,
+            Err(_) => {
+                lease.finish_parked();
+                return Err(crate::ChildAdmissionError::ActivationFailed);
+            }
+        };
+        let fiber =
+            match lease.prepare_pending_beam_fiber_activation(pid, generation, expected_gate) {
+                Ok(fiber) => fiber,
+                Err(_) => {
+                    drop(directory_activation);
+                    lease.finish_parked();
+                    return Err(crate::ChildAdmissionError::ActivationFailed);
+                }
+            };
+        let token = dreamvm_fiber::deposit_pending_fiber(fiber);
         let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
         interp.set_args(&[Term::int(token)]);
         interp.ip = entry_ip;
-        let priority = self
-            .process_table()
-            .get(pid)
-            .map(|process| Priority::from_process_priority(process.flags.priority))
-            .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
-        let task = Task::new(pid.clone(), interp, module, priority);
-        let directory = self.process_table().pid_directory_handle();
-        let directory_activation = directory
-            .prepare_pending_spawn_activation(pid, generation)
-            .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
-        let task_admission = self
-            .pool
-            .prepare_pending_spawn_task_admission()
-            .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
-        self.kernel
-            .with_rescheduled_resident_mut(pid, |process| {
-                let seated = task_admission.seat_parked(process, task);
-                directory_activation.publish();
-                seated.publish_parked();
-            })
-            .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
+        let task = Task::new(pid.clone(), interp, module);
+        if !lease.commit_pending_beam_fiber_activation(pid, generation, expected_gate, task) {
+            let _ = dreamvm_fiber::take_pending_fiber(token);
+            drop(directory_activation);
+            lease.finish_parked();
+            return Err(crate::ChildAdmissionError::ActivationFailed);
+        }
+        directory_activation.publish();
+        lease.finish_parked();
+        self.track_pending_fiber_bootstrap(pid.clone(), token);
         Ok(())
     }
 
@@ -257,17 +241,15 @@ impl Scheduler {
         {
             return false;
         }
-        let released = self.kernel.with_rescheduled_resident_mut(pid, |process| {
-            if process.status != ProcessStatus::TrapWaiting {
-                return false;
-            }
-            process.status = ProcessStatus::Runnable;
-            true
-        });
-        if released != Some(true) {
+        let Some(mut lease) = self.kernel.residents.lease_pid(pid).ok().flatten() else {
+            return false;
+        };
+        if lease.process().status != ProcessStatus::TrapWaiting {
+            lease.finish_parked();
             return false;
         }
-        self.pool.wake(pid.clone());
+        lease.process_mut().status = ProcessStatus::Runnable;
+        lease.finish_queued(false);
         true
     }
 
@@ -277,41 +259,28 @@ impl Scheduler {
         generation: DirectoryGeneration,
     ) -> bool {
         if self
-            .process_table()
+            .kernel
+            .state()
             .pid_directory_handle()
             .directory_generation(pid)
             != Some(generation)
         {
             return false;
         }
-        let released = {
-            let Some(process) = self.process_table_mut().get_mut(pid) else {
-                return false;
-            };
-            if !process.flags.is_fiber || process.status != ProcessStatus::TrapWaiting {
-                return false;
-            }
-            match process.take_fiber_park() {
-                Some(dreamvm_process::FiberPark::StartupWaiting) => {
-                    process.set_fiber_park(dreamvm_process::FiberPark::StartupReleased);
-                    true
-                }
-                Some(other) => {
-                    process.set_fiber_park(other);
-                    false
-                }
-                None => false,
-            }
+        let Some(mut lease) = self.kernel.residents.lease_pid(pid).ok().flatten() else {
+            return false;
         };
+        let released = lease.release_beam_fiber_startup_wait(pid, generation);
+        lease.finish_parked();
         if released {
-            self.process_table_mut().publish_pending_trap(pid);
+            self.kernel.publish_pending_trap(pid);
         }
         released
     }
 
     fn track_pending_fiber_bootstrap(&mut self, pid: dreamvm_term::Pid, token: i64) {
         let key = pid
-            .local_parts(self.process_table().identity_domain())
+            .local_parts(self.vm_identity_domain())
             .expect("a pending fiber bootstrap belongs to this VM");
         let replaced = self.pending_fiber_bootstraps.insert(key, token);
         debug_assert!(
@@ -320,17 +289,9 @@ impl Scheduler {
         );
     }
 
-    /// Transfer cleanup ownership from the pre-bootstrap registry to the
-    /// process's installed trap future.
-    pub(crate) fn finish_pending_fiber_bootstrap(&mut self, pid: &dreamvm_term::Pid) {
-        if let Some(key) = pid.local_parts(self.process_table().identity_domain()) {
-            self.pending_fiber_bootstraps.remove(&key);
-        }
-    }
-
     /// Drop a fiber that exited before its bootstrap BIF claimed the deposit.
     pub(crate) fn reap_pending_fiber_bootstrap(&mut self, pid: &dreamvm_term::Pid) {
-        let Some(key) = pid.local_parts(self.process_table().identity_domain()) else {
+        let Some(key) = pid.local_parts(self.vm_identity_domain()) else {
             return;
         };
         if let Some(token) = self.pending_fiber_bootstraps.remove(&key) {
@@ -369,19 +330,17 @@ mod startup_wait_tests {
         scheduler: &mut Scheduler,
         park: FiberPark,
     ) -> (dreamvm_term::Pid, DirectoryGeneration) {
-        let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let pid = scheduler.test_admit_resident(SpawnOpts::default());
         let generation = scheduler
-            .process_table()
-            .pid_directory_handle()
-            .directory_generation(&pid)
+            .test_resident_generation(&pid)
+            .expect("a resident fiber has one current generation");
+        scheduler
+            .test_with_resident_mut_rescheduled(&pid, |process| {
+                process.flags.is_fiber = true;
+                process.status = ProcessStatus::TrapWaiting;
+                process.set_fiber_park(park);
+            })
             .expect("a resident fiber has one directory generation");
-        let process = scheduler
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("the test fiber remains resident");
-        process.flags.is_fiber = true;
-        process.status = ProcessStatus::TrapWaiting;
-        process.set_fiber_park(park);
         (pid, generation)
     }
 
@@ -396,28 +355,28 @@ mod startup_wait_tests {
             !scheduler.release_pending_child_startup_wait(&pid, stale_generation),
             "another directory generation cannot release this fiber"
         );
-        assert!(matches!(
+        assert!(
             scheduler
-                .process_table()
-                .get(&pid)
-                .and_then(|process| process.fiber_park()),
-            Some(FiberPark::StartupWaiting)
-        ));
+                .test_with_resident(&pid, |process| {
+                    matches!(process.fiber_park(), Some(FiberPark::StartupWaiting))
+                })
+                .unwrap_or(false)
+        );
 
         assert!(scheduler.release_pending_child_startup_wait(&pid, generation));
-        assert!(matches!(
+        assert!(
             scheduler
-                .process_table()
-                .get(&pid)
-                .and_then(|process| process.fiber_park()),
-            Some(FiberPark::StartupReleased)
-        ));
+                .test_with_resident(&pid, |process| {
+                    matches!(process.fiber_park(), Some(FiberPark::StartupReleased))
+                })
+                .unwrap_or(false)
+        );
         assert!(
             !scheduler.release_pending_child_startup_wait(&pid, generation),
             "a duplicate exact wake is inert"
         );
         assert_eq!(
-            scheduler.process_table_mut().pids_with_pending_traps(),
+            scheduler.test_take_pending_trap_pids(),
             vec![pid],
             "the exact release publishes one terminal fiber poll"
         );
@@ -430,18 +389,18 @@ mod startup_wait_tests {
         let (pid, generation) = parked_fiber(&mut scheduler, FiberPark::Sleep { deadline_ms });
 
         assert!(!scheduler.release_pending_child_startup_wait(&pid, generation));
-        assert!(matches!(
-            scheduler
-                .process_table()
-                .get(&pid)
-                .and_then(|process| process.fiber_park()),
-            Some(FiberPark::Sleep { deadline_ms: 17 })
-        ));
         assert!(
             scheduler
-                .process_table_mut()
-                .pids_with_pending_traps()
-                .is_empty(),
+                .test_with_resident(&pid, |process| {
+                    matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::Sleep { deadline_ms: 17 })
+                    )
+                })
+                .unwrap_or(false)
+        );
+        assert!(
+            scheduler.test_take_pending_trap_pids().is_empty(),
             "ordinary timer semantics receive no startup publication"
         );
     }

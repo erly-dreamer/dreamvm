@@ -397,50 +397,27 @@ fn session_cookie_round_trip_returns_200() {
     use dreamvm_tokenboard as _;
     dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
-    // ADR 0033: same shape as the daemon (boot on a scoped thread, then MOVE the
-    // `Scheduler` into the driver thread below), so the acceptance app's fiber
-    // child (`:doc_watcher`) must not take its first poll -- and therefore its
-    // thread pin -- during boot. The driver claims its home thread below.
-    sched.set_defer_fiber_polls(true);
-
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("session-cookie-bootexec".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || {
-                let _guard = handle.enter();
-                BootExecutor::new(&mut sched)
-                    .run(&script)
-                    .unwrap_or_else(|e| panic!("session-cookie boot failed:\n  {e}"));
-            })
-            .expect("spawn boot driver thread")
-            .join()
-            .expect("boot driver thread panicked");
-    });
-
     let _guard = runtime.enter();
-
-    assert!(
-        sched.is_application_running("dream_acceptance"),
-        "dream_acceptance not running after boot"
-    );
-
-    assert!(
-        tcp_connectable(https_port, Duration::from_secs(5)),
-        "endpoint port {https_port} must be TCP-connectable"
-    );
-
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_drive = stop.clone();
     let handle = runtime.handle().clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let drive_handle = std::thread::Builder::new()
         .name("session-cookie-driver".into())
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
-            // ADR 0033: the scheduler lives and dies on THIS thread from here;
-            // the supervised fiber's first poll happens here and pins here.
-            sched.claim_fiber_home_thread();
+            if let Err(error) = BootExecutor::new(&mut sched).run(&script) {
+                let _ = ready_tx.send(Err(format!("session-cookie boot failed:\n  {error}")));
+                return;
+            }
+            if !sched.is_application_running("dream_acceptance") {
+                let _ = ready_tx.send(Err("dream_acceptance not running after boot".to_owned()));
+                return;
+            }
+            ready_tx
+                .send(Ok(()))
+                .expect("the test waits for boot completion");
             while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..64 {
                     let _ = sched.run_one();
@@ -448,6 +425,15 @@ fn session_cookie_round_trip_returns_200() {
             }
         })
         .expect("spawn driver thread");
+    ready_rx
+        .recv()
+        .expect("the scheduler owner reports boot completion")
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    assert!(
+        tcp_connectable(https_port, Duration::from_secs(5)),
+        "endpoint port {https_port} must be TCP-connectable"
+    );
 
     // --- Request 1: expect 200; collect Set-Cookie if present ---
     //

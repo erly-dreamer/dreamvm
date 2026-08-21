@@ -93,7 +93,7 @@ fn send_to_dead_pid_at_its_fixed_home_is_a_no_op() {
             priority: false,
         });
     let _ = schedulers[HOME].run_one();
-    assert!(schedulers[HOME].process_table().get(&ghost).is_none());
+    assert!(!schedulers[HOME].test_contains_resident(&ghost));
 }
 
 #[test]
@@ -111,9 +111,8 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
             .intern("spawn_reply")
             .expect("intern spawn_reply"),
     );
-    schedulers[HOME]
-        .process_table_mut()
-        .record_dist_spawn_reply_state(
+    schedulers[HOME].test_with_resident_ops(|residents| {
+        residents.record_dist_spawn_reply_state(
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
@@ -126,6 +125,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
                 monitor_tag: None,
             },
         );
+    });
 
     let child = DreamPid::external(ErlPid::new(
         "peer@host".parse().expect("valid peer node"),
@@ -146,27 +146,23 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
         });
     let _ = schedulers[HOME].run_one();
 
-    let process = schedulers[HOME]
-        .process_table()
-        .get(&requester)
+    let (message_len, has_link, has_monitor) = schedulers[HOME]
+        .test_with_resident(&requester, |process| {
+            (
+                process.inbox.message_len(),
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&child)),
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_out.contains_key(&request_ref)),
+            )
+        })
         .expect("requester remains resident");
-    assert_eq!(process.inbox.message_len(), 1);
-    assert!(
-        process
-            .rare_opt()
-            .is_none_or(|rare| !rare.links.contains(&child))
-    );
-    assert!(
-        process
-            .rare_opt()
-            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref))
-    );
-    assert!(
-        schedulers[HOME]
-            .process_table()
-            .pending_dist_spawn_links
-            .is_empty()
-    );
+    assert_eq!(message_len, 1);
+    assert!(!has_link);
+    assert!(!has_monitor);
+    assert!(schedulers[HOME].dist_outbox().take_spawn_links().is_empty());
 }
 
 #[test]
@@ -175,14 +171,10 @@ fn exact_wake_for_closed_generation_terminalizes_without_action() {
     let mut schedulers = fixed_schedulers(HOME);
     let pid = spawn_parked_receiver(&mut schedulers[HOME], "closed_exact_wake");
     let stale_route = schedulers[HOME]
-        .process_table()
-        .pid_directory_handle()
-        .resolve_route(&pid)
+        .test_resolve_resident_route(&pid)
         .expect("the live receiver has an exact route");
 
-    schedulers[HOME]
-        .process_table_mut()
-        .remove_process_halted(&pid);
+    schedulers[HOME].terminate_process(&pid, dreamvm_process::ExitReason::Kill);
     schedulers[HOME].routed_pid_inbox_sender().send(
         RoutedPidSignal::new(
             stale_route,
@@ -193,7 +185,7 @@ fn exact_wake_for_closed_generation_terminalizes_without_action() {
         .expect("wake target matches the closed route observation"),
     );
     let _ = schedulers[HOME].run_one();
-    assert!(schedulers[HOME].process_table().get(&pid).is_none());
+    assert!(!schedulers[HOME].test_contains_resident(&pid));
 
     #[cfg(feature = "test-observability")]
     {

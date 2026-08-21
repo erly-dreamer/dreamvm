@@ -2,7 +2,7 @@
 //!
 //! Each scheduler owns its resident processes and may only mutate them on its
 //! own thread. [`SchedulerSet`](crate::SchedulerSet) therefore installs a
-//! residency-aware resolver and an outbox on every process table. An operation
+//! residency-aware resolver and an outbox on every ProcessState. An operation
 //! for a sibling-owned process becomes a [`CrossSchedSignal`], and the owning
 //! scheduler applies it when it drains its inbox.
 //!

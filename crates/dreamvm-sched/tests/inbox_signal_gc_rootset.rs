@@ -167,18 +167,16 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
         .vm_identity_domain()
         .mint_ref([77, 0, 0])
         .expect("valid local monitor ref");
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("spawned process present");
-        proc.push_with_token(msg_payload, None);
-        proc.push_signal(Signal::Down {
-            ref_id: down_ref,
-            object: dreamvm_process::MonitorObject::Pid(sender_pid(42)),
-            reason: down_reason,
-        });
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |proc| {
+            proc.push_with_token(msg_payload, None);
+            proc.push_signal(Signal::Down {
+                ref_id: down_ref,
+                object: dreamvm_process::MonitorObject::Pid(sender_pid(42)),
+                reason: down_reason,
+            });
+        })
+        .expect("spawned process present");
 
     // Drive to completion: the process builds the throwaway list, GCs with both
     // entries live in the inbox, then receives the first message and returns it.

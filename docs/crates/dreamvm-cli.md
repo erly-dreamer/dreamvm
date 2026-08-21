@@ -286,16 +286,17 @@ collection, map-update, and socket-list construction counters into the
 assembled-host boundary. A `dreamvm build` executable
 inherits this feature only when the build-command executable itself was
 compiled with it. On the non-distributed daemon path, each scheduler thread
-returns one stopped snapshot carrying fast-resume decisions, productive and
-empty slots, migration lifecycles, cross-home signals, message admissions,
-mailbox target states, exact copy and detach work, collection requests and
-movement, interpreter and native map-update work, socket lists built on that
-scheduler thread, and trap-result local adoptions versus home-copy operations
-and words. Ordinary running-process
-collections additionally separate X-register, Y-stack, and other root slots,
-with their collection count and maximum extents. Collection and socket state
-is thread-local, so each scheduler takes it before returning; the owner cannot
-recover it after joining the thread. The owner joins fresh and shim-created
+returns one stopped snapshot carrying useful and normal process slots, park
+attempts, cross-home process signals, message admissions, mailbox target
+states, exact copy and detach work, collection requests and movement,
+interpreter and native map-update work, socket lists built on that scheduler
+thread, and trap-result local adoptions versus home-copy operations and words.
+Ordinary running-process collections additionally separate X-register,
+Y-stack, and other root slots, with their collection count and maximum extents.
+Collection and socket state is thread-local, so each scheduler takes it before
+returning.
+The owner cannot recover it after joining the thread. The owner joins fresh
+and shim-created
 siblings before merging snapshots. The report retains each snapshot in
 scheduler-index order as well as the merged totals, so load, movement, and
 cross-home work remain visible. If

@@ -2206,7 +2206,7 @@ impl Scheduler {
         runner
             .local_parts(self.kernel.state().identity_domain())
             .expect("on-load runner must belong to this VM");
-        if self.pool.get_task(&runner).is_none() {
+        if !self.has_task(&runner) {
             let _ = code_server_lock!(
                 self.env.code_server,
                 self.env.code_service_observation,

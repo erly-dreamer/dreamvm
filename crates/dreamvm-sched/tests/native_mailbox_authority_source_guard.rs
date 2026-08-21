@@ -150,7 +150,9 @@ fn receive_any_ends_the_resident_borrow_before_park_mutation() {
     assert!(!declaration.contains("ProcessTable"));
 
     let drive_site = rust_item(&kernel, "pub(crate) fn drive_file_device_service_with(");
-    assert!(drive_site.contains("ResidentOps::bind(table, None)"));
+    assert!(drive_site.contains("ResidentAccess::Unleased(residents)"));
+    assert!(drive_site.contains("ResidentOps::with_callbacks("));
+    assert!(!drive_site.contains("ResidentOps::bind"));
 
     let context = rust_item(&kernel, "impl FileDeviceServiceContext<'_, '_>");
     assert!(context.contains("take_native_message_with_residents"));

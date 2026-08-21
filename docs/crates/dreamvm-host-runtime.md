@@ -41,13 +41,13 @@ The host's pids, monitors, and registered scope state therefore carry the real
 node name and creation rather than a guessed creation or a second identity
 authority.
 
-Each scope is a real process in that scheduler's `ProcessTable`, and each owns
-its own `DreamSubstrateTx` bound to that pid. Both halves are correctness
+Each scope is a real resident in that scheduler's `ResidentStore`, and each
+owns its own `DreamSubstrateTx` bound to that pid. Both halves are correctness
 requirements rather than conveniences: a monitor, a name registration, or an
-outbound send from an identity the table does not know is dropped or refused,
-and a substrate shared across scopes would stamp the first scope's pid on every
-scope's protocol traffic, collapsing two scopes into one peer identity on the
-far side.
+outbound send from an identity the resident owner does not know is dropped or
+refused, and a substrate shared across scopes would stamp the first scope's pid
+on every scope's protocol traffic, collapsing two scopes into one peer identity
+on the far side.
 
 A dormant or terminal domain is rejected with a typed error. Every later host
 command atomically verifies that the domain is still in the captured
@@ -93,7 +93,7 @@ Rust task or thread
     -> ProcessKernel
        -> native-only drive loop
        or BEAM Scheduler adapter
-    -> process table, mailbox, or native host
+    -> ProcessState, ResidentStore, or native host
     -> detached reply
 ```
 
@@ -159,8 +159,8 @@ resolution/evaluation arms and still avoids the BEAM dependency graph.
 with `pid()` borrowing that exact identity and `erly_pid()` explicitly
 projecting a canonical value for protocols and diagnostics. This
 prevents equal pid values from independent local VMs being routed through the
-wrong process table. A handle returned by a successful DREAM spawn also keeps
-private, non-owning proof of that live generation for spawn-time linking.
+wrong resident authority. A handle returned by a successful DREAM spawn also
+keeps private, non-owning proof of that live generation for spawn-time linking.
 `Node::try_assume_pid_scope` explicitly imports a raw pid through this node's
 identity domain; it does not check liveness or reachability and creates an
 address-only handle that cannot authorize a lifecycle link. Equality, hashing,
@@ -188,9 +188,9 @@ Its debug output shows that same name without exposing the private ingress
 identity.
 
 That scope is backed by the scheduler-supplied `VmIdentityDomain`, the same
-opaque identity used by process tables, port tables, reply capabilities, and
-live-node views. It no longer derives identity from the address of the eval
-pending registry.
+opaque identity used by resident storage, standalone process tables, port
+tables, reply capabilities, and live-node views. It no longer derives identity
+from the address of the eval pending registry.
 
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
@@ -210,11 +210,12 @@ or parallel VM-ownership token is introduced.
 
 ### State scope
 
-Mutable runtime behavior belongs to one `Vm`. Process tables, code and ETS
-registries, application environment, native-import diagnostics, queue limits,
-host adapters, reply scopes, and process-home pools are created with that VM
-and released with it. Equal pid values from independent VMs are safe because
-application-facing handles retain the private VM ingress that owns them.
+Mutable runtime behavior belongs to one `Vm`. Process state, resident stores,
+code and ETS registries, application environment, native-import diagnostics,
+queue limits, host adapters, reply scopes, and process-home pools are created
+with that VM and released with it. Equal pid values from independent VMs are
+safe because application-facing handles retain the private VM ingress that
+owns them.
 
 The process-wide state used by this layer has narrower jobs:
 
@@ -287,7 +288,7 @@ ordered effect lane. The scheduler snapshots the shared live-pid set and sends
 one asynchronous memory lookup to each pid's fixed owner. A process that exits
 after the snapshot contributes no value. The final lookup reduces the result
 and returns it as an ordinary service message. Neither the hosted callback nor
-a scheduler waits on another scheduler or borrows a sibling's process table.
+a scheduler waits on another scheduler or borrows a sibling's resident store.
 
 The native `cpu_sup` service monitors each process that requests utilization
 data. Its per-caller baseline is removed on the ordinary `DOWN` message, so
@@ -297,9 +298,10 @@ preserves cross-scheduler and distribution ownership.
 
 Every adapter-side termination, including setup rollback and supervisor stop,
 uses the scheduler's owner-aware termination seam. Adapters may inspect or
-mutate a process table while running inside a child-spawn closure, but do not
-remove entries directly: the scheduler owns native-route closure, resource
-revocation, and the additional BEAM cleanup when that feature is present.
+mutate a child only through the typed admission operation; they never borrow
+resident storage or remove entries directly. The scheduler owns native-route
+closure, resource revocation, and the additional BEAM cleanup when that feature
+is present.
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose `reply` alongside `send`. Replies
 use the process pid as their sender and pass through ordinary scheduler send
@@ -330,14 +332,14 @@ pending-work defaults into one `ProcessKernel` constructor. BEAM startup passes
 those policies plus the distributed-spawn cleanup budget through
 `SchedulerSeed` into scheduler construction. Both paths install their checked
 values before the runtime thread starts and before `Node` publication. Host
-runtime does not acquire `ProcessTable` or call a post-construction policy
-setter on either path.
+runtime does not acquire `ProcessState` or `ResidentStore` or call a
+post-construction policy setter on either path.
 
 BEAM boot-time native registration validation asks the scheduler for one owned
 resident identity before it borrows atom or protected ETS state. Host runtime
 does not bind `ResidentOps` or reach through the scheduler to resident storage
 for this snapshot. The scheduler remains responsible for preserving the
-current resident iteration order until the store cut replaces that backing.
+Store's resident iteration order.
 
 BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
 runtime-free code, registry, and checked-policy image. The scheduler then runs
@@ -726,7 +728,7 @@ initialization failures retain an `OwnedTerm`, and thread or fiber allocation
 failures retain their `io::Error` source. Thread homes report
 `ThreadPoolSaturated { ceiling }` when full rather than queueing an unbounded
 number of OS threads. `ProcessLimitReached` reports that the VM's shared
-process table has no free slot; rejected starts do not leave a pid,
+PID directory has no free admission slot; rejected starts do not leave a pid,
 registration, resource owner, or thread permit behind. Supervisors wrap this
 same error for child startup and reapply the limit to replacements.
 `VmStopped` means the scheduler did not complete the spawn request;
@@ -782,10 +784,10 @@ rejected admission.
 Native child assembly builds one erased `SchedulerNativeSpawner` from the
 scheduler's exact child-request sender and runtime handle, then installs it
 through a scheduler-owned capability method. Host runtime does not reach
-through `Scheduler` to mutate the current process-table slot. The table remains
-the sole backing store until the boxed-resident switch; absence, replacement,
-and a stopped request lane retain their existing `NotSupported`, replacement,
-and `SchedulerGone` behavior.
+through `Scheduler` to mutate `ProcessState` or `ResidentStore`. The installed
+capability remains the sole native-spawn entry; absence, replacement, and a
+stopped request lane retain their existing `NotSupported`, replacement, and
+`SchedulerGone` behavior.
 
 Each per-open file device carries its move-only fresh-PID reservation directly
 to the scheduler-owned `FileDeviceServiceDriver`. This driver is a nonresident
@@ -845,8 +847,9 @@ at the callback boundary that declares `erly_etf::Term`.
 
 ## Ownership and lifecycle invariants
 
-- The scheduler or process kernel is the sole mutable owner of its process
-  table. Host tasks receive channels and handles, never `&mut ProcessTable`.
+- The scheduler or process kernel is the sole mutable owner of its
+  `ProcessState` and `ResidentStore`. Host tasks receive channels and handles,
+  never raw state or Store borrows.
 - BIF bodies and ordinary scheduler slots do not wait for Tokio work,
   filesystem work, host callbacks, or application-facing blocking calls. A
   runtime service may synchronously complete one bounded VM-owned cycle between

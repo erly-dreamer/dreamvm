@@ -4,8 +4,8 @@
 //!
 //! The timer wheel (`erlang:start_timer/3,4`, `erlang:send_after`) is
 //! per-scheduler: a timer fires on whatever scheduler armed it. But timer
-//! delivery resolved the destination via a BARE `ProcessTable::send` against the
-//! ARMING scheduler's table. At N=1 every local pid is self-owned so the send
+//! delivery once resolved the destination via a bare send against the arming
+//! scheduler's Store. At N=1 every local pid is self-owned so the send
 //! always hits; at N>1 the target may be owned by a SIBLING and the timeout is
 //! silently dropped. `send_after(T, Pid, Msg)` / `start_timer(T, Pid, Msg)`
 //! where `Pid` (or a
@@ -15,7 +15,7 @@
 //!
 //! The fix routes the fire-time delivery through `deliver_to_local_pid_routed`
 //! (the same cross-scheduler send seam `!` / `op_send` use). At N=1 (no outbox)
-//! the delivery is the byte-identical local `send_with_token`.
+//! the delivery takes the same local resident-operation path.
 //!
 //! # Determinism
 //!
@@ -127,8 +127,8 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
         SCHED_Q,
     );
 
-    assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
-    assert!(scheds[SCHED_P].process_table().get(&q).is_none());
+    assert!(scheds[SCHED_Q].test_contains_resident(&q));
+    assert!(!scheds[SCHED_P].test_contains_resident(&q));
 
     (scheds, p, q)
 }
@@ -141,7 +141,7 @@ fn settle(sched: &mut Scheduler) {
 
 /// A due-now timer armed in scheduler 0's wheel but targeting Q (homed on
 /// scheduler 1) must deliver `{timeout, Ref, 99}` into Q's mailbox. Pre-fix the
-/// bare `self.send(&Q)` against scheduler 0's table missed and the timeout
+/// bare owner-local send against scheduler 0's Store missed and the timeout
 /// dropped.
 #[test]
 fn timer_delivers_to_sibling_scheduler_target() {
@@ -151,35 +151,37 @@ fn timer_delivers_to_sibling_scheduler_target() {
     let now = dreamvm_timer::now_ms();
     let q_dest = OffHeapTerm::detach(&Term::pid(q.clone()));
     let payload = OffHeapTerm::detach(&Term::from(99i64));
-    let timer_ref = scheds[SCHED_P].process_table_mut().timers_mut().start(
-        now,
-        0, // delay 0 -> already due
-        q_dest,
-        payload,
-        dreamvm_timer::DeliveryKind::Wrapped,
-    );
+    let timer_ref = scheds[SCHED_P].test_with_resident_ops(|residents| {
+        residents.start_timer(
+            now,
+            0, // delay 0 -> already due
+            q_dest,
+            payload,
+            dreamvm_timer::DeliveryKind::Wrapped,
+        )
+    });
 
     // Fire the wheel on scheduler 0 (the arming side). This must ROUTE the
     // timeout to Q's home inbox rather than dropping it on a bare local miss.
-    let fired = scheds[SCHED_P].process_table_mut().expire_timers(now + 1);
+    let fired = scheds[SCHED_P].test_expire_timers(now + 1);
     assert_eq!(fired, 1, "the due timer must fire on the arming scheduler");
 
     // Scheduler 1 drains its inbox; Q observes the timeout.
     settle(&mut scheds[SCHED_Q]);
 
-    let q_proc = scheds[SCHED_Q]
-        .process_table()
-        .get(&q)
+    let got_timeout = scheds[SCHED_Q]
+        .test_with_resident(&q, |q_proc| {
+            q_proc.inbox.message_iter().any(|m| {
+                let ReprView::Tuple(t) = m.view() else {
+                    return false;
+                };
+                t.len() == 3
+                    && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "timeout")
+                    && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(r)) if r == &timer_ref)
+                    && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(99)))
+            })
+        })
         .expect("Q still alive on its scheduler");
-    let got_timeout = q_proc.inbox.message_iter().any(|m| {
-        let ReprView::Tuple(t) = m.view() else {
-            return false;
-        };
-        t.len() == 3
-            && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(a)) if a.atom().as_str() == "timeout")
-            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(r)) if r == &timer_ref)
-            && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(99)))
-    });
     assert!(
         got_timeout,
         "a timer armed on scheduler 0 targeting a sibling-owned process must \

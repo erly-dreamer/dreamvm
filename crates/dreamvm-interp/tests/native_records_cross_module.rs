@@ -47,8 +47,8 @@ fn call_ok(h: &Harness, module: &str, func: &str, args: &[Term]) -> Term {
 
 /// Run via the multi-process scheduler. `binary_to_term/1` is a process BIF
 /// (`wants_process = true`, in `PROCESS_BIF_REGISTRY`), so it needs the live
-/// `ProcessTable` the scheduler path wires -- the single-process `Vm::call`
-/// path does not provide it.
+/// resident callback context the scheduler path wires. The single-process
+/// `Vm::call` path does not provide it.
 fn run_ok(h: &Harness, module: &str, func: &str, args: &[Term]) -> Term {
     h.run_scheduled(module, func, args)
         .result

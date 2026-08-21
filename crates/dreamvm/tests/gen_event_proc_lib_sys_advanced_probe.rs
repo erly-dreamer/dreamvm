@@ -89,8 +89,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
-                match sched.process_table_mut().next_timer_deadline() {
-                    Some(_deadline) => {
+                match sched.time_until_next_timer() {
+                    Some(_remaining) => {
                         // A timer is pending: a process is parked on `receive
                         // after N`. `expire_timers` fires it on the first slot
                         // at or after its wall-clock deadline, so let real time
@@ -125,31 +125,29 @@ fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
     let otp = OtpInstallation::discover().map_err(|_| "skip")?;
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    // The sys / proc_lib paths emit log events through logger; seed the logger
-    // ETS table so logger_config:get/2 succeeds without a live logger_server
-    // (same seeding as r2_sys_chain_probe).
-    sched.init_otp_logger_ets();
-
-    let driver_mod = preload_bytes(
-        &mut sched,
-        driver,
-        dreamvm_test_fixtures::fixture_bytes(driver),
-    );
-    for f in extra_fixtures {
-        preload_bytes(&mut sched, f, dreamvm_test_fixtures::fixture_bytes(f));
-    }
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name(format!("{driver}-probe"))
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                sched.init_otp_logger_ets();
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    driver,
+                    dreamvm_test_fixtures::fixture_bytes(driver),
+                );
+                for fixture in extra_fixtures {
+                    preload_bytes(
+                        &mut sched,
+                        fixture,
+                        dreamvm_test_fixtures::fixture_bytes(fixture),
+                    );
+                }
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

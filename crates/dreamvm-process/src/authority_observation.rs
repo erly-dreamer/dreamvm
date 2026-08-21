@@ -1,13 +1,15 @@
-//! Feature-gated observation at process-table authority boundaries.
+//! Feature-gated observation at resident process-authority boundaries.
 //!
-//! One process table and its resident map belong to one scheduler thread. The
-//! counters use interior mutability only because read lookups are themselves
-//! observed; they are read or taken only after that owner stops. Ordinary
-//! builds omit this module, its fields, and every recording statement.
+//! One resident owner belongs to one scheduler thread. The counters use
+//! interior mutability only because read lookups are themselves observed; they
+//! are read or taken only after that owner stops. Ordinary builds omit this
+//! module, its fields, and every recording statement. The standalone
+//! `ProcessTable` reference backend and production `ResidentStore` share the
+//! same observation vocabulary.
 
 use std::cell::Cell;
 
-/// A stopped process table's physical lookup and cross-scheduler route work.
+/// A stopped resident owner's physical lookup and cross-scheduler route work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessAuthoritySnapshot {
     resident_read_lookups: u64,
@@ -121,8 +123,9 @@ impl ProcessAuthoritySnapshot {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(crate) struct ResidentLookupCounters {
+pub struct ResidentLookupCounters {
     read_lookups: Cell<u64>,
     read_hits: Cell<u64>,
     write_lookups: Cell<u64>,
@@ -130,7 +133,7 @@ pub(crate) struct ResidentLookupCounters {
 }
 
 impl ResidentLookupCounters {
-    pub(crate) fn record_read(&self, hit: bool) {
+    pub fn record_read(&self, hit: bool) {
         self.read_lookups
             .set(self.read_lookups.get().saturating_add(1));
         if hit {
@@ -138,7 +141,7 @@ impl ResidentLookupCounters {
         }
     }
 
-    pub(crate) fn record_writes(&self, hits: usize, lookups: usize) {
+    pub fn record_writes(&self, hits: usize, lookups: usize) {
         let lookups = u64::try_from(lookups).unwrap_or(u64::MAX);
         let hits = u64::try_from(hits).unwrap_or(u64::MAX);
         self.write_lookups
@@ -147,7 +150,7 @@ impl ResidentLookupCounters {
             .set(self.write_hits.get().saturating_add(hits));
     }
 
-    pub(crate) fn snapshot(&self) -> ProcessAuthoritySnapshot {
+    pub fn snapshot(&self) -> ProcessAuthoritySnapshot {
         ProcessAuthoritySnapshot {
             resident_read_lookups: self.read_lookups.get(),
             resident_read_hits: self.read_hits.get(),
@@ -157,7 +160,7 @@ impl ResidentLookupCounters {
         }
     }
 
-    pub(crate) fn take(&self) -> ProcessAuthoritySnapshot {
+    pub fn take(&self) -> ProcessAuthoritySnapshot {
         let snapshot = self.snapshot();
         self.read_lookups.set(0);
         self.read_hits.set(0);

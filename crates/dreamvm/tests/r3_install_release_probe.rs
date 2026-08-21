@@ -359,49 +359,6 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
     )
     .expect("write v1 app beam");
 
-    // ---- Boot the scheduler + kernel through the AC -----------------------
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    sched.code_path_mut().add_pathz(v1_ebin.clone());
-
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the install_release probe");
-
-    // ---- Preload the driver + the v1 app modules --------------------------
-    // (release_handler_1 / sys / gen_server / supervisor / code autoload from
-    // the OTP code path.)
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "r3_install_release_driver",
-        dreamvm_test_fixtures::fixture_bytes("r3_install_release_driver"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r3_relup_server",
-        dreamvm_test_fixtures::fixture_bytes("r3_relup_server"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r3_relup_sup",
-        dreamvm_test_fixtures::fixture_bytes("r3_relup_sup"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r3_relup_app",
-        dreamvm_test_fixtures::fixture_bytes("r3_relup_app"),
-    );
-
-    // ---- Drive the relup --------------------------------------------------
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
     let relup_arg = OffHeapTerm::detach(&charlist_from_str(
         relup_path.to_str().expect("relup path utf8"),
     ));
@@ -412,6 +369,33 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
             .name("r3-install-release-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                sched.code_path_mut().add_pathz(v1_ebin.clone());
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the install_release probe");
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "r3_install_release_driver",
+                    dreamvm_test_fixtures::fixture_bytes("r3_install_release_driver"),
+                );
+                for fixture in ["r3_relup_server", "r3_relup_sup", "r3_relup_app"] {
+                    preload_bytes(
+                        &mut sched,
+                        fixture,
+                        dreamvm_test_fixtures::fixture_bytes(fixture),
+                    );
+                }
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

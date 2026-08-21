@@ -26,7 +26,7 @@ impl ResidentKey {
 ///
 /// The current runtime permits one Rust host for one directory generation, so
 /// only the initial value can be minted. Keeping this generation independently
-/// typed prevents the later ResidentStore switch from conflating directory and
+/// typed prevents the ResidentStore authority from conflating directory and
 /// attachment reuse.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct HostAttachmentGeneration(u64);
@@ -68,7 +68,6 @@ impl HostAttachmentKey {
     }
 
     /// Whether this key still names the exact resident at `directory`.
-    #[allow(dead_code)]
     pub(crate) fn matches(
         self,
         identity_domain: &VmIdentityDomain,
@@ -92,11 +91,10 @@ enum HostAttachmentPhase {
     /// The immediate terminal callback already ran. The composite resident
     /// close retains final payload destruction through this exact keyed phase.
     ///
-    /// Unconstructed until the resident store becomes the production owner:
-    /// today an immediate `begin_exit` removes the entry outright.
-    #[allow(dead_code)]
     TerminalPending {
         host: Box<dyn DriveRustProcess>,
+        /// Exact reason selected when this immediate terminal began.
+        reason: Term,
         callback_panic: Option<HostPanic>,
     },
     /// The host selected a deferred exit and has already been dropped. The
@@ -114,15 +112,20 @@ enum HostAttachmentPhase {
 ///
 /// The kernel's terminal close takes this once, after its directory close
 /// claim, and destroys it under containment beside the resident body.
-#[allow(dead_code)]
 pub(crate) enum DetachedHostAttachment {
     Live(Box<dyn DriveRustProcess>),
     TerminalPending {
         host: Box<dyn DriveRustProcess>,
+        // Retain the exact selected reason through contained destruction. The
+        // relationship walk already owns its cloned ExitReason by this point.
+        _reason: Term,
         callback_panic: Option<HostPanic>,
     },
     DeferredTombstone {
-        reason: Term,
+        // Retain the exact begin-time reason until the composite close owns
+        // attachment destruction. Selection reads the reason from the store
+        // before the close claim, so the detached tail need only keep it live.
+        _reason: Term,
         drop_panic: Option<HostPanic>,
     },
 }
@@ -137,6 +140,7 @@ impl DetachedHostAttachment {
             }
             Self::TerminalPending {
                 host,
+                _reason: _,
                 callback_panic,
             } => {
                 let drop_panic =
@@ -225,8 +229,16 @@ struct HostAttachmentEntry {
 pub(crate) struct PreparedHostAttachment {
     key: HostAttachmentKey,
     pid: Pid,
-    host: Box<dyn DriveRustProcess>,
+    host: Option<Box<dyn DriveRustProcess>>,
     gate: ChildDriveGate,
+}
+
+impl Drop for PreparedHostAttachment {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            drop_host_contained(host);
+        }
+    }
 }
 
 /// One pending host attachment installed behind an admission rollback guard.
@@ -390,6 +402,15 @@ impl HostAttachmentStore {
             .all(|entry| matches!(entry.phase, HostAttachmentPhase::Closing { .. }))
     }
 
+    /// Whether no exact host attachment or deferred tombstone remains.
+    ///
+    /// Unlike [`Self::is_empty`], this distinguishes a retained `Closing`
+    /// tombstone from a completely drained attachment registry. Scheduler
+    /// destruction may cross a thread only in the latter state.
+    pub(crate) fn is_vacant(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn key_for(&self, pid: &Pid, directory: DirectoryGeneration) -> Option<HostAttachmentKey> {
         HostAttachmentKey::validated(&self.identity_domain, pid, directory)
     }
@@ -424,7 +445,7 @@ impl HostAttachmentStore {
         PreparedHostAttachment {
             key,
             pid,
-            host,
+            host: Some(host),
             gate,
         }
     }
@@ -467,21 +488,25 @@ impl HostAttachmentStore {
         self.fail_next_active_prepare = true;
     }
 
-    /// Consume a prepared attachment after PendingSpawn publication.
+    /// Consume a prepared attachment before PendingSpawn publication.
     ///
-    /// `prepare_pending` reserved capacity, so this publication tail does not
-    /// grow the store allocation.
-    pub(crate) fn install_pending(&mut self, prepared: PreparedHostAttachment) {
+    /// `prepare_pending` reserved capacity, so this private installation tail
+    /// does not grow the store allocation. Its caller keeps the returned
+    /// rollback guard armed until the exact resident and PID publish.
+    pub(crate) fn install_pending(&mut self, mut prepared: PreparedHostAttachment) {
         assert!(
             !self.has_resident(prepared.key.resident),
             "a prepared Rust host cannot replace a live attachment"
         );
         self.entries.push(HostAttachmentEntry {
             key: prepared.key,
-            pid: prepared.pid,
+            pid: prepared.pid.clone(),
             phase: HostAttachmentPhase::Pending {
-                host: prepared.host,
-                gate: prepared.gate,
+                host: prepared
+                    .host
+                    .take()
+                    .expect("one prepared pending host owns its payload"),
+                gate: prepared.gate.clone(),
             },
         });
     }
@@ -542,42 +567,7 @@ impl HostAttachmentStore {
         }
     }
 
-    /// Extract an exact active root attachment whose body never started.
-    ///
-    /// The caller must clean the resident and its other runtime authority
-    /// before dropping the returned host. That ordering keeps a panicking user
-    /// destructor from stranding a published resident. No exit callback runs:
-    /// there is no execution owner to notify and no deferred completion that
-    /// could close the resident later.
-    pub(crate) fn take_unstarted_active(
-        &mut self,
-        pid: &Pid,
-        directory: DirectoryGeneration,
-        key: HostAttachmentKey,
-    ) -> Option<Box<dyn DriveRustProcess>> {
-        if self.key_for(pid, directory) != Some(key) {
-            return None;
-        }
-        let index = self.entries.iter().position(|entry| {
-            Self::entry_matches(entry, pid, key)
-                && matches!(&entry.phase, HostAttachmentPhase::Active(_))
-        })?;
-        let entry = self.entries.remove(index);
-        match entry.phase {
-            HostAttachmentPhase::Active(host) => Some(host),
-            _ => unreachable!("the selected unstarted attachment must be active"),
-        }
-    }
-
-    pub(crate) fn take_unstarted_current(
-        &mut self,
-        pid: &Pid,
-        directory: DirectoryGeneration,
-    ) -> Option<Box<dyn DriveRustProcess>> {
-        let key = self.key_for(pid, directory)?;
-        self.take_unstarted_active(pid, directory, key)
-    }
-
+    #[cfg(feature = "beam")]
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
@@ -622,7 +612,7 @@ impl HostAttachmentStore {
 
     /// Publish the attachment's execution phase after process activation.
     ///
-    /// The caller prevalidates the exact key and publishes the process-table
+    /// The caller prevalidates the exact key and publishes the resident
     /// activation first. This consuming phase change is then infallible.
     pub(crate) fn mark_active_gated(
         &mut self,
@@ -696,6 +686,7 @@ impl HostAttachmentStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn exact_key_matches(
         &self,
         pid: &Pid,
@@ -740,7 +731,6 @@ impl HostAttachmentStore {
     }
 
     /// Prevalidate one exact payload or tombstone without moving it.
-    #[allow(dead_code)]
     pub(crate) fn prepare_terminal_attachment(
         &self,
         pid: &Pid,
@@ -770,7 +760,6 @@ impl HostAttachmentStore {
     /// destroyed under containment and leaves only its exact begin-time reason
     /// and destructor panic. `force_immediate` implements untrappable kill by
     /// declining a host's request to defer.
-    #[allow(dead_code)]
     pub(crate) fn select_terminal_exit(
         &mut self,
         prepared: &PreparedHostTerminalAttachment,
@@ -826,6 +815,7 @@ impl HostAttachmentStore {
             Ok(ExitDisposition::Immediate | ExitDisposition::Deferred) => {
                 self.entries[index].phase = HostAttachmentPhase::TerminalPending {
                     host,
+                    reason,
                     callback_panic: None,
                 };
                 Ok(HostTerminalSelection::Immediate)
@@ -833,11 +823,63 @@ impl HostAttachmentStore {
             Err(callback_panic) => {
                 self.entries[index].phase = HostAttachmentPhase::TerminalPending {
                     host,
+                    reason,
                     callback_panic: Some(callback_panic),
                 };
                 Ok(HostTerminalSelection::Immediate)
             }
         }
+    }
+
+    /// Retain a host-owned terminal request without calling its callback.
+    ///
+    /// `BeginHostedExit` is emitted by the drive task itself, so invoking
+    /// `DriveRustProcess::exit` here would select the same terminal twice. The
+    /// exact host payload remains installed for the later composite close.
+    pub(crate) fn mark_terminal_pending(
+        &mut self,
+        prepared: &PreparedHostTerminalAttachment,
+        reason: Term,
+        mark_exiting: impl FnOnce(),
+    ) -> Result<(), ()> {
+        if prepared.phase != PreparedHostTerminalPhase::Live
+            || !prepared
+                .key
+                .matches(&self.identity_domain, &prepared.pid, prepared.directory)
+        {
+            return Err(());
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            Self::entry_matches(entry, &prepared.pid, prepared.key)
+                && matches!(
+                    entry.phase.prepared_terminal_phase(),
+                    Some(PreparedHostTerminalPhase::Live)
+                )
+        }) else {
+            return Err(());
+        };
+        mark_exiting();
+        let phase = std::mem::replace(
+            &mut self.entries[index].phase,
+            HostAttachmentPhase::Closing {
+                reason: None,
+                drop_panic: None,
+            },
+        );
+        let host = match phase {
+            HostAttachmentPhase::Pending { host, .. }
+            | HostAttachmentPhase::ActiveGated { host, .. }
+            | HostAttachmentPhase::Active(host) => host,
+            HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. } => {
+                unreachable!("the exact live host phase was revalidated")
+            }
+        };
+        self.entries[index].phase = HostAttachmentPhase::TerminalPending {
+            host,
+            reason,
+            callback_panic: None,
+        };
+        Ok(())
     }
 
     /// Return the exact begin-time reason retained by a deferred tombstone.
@@ -876,13 +918,43 @@ impl HostAttachmentStore {
             .flatten()
     }
 
+    /// Read the exact retained reason from either completed host terminal
+    /// phase without moving its payload or tombstone.
+    pub(crate) fn prepared_terminal_reason(
+        &self,
+        prepared: &PreparedHostTerminalAttachment,
+    ) -> Option<Term> {
+        if !matches!(
+            prepared.phase,
+            PreparedHostTerminalPhase::TerminalPending | PreparedHostTerminalPhase::Deferred
+        ) || !prepared
+            .key
+            .matches(&self.identity_domain, &prepared.pid, prepared.directory)
+        {
+            return None;
+        }
+        self.entries.iter().find_map(|entry| {
+            if !Self::entry_matches(entry, &prepared.pid, prepared.key) {
+                return None;
+            }
+            match &entry.phase {
+                HostAttachmentPhase::TerminalPending { reason, .. }
+                | HostAttachmentPhase::Closing {
+                    reason: Some(reason),
+                    ..
+                } => Some(reason.clone()),
+                _ => None,
+            }
+        })
+    }
+
     /// Detach one exact host payload or deferred tombstone.
     ///
     /// The kernel calls this only after `exact_terminal_matches` and after its
     /// directory close claim. Exclusive scheduler ownership makes this an
     /// infallible consuming tail.
     #[allow(dead_code)]
-    pub(crate) fn take_exact_terminal(
+    fn take_exact_terminal(
         &mut self,
         pid: &Pid,
         directory: DirectoryGeneration,
@@ -902,15 +974,20 @@ impl HostAttachmentStore {
             | HostAttachmentPhase::Active(host) => DetachedHostAttachment::Live(host),
             HostAttachmentPhase::TerminalPending {
                 host,
+                reason,
                 callback_panic,
             } => DetachedHostAttachment::TerminalPending {
                 host,
+                _reason: reason,
                 callback_panic,
             },
             HostAttachmentPhase::Closing {
                 reason: Some(reason),
                 drop_panic,
-            } => DetachedHostAttachment::DeferredTombstone { reason, drop_panic },
+            } => DetachedHostAttachment::DeferredTombstone {
+                _reason: reason,
+                drop_panic,
+            },
             HostAttachmentPhase::Closing { reason: None, .. } => {
                 unreachable!("an exact terminal take cannot observe an in-flight phase move")
             }
@@ -922,75 +999,12 @@ impl HostAttachmentStore {
     /// The scheduler owns the store exclusively between preparation and this
     /// tail. A missing or replaced phase is therefore an invariant violation,
     /// never a silent detach miss.
-    #[allow(dead_code)]
     pub(crate) fn take_prepared_terminal(
         &mut self,
         prepared: PreparedHostTerminalAttachment,
     ) -> DetachedHostAttachment {
         self.take_exact_terminal(&prepared.pid, prepared.directory, prepared.key)
             .expect("a prepared host terminal remains exact until detach")
-    }
-
-    /// Select the host's terminal action once and retain only an exact closing
-    /// tombstone when its FIFO completion is deferred.
-    pub(crate) fn begin_exit(&mut self, pid: &Pid, reason: Term) -> Option<bool> {
-        let resident = ResidentKey::from_pid(&self.identity_domain, pid)?;
-        let index = self.entries.iter().position(|entry| {
-            entry.key.resident == resident && entry.pid == *pid && entry.phase.host().is_some()
-        })?;
-        let phase = std::mem::replace(
-            &mut self.entries[index].phase,
-            HostAttachmentPhase::Closing {
-                reason: Some(reason.clone()),
-                drop_panic: None,
-            },
-        );
-        let mut host = match phase {
-            HostAttachmentPhase::Pending { host, .. }
-            | HostAttachmentPhase::ActiveGated { host, .. }
-            | HostAttachmentPhase::Active(host) => host,
-            HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. } => {
-                unreachable!("host-bearing entry was selected exactly once")
-            }
-        };
-        let deferred = matches!(host.exit(reason), ExitDisposition::Deferred);
-        drop(host);
-        if !deferred {
-            self.entries.remove(index);
-        }
-        Some(deferred)
-    }
-
-    /// Complete an immediate or deferred process exit without selecting the
-    /// host terminal twice.
-    pub(crate) fn notify_exit(&mut self, pid: &Pid, reason: Term) {
-        let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
-            return;
-        };
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.key.resident == resident && entry.pid == *pid)
-        else {
-            return;
-        };
-        let phase = std::mem::replace(
-            &mut self.entries[index].phase,
-            HostAttachmentPhase::Closing {
-                reason: Some(reason.clone()),
-                drop_panic: None,
-            },
-        );
-        match phase {
-            HostAttachmentPhase::Pending { mut host, .. }
-            | HostAttachmentPhase::ActiveGated { mut host, .. }
-            | HostAttachmentPhase::Active(mut host)
-            | HostAttachmentPhase::TerminalPending { mut host, .. } => {
-                let _ = host.exit(reason);
-            }
-            HostAttachmentPhase::Closing { .. } => {}
-        }
-        self.entries.remove(index);
     }
 
     /// Drive active hosts in insertion order through one caller-supplied
@@ -1026,8 +1040,6 @@ impl HostAttachmentStore {
                 fatal_exits.push((host_pid, reason));
             }
         }
-        self.entries
-            .retain(|entry| !entry.phase.host().is_some_and(DriveRustProcess::is_closed));
         (progressed, fatal_exits)
     }
 }
@@ -1042,17 +1054,15 @@ mod tests {
 
     use super::*;
 
-    /// Bind the fixture's table as the resident scope for one drive pass.
-    fn drive_through(
-        table: &mut dreamvm_process::ProcessTable,
-    ) -> impl FnMut(&Pid, &mut dyn DriveRustProcess) -> Option<DriveOutcome> {
+    /// Reborrow the fixture's exact resident scope for one drive pass.
+    fn drive_through<'borrow, 'ops>(
+        residents: &'borrow mut dreamvm_process::ResidentOps<'ops>,
+    ) -> impl FnMut(&Pid, &mut dyn DriveRustProcess) -> Option<DriveOutcome> + 'borrow {
         move |pid, host| {
-            let process = table.get(pid)?;
-            if process.has_deferred_message_builders() {
+            if residents.has_deferred_message_builders(pid) {
                 return None;
             }
-            let mut residents = dreamvm_process::ResidentOps::bind(table, None);
-            Some(host.drive(&mut residents))
+            Some(host.drive(&mut *residents))
         }
     }
 
@@ -1195,20 +1205,26 @@ mod tests {
         assert!(!store.release(&pid, directory, key, &gate));
         assert!(
             !kernel
-                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
+                .with_resident_ops(|residents| {
+                    store.drive_with(drive_through(residents), |_, _, _| {})
+                })
                 .0
         );
         store.mark_active_gated(&pid, key, &gate);
         assert!(
             !kernel
-                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
+                .with_resident_ops(|residents| {
+                    store.drive_with(drive_through(residents), |_, _, _| {})
+                })
                 .0
         );
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));
         assert!(
             kernel
-                .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}))
+                .with_resident_ops(|residents| {
+                    store.drive_with(drive_through(residents), |_, _, _| {})
+                })
                 .0
         );
         assert_eq!(*order.lock().expect("drive order lock"), vec!["pending"]);
@@ -1236,8 +1252,9 @@ mod tests {
             second_generation,
         );
 
-        let (progressed, fatal) = kernel
-            .with_resident_owner(|owner| store.drive_with(drive_through(owner), |_, _, _| {}));
+        let (progressed, fatal) = kernel.with_resident_ops(|residents| {
+            store.drive_with(drive_through(residents), |_, _, _| {})
+        });
         assert!(progressed);
         assert!(fatal.is_empty());
         assert_eq!(
@@ -1328,7 +1345,13 @@ mod tests {
         // A deferred tombstone keeps the exact begin-time reason and destroys
         // nothing further: its payload is already gone.
         let normal = Term::atom(erly_symbols::Atom::known("normal"));
-        assert_eq!(store.begin_exit(&deferred_pid, normal.clone()), Some(true));
+        let prepared = store
+            .prepare_terminal_attachment(&deferred_pid, deferred_generation, deferred_key)
+            .expect("the deferred host has an exact live terminal");
+        assert_eq!(
+            store.select_terminal_exit(&prepared, normal.clone(), false, || {}),
+            Ok(HostTerminalSelection::Deferred)
+        );
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert_eq!(
             store.exact_deferred_reason(&deferred_pid, deferred_generation, deferred_key),
@@ -1386,15 +1409,25 @@ mod tests {
             directory,
         );
 
+        let prepared = store
+            .prepare_terminal_attachment(&pid, directory, key)
+            .expect("the deferred host has an exact live terminal");
         assert_eq!(
-            store.begin_exit(&pid, Term::atom(erly_symbols::Atom::known("normal"))),
-            Some(true)
+            store.select_terminal_exit(
+                &prepared,
+                Term::atom(erly_symbols::Atom::known("normal")),
+                false,
+                || {},
+            ),
+            Ok(HostTerminalSelection::Deferred)
         );
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(store.exact_key_matches(&pid, directory, key));
-        assert!(store.is_empty());
-        store.notify_exit(&pid, Term::atom(erly_symbols::Atom::known("normal")));
+        let detached = store
+            .take_exact_terminal(&pid, directory, key)
+            .expect("deferred completion consumes the exact tombstone");
+        assert!(detached.drop_contained().is_ok());
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!store.exact_key_matches(&pid, directory, key));
@@ -1421,16 +1454,27 @@ mod tests {
             directory,
         );
 
+        let prepared = store
+            .prepare_terminal_attachment(&pid, directory, key)
+            .expect("the immediate host has an exact live terminal");
         assert_eq!(
-            store.begin_exit(&pid, Term::atom(erly_symbols::Atom::known("normal"))),
-            Some(false)
+            store.select_terminal_exit(
+                &prepared,
+                Term::atom(erly_symbols::Atom::known("normal")),
+                false,
+                || {},
+            ),
+            Ok(HostTerminalSelection::Immediate)
         );
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let detached = store
+            .take_exact_terminal(&pid, directory, key)
+            .expect("immediate completion consumes the exact payload");
+        assert!(detached.drop_contained().is_ok());
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!store.exact_key_matches(&pid, directory, key));
-        store.notify_exit(&pid, Term::atom(erly_symbols::Atom::known("normal")));
-        assert_eq!(exits.load(Ordering::SeqCst), 1);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

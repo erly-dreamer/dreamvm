@@ -3,18 +3,15 @@
 - **Lever**: Replace independent PID maps and by-value migration with a
   generation-stamped stable ingress directory and one scheduler-owned resident
   record.
-- **Branch**: landed as a shadow-only decision packet.
-- **Status**: segmented stable ingress plus a scheduler-local boxed resident is
-  the proof leader. Production has adopted the C3-D1 hash-map precursor and the
-  first C3-D2 process-layer route-epoch capability, but not scheduler routing
-  through that capability.
-- **Current state**: `PidDirectory` joins fresh PID allocation, `+P`, one
-  generation-stamped 48-byte `ArrivalCell` value, liveness, and an optional
-  route with a nonwrapping epoch. The process layer can publish exact
-  `Active -> Moving -> Active` transitions. Lifecycle `Process`, execution
-  `Task`, queue membership, initial home, and migration override authority
-  remain distributed. Scheduler migration does not consume the new capability;
-  it removes and carries `Process` and `Task` by value.
+- **Branch**: completed safe decision packet; its compiled feature, source, and
+  example were deleted after selection.
+- **Status**: production adopted exact stable ingress plus a scheduler-local
+  boxed resident and rejected resident movement.
+- **Current state**: `PidDirectory` joins fresh PID allocation, `+P`, exact
+  generation-stamped arrival, liveness, and a nonwrapping route epoch.
+  `ResidentStore` joins the boxed `Process`, execution kind, Task, and intrusive
+  lane membership under one fixed-home scheduler owner and one `RunLease`.
+  Production has no resident migration payload.
 - **Hypothesis**: A sparse segmented directory can keep remote arrival stable
   while one local owner retains the ordinary send, receive, and run paths. A
   boxed combined resident can transfer by pointer without imposing a shared
@@ -22,15 +19,14 @@
 - **Attribution target**: exact declared authority operations and Rust layout
   bytes over fixed logical work. No wall time, host-load test, or cgroup
   observation is part of this decision.
-- **Safe/unsafe**: safe Rust only. The shadow packet changes no production
-  directory, PID generator, scheduler table, migration payload, inbox, or wake
-  behavior. C3-D1 and the first C3-D2 process-layer precursor separately adopt
-  the safe hash-map cell and route-epoch capability described below.
+- **Safe/unsafe**: safe Rust only. The historical shadow packet changed no
+  production behavior. The selected production Store remains safe Rust and
+  fixed-home; the compiled movement candidates are deleted.
 
 All 792-byte `Process` and 1,352-byte resident rows below are the historical
 selection-time control. They predate the five binary virtual-heap policy words
-and are not current-main layout claims. The maintained run-transfer packet
-owns the current source-size guard.
+and are not current-main layout claims. Production Store density tests own the
+current source-size guards.
 
 ## Decision
 
@@ -57,27 +53,17 @@ split has an accepted authority protocol. The selected layout wins on the
 common local path and on migration work while preserving the existing complete
 resident body.
 
-This is a proof selection, not permission to replace production storage. The
-directory generation, queued-admission lifetime, local ordering edge, PID
-serial exhaustion, and owner-grant run lease must all have production mappings
-before adoption.
+Production maps the directory generation, queued-admission lifetime, local
+ordering edge, PID exhaustion, boxed resident, and borrowing run lease. It does
+not map the packet's resident transfer candidate.
 
-## Reproduce the packet
+## Retained evidence
 
-Run the deterministic packet with:
-
-```console
-cargo test -p dreamvm-sched --features pid-layout-tournament \
-  pid_layout_tournament
-cargo run -q -p dreamvm-sched --features pid-layout-tournament \
-  --example pid_layout_tournament_packet
-```
-
-The example prints every size, alignment, memory component, exclusion, fixed
-scenario result, and aggregate counter as a stable key-value record. The
-figures below come from the repository's current 64-bit Linux build with the
-`beam` scheduler shape. Layout figures must be regenerated after a target,
-compiler, feature, `Process`, or `Task` change.
+The tables below preserve the deterministic packet's size, alignment, memory,
+fixed-scenario, and aggregate-counter evidence. The compiled candidate was
+deleted after selection, so this report is historical rather than a runnable
+benchmark entry point. Its figures came from the recorded 64-bit Linux build
+and are not current layout guards.
 
 ## Fixed logical work
 
@@ -369,84 +355,28 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
   --test loom_pid_directory_reclamation
 ```
 
-That shadow model remains distinct from the production process-layer
-`loom_pid_route_epoch.rs` proof. The latter covers exact movement outcome and
-newer-generation cleanup races, but it does not claim scheduler adoption.
+That historical shadow model remains distinct from the production
+process-layer `loom_pid_route_epoch.rs` proof. The latter covers exact route
+epochs and newer-generation cleanup races without granting resident movement.
 
-The model does not prove a physical atomic packing, local run-lease mapping,
-real term ownership, priority mailbox behavior, or NUMA placement. Those stay
-explicit production prerequisites.
+The model did not prove a physical atomic packing, real term ownership,
+priority mailbox behavior, or NUMA placement. Production established its own
+Store and run-lease proofs instead of promoting this shadow wholesale.
 
-## Production prerequisites
+## Production disposition
 
-The leader is ready for a production design slice only after these boundaries
-are mapped precisely:
+Production maps the useful local ownership laws directly:
 
-1. **One resident owner**: make one scheduler-local entry own one
-   `Box<ResidentBody>` containing the complete `Process` and `Task`. Define the
-   run lease that excludes migration and close while either record is borrowed.
-2. **One stable ingress owner**: map the directory slot and `ArrivalCell` to
-   the actual inbox producer, wake publication, pinned-handle count, and
-   admission-reservation lifetime. An admitted term must stay owned through
-   delivery or exit cleanup.
-3. **Ordered local-send conversion**: before a migrated sender may execute at
-   the destination and use the no-shared-line same-owner path, the destination
-   must drain all prior source-to-destination control and stable ingress that
-   can affect ordering. Installation must seat the resident and exact route
-   before making it runnable.
-4. **Generation authority**: define the atomic publication and read protocol
-   that makes the existing nonwrapping directory generation and process-layer
-   route epoch authoritative for scheduler routing, close, reuse, and wake
-   sequence. The public PID serial, directory generation, and process-layer
-   route epoch already refuse wrap; later generations must retain that law.
-5. **Recoverable transfer**: connect the RA-3 owner-grant
-   `Accepted -> InFlight` transition to extraction and channel ownership of the
-   resident box. Panic, source close, destination close, and VM teardown must
-   leave one box owner.
-6. **Sparse allocation and reclamation**: prove segment creation, empty-segment
-   retirement, slot reuse, and concurrent lookup behavior without allocating a
-   dense 28-bit PID array.
-7. **Measured memory completion**: measure or bound allocator metadata, `Arc`
-   control blocks, local-map buckets, process heaps, stacks, queued terms, and
-   runtime floors before making a safe-capacity claim. Retain 10K, 100K, sparse
-   high-ID, and a bounded admission ladder.
-8. **Production counters first**: add feature-off-zero-cost counters for route
-   lookup, local hit, reservation, stale ticket, pointer transfer, and first
-   destination touches. Validate fixed work and OTP behavior before collecting
-   quiet-host throughput.
-9. **NUMA policy only with evidence**: pointer stability does not rehome an
-   allocation. Compare retention, destination reallocation, or NUMA-aware
-   allocation only after migration frequency and remote-memory counters show a
-   material cost.
+- one fixed-home `ResidentStore` entry owns the boxed body, execution kind,
+  Task, and lane membership;
+- one borrowing `RunLease` excludes concurrent activation, inspection,
+  collection, and close;
+- `PidDirectory` and exact arrival reservations protect routing, close, reuse,
+  and admitted payload lifetime; and
+- Store density guards measure the current resident shape rather than relying
+  on the historical packet's byte rows.
 
-The follow-on
-[owner/run-transfer lease tournament](run-transfer-lease-tournament.md) now
-closes prerequisites 1 and 5 for a bounded safe shadow. It connects the RA-3
-accepted grant to one move-only box, uses a borrowing local run lease, proves
-failure and endpoint recovery, and retains ingress-before-runnable ordering.
-Production still must implement those authorities, reconcile every real
-ordering frontier, certify actual thread transfer, and delete cloneable
-migration authority before this layout can replace current storage.
-
-The stable leased cell remains a useful memory control. It should be reopened
-only if measured local shared-line work is negligible or a lease can be
-compiled away under exclusive owner authority. The split indexed candidate
-should wait for the process, task, and register-bank authority work. Adopting
-it now would pay duplicate ownership and allocation cost before those splits
-have independent consumers.
-
-## Stop conditions
-
-Stop or reopen this selection if production mapping shows any of the following:
-
-- the local fast path needs a stable-cell atomic or wake-line read after all;
-- ordered migration requires a global fence or full-directory scan;
-- the box prevents an important process or task optimization that cannot be
-  expressed inside the resident body;
-- segment and allocation overhead overwhelms the removed map or migration
-  work at realistic process populations; or
-- exact lifetime reservations require a global lock rather than per-slot or
-  per-arrival ownership.
-
-Until then, micro-optimizing the remaining independent maps or by-value
-migration is lower priority than closing these authority prerequisites.
+Production rejects the movement half of the candidate. There is no recoverable
+resident flight, destination installation, or resident `Send` authority. A
+future proposal would need a fresh coordinated ADR and evidence tournament;
+this completed report does not reopen that decision.

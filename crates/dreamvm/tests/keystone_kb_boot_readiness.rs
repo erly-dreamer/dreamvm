@@ -41,9 +41,9 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 }
 
 /// Assert `name` resolves to a live, supervised pid in `sched`.
-fn assert_live_registered(sched: &Scheduler, atoms: &AtomTable, name: &str) {
+fn assert_live_registered(sched: &mut Scheduler, atoms: &AtomTable, name: &str) {
     let interned = atoms.intern(name).expect("atom");
-    let pid = match sched.process_table().whereis_name(&interned) {
+    let pid = match sched.test_with_resident_ops(|residents| residents.whereis_name(&interned)) {
         Some(RegName::Pid(p)) => p,
         other => panic!(
             "{name} must be registered as a pid after kernel boot; \
@@ -51,7 +51,7 @@ fn assert_live_registered(sched: &Scheduler, atoms: &AtomTable, name: &str) {
         ),
     };
     assert!(
-        sched.process_table().get(&pid).is_some(),
+        sched.test_contains_resident(&pid),
         "{name} resolved to a registered pid but the process is not alive"
     );
 }
@@ -102,14 +102,16 @@ fn kernel_boot_registers_supervised_front_doors() {
         panic!("kernel boot probe failed:\n  {error}");
     }
 
-    assert_live_registered(&sched, &atoms, "logger");
-    assert_live_registered(&sched, &atoms, "logger_sup");
-    assert_live_registered(&sched, &atoms, "file_server_2");
+    assert_live_registered(&mut sched, &atoms, "logger");
+    assert_live_registered(&mut sched, &atoms, "logger_sup");
+    assert_live_registered(&mut sched, &atoms, "file_server_2");
 
     // Timer startup is demand-driven, not part of ordinary kernel boot.
     let timer_name = atoms.intern("timer_server").expect("atom");
     assert!(
-        sched.process_table().whereis_name(&timer_name).is_none(),
+        sched
+            .test_with_resident_ops(|residents| residents.whereis_name(&timer_name))
+            .is_none(),
         "timer_server must remain unregistered until a timer operation needs it"
     );
 }

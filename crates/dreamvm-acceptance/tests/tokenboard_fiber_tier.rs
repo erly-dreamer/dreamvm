@@ -23,8 +23,9 @@
 //! coroutine over wall-clock time. This test reads it twice, seconds apart, and
 //! requires it to increase.
 //!
-//! A fiber is pinned to the OS thread of its first poll (ADR 0033). Daemon boot
-//! defers fiber polls until the scheduler reaches its final thread. The sweep
+//! A fiber is pinned to the OS thread of its first poll (ADR 0033). The daemon
+//! moves the complete unclaimed scheduler to its final owner thread before
+//! boot, then keeps boot, fiber polls, terminal close, and drop there. The sweep
 //! count checks that a fiber started by the application continues to resume
 //! after boot. Run this test against a debug daemon when changing fiber thread
 //! ownership so debug-only checks are exercised as well.

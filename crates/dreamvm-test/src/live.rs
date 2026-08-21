@@ -541,7 +541,28 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
+    use dreamvm_host_runtime::SchedulerRuntimeService;
     use dreamvm_sched::Scheduler;
+
+    struct NoopRuntimeService;
+
+    impl SchedulerRuntimeService for NoopRuntimeService {
+        fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
 
     struct SlowHost {
         started: Option<std::sync::mpsc::Sender<()>>,
@@ -623,26 +644,25 @@ mod tests {
     #[test]
     fn drain_does_not_wait_for_a_future_timer_or_idle_process() {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let idle_pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        scheduler
-            .process_table_mut()
-            .get_mut(&idle_pid)
-            .expect("idle process alive")
-            .status = dreamvm_process::ProcessStatus::Waiting;
-        let dest = Term::pid(
+        let idle_pid = scheduler.test_admit_resident(SpawnOpts::default());
+        let vm = SchedulerRuntime::spawn_with_service(scheduler, move |scheduler, _runtime| {
+            let dest = Term::pid(idle_pid.clone());
             scheduler
-                .process_table()
-                .resident_pid(&idle_pid)
-                .expect("spawned process retains its VM identity"),
-        );
-        scheduler
-            .process_table_mut()
-            .arm_native_timer(&dest, 10_000, Term::int(1), false)
-            .expect("future timer arms");
-        let vm = LiveVm::start_scheduler(scheduler);
+                .test_with_resident_mut_rescheduled(&idle_pid, |process| {
+                    process.status = dreamvm_process::ProcessStatus::Waiting;
+                })
+                .expect("idle process alive on its scheduler owner");
+            scheduler
+                .test_with_resident_ops(|residents| {
+                    residents.arm_native_timer(&dest, 10_000, &Term::int(1), false)
+                })
+                .expect("future timer arms on its scheduler owner");
+            Ok::<_, std::convert::Infallible>(NoopRuntimeService)
+        })
+        .expect("test scheduler runtime starts");
 
         let started = std::time::Instant::now();
-        vm.drain();
+        assert!(vm.quiesce(), "the scheduler acknowledges quiescence");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "future timers and idle processes are outside quiescence"

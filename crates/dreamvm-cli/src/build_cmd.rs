@@ -5825,8 +5825,7 @@ mod tests {
                  \x20       },\n\
                  \x20       dreamvm_sched::SpawnOpts::default(),\n\
                  \x20   );\n\
-                 \x20   scheduler.process_table_mut().get_mut(&pid).unwrap()\n\
-                 \x20       .flags.save_calls_depth = Some(8);\n\
+                 \x20   assert!(scheduler.test_set_save_calls_depth(&pid, Some(8)));\n\
                  \x20   let current = scheduler.run_entry(&pid).unwrap();\n"
             }
             _ => {

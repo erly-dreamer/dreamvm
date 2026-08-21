@@ -1,9 +1,9 @@
 //! One owner of a scheduler's process state and its residents.
 //!
 //! [`ResidentOwner`] is the seam that lets one body run under either physical
-//! owner. [`crate::ProcessTable`] owns its residents in a local pid map;
-//! after the resident-store switch a scheduler kernel owns them in a slot
-//! arena and reaches each one through a run lease. Neither shape appears in
+//! owner. A standalone [`crate::ProcessTable`] owns residents in a local pid
+//! map; the production scheduler kernel owns them in a slot arena and reaches
+//! each one through a run lease. Neither shape appears in
 //! this trait: an owner exposes its resident-independent
 //! [`ProcessState`](crate::ProcessState) half directly, and every resident is
 //! reached through a scoped visitor.
@@ -29,8 +29,8 @@ use crate::{MsgToken, Process, ProcessState, ProcessStatus, SendError, TrapFutur
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
 ///
-/// Implemented by [`crate::ProcessTable`] today and by the scheduler kernel
-/// after the resident-store switch.
+/// Implemented by standalone [`crate::ProcessTable`] and by the production
+/// scheduler kernel.
 #[doc(hidden)]
 pub trait ResidentOwner {
     /// The resident-independent half of this owner.
@@ -69,9 +69,9 @@ pub trait ResidentOwner {
 
     /// Nominate a resident for a slot-boundary wake.
     ///
-    /// The table records a candidate and lets the pool resolve eligibility at
-    /// drain time; the store decides eagerly and encodes the answer as queue
-    /// membership. Both accept the same nomination.
+    /// A standalone table records a candidate and lets its caller resolve
+    /// eligibility at drain time; the production Store decides eagerly and
+    /// encodes the answer as queue membership. Both accept the same nomination.
     fn queue_wakeup(&mut self, pid: Pid);
 
     /// Queue a BEAM runner abandoned by an exiting fiber for scheduler-side

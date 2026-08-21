@@ -304,34 +304,7 @@ fn run_make_script_differential(
     let oracle_boot = otp_boot_oracle(otp_root, work, rel_stem, &driver_src, extra_path_dirs);
     assert!(!oracle_boot.is_empty(), "oracle .boot must be non-empty");
 
-    // ---- Boot DREAM's kernel through the AC -------------------------------
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    for ebin in extra_path_dirs {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the make_script probe");
-
-    // ---- Preload the driver (systools_make + deps autoload from code path) -
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "systools_make_script_driver",
-        dreamvm_test_fixtures::fixture_bytes("systools_make_script_driver"),
-    );
-
     // ---- Run make_script on DREAM -----------------------------------------
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
     let dream_out = work.join("dream_out");
     std::fs::create_dir_all(&dream_out).expect("mkdir dream_out");
     let rel_arg = charlist_from_str(rel_stem.to_str().expect("rel stem utf8"));
@@ -350,6 +323,30 @@ fn run_make_script_differential(
             .name("systools-make-script-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                for ebin in extra_path_dirs {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the make_script probe");
+
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "systools_make_script_driver",
+                    dreamvm_test_fixtures::fixture_bytes("systools_make_script_driver"),
+                );
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

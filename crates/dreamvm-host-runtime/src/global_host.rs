@@ -10,7 +10,7 @@
 //!
 //! OTP treats a name whose owner has died as available. The host therefore
 //! cannot rely only on its registry snapshot. Its substrate uses a query channel
-//! to ask the scheduler's live process table about liveness and registered
+//! to ask the scheduler's live process authority about liveness and registered
 //! names. The Tokio task may wait for that reply without blocking the scheduler
 //! thread that answers it.
 //!
@@ -43,7 +43,7 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 
 /// The `RustProcess` that supervises the `global_name_server` drive task.
 ///
-/// Its `ProcessTable` pid is the identity `global_name_server` resolves to, so
+/// Its resident pid is the identity `global_name_server` resolves to, so
 /// inbound `'$gen_call'` envelopes land in this process's mailbox; its
 /// `RustProcess` implementation forwards each message to the Tokio task. Its
 /// lifecycle owns the task's: on exit, `Drop` closes the inbound
@@ -131,7 +131,7 @@ impl SupervisedGlobalHost {
         let drive_pid = supervisor_pid.clone();
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally if the task panics.
-        let exit_route = Some(crate::supervise::HostExitRoute::new(
+        let exit_route = Some(crate::supervise::HostExitRoute::terminal_producer(
             supervisor_pid,
             host_op_tx.clone(),
         ));
@@ -181,7 +181,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
 ///
 /// Wires the query hatch (`sched.substrate_query_sender()`) so the global
 /// host's liveness gate (`where/1` dead-pid check) reads the authoritative
-/// `ProcessTable`. The host is additive: it registers the name and runs the
+/// live process authority. The host is additive: it registers the name and runs the
 /// registry protocol, but does not interfere with existing `global` usage that
 /// happens to be running through OTP's own gen_server.
 ///
@@ -292,7 +292,7 @@ impl GlobalRequest {
 ///
 /// Runs until the inbound channel closes (the supervisor dropped its sender on
 /// exit). The core is built with `GlobalHost::with_pid`, binding its identity
-/// to the supervisor's real `ProcessTable` pid rather than letting
+/// to the supervisor's real resident pid rather than letting
 /// `with_substrate` mint one: `DreamSubstrateTx::spawn_local` only mints a pid
 /// and emits no `HostOp`, so a substrate-created host would monitor from an
 /// identity with no mailbox and never see a `DOWN`. `with_pid` registers no
@@ -332,7 +332,7 @@ async fn drive(
     // Bind the host's identity to the supervisor's real, mailbox-backed pid so
     // the monitors it takes on registered pids deliver their DOWN somewhere
     // this loop can read. `HostMailbox` is the substrate's placeholder mailbox
-    // token: DREAM's real mailbox is the scheduler-owned process table, drained
+    // token: DREAM's real mailbox is scheduler-owned resident state, drained
     // through `inbound_rx` below rather than through `host.mailbox()`.
     let mut host =
         GlobalHost::<HostMailbox>::with_pid(supervisor_pid.to_erly(), HostMailbox::resident());
@@ -488,7 +488,7 @@ mod tests {
     /// gate filters dead holders on the read path -- but `registered_names()`
     /// keeps reporting them and the map grows for the node's lifetime.
     ///
-    /// Everything here is real: a real `Scheduler` and `ProcessTable`, the
+    /// Everything here is real: a real `Scheduler` and resident store, the
     /// real `DreamSubstrateTx`, the real erly `GlobalHost`, and the `DOWN`
     /// term the scheduler itself produced when the holder exited. That the
     /// term arrives at all is half the proof: it is delivered because the
@@ -502,7 +502,7 @@ mod tests {
         // The host's identity: a real process the scheduler folds signals into,
         // exactly as `install_global_host` installs the supervisor. A pid
         // minted by the substrate's `spawn_local` instead would have no
-        // process-table slot, so the monitor below would have nowhere to
+        // resident seat, so the monitor below would have nowhere to
         // deliver its DOWN.
         let received = Arc::new(Mutex::new(Vec::new()));
         let host_pid = sched
@@ -514,9 +514,9 @@ mod tests {
             )
             .expect("test process capacity");
 
-        let svc_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let svc_pid = sched.test_admit_resident(SpawnOpts::default());
 
-        // No query hatch: this test never asks the table about liveness, and
+        // No query hatch: this test never asks the scheduler about liveness, and
         // the push-only substrate answers `is_process_alive` without the
         // blocking round-trip a single-threaded test cannot answer.
         let mut tx = DreamSubstrateTx::with_self_pid(

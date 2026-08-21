@@ -768,12 +768,12 @@ join to the selected resident store without a parallel ingress owner.
   performance threshold. The evidence does not install a
   production consumer or close the real fold, panic, directory, generation, or
   resident-store integration obligations.
-- [ ] Replace split process, task, route, home, membership, and migration
+- [x] Replace split process, task, route, home, membership, and migration
   ownership with the selected scheduler-local stable slot-id arena, one boxed
   resident body, and one exhaustive membership union. Cover post-seat pending
   plans, taskless residents, lazy out-of-line BEAM tasks, active Rust hosts,
-  active fibers, and the exact optional parked parent attachment under ADR
-  0045's logical matrix. Pending BEAM owns the moved `SpawnIntent`; pending
+  active fibers under ADR 0045's logical matrix. Pending BEAM owns the moved
+  `SpawnIntent`; pending
   Rust hosts and fibers own the exact attachment plus their closed activation,
   generation, and cleanup baton. Generated and JIT continuations stay in the
   BEAM task. Do not add a generic native or standalone-continuation arm without

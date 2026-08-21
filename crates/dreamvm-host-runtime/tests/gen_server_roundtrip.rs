@@ -348,7 +348,7 @@ fn int_of(t: &EtfTerm) -> i64 {
 /// Resolve a registered name to its pid.
 fn whereis(sched: &Scheduler, name: &str) -> Pid {
     match sched
-        .process_table()
+        .process_services()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
     {
         Some(RegName::Pid(p)) => p,
@@ -358,8 +358,12 @@ fn whereis(sched: &Scheduler, name: &str) -> Pid {
 
 /// A fresh caller parked `Waiting` so a reply wakes it.
 fn spawn_caller(sched: &mut Scheduler) -> Pid {
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    let caller = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("caller remains resident");
     caller
 }
 
@@ -382,7 +386,7 @@ fn send_gen_call(
         request,
     ]);
     assert!(
-        sched.process_table_mut().send(server, call),
+        sched.test_with_resident_ops(|residents| residents.send(server, call)),
         "gen_call must enqueue into the server's mailbox"
     );
 }
@@ -391,7 +395,7 @@ fn send_gen_call(
 fn send_gen_cast(sched: &mut Scheduler, server: &Pid, msg: DreamTerm) {
     let call = DreamTerm::tuple(vec![atom_term("$gen_cast"), msg]);
     assert!(
-        sched.process_table_mut().send(server, call),
+        sched.test_with_resident_ops(|residents| residents.send(server, call)),
         "gen_cast must enqueue into the server's mailbox"
     );
 }
@@ -402,14 +406,15 @@ fn send_gen_cast(sched: &mut Scheduler, server: &Pid, msg: DreamTerm) {
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let proc = sched
-            .process_table_mut()
-            .get_mut(caller)
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
+                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference.to_erly() == *mref))
+                })
+            })
             .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
-        }) {
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
             let ReprView::Tuple(pair) = msg.view() else {
                 unreachable!("matched a 2-tuple")
             };
@@ -444,12 +449,12 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
     let default_pid =
         spawn_gen_server::<Counter>(&mut sched, atom("default_exit"), EtfTerm::Nil, rt.handle())
             .expect("spawn default-policy server");
-    let default_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let default_peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched.process_table_mut().link(&default_pid, &default_peer),
+        sched.test_with_resident_ops(|residents| residents.link(&default_pid, &default_peer)),
         "default-policy server and peer must link"
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &default_peer,
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
@@ -458,14 +463,11 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
     // Tokio-owned terminate callback queues the final removal. Yield between
     // scheduler slots so this wait covers both halves of that lifecycle.
     let deadline = Instant::now() + Duration::from_secs(1);
-    while sched.process_table().get(&default_pid).is_some() {
+    while sched.test_contains_resident(&default_pid) {
         assert!(
             Instant::now() < deadline,
             "OTP gen_servers do not trap exits by default, so an abnormal linked exit must stop the native server; status: {:?}",
-            sched
-                .process_table()
-                .get(&default_pid)
-                .map(|process| &process.status)
+            sched.test_with_resident(&default_pid, |process| process.status.clone())
         );
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(1));
@@ -478,24 +480,20 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
         rt.handle(),
     )
     .expect("spawn trapping server");
-    let trapping_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let trapping_peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched
-            .process_table_mut()
-            .link(&trapping_pid, &trapping_peer),
+        sched.test_with_resident_ops(|residents| residents.link(&trapping_pid, &trapping_peer)),
         "trapping server and peer must link"
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &trapping_peer,
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
 
     let deadline = Instant::now() + Duration::from_secs(1);
     while sched
-        .process_table()
-        .get(&trapping_pid)
+        .test_with_resident(&trapping_pid, |process| process.has_pending_signals())
         .expect("trapping process survives its linked exit")
-        .has_pending_signals()
     {
         assert!(
             Instant::now() < deadline,
@@ -510,7 +508,7 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
         "an explicit trap_exit opt-in must convert the linked exit into an EXIT message for handle_info"
     );
     assert!(
-        sched.process_table().get(&trapping_pid).is_some(),
+        sched.test_contains_resident(&trapping_pid),
         "the explicit trapping server must survive the linked exit"
     );
 }
@@ -532,32 +530,29 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
     let from = spawn_caller(&mut sched);
 
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("probe alive")
-        .push_signal(Signal::Exit {
-            from,
-            reason: ExitReason::Abnormal(atom_term("vm_fault")),
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(atom_term("vm_fault")),
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("probe alive");
 
     for _ in 0..200 {
         let _ = sched.run_one();
-        if sched.process_table().get(&pid).is_none() {
+        if !sched.test_contains_resident(&pid) {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        sched.process_table().get(&pid).is_none(),
+        !sched.test_contains_resident(&pid),
         "the non-trapping server must die from the EXIT signal; status: {:?}",
-        sched
-            .process_table()
-            .get(&pid)
-            .map(|process| &process.status)
+        sched.test_with_resident(&pid, |process| process.status.clone())
     );
 
     // Releasing the scheduler closes any remaining host sender. The callback
@@ -770,7 +765,7 @@ fn init_failure_tears_down_and_frees_the_name() {
     );
     assert!(
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("boom"), 0, 0))
             .is_none(),
         "a failed init must unregister the name (no leaked binding)"
@@ -807,7 +802,7 @@ fn trap_exit_panic_does_not_allocate_a_process_slot() {
 
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let slots_before = sched.process_table().len();
+    let slots_before = sched.test_resident_count();
 
     let result = spawn_gen_server::<TrapExitPanics>(
         &mut sched,
@@ -824,13 +819,13 @@ fn trap_exit_panic_does_not_allocate_a_process_slot() {
         "a trap_exit panic must become an init failure, got {result:?}"
     );
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         slots_before,
         "trap_exit runs before process allocation, so its panic cannot leak a slot"
     );
     assert!(
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("trap_exit_panics"), 0, 0))
             .is_none(),
         "a trap_exit panic must not register the requested name"
@@ -868,7 +863,7 @@ fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
 
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let slots_before = sched.process_table().len();
+    let slots_before = sched.test_resident_count();
 
     let result = spawn_gen_server::<InitTimeoutPanics>(
         &mut sched,
@@ -885,13 +880,13 @@ fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
         "an init_timeout panic must become an init failure, got {result:?}"
     );
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         slots_before,
         "an init_timeout panic after registration must free the process slot"
     );
     assert!(
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("startup_retry"), 0, 0))
             .is_none(),
         "an init_timeout panic must unregister the name"
@@ -902,7 +897,7 @@ fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
             .expect("the cleaned-up name can be reused");
     assert_eq!(retry, whereis(&sched, "startup_retry"));
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         slots_before + 1,
         "only the successful retry should occupy a process slot"
     );
@@ -939,7 +934,7 @@ fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
 
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let slots_before = sched.process_table().len();
+    let slots_before = sched.test_resident_count();
 
     let result = spawn_gen_server::<InitContinuePanics>(
         &mut sched,
@@ -956,13 +951,13 @@ fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
         "an init_continue panic must become an init failure, got {result:?}"
     );
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         slots_before,
         "an init_continue panic after registration must free the process slot"
     );
     assert!(
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("continue_retry"), 0, 0))
             .is_none(),
         "an init_continue panic must unregister the name"
@@ -977,7 +972,7 @@ fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
     .expect("the cleaned-up name can be reused");
     assert_eq!(retry, whereis(&sched, "continue_retry"));
     assert_eq!(
-        sched.process_table().len(),
+        sched.test_resident_count(),
         slots_before + 1,
         "only the successful retry should occupy a process slot"
     );
@@ -1053,11 +1048,8 @@ fn a_gen_server_home_carries_the_native_initial_call() {
         .expect("spawn counter");
 
     let initial = sched
-        .process_table()
-        .get(&pid)
+        .test_with_resident(&pid, |process| process.initial_call.clone())
         .expect("the spawned gen_server is in the table")
-        .initial_call
-        .clone()
         .expect("a native gen_server home has a stamped initial_call, not None");
 
     let (m, f, a) = initial;
@@ -1121,15 +1113,13 @@ fn a_port_name_collision_reports_undefined_before_init() {
     let name = atom("port_taken");
     let name_idx = AtomIndex::pack(name.clone(), 0, 0);
     let port = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(19)
         .expect("mint local port fixture");
     sched
-        .process_table_mut()
-        .register_port(name_idx.clone(), port.clone())
+        .test_with_resident_ops(|residents| residents.register_port(name_idx.clone(), port.clone()))
         .expect("register port fixture");
-    let baseline = sched.process_table().len();
+    let baseline = sched.test_resident_count();
 
     let result =
         spawn_gen_server::<PortCollisionMustNotInit>(&mut sched, name, EtfTerm::Nil, rt.handle());
@@ -1148,9 +1138,9 @@ fn a_port_name_collision_reports_undefined_before_init() {
         PORT_COLLISION_INITS.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
-    assert_eq!(sched.process_table().len(), baseline);
+    assert_eq!(sched.test_resident_count(), baseline);
     assert_eq!(
-        sched.process_table().whereis_name(&name_idx),
+        sched.process_services().whereis_name(&name_idx),
         Some(RegName::Port(port)),
         "the original port keeps its registration"
     );

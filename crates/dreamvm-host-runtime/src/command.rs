@@ -151,8 +151,9 @@ pub enum HostCommand {
     /// (`PgHost::enable_peer_broadcast`).
     ///
     /// Driven once at host start, after the DREAM-side scope
-    /// name is registered in the `ProcessTable` (so inbound REG_SEND to the
-    /// scope name reaches this host). Maps to `PgHost::enable_peer_broadcast`.
+    /// name is registered in the scheduler's name service (so inbound REG_SEND
+    /// to the scope name reaches this host). Maps to
+    /// `PgHost::enable_peer_broadcast`.
     /// Fire-and-forget: the discover/local_data exchange completes
     /// asynchronously as peers reply.
     ///

@@ -699,18 +699,23 @@ async fn raw_stop_reply_survives_a_terminate_panic() {
 
 #[test]
 fn raw_service_collision_reports_a_registered_port_owner() {
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let name = atom("port_owned_service");
     let port = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(7)
         .expect("mint local port fixture");
-    sched
-        .process_table_mut()
-        .register_port(AtomIndex::pack(name.clone(), 0, 0), port.clone())
-        .expect("register port fixture");
-    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
+    let boot_name = name.clone();
+    let boot_port = port.clone();
+    let vm = SchedulerRuntime::spawn_with_service(sched, move |scheduler, _runtime| {
+        scheduler
+            .test_with_resident_ops(|residents| {
+                residents.register_port(AtomIndex::pack(boot_name.clone(), 0, 0), boot_port.clone())
+            })
+            .expect("register port fixture on the scheduler owner");
+        Ok::<_, std::convert::Infallible>(common::NoopRuntimeService)
+    })
+    .expect("scheduler runtime starts");
 
     let error = vm
         .node()

@@ -4,11 +4,11 @@
 //! `busy_dist_port_monitor` tests do NOT cover: where those prove the
 //! `system_monitor` observability hook (`BusyDistPort` -> `{monitor, SusPid,
 //! busy_dist_port, DistPort}`), these prove that a sender which drove a peer's
-//! outbound queue over `+zdbbl` -- under the ACCUMULATING producer, where the
-//! queue STAYS busy across sends -- is TRULY suspended off the run queue
-//! (`DistEvent::SuspendDistSender` -> `ProcessTable::suspend_on_dist_port`), and
-//! that every sender parked on a port resumes at once when it drains
-//! (`DistEvent::ResumeDistSenders` -> `ProcessTable::resume_dist_port`).
+//! outbound queue over `+zdbbl` under the ACCUMULATING producer, where the
+//! queue STAYS busy across sends, is TRULY suspended off the run queue
+//! (`DistEvent::SuspendDistSender` -> owner-local Store park), and that every
+//! sender parked on a port resumes at once when it drains
+//! (`DistEvent::ResumeDistSenders` -> owner-local Store resume).
 //!
 //! These drive the scheduler's `apply_dist_events` directly (a real 2-node
 //! slow-peer link is headless-hard and timing-fragile); the accumulating
@@ -37,7 +37,7 @@ fn make_scheduler() -> Scheduler {
 }
 
 /// A trivial one-instruction module (`return`). Spawned so the sender pid is a
-/// resident, schedulable process the suspend can actually hold off the queue --
+/// resident, schedulable process the suspend can actually hold off the queue,
 /// never run, so its status is inspected exactly as `apply_dist_events` left it.
 fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atom_table.intern("busy_dist_sus").expect("intern");
@@ -61,31 +61,32 @@ fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex)
 /// Spawn a resident, schedulable process and return its (erly) pid.
 fn spawn_sender(sched: &mut Scheduler) -> DreamPid {
     let (module, func_idx) = noop_module(sched.atom_table());
-    sched.spawn(
+    let pid = sched.spawn(
         module,
         EntryPoint {
             function: func_idx,
             args: vec![],
         },
         SpawnOpts::default(),
-    )
+    );
+    assert!(
+        sched.test_with_resident_ops(|residents| residents.is_alive(&pid)),
+        "the owner claims home while observing its installed sender"
+    );
+    pid
 }
 
 fn dist_port(sched: &Scheduler, id: u64) -> DreamPort {
     sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(id)
         .expect("valid local distribution port")
 }
 
 fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
     sched
-        .process_table()
-        .get(pid)
+        .test_with_resident(pid, |process| process.status.clone())
         .expect("process resident")
-        .status
-        .clone()
 }
 
 /// A `SuspendDistSender` event TRULY suspends the sending process (holds it off
@@ -121,7 +122,7 @@ fn suspend_dist_sender_parks_then_resume_releases() {
         "a ResumeDistSenders must return the parked sender to the run queue"
     );
     assert!(
-        sched.process_table().pending_wakeups.contains(&sender),
+        sched.test_pending_wakeup_nominations().contains(&sender),
         "the resumed sender must be queued for re-enqueue (pending_wakeups)"
     );
 }
@@ -156,7 +157,8 @@ fn resume_dist_senders_wakes_all_parked_on_the_port() {
 }
 
 /// A resume for a DIFFERENT port does not release a sender parked on a still-busy
-/// port -- the fast-path/isolation guard: only the drained peer's senders wake.
+/// port. This is the fast-path isolation guard: only the drained peer's senders
+/// wake.
 #[test]
 fn resume_of_another_port_leaves_the_sender_parked() {
     let mut sched = make_scheduler();
@@ -177,7 +179,8 @@ fn resume_of_another_port_leaves_the_sender_parked() {
 }
 
 /// FAST PATH: a scheduler that never sees a `SuspendDistSender` leaves the sender
-/// fully schedulable -- no suspend, no latency added to the fast-peer send path.
+/// fully schedulable, with no suspend or latency added to the fast-peer send
+/// path.
 #[test]
 fn no_suspend_event_leaves_the_sender_schedulable() {
     let mut sched = make_scheduler();
@@ -193,18 +196,18 @@ fn no_suspend_event_leaves_the_sender_schedulable() {
 }
 
 /// `async_dist` MECHANISM: a sender with `process_flag(async_dist, true)` is NOT
-/// suspended by a busy-dist-port up-crossing -- OTP's `ctx->ignore_busy` opt-out
+/// suspended by a busy-dist-port up-crossing. OTP's `ctx->ignore_busy` opt-out
 /// (`dist.c:3273`) skips the suspend at `dist.c:3685`, so the send buffers
 /// without ever parking the caller. The paired non-`async_dist` sender, driven by
-/// the SAME event, IS parked -- proving the flag is what makes the difference.
+/// the SAME event, IS parked, proving the flag is what makes the difference.
 ///
 /// This is the tractable half of `async_dist`: driving `apply_dist_events`
 /// directly proves the flag gates the suspend at
-/// `ProcessTable::suspend_on_dist_port`. A full hermetic differential would need
-/// a genuinely saturated 2-node link (a slow real peer holding the outbound queue
-/// over `+zdbbl` while a fast sender floods it), which is headless-hard and
-/// timing-fragile -- the same reason the base `SuspendDistSender` behavior is
-/// proven here rather than over a live link.
+/// the scheduler's `SuspendDistSender` owner operation. A full hermetic
+/// differential would need a genuinely saturated 2-node link (a slow real peer
+/// holding the outbound queue over `+zdbbl` while a fast sender floods it),
+/// which is headless-hard and timing-fragile. This is the same reason the base
+/// `SuspendDistSender` behavior is proven here rather than over a live link.
 #[test]
 fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
     let mut sched = make_scheduler();
@@ -214,11 +217,10 @@ fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
 
     // Opt `async_sender` out of busy back-pressure.
     sched
-        .process_table_mut()
-        .get_mut(&async_sender)
-        .expect("async sender resident")
-        .flags
-        .async_dist = true;
+        .test_with_resident_mut_preserving_membership(&async_sender, |process| {
+            process.flags.async_dist = true;
+        })
+        .expect("async sender resident");
 
     // Same busy up-crossing drives BOTH senders' park.
     sched.apply_dist_events(vec![
@@ -240,7 +242,7 @@ fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
     assert_eq!(
         status(&sched, &plain_sender),
         ProcessStatus::Suspended,
-        "the paired plain sender IS parked -- the flag is the only difference"
+        "the paired plain sender IS parked because the flag is the only difference"
     );
 
     // A down-crossing resume must not disturb the async sender (it was never

@@ -18,19 +18,21 @@
 //! - the supervising `SupervisedPgHost`'s `Drop` shuts the task down, after
 //!   which the handle reports `HostGone`.
 //!
-//! Member pids come from [`member_pid`], which spawns a real process in the
-//! shared VM: the host monitors what it is asked to join, so a pid the process
-//! table has never heard of is answered with an immediate `noproc` DOWN and
+//! Member pids come from [`member_pid`], which admits a real resident in the
+//! test VM: the host monitors what it is asked to join, so a pid the process
+//! owner has never heard of is answered with an immediate `noproc` DOWN and
 //! reaped on the spot.
 
 use std::{
     future::Future,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, mpsc},
+    thread::JoinHandle,
+    time::Duration,
 };
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_node_substrate::{HostOp, HostOpSender};
+use dreamvm_node_substrate::{HostOp, HostOpSender, QuiescenceAck, QuiescenceWaitOutcome};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::{RunResult, Scheduler};
@@ -54,41 +56,27 @@ fn group(s: &str) -> EtfTerm {
     EtfTerm::Atom(atom(s))
 }
 
-/// A local member pid backed by a real, resident process in the shared test VM.
+/// A local member pid backed by a real, resident process in this test's VM.
 ///
 /// Resident rather than merely minted, and that distinction is the whole point
 /// of this harness. Every scope now monitors its members from its own resident
-/// pid, and DREAM answers a monitor on a pid its `ProcessTable` does not know
+/// pid, and DREAM answers a monitor on a pid its resident owner does not know
 /// with an immediate `noproc` DOWN -- so a minted-but-never-spawned member would
 /// be reaped the instant it joined. That is the exact defect the substrate move
 /// fixes; a test must not reintroduce it by handing the host an identity with no
 /// process behind it.
-fn member_pid() -> DreamPid {
-    host_vm()
-        .scheduler
-        .lock()
-        .expect("pg test scheduler mutex")
-        .process_table_mut()
-        .spawn(SpawnOpts::default())
+fn member_pid(vm: &PgTestVm) -> DreamPid {
+    vm.member_pid()
 }
 
-/// A pid minted from the shared domain with no process behind it, for the two
-/// supervision tests that only need a well-formed identity to compare against
-/// (they never put it in front of the process table).
-fn minted_pid(id: u32) -> DreamPid {
-    host_domain()
-        .mint_pid(id, 0)
-        .expect("active test identity mints a local pid")
-}
-
-fn local_ref(ref_: &erly_symbols::Ref) -> DreamRef {
-    host_domain()
+fn local_ref(vm: &PgTestVm, ref_: &erly_symbols::Ref) -> DreamRef {
+    vm.identity_domain()
         .classify_ref(ref_.clone(), None)
         .expect("the pg host returned a ref in the exact test identity")
 }
 
-/// The VM this test module's host tasks live in: a real [`Scheduler`] owning a
-/// real `ProcessTable`, driven by a background pump thread, plus the one active
+/// The VM one test's host tasks live in: a real [`Scheduler`] owning a
+/// real resident store, driven by a background pump thread, plus the one active
 /// identity every host task here binds to.
 ///
 /// # Why a scheduler at all
@@ -109,70 +97,220 @@ fn local_ref(ref_: &erly_symbols::Ref) -> DreamRef {
 /// test thread pumps; the two-thread topology is the same, only the roles are
 /// swapped.
 ///
-/// One VM is shared by every test in the module because one *identity* already
-/// was: a `ProcessTable` mints pids from its domain, so a second scheduler on
-/// the same domain would mint colliding pids. Sharing the authority also avoids
-/// claiming the same external node/creation pair once per parallel test while
-/// still exercising a real, non-default creation.
+/// Each test owns a fresh VM and identity domain. The global identity
+/// reservation selects a distinct live node and creation pair when tests run
+/// in parallel, while every pid and host inside one test still agrees on one
+/// authority. Typed commands return only detached values, so the scheduler is
+/// constructed, driven, observed, shut down, and dropped on its owner thread.
 struct PgTestVm {
-    /// The pumped scheduler. Locked by the pump between `run_one` calls, and by
-    /// a test that needs the authoritative `ProcessTable`.
-    scheduler: Arc<Mutex<Scheduler>>,
-    /// The identity authority the scheduler's process table mints from, and the
+    /// The identity authority the scheduler mints from, and the
     /// domain every `spawn_in_domain` in this module is handed.
     identity_domain: VmIdentityDomain,
-    /// The trusted host-effect lane into the pumped scheduler. This is what
-    /// `DreamSubstrateTx` will be built over once the pg host moves onto it.
-    host_op_tx: HostOpSender,
+    /// Detached lanes into the same VM, cloned on the scheduler owner.
+    wiring: crate::PgSchedulerWiring,
+    /// Typed requests into the scheduler's fixed owner thread.
+    commands: mpsc::Sender<PgTestCommand>,
+    /// Joined on teardown so an asynchronous scheduler panic fails this test.
+    owner: Option<JoinHandle<()>>,
 }
 
-fn host_vm() -> &'static PgTestVm {
-    static VM: OnceLock<PgTestVm> = OnceLock::new();
-    VM.get_or_init(|| {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let identity_domain = scheduler.process_table().identity_domain().clone();
-        let token = identity_domain
-            .begin_distribution_incarnation()
-            .expect("reserve test identity incarnation");
-        let mut identity = NodeIdentityReservation::select(
-            NodeName::parse(HOST_NODE).expect("valid test node"),
-            37,
-        );
-        identity_domain
-            .activate_distribution(&token, &mut identity)
-            .expect("activate test identity");
-        let host_op_tx = scheduler.host_op_sender();
+enum PgTestCommand {
+    AdmitMember(mpsc::SyncSender<DreamPid>),
+    RegisteredPid {
+        name: Atom,
+        reply: mpsc::SyncSender<Option<DreamPid>>,
+    },
+    TakeDistSenders(mpsc::SyncSender<Vec<DreamPid>>),
+    Shutdown,
+}
 
-        let scheduler = Arc::new(Mutex::new(scheduler));
-        let pump = Arc::clone(&scheduler);
-        std::thread::Builder::new()
+struct PgTestReady {
+    identity_domain: VmIdentityDomain,
+    wiring: crate::PgSchedulerWiring,
+}
+
+impl PgTestVm {
+    fn start() -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let owner = std::thread::Builder::new()
             .name("pg-test-scheduler-pump".to_owned())
-            .spawn(move || {
-                loop {
-                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
-                    // `Drained` is not "nothing left to do" (see `RunResult`),
-                    // it is "nothing runnable right now" -- the host op we are
-                    // waiting for may still be in flight on a tokio worker. So
-                    // the pump never exits; it just stops spinning the lock.
-                    if matches!(result, RunResult::Drained) {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+            .spawn(move || run_pg_test_vm(ready_tx, command_rx))
+            .expect("pg test scheduler owner thread spawns");
+
+        let ready = match ready_rx.recv() {
+            Ok(ready) => ready,
+            Err(_) => match owner.join() {
+                Ok(()) => panic!("pg test scheduler owner exited before startup"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        };
+        Self {
+            identity_domain: ready.identity_domain,
+            wiring: ready.wiring,
+            commands,
+            owner: Some(owner),
+        }
+    }
+
+    fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
+    fn wiring(&self) -> crate::PgSchedulerWiring {
+        self.wiring.clone()
+    }
+
+    fn member_pid(&self) -> DreamPid {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(PgTestCommand::AdmitMember(reply))
+            .expect("pg test scheduler owner accepts member admission");
+        response
+            .recv()
+            .expect("pg test scheduler owner answers member admission")
+    }
+
+    fn registered_pid(&self, name: &Atom) -> Option<DreamPid> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(PgTestCommand::RegisteredPid {
+                name: name.clone(),
+                reply,
+            })
+            .expect("pg test scheduler owner accepts name lookup");
+        response
+            .recv()
+            .expect("pg test scheduler owner answers name lookup")
+    }
+
+    fn take_dist_senders(&self) -> Vec<DreamPid> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(PgTestCommand::TakeDistSenders(reply))
+            .expect("pg test scheduler owner accepts dist observation");
+        response
+            .recv()
+            .expect("pg test scheduler owner answers dist observation")
+    }
+}
+
+impl Drop for PgTestVm {
+    fn drop(&mut self) {
+        let already_panicking = std::thread::panicking();
+        // Owner-control shutdown is not ordered after the host-effect lane.
+        // Fence that lane first so an accepted ackless demonitor or cleanup
+        // cannot be abandoned by an otherwise successful worker join.
+        let fence_outcome = if already_panicking {
+            None
+        } else {
+            let ack = QuiescenceAck::new();
+            let sent = self
+                .wiring
+                .host_op_tx
+                .send(HostOp::QuiescenceFence { ack: ack.clone() });
+            Some(sent.map(|()| ack.wait_timeout(Duration::from_secs(5))))
+        };
+
+        let _ = self.commands.send(PgTestCommand::Shutdown);
+        let joined = self.owner.take().map(JoinHandle::join);
+        if already_panicking {
+            return;
+        }
+        if let Some(Err(payload)) = joined {
+            std::panic::resume_unwind(payload);
+        }
+        match fence_outcome {
+            Some(Ok(QuiescenceWaitOutcome::Applied)) => {}
+            Some(Ok(outcome)) => {
+                panic!("pg test scheduler quiescence fence failed: {outcome:?}")
+            }
+            Some(Err(error)) => panic!("pg test scheduler quiescence fence failed: {error}"),
+            None => unreachable!("normal teardown always records a quiescence outcome"),
+        }
+    }
+}
+
+fn run_pg_test_vm(ready: mpsc::SyncSender<PgTestReady>, commands: mpsc::Receiver<PgTestCommand>) {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let identity_domain = scheduler.vm_identity_domain().clone();
+    let token = identity_domain
+        .begin_distribution_incarnation()
+        .expect("reserve test identity incarnation");
+    let mut identity =
+        NodeIdentityReservation::select(NodeName::parse(HOST_NODE).expect("valid test node"), 37);
+    identity_domain
+        .activate_distribution(&token, &mut identity)
+        .expect("activate test identity");
+
+    // The first run entry fixes the Store home before any detached handle is
+    // published to the test thread.
+    let _ = scheduler.run_one();
+    ready
+        .send(PgTestReady {
+            identity_domain,
+            wiring: crate::PgSchedulerWiring::from_scheduler(&scheduler),
+        })
+        .expect("pg test harness receives scheduler readiness");
+
+    'owner: loop {
+        loop {
+            match commands.try_recv() {
+                Ok(command) => {
+                    if serve_pg_test_command(command, &mut scheduler) {
+                        break 'owner;
                     }
                 }
-            })
-            .expect("pg test scheduler pump thread spawns");
-
-        PgTestVm {
-            scheduler,
-            identity_domain,
-            host_op_tx,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'owner,
+            }
         }
-    })
+
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            match commands.recv_timeout(Duration::from_millis(1)) {
+                Ok(command) => {
+                    if serve_pg_test_command(command, &mut scheduler) {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
 }
 
-/// The one active identity shared by this test module's independently-spawned
-/// host tasks. See [`PgTestVm`].
-fn host_domain() -> VmIdentityDomain {
-    host_vm().identity_domain.clone()
+fn serve_pg_test_command(command: PgTestCommand, scheduler: &mut Scheduler) -> bool {
+    match command {
+        PgTestCommand::AdmitMember(reply) => {
+            let _ = reply.send(scheduler.test_admit_resident(SpawnOpts::default()));
+            false
+        }
+        PgTestCommand::RegisteredPid { name, reply } => {
+            let index = scheduler
+                .arc_atom_table()
+                .intern(name.as_str())
+                .expect("intern a pg test name");
+            let found = match scheduler.process_services().whereis_name(&index) {
+                Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+                Some(other) => panic!("pg test name resolved to a non-process owner: {other:?}"),
+                None => None,
+            };
+            let _ = reply.send(found);
+            false
+        }
+        PgTestCommand::TakeDistSenders(reply) => {
+            let senders = scheduler
+                .dist_outbox()
+                .take_sends()
+                .into_iter()
+                .map(|send| send.from)
+                .collect();
+            let _ = reply.send(senders);
+            false
+        }
+        PgTestCommand::Shutdown => true,
+    }
 }
 
 /// A multi-thread runtime for the real async host task and the test's explicit
@@ -185,23 +323,15 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
+fn spawn_host(vm: &PgTestVm, rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
     let (handle, events, _outbound) = PgHostHandle::spawn_in_domain(
-        host_domain(),
+        vm.identity_domain().clone(),
         atom("pg"),
-        host_wiring(),
+        vm.wiring(),
         rt.handle().clone(),
     )
     .expect("host task spawns");
     (handle, events)
-}
-
-/// The shared VM's scheduler lanes, which is what gives each scope a resident
-/// process in the same table the members above are spawned into.
-fn host_wiring() -> crate::PgSchedulerWiring {
-    crate::PgSchedulerWiring::from_scheduler(
-        &host_vm().scheduler.lock().expect("pg test scheduler mutex"),
-    )
 }
 
 /// The module's scheduler pump really drains [`HostOp`]s queued from another
@@ -214,37 +344,25 @@ fn host_wiring() -> crate::PgSchedulerWiring {
 /// `SpawnChildRequest` round-trip that silence becomes a hang, so the drain is
 /// worth pinning directly rather than inferring from a pg test that happens to
 /// pass. `Register` is the cheapest op with an authoritative, observable effect
-/// (`ProcessTable::register_name`).
+/// (the scheduler's registered-name operation).
 #[test]
 fn the_scheduler_pump_drains_queued_host_ops() {
     const PROBE: &str = "pg_test_pump_probe";
 
-    let vm = host_vm();
-    let (pid, name) = {
-        let mut sched = vm.scheduler.lock().expect("pg test scheduler mutex");
-        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-        let name = sched
-            .arc_atom_table()
-            .intern(PROBE)
-            .expect("intern the probe name");
-        (pid, name)
-    };
+    let vm = PgTestVm::start();
+    let pid = member_pid(&vm);
+    let name = atom(PROBE);
 
-    vm.host_op_tx
+    vm.wiring
+        .host_op_tx
         .send(HostOp::Register {
-            name: atom(PROBE),
+            name: name.clone(),
             pid: pid.clone(),
         })
         .expect("the pumped scheduler still owns its host-op receiver");
 
     for _ in 0..200 {
-        let registered = vm
-            .scheduler
-            .lock()
-            .expect("pg test scheduler mutex")
-            .process_table()
-            .whereis_name(&name);
-        if let Some(dreamvm_process::RegName::Pid(found)) = registered {
+        if let Some(found) = vm.registered_pid(&name) {
             assert_eq!(found, pid, "the name resolves to the pid the op named");
             return;
         }
@@ -255,10 +373,11 @@ fn the_scheduler_pump_drains_queued_host_ops() {
 
 #[test]
 fn host_requires_an_active_identity_incarnation() {
+    let vm = PgTestVm::start();
     let rt = runtime();
     let dormant = VmIdentityDomain::new();
     let Err(error) =
-        PgHostHandle::spawn_in_domain(dormant, atom("pg"), host_wiring(), rt.handle().clone())
+        PgHostHandle::spawn_in_domain(dormant, atom("pg"), vm.wiring(), rt.handle().clone())
     else {
         panic!("a dormant domain cannot own a pg host");
     };
@@ -279,12 +398,9 @@ fn host_requires_an_active_identity_incarnation() {
     zero_creation
         .activate_distribution(&token, &mut reservation)
         .expect("activate the exact zero-creation regression identity");
-    let Err(error) = PgHostHandle::spawn_in_domain(
-        zero_creation,
-        atom("pg"),
-        host_wiring(),
-        rt.handle().clone(),
-    ) else {
+    let Err(error) =
+        PgHostHandle::spawn_in_domain(zero_creation, atom("pg"), vm.wiring(), rt.handle().clone())
+    else {
         panic!("a zero-creation identity cannot own a pg host");
     };
     assert!(matches!(error, HostRuntimeError::IdentityDormant));
@@ -292,7 +408,7 @@ fn host_requires_an_active_identity_incarnation() {
     let terminal = VmIdentityDomain::new();
     drop(VmIdentityRuntimeOwner::new(terminal.clone()));
     let Err(error) =
-        PgHostHandle::spawn_in_domain(terminal, atom("pg"), host_wiring(), rt.handle().clone())
+        PgHostHandle::spawn_in_domain(terminal, atom("pg"), vm.wiring(), rt.handle().clone())
     else {
         panic!("a terminal domain cannot own a pg host");
     };
@@ -301,12 +417,13 @@ fn host_requires_an_active_identity_incarnation() {
 
 #[test]
 fn host_uses_the_domain_exact_non_default_creation() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
     let identity = handle.identity_domain().wire_identity();
     assert_ne!(identity.creation(), 1);
 
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(handle.join(group("exact-incarnation"), vec![member.clone()]))
         .expect("the host accepts a member from the exact bound incarnation");
     assert_eq!(
@@ -390,10 +507,11 @@ fn decode(term: &EtfTerm) -> (String, EtfTerm, Vec<ErlPid>) {
 
 #[test]
 fn join_is_observable_via_get_members() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
-    let pid = member_pid();
+    let pid = member_pid(&vm);
     rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join ok");
 
@@ -424,15 +542,16 @@ fn join_is_observable_via_get_members() {
 /// `s1` member.
 #[test]
 fn scopes_are_independent_registries() {
+    let vm = PgTestVm::start();
     let rt = runtime();
     // The host's default scope is `pg`; `s1` and `s2` are two further,
     // independent scopes created on first use inside the host task.
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
     let s1 = atom("s1");
     let s2 = atom("s2");
 
-    let p1 = member_pid();
-    let p2 = member_pid();
+    let p1 = member_pid(&vm);
+    let p2 = member_pid(&vm);
 
     // Join the same group key `G` in BOTH scopes, with a different member each.
     rt.block_on(handle.join_in(s1.clone(), group("g"), vec![p1.clone()]))
@@ -497,10 +616,11 @@ fn scopes_are_independent_registries() {
 
 #[test]
 fn leave_removes_the_member() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
-    let pid = member_pid();
+    let pid = member_pid(&vm);
     rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join");
     assert!(
@@ -521,8 +641,9 @@ fn leave_removes_the_member() {
 
 #[test]
 fn join_of_non_local_pid_surfaces_typed_pid_not_local() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
     // A pid on a different node: PgHost::join rejects it (PidNotLocal). The
     // error must cross the bridge as the typed HostRuntimeError::PidNotLocal
@@ -546,16 +667,17 @@ fn join_of_non_local_pid_surfaces_typed_pid_not_local() {
 
 #[test]
 fn monitor_scope_subscriber_receives_join_notification() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, events) = spawn_host(&rt);
+    let (handle, events) = spawn_host(&vm, &rt);
 
-    let subscriber = member_pid();
+    let subscriber = member_pid(&vm);
     let (ref_, snapshot) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
     assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
 
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(handle.join(group("workers"), vec![member.clone()]))
         .expect("join");
 
@@ -582,17 +704,18 @@ fn monitor_scope_subscriber_receives_join_notification() {
 
 #[test]
 fn monitor_group_only_sees_its_own_group() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, events) = spawn_host(&rt);
+    let (handle, events) = spawn_host(&vm, &rt);
 
-    let subscriber = member_pid();
+    let subscriber = member_pid(&vm);
     let (_ref, members) = rt
         .block_on(handle.monitor(group("alpha"), subscriber.to_erly()))
         .expect("monitor");
     assert!(members.is_empty());
 
     // A join on a DIFFERENT group must not notify this group subscriber.
-    rt.block_on(handle.join(group("beta"), vec![member_pid()]))
+    rt.block_on(handle.join(group("beta"), vec![member_pid(&vm)]))
         .expect("join beta");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -600,7 +723,7 @@ fn monitor_group_only_sees_its_own_group() {
     );
 
     // A join on the watched group DOES notify.
-    let watched = member_pid();
+    let watched = member_pid(&vm);
     rt.block_on(handle.join(group("alpha"), vec![watched.clone()]))
         .expect("join alpha");
     let drained = await_events(&events, 50);
@@ -615,14 +738,15 @@ fn monitor_group_only_sees_its_own_group() {
 
 #[test]
 fn demonitor_stops_notifications() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, events) = spawn_host(&rt);
+    let (handle, events) = spawn_host(&vm, &rt);
 
-    let subscriber = member_pid();
+    let subscriber = member_pid(&vm);
     let (ref_, _snap) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
-    let ref_ = local_ref(&ref_);
+    let ref_ = local_ref(&vm, &ref_);
 
     assert!(
         rt.block_on(handle.demonitor(ref_.clone())).unwrap(),
@@ -633,7 +757,7 @@ fn demonitor_stops_notifications() {
         "unknown ref returns false"
     );
 
-    rt.block_on(handle.join(group("workers"), vec![member_pid()]))
+    rt.block_on(handle.join(group("workers"), vec![member_pid(&vm)]))
         .expect("join");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -649,9 +773,10 @@ fn demonitor_stops_notifications() {
 /// host lane and removes the task-owned subscription.
 #[test]
 fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, events) = spawn_host(&rt);
-    let subscriber = member_pid();
+    let (handle, events) = spawn_host(&vm, &rt);
+    let subscriber = member_pid(&vm);
 
     // Constructing the future admits MonitorScope immediately. Dropping it
     // models a parked BIF completion being abandoned when its owner exits.
@@ -661,7 +786,7 @@ fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
         .subscriber_down(subscriber)
         .expect("subscriber cleanup is admitted after the monitor");
 
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(handle.join(group("workers"), vec![member]))
         .expect("join after cleanup");
     // A following command is a FIFO barrier: by the time it replies, the host
@@ -690,10 +815,11 @@ fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
 /// (verified against OTP 29.0.5).
 #[test]
 fn duplicate_join_is_observed_with_multiplicity() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
-    let pid = member_pid();
+    let pid = member_pid(&vm);
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
         .expect("join 1");
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
@@ -732,11 +858,12 @@ fn duplicate_join_is_observed_with_multiplicity() {
 /// load-bearing membership-liveness invariant.
 #[test]
 fn dead_member_is_removed_from_all_its_groups() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
-    let member = member_pid();
-    let bystander = member_pid();
+    let member = member_pid(&vm);
+    let bystander = member_pid(&vm);
 
     // The member joins three groups (one with multiplicity 2); a bystander
     // shares one group so we can prove only the dead pid is reaped.
@@ -789,15 +916,16 @@ fn dead_member_is_removed_from_all_its_groups() {
 /// produces two `leave` notifications on death).
 #[test]
 fn dead_member_fires_leave_notifications_to_subscribers() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, events) = spawn_host(&rt);
+    let (handle, events) = spawn_host(&vm, &rt);
 
-    let subscriber = member_pid();
+    let subscriber = member_pid(&vm);
     let (ref_, _snap) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
 
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(handle.join(group("g1"), vec![member.clone()]))
         .expect("g1");
     rt.block_on(handle.join(group("g2"), vec![member.clone()]))
@@ -855,12 +983,13 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
 /// independent scopes is removed from both on death.
 #[test]
 fn dead_member_is_reaped_across_independent_scopes() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
     let s1 = atom("s1");
     let s2 = atom("s2");
 
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(handle.join_in(s1.clone(), group("g"), vec![member.clone()]))
         .expect("join s1");
     rt.block_on(handle.join_in(s2.clone(), group("g"), vec![member.clone()]))
@@ -895,8 +1024,9 @@ fn dead_member_is_reaped_across_independent_scopes() {
 /// wiring (the command reaches the host and the host stays live afterward).
 #[test]
 fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
     handle
         .peer_connected(&NodeName::parse("dream2@127.0.0.1").unwrap())
@@ -908,7 +1038,7 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     // The host is still alive and serving queries after the peer events: a
     // local join still round-trips. (A disconnect of an unknown peer is a
     // no-op in PgHost, so local membership is unaffected.)
-    let pid = member_pid();
+    let pid = member_pid(&vm);
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
         .expect("join after peer events");
     assert_eq!(
@@ -923,24 +1053,10 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
 // Per-scope identity: one resident process and one substrate per scope
 // ---------------------------------------------------------------------------
 
-/// Poll the shared VM until `name` resolves to a registered pid, and return it.
-fn await_registered_pid(name: &Atom) -> DreamPid {
-    let vm = host_vm();
-    let idx = vm
-        .scheduler
-        .lock()
-        .expect("pg test scheduler mutex")
-        .arc_atom_table()
-        .intern(name.as_str())
-        .expect("intern a scope name");
+/// Poll the test VM until `name` resolves to a registered pid, and return it.
+fn await_registered_pid(vm: &PgTestVm, name: &Atom) -> DreamPid {
     for _ in 0..200 {
-        let found = vm
-            .scheduler
-            .lock()
-            .expect("pg test scheduler mutex")
-            .process_table()
-            .whereis_name(&idx);
-        if let Some(dreamvm_process::RegName::Pid(pid)) = found {
+        if let Some(pid) = vm.registered_pid(name) {
             return pid;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -960,13 +1076,14 @@ fn await_registered_pid(name: &Atom) -> DreamPid {
 /// the far side, with nothing local to notice.
 ///
 /// The `discover` a peer's `NodeUp` triggers is the cheapest observable: it is
-/// a remote send, so it lands in `ProcessTable::pending_dist_sends` carrying the
-/// exact `from` the scope's substrate supplied. The default scope never enabled
-/// peer broadcast, so exactly the two scopes below speak.
+/// a remote send, so it lands in the scheduler's distribution outbox carrying
+/// the exact `from` the scope's substrate supplied. The default scope never
+/// enabled peer broadcast, so exactly the two scopes below speak.
 #[test]
 fn each_scope_speaks_from_its_own_pid() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
     let s1 = atom("own_substrate_s1");
     let s2 = atom("own_substrate_s2");
 
@@ -985,8 +1102,8 @@ fn each_scope_speaks_from_its_own_pid() {
         .expect("s2 exists");
 
     // Each scope name resolves to its own resident process.
-    let p1 = await_registered_pid(&s1);
-    let p2 = await_registered_pid(&s2);
+    let p1 = await_registered_pid(&vm, &s1);
+    let p2 = await_registered_pid(&vm, &s2);
     assert_ne!(p1, p2, "two scopes must not share one resident process");
 
     let peer = NodeName::parse("own_substrate_peer@127.0.0.1").expect("valid peer node");
@@ -998,15 +1115,9 @@ fn each_scope_speaks_from_its_own_pid() {
     let mut from_s1 = false;
     let mut from_s2 = false;
     for _ in 0..200 {
-        for send in host_vm()
-            .scheduler
-            .lock()
-            .expect("pg test scheduler mutex")
-            .process_table_mut()
-            .take_pending_dist_sends()
-        {
-            from_s1 |= send.from == p1;
-            from_s2 |= send.from == p2;
+        for sender in vm.take_dist_senders() {
+            from_s1 |= sender == p1;
+            from_s2 |= sender == p2;
         }
         if from_s1 && from_s2 {
             break;
@@ -1063,8 +1174,9 @@ where
 /// name), are routed to the host process, and feed `handle_peer_message`.
 #[test]
 fn inbound_peer_message_populates_remote_overlay() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
     handle
         .enable_peer_broadcast()
@@ -1126,8 +1238,9 @@ fn inbound_peer_message_populates_remote_overlay() {
 fn handle_message_forwards_inbound_term_into_host() {
     use dreamvm_rust_process::RustProcess;
 
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
     handle.enable_peer_broadcast().expect("enable");
 
     let atom_table = Arc::new(AtomTable::new(256));
@@ -1196,8 +1309,9 @@ fn handle_message_forwards_inbound_term_into_host() {
 /// down -- observed via a separately-held BIF handle reporting `HostGone`.
 #[test]
 fn supervised_host_lifecycle_owns_the_task() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
     let atom_table = Arc::new(AtomTable::new(64));
     let mut table = ProcessTable::new(Arc::clone(&atom_table));
@@ -1213,7 +1327,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     assert!(table.get(&pid).is_some(), "host process is in the table");
 
     // While the process lives, the host serves queries through the BIF handle.
-    let member = member_pid();
+    let member = member_pid(&vm);
     rt.block_on(bif_handle.join(group("workers"), vec![member.clone()]))
         .expect("join while alive");
     assert_eq!(
@@ -1248,8 +1362,9 @@ fn supervised_host_lifecycle_owns_the_task() {
 
 #[test]
 fn host_gone_after_shutdown() {
+    let vm = PgTestVm::start();
     let rt = runtime();
-    let (handle, _events) = spawn_host(&rt);
+    let (handle, _events) = spawn_host(&vm, &rt);
 
     handle.shutdown();
 
@@ -1352,60 +1467,74 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
 }
 
 // ---------------------------------------------------------------------------
-// P2 exit-to-peers (v0.8 A1): a panic on a supervised task with an exit route
-// pushes a TerminateLocal carrying {rust_panic, Msg}; without a route (or on a
-// clean exit) it pushes nothing.
+// Supervised host task outcomes retain the backing resident generation. A
+// panic carries {rust_panic, Msg}, cancellation stays distinct, and clean
+// completion pushes nothing.
 // ---------------------------------------------------------------------------
 
+fn supervised_route_fixture() -> (
+    ProcessTable,
+    DreamPid,
+    std::sync::mpsc::Receiver<HostOp>,
+    crate::supervise::HostExitRoute,
+) {
+    let domain = VmIdentityDomain::new();
+    let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain.clone());
+    let pid = table.spawn(SpawnOpts::default());
+    let (host_op_tx, host_op_rx) = std::sync::mpsc::channel::<HostOp>();
+    let sender = HostOpSender::without_wake_in_domain(host_op_tx, domain)
+        .with_pid_directory(table.pid_directory_handle());
+    let route = crate::supervise::HostExitRoute::terminal_producer(pid.clone(), sender);
+    (table, pid, host_op_rx, route)
+}
+
 /// A panicking task that was handed a [`HostExitRoute`] pushes exactly one
-/// `HostOp::TerminateLocal { pid, reason: Some({rust_panic, Msg}) }` so the
-/// scheduler exits the backing pid abnormally -- the host-runtime half of the
-/// P2 exit-to-peers path. The `Msg` binary is the (bounded) panic payload.
+/// generation-bound `SupervisedHostTaskStopped::Panicked` effect so the
+/// scheduler can select the exact host lifecycle transition.
 #[test]
 fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
-    use std::sync::mpsc::channel as std_channel;
     use std::time::Duration;
 
-    use dreamvm_node_substrate::HostOp;
+    use dreamvm_node_substrate::{ResidentHostOp, SupervisedHostTaskOutcome};
     use dreamvm_term::ReprView;
 
-    use crate::supervise::{self, HostExitRoute};
+    use crate::supervise;
 
     let runtime = Runtime::new().expect("multi-thread runtime");
-    let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
-    let host_pid = minted_pid(101);
+    let (table, host_pid, host_op_rx, route) = supervised_route_fixture();
+    let generation = table
+        .pid_directory_handle()
+        .directory_generation(&host_pid)
+        .expect("the watcher route captures one live generation");
 
     runtime.block_on(async {
         let handle = tokio::runtime::Handle::current();
-        supervise::spawn_supervised(
-            &handle,
-            "exit_route_service",
-            Some(HostExitRoute::new(
-                host_pid.clone(),
-                dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
-                    host_op_tx,
-                    host_domain(),
-                ),
-            )),
-            async {
-                panic!("boom with a route");
-            },
-        );
+        supervise::spawn_supervised(&handle, "exit_route_service", Some(route), async {
+            panic!("boom with a route");
+        });
     });
 
     // The watcher runs on a runtime worker; wait (bounded) for the push.
     let op = host_op_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("a panic with an exit route must push a TerminateLocal");
+        .expect("a panic with an exit route must push one resident outcome");
 
     match op {
-        HostOp::TerminateLocal { pid, reason } => {
+        HostOp::Resident {
+            subject,
+            generation: found_generation,
+            op:
+                ResidentHostOp::SupervisedHostTaskStopped {
+                    role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
+                    outcome: SupervisedHostTaskOutcome::Panicked { reason },
+                },
+        } => {
             assert_eq!(
-                pid.to_erly(),
+                subject.to_erly(),
                 host_pid.to_erly(),
                 "the exit targets the backing host pid"
             );
-            let reason = reason.expect("a panic exits abnormally -> Some(reason)");
+            assert_eq!(found_generation, generation);
             // {rust_panic, <<"boom with a route">>}
             match reason.view() {
                 ReprView::Tuple(elems) => {
@@ -1426,48 +1555,104 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
                 other => panic!("reason must be a tuple, got {other:?}"),
             }
         }
-        other => panic!("expected HostOp::TerminateLocal, got {other:?}"),
+        other => panic!("expected one exact supervised panic outcome, got {other:?}"),
     }
 
     // Exactly one op: no spurious follow-up.
     assert!(
         host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "a single panic pushes exactly one TerminateLocal"
+        "a single panic pushes exactly one resident outcome"
     );
 }
 
-/// A supervised task that COMPLETES cleanly pushes no exit op even when handed a
-/// route -- only a panic translates (normal completion / cancellation stay
-/// quiet, so the clean-shutdown teardown is unperturbed).
 #[test]
-fn supervised_task_clean_exit_with_route_pushes_nothing() {
-    use std::sync::mpsc::channel as std_channel;
+fn supervised_task_abort_pushes_exactly_one_cancelled_outcome() {
     use std::time::Duration;
 
-    use dreamvm_node_substrate::HostOp;
-
-    use crate::supervise::{self, HostExitRoute};
+    use dreamvm_node_substrate::{ResidentHostOp, SupervisedHostTaskOutcome};
 
     let runtime = Runtime::new().expect("multi-thread runtime");
-    let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
-    let host_pid = minted_pid(102);
+    let (table, host_pid, host_op_rx, route) = supervised_route_fixture();
+    let generation = table
+        .pid_directory_handle()
+        .directory_generation(&host_pid)
+        .expect("the watcher route captures one live generation");
 
     runtime.block_on(async {
-        let handle = tokio::runtime::Handle::current();
-        supervise::spawn_supervised(
-            &handle,
+        let (watcher, abort) = crate::supervise::spawn_supervised_abortable(
+            &tokio::runtime::Handle::current(),
+            "cancelled_service",
+            Some(route),
+            std::future::pending(),
+        );
+        abort.abort();
+        watcher.await.expect("the cancellation watcher completes");
+    });
+
+    assert!(matches!(
+        host_op_rx.recv_timeout(Duration::from_secs(5)),
+        Ok(HostOp::Resident {
+            subject,
+            generation: found_generation,
+            op: ResidentHostOp::SupervisedHostTaskStopped {
+                role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
+                outcome: SupervisedHostTaskOutcome::Cancelled,
+            },
+        }) if subject == host_pid && found_generation == generation
+    ));
+    assert!(
+        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "one aborted task pushes one cancellation outcome"
+    );
+}
+
+#[test]
+fn retired_supervised_watcher_route_is_inert() {
+    use std::time::Duration;
+
+    let runtime = Runtime::new().expect("multi-thread runtime");
+    let (mut table, host_pid, host_op_rx, route) = supervised_route_fixture();
+    table.exit_process(&host_pid, dreamvm_process::ExitReason::Kill);
+    let replacement = table.spawn(SpawnOpts::default());
+    assert!(table.get(&replacement).is_some());
+
+    runtime.block_on(async {
+        let (watcher, abort) = crate::supervise::spawn_supervised_abortable(
+            &tokio::runtime::Handle::current(),
+            "stale_cancelled_service",
+            Some(route),
+            std::future::pending(),
+        );
+        abort.abort();
+        watcher.await.expect("the stale watcher itself completes");
+    });
+
+    assert!(
+        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a route captured before retirement cannot act after that resident is gone"
+    );
+    assert!(table.get(&replacement).is_some());
+}
+
+/// A supervised task that completes cleanly pushes no exit op even when handed
+/// a route, so clean shutdown remains unperturbed.
+#[test]
+fn supervised_task_clean_exit_with_route_pushes_nothing() {
+    use std::time::Duration;
+
+    use crate::supervise;
+
+    let runtime = Runtime::new().expect("multi-thread runtime");
+    let (_table, _host_pid, host_op_rx, route) = supervised_route_fixture();
+
+    runtime.block_on(async {
+        let watcher = supervise::spawn_supervised_tracked(
+            &tokio::runtime::Handle::current(),
             "clean_service",
-            Some(HostExitRoute::new(
-                host_pid,
-                dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
-                    host_op_tx,
-                    host_domain(),
-                ),
-            )),
+            Some(route),
             async { /* returns cleanly */ },
         );
-        // Give the watcher a beat to observe the clean completion.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        watcher.await.expect("the clean watcher completes");
     });
 
     assert!(

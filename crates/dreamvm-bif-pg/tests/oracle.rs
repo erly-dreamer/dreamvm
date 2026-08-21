@@ -141,7 +141,7 @@ impl std::ops::DerefMut for OracleHost {
 /// Build the oracle's dispatch over a real host task bound to a real, pumped
 /// VM.
 ///
-/// The identity domain comes from the scheduler's own process table rather than
+/// The identity domain comes from the scheduler's own VM authority rather than
 /// a free-standing `VmIdentityDomain`, so the pg host and the thing that drains
 /// its host ops share one authority. See `common::SchedulerPump` for why the
 /// pump exists and why it runs on its own thread.

@@ -130,11 +130,11 @@ fn phase3_otp_ac_kernelprocess_boot() {
 
     // Assertion 1: `application_controller` is registered (real OTP register/2,
     // not the placeholder). We read the registered name back via the process
-    // table; a registered name lookup is sufficient evidence the real AC's
+    // resident owner; a registered name lookup is sufficient evidence the real AC's
     // `register(?AC, self())` ran.
     use dreamvm_process::RegName;
     let ac_name = atoms.intern("application_controller").expect("atom");
-    let ac_pid = match sched.process_table().whereis_name(&ac_name) {
+    let ac_pid = match sched.test_with_resident_ops(|residents| residents.whereis_name(&ac_name)) {
         Some(RegName::Pid(p)) => p,
         other => panic!(
             "application_controller must be registered as a Pid (real OTP \
@@ -147,7 +147,7 @@ fn phase3_otp_ac_kernelprocess_boot() {
     // calls now go through autoload + gen_server; a dead AC would have been
     // deregistered.
     assert!(
-        sched.process_table().get(&ac_pid).is_some(),
+        sched.test_contains_resident(&ac_pid),
         "AC process must remain alive after kernelProcess directive completes"
     );
 
@@ -195,7 +195,7 @@ fn phase3_otp_ac_kernelprocess_boot() {
     // `file_server:start_link/0` calls `gen_server:start_link({local, file_server_2},
     // file_server, [], [])`. This assertion verifies the gen_server registered.
     let fs2_name = atoms.intern("file_server_2").expect("atom");
-    match sched.process_table().whereis_name(&fs2_name) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&fs2_name)) {
         Some(RegName::Pid(_)) => {
             // file_server_2 is registered: B2 green.
         }
@@ -216,7 +216,7 @@ fn phase3_otp_ac_kernelprocess_boot() {
     // If this fires, kernel_sup's child list did not reach SafeSup, or
     // supervisor:start_link/{local, kernel_safe_sup} failed.
     let kss_name = atoms.intern("kernel_safe_sup").expect("atom");
-    match sched.process_table().whereis_name(&kss_name) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&kss_name)) {
         Some(RegName::Pid(_)) => {
             // kernel_safe_sup is registered: dets path is unblocked.
         }

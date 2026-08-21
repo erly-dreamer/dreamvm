@@ -35,9 +35,12 @@ fn preload_otp_lists(sched: &mut Scheduler) {
     sched.register_module(std::sync::Arc::new(module));
 }
 
-/// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
+/// Locate `erlc` in the pinned OTP installation.
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
@@ -463,17 +466,16 @@ fn kernel_process_accepts_a_self_registered_child() {
         .intern("kp_under_test")
         .expect("intern kp_under_test");
     let resolved = sched
-        .process_table()
-        .whereis_name(&server_idx)
+        .test_with_resident_ops(|residents| residents.whereis_name(&server_idx))
         .expect("the start MFA must self-register `kp_under_test`");
     let pid = match resolved {
         dreamvm_process::RegName::Pid(p) => p,
         other => panic!("expected RegName::Pid, got {other:?}"),
     };
     assert!(
-        sched.process_table().get(&pid).is_some(),
+        sched.test_contains_resident(&pid),
         "the registered pid (the child returned via {{ok, ChildPid}}) \
-         must still be alive in the process table"
+         must still be alive in the resident Store"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -514,15 +516,14 @@ fn dreamvm_user_io_kernel_process_registers_user() {
     // Verify that `user` is now registered and the pid is alive.
     let user_idx = sched.atom_table().intern("user").expect("intern user");
     let resolved = sched
-        .process_table()
-        .whereis_name(&user_idx)
+        .test_with_resident_ops(|residents| residents.whereis_name(&user_idx))
         .expect("`user` must be registered after dreamvm_user_io:start_link/0");
     let pid = match resolved {
         dreamvm_process::RegName::Pid(p) => p,
         other => panic!("expected RegName::Pid for `user`, got {other:?}"),
     };
     assert!(
-        sched.process_table().get(&pid).is_some(),
-        "the `user` process must be alive in the process table"
+        sched.test_contains_resident(&pid),
+        "the `user` process must be alive in the resident Store"
     );
 }

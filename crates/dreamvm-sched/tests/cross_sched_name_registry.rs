@@ -3,11 +3,11 @@
 //!
 //! # The bug this guards
 //!
-//! `erlang:register/2`, `erlang:whereis/1`, and `erlang:unregister/1` operate on
-//! the caller's `&mut ProcessTable`. Before this fix the registered-name maps
-//! (`name_to_id` / `id_to_name`) lived PER `ProcessTable` -- i.e. per scheduler.
-//! At N=1 there is one table, so a name registered by any process is visible to
-//! every `whereis`. At N>1 each scheduler owns a DISTINCT table:
+//! `erlang:register/2`, `erlang:whereis/1`, and `erlang:unregister/1` enter
+//! through the caller's resident callback context. Before the shared registry,
+//! the registered-name maps (`name_to_id` / `id_to_name`) lived per scheduler.
+//! At N=1 a name registered by any process was visible to every `whereis`; at
+//! N>1 each scheduler saw a distinct map:
 //!
 //! - Process P (homed on scheduler 0) calls `register(logger, self())` -> the
 //!   entry lands in scheduler 0's `name_to_id`.
@@ -24,17 +24,17 @@
 //!
 //! The fix moves the name registry into the shared `Environment` (the same place
 //! ETS, persistent_term, and the code server already live), so every sibling
-//! `ProcessTable` reads and writes ONE node-global table under a lock -- exactly
+//! ProcessState reads and writes one node-global table under a lock, exactly
 //! how OTP's single `process_reg` hash table behaves.
 //!
 //! # Why these tests are deterministic
 //!
 //! `two_scheds()` builds two real `Scheduler`s over one shared `Environment` via
 //! `SchedulerSet::build_with_home_of`. A name registered through
-//! scheduler 0's table must be visible through scheduler 1's table immediately,
+//! scheduler 0's resident operations must be visible through scheduler 1 immediately,
 //! with no slot draining required (it is a shared structure, not a routed
 //! signal). The burst stress test drives the real concurrent register/whereis
-//! interleaving across OS threads -- the documented substitute for a loom
+//! interleaving across OS threads. That is the documented substitute for a loom
 //! harness, since `dreamvm-sched` does not build under `--cfg loom`.
 
 use std::collections::HashMap;
@@ -60,8 +60,8 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 const SCHED_0: usize = 0;
 const SCHED_1: usize = 1;
 
-/// A module whose single 0-arity function parks forever in `receive` -- a live
-/// table entry that can hold a registered name without self-consuming.
+/// A module whose single 0-arity function parks forever in `receive`, leaving a
+/// live resident that can hold a registered name without self-consuming.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mod_name = atoms
         .intern(&format!("nreg_recv_{suffix}"))
@@ -159,8 +159,7 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
     let (mut scheds, _p, q) = two_scheds();
     let name = atom("dist_worker_target");
     scheds[SCHED_1]
-        .process_table_mut()
-        .register_name(name, q.clone())
+        .test_with_resident_ops(|residents| residents.register_name(name, q.clone()))
         .expect("test name starts unregistered");
 
     let peer = NodeName::parse("name_monitor_peer@host").unwrap();
@@ -187,31 +186,30 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
 
     assert!(
         scheds[SCHED_0]
-            .process_table_mut()
-            .take_pending_dist_name_monitor_binds()
+            .dist_outbox()
+            .take_name_monitor_binds()
             .is_empty(),
         "node-down retires the not-yet-published connection bind"
     );
     for _ in 0..16 {
         scheds[SCHED_1].run_one();
         if scheds[SCHED_1]
-            .process_table()
-            .get(&q)
-            .is_some_and(|process| process.inbox.signal_len() == 0)
+            .test_with_resident(&q, |process| process.inbox.signal_len() == 0)
+            .unwrap_or(false)
         {
             break;
         }
     }
-    let target = scheds[SCHED_1]
-        .process_table()
-        .get(&q)
+    scheds[SCHED_1]
+        .test_with_resident(&q, |target| {
+            assert!(
+                !target
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref)),
+                "ordered node-down cancellation leaves no remote watcher behind"
+            );
+        })
         .expect("worker target remains alive");
-    assert!(
-        !target
-            .rare_opt()
-            .is_some_and(|rare| rare.monitors_in.contains_key(&monitor_ref)),
-        "ordered node-down cancellation leaves no remote watcher behind"
-    );
 }
 
 fn atom(s: &str) -> AtomIndex {
@@ -223,20 +221,19 @@ fn atom(s: &str) -> AtomIndex {
 // ---------------------------------------------------------------------------
 
 /// A name registered for P (homed on scheduler 0) must be visible to a `whereis`
-/// run against scheduler 1's table. Pre-fix the per-scheduler `name_to_id`
-/// split makes scheduler 1's table return `None` for `logger`.
+/// run through scheduler 1's resident operations. Before the fix, the
+/// per-scheduler `name_to_id` split made scheduler 1 return `None` for `logger`.
 #[test]
 fn name_registered_on_sched0_is_visible_on_sched1() {
     let (mut scheds, p, _q) = two_scheds();
     let name = atom("logger");
 
     scheds[SCHED_0]
-        .process_table_mut()
-        .register_name(name.clone(), p.clone())
+        .test_with_resident_ops(|residents| residents.register_name(name.clone(), p.clone()))
         .expect("register on sched 0");
 
     // whereis from the SIBLING scheduler must resolve to P.
-    let seen = scheds[SCHED_1].process_table().whereis_name(&name);
+    let seen = scheds[SCHED_1].test_with_resident_ops(|residents| residents.whereis_name(&name));
     assert_eq!(
         seen,
         Some(RegName::Pid(p.clone())),
@@ -254,17 +251,16 @@ fn unregister_on_sibling_clears_node_global_entry() {
     let name = atom("logger");
 
     scheds[SCHED_0]
-        .process_table_mut()
-        .register_name(name.clone(), p.clone())
+        .test_with_resident_ops(|residents| residents.register_name(name.clone(), p.clone()))
         .expect("register on sched 0");
 
     assert!(
-        scheds[SCHED_1].process_table_mut().unregister_name(&name),
+        scheds[SCHED_1].test_with_resident_ops(|residents| residents.unregister_name(&name)),
         "unregister on the sibling must see the shared entry"
     );
 
     assert_eq!(
-        scheds[SCHED_0].process_table().whereis_name(&name),
+        scheds[SCHED_0].test_with_resident_ops(|residents| residents.whereis_name(&name)),
         None,
         "after a sibling unregisters the name, the original scheduler's \
          whereis must see undefined"
@@ -280,15 +276,13 @@ fn name_uniqueness_is_enforced_node_global() {
     let name = atom("logger");
 
     scheds[SCHED_0]
-        .process_table_mut()
-        .register_name(name.clone(), p.clone())
+        .test_with_resident_ops(|residents| residents.register_name(name.clone(), p.clone()))
         .expect("register on sched 0");
 
     // Q lives on scheduler 1; registering the SAME name for Q there must fail
     // (the name is globally held by P).
     let err = scheds[SCHED_1]
-        .process_table_mut()
-        .register_name(name.clone(), q.clone());
+        .test_with_resident_ops(|residents| residents.register_name(name.clone(), q.clone()));
     assert!(
         err.is_err(),
         "a name already registered on a sibling scheduler must be rejected \
@@ -309,7 +303,7 @@ fn name_uniqueness_is_enforced_node_global() {
 /// registrar has registered `server_<i>`, a concurrent `whereis(server_<i>)`
 /// from ANY thread must NEVER see `undefined` for that live registration and
 /// must NEVER see a stale/foreign pid. Pre-fix (per-scheduler maps) a lookup
-/// thread reading a different scheduler's table never sees the registration.
+/// thread reading a different scheduler's registry never sees the registration.
 ///
 /// Invariant validation uses a SeqLock-style write-generation counter per name
 /// (not just a boolean "is registered" flag). The registrar bumps the counter
@@ -334,21 +328,12 @@ fn concurrent_register_whereis_burst_is_consistent() {
     const LOOKUP_THREADS: usize = 4;
     const ROUNDS: usize = 200;
 
-    // Give the registrar and every lookup thread its own scheduler-owned process
-    // table. The public table operations must still observe one node-global
-    // registry.
+    // Give the registrar and every lookup thread its own resident owner. The
+    // semantic operations must still observe one node-global registry.
     const N: usize = 1 + LOOKUP_THREADS;
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let set = SchedulerSet::build_with_home_of(primary, N, Arc::new(|_pid: &DreamPid| 0usize));
-    let mut scheds = set.into_schedulers();
-
-    // The registrar owns every live pid because register_name deliberately
-    // validates liveness against its scheduler-local process table.
-    let mut pids: Vec<DreamPid> = Vec::with_capacity(NAMES);
-    for i in 0..NAMES {
-        let pid = spawn_parked_receiver(&mut scheds[0], &format!("burst{i}"));
-        pids.push(pid);
-    }
+    let scheds = set.into_schedulers();
 
     let mut scheds = scheds.into_iter();
     let mut registrar = scheds.next().expect("registrar scheduler");
@@ -356,7 +341,6 @@ fn concurrent_register_whereis_burst_is_consistent() {
     assert_eq!(lookup_schedulers.len(), LOOKUP_THREADS);
 
     let names: Vec<AtomIndex> = (0..NAMES).map(|i| atom(&format!("server_{i}"))).collect();
-    let pids = Arc::new(pids);
     let names = Arc::new(names);
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Per-name write generation counter (SeqLock-style). The registrar bumps
@@ -376,19 +360,30 @@ fn concurrent_register_whereis_burst_is_consistent() {
         Arc::new((0..NAMES).map(|_| AtomBoolBox::new()).collect());
     let stop = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(1 + LOOKUP_THREADS));
+    let (pids_tx, pids_rx) = std::sync::mpsc::sync_channel(1);
 
     let mut handles = Vec::new();
 
     // Registrar thread: cycles register -> unregister for every name, flipping
     // the "is registered" mask so lookups know the live expectation.
     {
-        let pids = Arc::clone(&pids);
         let names = Arc::clone(&names);
         let registered_mask = Arc::clone(&registered_mask);
         let write_gen = Arc::clone(&write_gen);
         let stop = Arc::clone(&stop);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
+            // This thread performs the first Store operation. The complete
+            // scheduler graph moves before its home is claimed and remains on
+            // this thread through resident destruction.
+            let pids: Arc<Vec<DreamPid>> = Arc::new(
+                (0..NAMES)
+                    .map(|i| spawn_parked_receiver(&mut registrar, &format!("burst{i}")))
+                    .collect(),
+            );
+            pids_tx
+                .send(Arc::clone(&pids))
+                .expect("the lookup setup receives registrar residents");
             barrier.wait();
             for _round in 0..ROUNDS {
                 for i in 0..NAMES {
@@ -397,8 +392,9 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     // skip its "continuously registered" invariant check.
                     write_gen[i].bump();
                     registrar
-                        .process_table_mut()
-                        .register_name(names[i].clone(), pids[i].clone())
+                        .test_with_resident_ops(|residents| {
+                            residents.register_name(names[i].clone(), pids[i].clone())
+                        })
                         .expect("name starts unregistered");
                     registered_mask[i].set(true);
                     write_gen[i].bump();
@@ -409,7 +405,9 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     write_gen[i].bump();
                     registered_mask[i].set(false);
                     assert!(
-                        registrar.process_table_mut().unregister_name(&names[i]),
+                        registrar.test_with_resident_ops(|residents| {
+                            residents.unregister_name(&names[i])
+                        }),
                         "registered name must be removable"
                     );
                     write_gen[i].bump();
@@ -419,9 +417,13 @@ fn concurrent_register_whereis_burst_is_consistent() {
         }));
     }
 
+    let pids = pids_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("the registrar publishes its resident identities");
+
     // Lookup threads: continuously whereis every name; if the mask says a name
     // is registered, whereis MUST return its pid (never undefined, never wrong).
-    for lookup_scheduler in lookup_schedulers {
+    for mut lookup_scheduler in lookup_schedulers {
         let pids = Arc::clone(&pids);
         let names = Arc::clone(&names);
         let registered_mask = Arc::clone(&registered_mask);
@@ -440,7 +442,8 @@ fn concurrent_register_whereis_burst_is_consistent() {
                     // be asserted -- skip.
                     let gen_before = write_gen[i].get();
                     let before = registered_mask[i].get();
-                    let seen = lookup_scheduler.process_table().whereis_name(&names[i]);
+                    let seen = lookup_scheduler
+                        .test_with_resident_ops(|residents| residents.whereis_name(&names[i]));
                     let after = registered_mask[i].get();
                     let gen_after = write_gen[i].get();
                     if gen_before != gen_after {

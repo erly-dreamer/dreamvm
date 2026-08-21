@@ -148,14 +148,12 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     // Set TRACE_PROCS (+ any extra flags: timestamp / running) + tracer on the
     // tracee before its first slot.
     let flags = trace_flags::TRACE_PROCS | extra_flags;
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&tracee_pid)
-            .expect("tracee exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&tracee_pid, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("tracee exists");
     // Register the tracee in the default session's tracees map so the session
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
@@ -179,11 +177,8 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     }
 
     sched
-        .process_table_mut()
-        .get(&tracer_pid)
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
 }
 
 // ---------------------------------------------------------------------------

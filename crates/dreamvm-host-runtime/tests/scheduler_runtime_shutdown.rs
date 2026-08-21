@@ -78,7 +78,7 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
 
     scheduler.init_otp_ac_tab_ets();
     let atoms = scheduler.arc_atom_table();
-    let caller = scheduler.process_table().iter_pids().next().unwrap();
+    let caller = scheduler.test_resident_pids().into_iter().next().unwrap();
     let row_key = Term::tuple3(
         Term::atom_indexed(atoms.intern("env").unwrap()),
         Term::atom_indexed(atoms.intern("kernel").unwrap()),

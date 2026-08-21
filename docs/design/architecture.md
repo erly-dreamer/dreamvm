@@ -53,8 +53,9 @@ Rust process homes. It creates the scheduler thread, connects host tasks and
 bounded threads to scheduler-owned state through queued effects, and exposes
 the `Vm` and `Node` handles used by the SDK.
 
-`dreamvm-sched` is the runtime composition point. `ProcessKernel` owns common
-process tables, timers, native hosts, ingress, and VM-scoped reply identity.
+`dreamvm-sched` is the runtime composition point. `ProcessKernel` owns
+`ProcessState`, the resident Store, timers, native hosts, ingress, and
+VM-scoped reply identity.
 The native-only build drives it directly. The BEAM build contains the same
 kernel and adds runnable bytecode, interpreter state, ports, distribution, ETS,
 and code services. The exact boundary is described in the
@@ -128,7 +129,7 @@ upward into application composition.
 
 Mutable process lifecycle state belongs to its scheduler. Host tasks, OS
 threads, distribution drivers, and other asynchronous producers do not borrow
-a process table. They submit typed effects or queries, wake the owner, and let
+ProcessState or the resident Store. They submit typed effects or queries, wake the owner, and let
 the scheduler apply the result. This keeps ordering visible and prevents two
 threads from independently mutating one process.
 
@@ -139,10 +140,10 @@ contracts rather than a description of the current production layout; accepted
 ADRs remain authoritative until a measured replacement is integrated.
 
 All schedulers in a VM share an `Environment` containing VM-owned registries
-and configuration. Each scheduler owns its run queue, resident process table,
-I/O receivers, caches, and scheduler-local accounting. Multiple `Vm`
-instances have separate environments and lifecycle, even when they borrow the
-same host Tokio runtime.
+and configuration. Each scheduler owns its `ProcessState`, resident Store and
+run-lane membership, I/O receivers, caches, and scheduler-local accounting.
+Multiple `Vm` instances have separate environments and lifecycle, even when
+they borrow the same host Tokio runtime.
 
 Scheduler fibers are different from host async tasks: a fiber's coroutine body
 runs and is destroyed on its scheduler thread. It cooperates through explicit

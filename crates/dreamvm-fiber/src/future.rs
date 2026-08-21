@@ -8,8 +8,8 @@
 //!
 //! - The first poll records the owning thread. Every later poll happens on that
 //!   thread because a scheduler does not migrate a process carrying a fiber.
-//! - An embedding host that moves an unstarted scheduler defers fiber polling
-//!   until the scheduler reaches its final drive thread.
+//! - Runtime assembly moves the complete unclaimed scheduler to its final owner
+//!   thread before any slot can poll a fiber.
 //! - Process exit and VM teardown normally drop a started fiber on its owning
 //!   scheduler thread.
 //! - Values held across a suspension are owned; no process-heap borrow enters

@@ -92,14 +92,19 @@ fn workspace_root() -> Result<PathBuf, String> {
 /// adapter cannot escape a pre-commit gate merely because `git add` happens
 /// afterward. Ledger source and plan paths must still be indexed. The source
 /// predicate admits only crate implementation sources, not tests, examples,
-/// documentation, historical material, or generated output.
+/// documentation, historical material, or generated output. Tracked sources
+/// deleted by the current change are excluded from the scan; a ledger row for
+/// one still fails the marker bijection below.
 fn git_inventory(root: &Path) -> Result<GitInventory, String> {
+    let deleted_sources = git_paths(root, &["--deleted", "--", "crates"])?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     let scanned_sources = git_paths(
         root,
         &["--cached", "--others", "--exclude-standard", "--", "crates"],
     )?
     .into_iter()
-    .filter(|path| is_runtime_source_path(path))
+    .filter(|path| is_runtime_source_path(path) && !deleted_sources.contains(path))
     .collect::<Vec<_>>();
     let tracked_sources = git_paths(root, &["--cached", "--", "crates"])?
         .into_iter()
@@ -690,16 +695,29 @@ mod tests {
         );
         write_fixture(
             root.path(),
+            "crates/deleted/src/lib.rs",
+            b"pub fn deleted() {}\n",
+        );
+        write_fixture(
+            root.path(),
             "crates/ignored/src/lib.rs",
             b"pub fn ignored() {}\n",
         );
         write_fixture(root.path(), PLAN_PATH, b"# Runtime\n");
         let status = Command::new("git")
-            .args(["add", ".gitignore", "crates/tracked/src/lib.rs", PLAN_PATH])
+            .args([
+                "add",
+                ".gitignore",
+                "crates/tracked/src/lib.rs",
+                "crates/deleted/src/lib.rs",
+                PLAN_PATH,
+            ])
             .current_dir(root.path())
             .status()
             .expect("stage git fixture");
         assert!(status.success());
+        fs::remove_file(root.path().join("crates/deleted/src/lib.rs"))
+            .expect("delete tracked runtime source fixture");
 
         let inventory = git_inventory(root.path()).expect("collect git inventory");
         assert_eq!(
@@ -711,7 +729,10 @@ mod tests {
         );
         assert_eq!(
             inventory.tracked_sources,
-            BTreeSet::from(["crates/tracked/src/lib.rs".to_owned()])
+            BTreeSet::from([
+                "crates/deleted/src/lib.rs".to_owned(),
+                "crates/tracked/src/lib.rs".to_owned(),
+            ])
         );
         assert_eq!(
             inventory.tracked_plans,

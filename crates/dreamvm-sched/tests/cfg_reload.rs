@@ -62,7 +62,9 @@ fn atom(s: &str) -> Atom {
 /// OTP 29.0.5 install root. Returns `None` when not installed -- the calling
 /// test prints a skip notice and returns cleanly.
 fn otp_root() -> Option<PathBuf> {
-    dreamvm_test::otp_root().ok()
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()
+        .map(|otp| otp.root().to_path_buf())
 }
 
 /// Collect all `<app>-<vsn>/ebin` directories under `<otp_root>/lib/`.

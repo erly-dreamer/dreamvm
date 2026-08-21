@@ -87,7 +87,11 @@ fn contain_preparation_panic(
 
 impl Scheduler {
     pub(crate) fn has_active_autoload(&self) -> bool {
-        self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_active_flights()
+        self.env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_active_flights()
     }
 
     /// Join or lead the VM-wide load transaction for one module.
@@ -99,10 +103,19 @@ impl Scheduler {
         module: &AtomIndex,
         caller: &DreamPid,
     ) -> AutoloadRequest {
-        let in_dispatch = self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
+        let in_dispatch = self
+            .env
+            .modules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(module);
         let erl_atom = module.atom().clone();
         let (current_loaded, interception_ready) = {
-            let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 code_server.lookup_current(&erl_atom).is_some(),
                 code_server.module_nif_interception_ready(&erl_atom),
@@ -125,7 +138,13 @@ impl Scheduler {
             };
         }
 
-        let flight = match self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(module, caller) {
+        let flight = match self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin(module, caller)
+        {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
             BeginFlight::Deadlock => {
@@ -153,7 +172,12 @@ impl Scheduler {
         module: AtomIndex,
         flight: FlightId,
     ) -> Result<(), AutoloadFailure> {
-        let path = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let path = self
+            .env
+            .code_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.autoload_tx.clone();
@@ -231,7 +255,11 @@ impl Scheduler {
         // does not update diagnostics; commit revalidates and records because
         // policy or registrations may change while the hook is running.
         let import_precheck = self.check_autoload_candidate(&candidate);
-        let mut code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut code_server = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(current) = code_server.lookup_current(module.atom()) {
             let completion =
                 if code_server.module_nif_interception_ready(module.atom()) == Some(false) {
@@ -242,7 +270,11 @@ impl Scheduler {
                 } else {
                     match self.validate_autoload_candidate(&current) {
                         Ok(()) => {
-                            let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut modules = self
+                                .env
+                                .modules
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             modules.register(current);
                             self.env
                                 .module_generation
@@ -330,7 +362,7 @@ impl Scheduler {
             },
             SpawnOpts::default(),
         );
-        if self.pool.get_task(&runner).is_none() {
+        if !self.has_task(&runner) {
             let _ = self
                 .env
                 .code_server
@@ -348,13 +380,12 @@ impl Scheduler {
         runner
             .local_parts(self.kernel.state().identity_domain())
             .expect("on-load runner must belong to this VM");
-        let installed = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).install_hook(
-            &module,
-            flight,
-            runner.clone(),
-            token,
-            candidate,
-        );
+        let installed = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .install_hook(&module, flight, runner.clone(), token, candidate);
         if let Err((token, _candidate)) = installed {
             let _ = self
                 .env
@@ -464,7 +495,11 @@ impl Scheduler {
                 .abort_staged_module(token);
             return Err(error);
         }
-        let mut code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut code_server = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_, generation_receipt) = code_server
             .commit_staged_modules_for_publication(vec![token])
             .map_err(|error| error.to_string())?;
@@ -472,7 +507,11 @@ impl Scheduler {
         // and returns the sole postcommit receipt. Keep the code-server guard,
         // but acquire the dispatch lock only after that work returns so
         // interception never runs while both locks are held.
-        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut modules = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for(&candidate);
         modules.register(candidate);
         self.env
@@ -492,7 +531,11 @@ impl Scheduler {
         &self,
         module: &erly_symbols::Atom,
     ) -> Result<(), String> {
-        let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let code_server = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if code_server.module_nif_interception_ready(module) == Some(false) {
             return Err(format!(
                 "module {} has current wrapper code without a committed native binding",
@@ -503,7 +546,11 @@ impl Scheduler {
             .lookup_current(module)
             .ok_or_else(|| format!("module {} stopped being current", module.as_str()))?;
         self.validate_autoload_candidate(&candidate)?;
-        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut modules = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.register(candidate);
         self.env
             .module_generation
@@ -539,12 +586,12 @@ impl Scheduler {
         completion: AutoloadCompletion,
         excluded: &DreamPid,
     ) {
-        let waiters = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).complete_except(
-            module,
-            flight,
-            completion,
-            Some(excluded),
-        );
+        let waiters = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .complete_except(module, flight, completion, Some(excluded));
         for waiter in waiters {
             self.wake_autoload_waiter(waiter);
         }
@@ -556,34 +603,6 @@ impl Scheduler {
         };
         if !self.kernel.try_route_cross_sched(wake) {
             self.kernel.queue_wakeup(waiter);
-        }
-    }
-
-    pub(super) fn apply_autoload_completion(&mut self, pid: &DreamPid) {
-        let completion = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_completion(pid);
-        let Some((module, completion)) = completion else {
-            return;
-        };
-        let Some(pid) = self.kernel.resident_pid(pid) else {
-            return;
-        };
-        let Some(task) = self.pool.get_task_mut(&pid) else {
-            return;
-        };
-        match completion {
-            AutoloadCompletion::Loaded => {
-                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
-                task.interp.failed_autoload = None;
-            }
-            AutoloadCompletion::NoFile => {
-                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "nofile");
-                task.interp.failed_autoload = Some(module);
-            }
-            AutoloadCompletion::Failed(detail) => {
-                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "error");
-                dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
-                task.interp.failed_autoload = Some(module);
-            }
         }
     }
 
@@ -677,7 +696,12 @@ impl Scheduler {
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
         // Read lock: held only for the boolean check, released immediately.
-        let in_dispatch = self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
+        let in_dispatch = self
+            .env
+            .modules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(module);
         let interception_ready = self
             .env
             .code_server
@@ -695,8 +719,16 @@ impl Scheduler {
             // Preserve the environment-wide order: code_server -> code_path
             // -> modules. Sibling schedulers may load or inspect code
             // concurrently, so reversing the first two can deadlock.
-            let mut server_guard = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path_guard = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut server_guard = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path_guard = self
+                .env
+                .code_path
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = server_guard.ensure_loaded(
                 &erl_atom,
                 &path_guard,
@@ -720,7 +752,11 @@ impl Scheduler {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
                 let already_dm = {
-                    let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let code_server = self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if code_server.module_nif_interception_ready(&erl_atom) == Some(false) {
                         return Err(format!(
                             "module {} has current wrapper code without a committed native binding",
@@ -731,7 +767,12 @@ impl Scheduler {
                 };
                 // Read lock: held only for the boolean check, released before
                 // `register_module` acquires the write lock.
-                let not_in_dispatch = !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
+                let not_in_dispatch = !self
+                    .env
+                    .modules
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(module);
                 if let Some(dm) = already_dm
                     && not_in_dispatch
                 {
@@ -768,7 +809,11 @@ impl Scheduler {
                             // The module is already in code_server.curr; now
                             // add it to the interpreter dispatch table.
                             let ok_dm = {
-                                let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let code_server = self
+                                    .env
+                                    .code_server
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let module = code_server.lookup_current(&erl_atom);
                                 if let Some(module) = module.as_ref() {
                                     // The successful callback flip promotes
@@ -796,7 +841,11 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                                &mut self
+                                    .env
+                                    .code_server
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
                             Err(format!(
                                 "on_load for module {} failed: {}",
@@ -810,7 +859,11 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                                &mut self
+                                    .env
+                                    .code_server
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
                             Err(format!(
                                 "on_load for module {} crashed: {}",
@@ -850,7 +903,11 @@ impl Scheduler {
                 PurgerState::new().finish_after_on_load(
                     module_name,
                     OnLoadResult::Fail(error.to_string()),
-                    &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &mut self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
                 Err(error.to_string())
             }
@@ -1102,7 +1159,8 @@ mod tests {
     fn caller(scheduler: &Scheduler, id: u32) -> DreamPid {
         scheduler
             .kernel
-            .state().identity_domain()
+            .state()
+            .identity_domain()
             .mint_pid(id, 0)
             .expect("test pid belongs to scheduler VM")
     }
@@ -1117,24 +1175,15 @@ mod tests {
             helper_abi: dreamvm_native_code::Fingerprint::new([1; 32]),
             bif_abi: dreamvm_native_code::Fingerprint::new([2; 32]),
         };
-        dreamvm_native_code::VmNativeTextPlanExpectation::new(
-            runtime.clone(),
-            BTreeSet::new(),
-        )
-        .bind_runtime(
-            "28",
-            "scheduler-generation-seal-test",
-            BTreeMap::new(),
-        )
-        .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
-        .expect("exact test runtime produces a native-text plan")
+        dreamvm_native_code::VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
+            .bind_runtime("28", "scheduler-generation-seal-test", BTreeMap::new())
+            .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
+            .expect("exact test runtime produces a native-text plan")
     }
 
     fn native_scheduler(bif_table: dreamvm_bif_erlang::BifTable) -> Scheduler {
-        let owner = dreamvm_native_code::NativeCodeServiceFactory::new(
-            NoopNativeCodeFactory,
-        )
-        .build(native_text_plan());
+        let owner = dreamvm_native_code::NativeCodeServiceFactory::new(NoopNativeCodeFactory)
+            .build(native_text_plan());
         Scheduler::with_environment_and_native_code_service(
             dreamvm_atom_table::AtomTable::default(),
             bif_table,
@@ -1295,12 +1344,14 @@ mod tests {
             .module_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let code_load_epoch = scheduler.env.code_load_epoch.load();
-        assert!(!scheduler
-            .env
-            .modules
-            .read()
-            .unwrap()
-            .contains(&prepared.candidate.name));
+        assert!(
+            !scheduler
+                .env
+                .modules
+                .read()
+                .unwrap()
+                .contains(&prepared.candidate.name)
+        );
         assert_eq!(
             scheduler
                 .env
@@ -1318,12 +1369,14 @@ mod tests {
             .commit_autoload_candidate(token, Arc::clone(&prepared.candidate))
             .expect("complete publication succeeds");
 
-        assert!(scheduler
-            .env
-            .modules
-            .read()
-            .unwrap()
-            .contains(&prepared.candidate.name));
+        assert!(
+            scheduler
+                .env
+                .modules
+                .read()
+                .unwrap()
+                .contains(&prepared.candidate.name)
+        );
         assert_eq!(
             scheduler
                 .env
@@ -1373,12 +1426,14 @@ mod tests {
             .publish_current_code_server_module(&name)
             .expect("raw current code can still publish bytecode dispatch");
 
-        assert!(scheduler
-            .env
-            .modules
-            .read()
-            .unwrap()
-            .contains(&prepared.candidate.name));
+        assert!(
+            scheduler
+                .env
+                .modules
+                .read()
+                .unwrap()
+                .contains(&prepared.candidate.name)
+        );
         assert_eq!(
             scheduler
                 .env
@@ -1448,6 +1503,92 @@ mod tests {
                 .take_completion(&waiter),
             Some((_, AutoloadCompletion::Loaded))
         ));
+    }
+
+    #[test]
+    fn slot_applies_autoload_completion_only_to_its_exact_leased_task() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let module = prepared_fixture(&scheduler, "factorial").candidate;
+        let function = scheduler.env.atom_table.intern("fact").unwrap();
+        let spawn = |scheduler: &mut Scheduler| {
+            scheduler.spawn_module_arc(
+                Arc::clone(&module),
+                crate::EntryPoint {
+                    function: function.clone(),
+                    args: vec![Term::from(1_i64)],
+                },
+                SpawnOpts::default(),
+            )
+        };
+        let target = spawn(&mut scheduler);
+        let peer = spawn(&mut scheduler);
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("the stopped fixture claims its Store home before leasing");
+        let target_marker = scheduler.env.atom_table.intern("target_marker").unwrap();
+        let peer_marker = scheduler.env.atom_table.intern("peer_marker").unwrap();
+        scheduler
+            .kernel
+            .with_beam_task_mut(&target, |task| {
+                task.interp.failed_autoload = Some(target_marker)
+            })
+            .expect("target task is resident");
+        scheduler
+            .kernel
+            .with_beam_task_mut(&peer, |task| {
+                task.interp.failed_autoload = Some(peer_marker.clone())
+            })
+            .expect("peer task is resident");
+
+        let requested = scheduler.env.atom_table.intern("completed_module").unwrap();
+        let flight = match scheduler
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .begin(&requested, &target)
+        {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        let wake = scheduler.env.autoload.lock().unwrap().complete(
+            &requested,
+            flight,
+            AutoloadCompletion::Loaded,
+        );
+        assert_eq!(wake, vec![target.clone()]);
+
+        let (kernel, mut slot) = scheduler.split_beam_slot_driver();
+        let driven = kernel
+            .drive_next_beam(|scope| {
+                let (task, active) = scope.into_parts();
+                assert_eq!(active.process().pid, target);
+                slot.apply_autoload_completion(&active, task, &target);
+                assert!(task.interp.failed_autoload.is_none());
+            })
+            .expect("the Store remains coherent");
+        assert!(driven.is_some());
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_beam_task(&peer, |task| task.interp.failed_autoload.clone()),
+            Some(Some(peer_marker)),
+            "a completion keyed to the leased target cannot mutate a peer task"
+        );
+        assert!(
+            scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(&target)
+                .is_none(),
+            "the exact slot consumes its completion once"
+        );
     }
 
     #[test]

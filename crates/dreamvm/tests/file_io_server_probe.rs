@@ -324,7 +324,7 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     // Verify file_server_2 is registered (B2 pre-condition for B3).
     use dreamvm_process::RegName;
     let fs2_name = sched.atom_table().intern("file_server_2").expect("atom");
-    match sched.process_table().whereis_name(&fs2_name) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&fs2_name)) {
         Some(RegName::Pid(_)) => {}
         other => panic!(
             "file_server_2 must be registered after kernel boot; got {other:?}. \

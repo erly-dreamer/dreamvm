@@ -304,9 +304,9 @@ measurement and the closing conditions.
 
 ### R2: converge mailbox and process-local authority under C3
 
-- [ ] Implement ADR 0045's selected resident matrix for post-seat pending
-  plans, taskless state, a lazy real BEAM task, active Rust-host and fiber
-  attachments, and the exact optional parked parent. Prove there is one
+- [x] Implement ADR 0045's selected resident matrix for post-seat pending
+  plans, taskless state, a lazy real BEAM task, and active Rust-host and fiber
+  attachments. Prove there is one
   lifecycle, mailbox, runnable token, and `RunLease`. Keep generated and JIT
   continuations in the BEAM task; a later standalone owner needs a real
   consumer and fresh concrete root, lifecycle, generation, and density
@@ -327,7 +327,7 @@ measurement and the closing conditions.
 ### R3: implement exact process-owned apply admission
 
 - [ ] Define one exact-pid effect carrying VM, pid, directory generation,
-  target, arguments, exception edge, parent attachment, and completion
+  target, arguments, exception edge, process-owned parent continuation, and completion
   terminal.
 - [ ] Admit it through P07a and the resident owner, not through unscoped
   `HostOp::Eval` or a numeric scheduler home.
@@ -385,7 +385,7 @@ choice provides the shortest complete proof, not merely the easiest demo.
 
 ### R6: adopt every native home and adjacent process operation
 
-- [ ] Async task: exclusive call future, parked parent, one mailbox, coherent
+- [ ] Async task: exclusive call future, process-owned parent continuation, one mailbox, coherent
   owner-drop cancellation.
 - [ ] OS thread: admitted blocking park, pinned attachment, final-thread
   cleanup, no stack roots.
@@ -579,7 +579,7 @@ setup is counted separately and cannot be renamed as a helper.
 ## Memory and density gate
 
 The memory packet separates requested payload, resident core, directory and
-arrival, queue, heap, Fragment and manifest, native attachment, parked parent,
+arrival, queue, heap, Fragment and manifest, native attachment, parent continuation,
 BEAM lazy state, running bank, compact spill, code binding, allocator capacity,
 and OS totals. Shared code and artifacts use proportional set size.
 

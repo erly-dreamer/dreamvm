@@ -36,7 +36,7 @@ thread_local! {
 /// Immutable resource authority installed for one linked native call.
 ///
 /// The module and set identify one committed code generation. The identity
-/// domain is cloned from the same VM's process table before the native body
+/// domain is cloned from the same VM's ProcessState before the native body
 /// receives its mutable environment. Retaining the domain, rather than only
 /// its current wire atom, preserves exact same-VM minting authority across
 /// distribution identity transitions.

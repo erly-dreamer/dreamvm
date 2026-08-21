@@ -125,13 +125,14 @@ transition that its runtime does not have.
 
 ### Process introspection
 
-Process metadata that is stable outside execution lives in the process table.
-Live interpreter state remains with the owning scheduler. A cross-process
-`process_info` request therefore suspends the caller, routes a typed request
-to the target's fixed owner, and resumes after a typed reply. Blocked receives,
-async BIF traps, target exit, caller cancellation, and code-purge epochs are
-part of that protocol. A future consuming owner-granted transfer must preserve
-the same one-reply and cancellation law across its handoff.
+Process metadata that is stable outside execution lives in the Store-owned
+`Process`. Live interpreter state lives beside it in the resident's `Task`.
+A cross-process `process_info` request therefore suspends the caller, routes a
+typed request to the target's fixed owner, and resumes after a typed reply.
+Blocked receives, async BIF traps, target exit, caller cancellation, and
+code-purge epochs are part of that protocol. A future consuming owner-granted
+transfer must preserve the same one-reply and cancellation law across its
+handoff.
 
 The complete ownership and failure model lives in [process introspection and
 scheduler ownership](observability-o4-introspection.md).
@@ -147,7 +148,7 @@ host-global state.
 Some counters differ because DREAM's runtime model differs:
 
 - `runtime` currently measures elapsed runtime rather than scheduler CPU time;
-- `context_switches` is based on the process-table population rather than an
+- `context_switches` is based on the resident population rather than an
   exact dispatch counter;
 - reclaimed GC words do not yet include every boxed payload word; and
 - I/O counts console, port, and native inet traffic, while file and

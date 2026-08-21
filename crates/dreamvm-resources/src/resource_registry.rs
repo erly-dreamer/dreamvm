@@ -117,7 +117,7 @@ impl ResourceOwnerRegistry {
     /// This is runtime assembly plumbing. Application code receives the
     /// resulting capability from its process context and never handles the
     /// registry directly. The caller must perform the liveness check while it
-    /// owns the process table; minting after the exit sweep could otherwise
+    /// owns the resident liveness authority; minting after the exit sweep could otherwise
     /// create a fresh lease behind cleanup.
     #[doc(hidden)]
     pub fn capture_live_process(

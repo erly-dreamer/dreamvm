@@ -2834,6 +2834,53 @@ impl ResidentRetirement {
 }
 
 impl ProcessState {
+    /// Install the VM-shared late-spawn cleanup registry on this scheduler's
+    /// resident-independent state.
+    pub fn install_dist_spawn_cleanup_registry(&mut self, registry: Arc<DistSpawnCleanupRegistry>) {
+        self.dist_spawn_cleanup = registry;
+    }
+
+    /// Share this scheduler's VM-wide late-spawn cleanup registry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dist_spawn_cleanup_registry(&self) -> Arc<DistSpawnCleanupRegistry> {
+        Arc::clone(&self.dist_spawn_cleanup)
+    }
+
+    /// Set how many scheduler homes must apply node-down before quarantine
+    /// ends.
+    #[doc(hidden)]
+    pub fn set_dist_spawn_cleanup_scheduler_shards(&self, scheduler_shards: usize) {
+        assert!(scheduler_shards > 0, "a VM must have a scheduler home");
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            registry.entries.is_empty()
+                && registry.quarantined_peers.is_empty()
+                && registry.pending_quarantines.is_empty(),
+            "distributed-spawn cleanup topology must be configured before use"
+        );
+        registry.scheduler_shards = scheduler_shards;
+    }
+
+    /// Retire cleanup owned by a connection that went down before replying.
+    pub fn drop_dist_spawn_cleanup_for_node(&self, node: &NodeName) {
+        let scheduler_home = self.scheduler_home().unwrap_or(0);
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.entries.retain(|_, state| &state.peer_node != node);
+        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
+            homes.insert(scheduler_home);
+        }
+        release_completed_dist_spawn_quarantines(&mut registry);
+    }
+
     /// Claim the detached-state half of one exact scheduler resident close.
     ///
     /// Callers must prevalidate the complete resident and attachment
@@ -3119,6 +3166,17 @@ impl ProcessState {
         );
         drop(registry);
         self.dist_spawn_cleanup = Arc::new(DistSpawnCleanupRegistry::new(limit));
+    }
+
+    /// Number of retained cleanup records (tests and diagnostics).
+    #[must_use]
+    pub fn dist_spawn_cleanup_len(&self) -> usize {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
     }
 
     /// Retain detached distributed-spawn cleanup after requester teardown.
@@ -4345,6 +4403,46 @@ impl ProcessState {
             .map(|activity| activity.take_observation())
     }
 
+    /// Snapshot state-owned message-path counters after the owner stops.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn message_observation(&self) -> MessageSnapshot {
+        self.message_observation.snapshot()
+    }
+
+    /// Take and reset state-owned message-path counters after the owner stops.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn take_message_observation(&mut self) -> MessageSnapshot {
+        self.message_observation.take()
+    }
+
+    /// Snapshot route-authority counters owned by resident-independent state.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn route_authority_observation(
+        &self,
+    ) -> crate::authority_observation::ProcessAuthoritySnapshot {
+        let mut snapshot = crate::authority_observation::ProcessAuthoritySnapshot::default();
+        if let Some(outbox) = &self.cross_sched {
+            snapshot.merge_from(outbox.authority_observation.snapshot());
+        }
+        snapshot
+    }
+
+    /// Take route-authority counters owned by resident-independent state.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn take_route_authority_observation(
+        &mut self,
+    ) -> crate::authority_observation::ProcessAuthoritySnapshot {
+        let mut snapshot = crate::authority_observation::ProcessAuthoritySnapshot::default();
+        if let Some(outbox) = &self.cross_sched {
+            snapshot.merge_from(outbox.authority_observation.take());
+        }
+        snapshot
+    }
+
     /// Record one selective-receive candidate observation.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
@@ -4505,9 +4603,9 @@ impl ProcessState {
 
     /// Install the VM-wide cross-scheduler activity tracker.
     ///
-    /// Scheduler-set construction installs one shared tracker in every table.
-    /// Each table writes only its home cell. Bare process-table tests leave it
-    /// absent.
+    /// Reference scheduler-set fixtures install one shared tracker in every
+    /// standalone table. Each table writes only its home cell. Bare
+    /// process-table tests leave it absent.
     #[doc(hidden)]
     pub fn install_cross_sched_activity(&mut self, activity: Arc<CrossSchedulerActivity>) {
         if let Some(outbox) = &mut self.cross_sched {
@@ -5185,14 +5283,15 @@ pub struct ProcessTable {
     ///
     /// OTP: `erts_proc_notify_new_sig` is called after enqueueing a signal to
     /// wake a Waiting process. We approximate this by stashing the PID here so
-    /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
+    /// the scheduler can publish its resident-store wake at the end of the
+    /// time-slot.
     pub pending_wakeups: Vec<Pid>,
 
     /// Transient BEAM runners abandoned when their owning fiber exits.
     ///
-    /// The process table discovers ownership while it still has the fiber's
-    /// park state, but only the scheduler owns apply-result routes and can kill
-    /// the runner. The scheduler drains this queue at the next slot boundary.
+    /// The standalone reference table discovers ownership while it still has
+    /// the fiber's park state. Its harness drains this queue at the next slot
+    /// boundary because only the scheduler owns apply-result routes.
     pending_fiber_apply_cancels: Vec<Pid>,
 
     /// PIDs that may have scheduler-side pending work.
@@ -5822,18 +5921,23 @@ impl ReservedProcess {
         ));
     }
 
-    /// Configure one root native fiber before its active publication.
+    /// Mark one still-private native fiber pending its owner activation.
     ///
-    /// This is a runtime-admission preparation only. The parked status it
-    /// selects survives [`Self::into_runtime_admission`], which carries the
-    /// prepared process through unchanged; [`Self::publish`], the standalone
-    /// bare-table path, derives status from the publication phase instead and
-    /// would discard it. A fiber therefore never seats through `publish`.
+    /// This retains the admission's `Created` status. The exact fiber
+    /// attachment and resident are published together in `PendingSpawn`;
+    /// owner activation selects `TrapWaiting` only after the caller has
+    /// received the pending child.
     #[doc(hidden)]
-    pub fn prepare_native_fiber(&mut self) {
+    pub fn prepare_pending_native_fiber(&mut self) {
         self.process.flags.message_queue_data_off_heap = true;
         self.process.flags.is_fiber = true;
-        self.process.status = ProcessStatus::TrapWaiting;
+    }
+
+    /// Mark one still-private interpreter admission as a BEAM fiber.
+    #[doc(hidden)]
+    pub fn prepare_beam_fiber(&mut self) {
+        self.process.flags.message_queue_data_off_heap = true;
+        self.process.flags.is_fiber = true;
     }
 
     /// Configure the embedded BEAM boot driver before its first publication.
@@ -5953,9 +6057,9 @@ impl ReservedProcess {
             publication_phase,
             table_seat_authority: _,
         } = self;
-        // A reservation stays `Created` and intent-free until it publishes.
-        // `prepare_native_fiber` is the one preparation that selects a status,
-        // and it is admissible only through `into_runtime_admission`.
+        // A standalone reservation stays `Created` and intent-free until it
+        // publishes. Runtime Store admission owns any execution-specific
+        // status transition.
         debug_assert_eq!(
             process.status,
             ProcessStatus::Created,
@@ -5991,15 +6095,14 @@ impl ReservedProcess {
     }
 }
 
-/// How this process table reaches sibling scheduler inboxes.
+/// How the standalone reference process table reaches sibling inboxes.
 ///
-/// A [`ProcessTable`] is per-scheduler. A send/signal whose target pid is owned
-/// by a *different* scheduler cannot touch that scheduler's table directly
-/// (`&mut self` single-owner). The outbox carries one [`Sender`] per scheduler,
-/// indexed by home id, plus a resolver that maps a target pid to its home id.
-/// The owning scheduler enqueues a [`CrossSchedSignal`] onto the home sibling's
-/// inbox; that sibling drains it at its next slot boundary
-/// (`drain_scheduler_inbox`) and applies it under its own `&mut`.
+/// A reference [`ProcessTable`] is per scheduler. A send or signal whose target
+/// pid belongs to a different table cannot touch that table directly. The
+/// outbox carries one [`Sender`] per scheduler plus a resolver from target pid
+/// to home id. The sibling reference harness drains the signal under its own
+/// mutable table authority. Production schedulers instead route into their
+/// Store-backed owners.
 ///
 /// A one-scheduler runtime installs no outbox. The resolver is held as a boxed
 /// function so placement policy and layer-7 scheduler
@@ -6239,12 +6342,83 @@ impl ProcessState {
                 | ResolvedPidRouteState::Active { home } => Some(home),
                 ResolvedPidRouteState::Moving { .. } => None,
             },
-            Err(_) => Some((outbox.home_of)(pid)),
+            Err(PidMigrationError::NotLive | PidMigrationError::RoutesDisabled) => {
+                Some((outbox.home_of)(pid))
+            }
+            Err(
+                PidMigrationError::ForeignPid
+                | PidMigrationError::MissingRoute
+                | PidMigrationError::NotActive
+                | PidMigrationError::StaleGeneration
+                | PidMigrationError::StaleEpoch
+                | PidMigrationError::StaleSource
+                | PidMigrationError::StaleDestination
+                | PidMigrationError::SameDestination
+                | PidMigrationError::HomeOutOfRange
+                | PidMigrationError::RouteEpochExhausted
+                | PidMigrationError::CorruptState,
+            ) => None,
         }
     }
 
     pub fn try_route_nonresident_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         self.route_nonresident_cross_sched(signal).handled()
+    }
+
+    /// Stage one ready-link to the exact parent generation observed when a
+    /// native child request was issued.
+    ///
+    /// The scheduler-local resident owner reserves the child's link-set seat
+    /// before calling this state-only half. This method revalidates the pinned
+    /// route, admits the reverse link through that generation's producer, and
+    /// posts the matching routed wake. It returns the exact parent PID only
+    /// after the sibling half is irrevocably admitted.
+    #[doc(hidden)]
+    pub fn stage_exact_ready_link(
+        &self,
+        child: &Pid,
+        observed_parent: ResolvedPidRoute,
+    ) -> Option<Pid> {
+        let parent = observed_parent.key().pid().clone();
+        if child == &parent
+            || child.local_parts(&self.identity_domain).is_none()
+            || parent.local_parts(&self.identity_domain).is_none()
+        {
+            return None;
+        }
+        let current_parent = match self.re_resolve_pid_route(&observed_parent) {
+            crate::PidRouteRelation::Current => observed_parent,
+            crate::PidRouteRelation::Superseded { current } => current,
+            crate::PidRouteRelation::NotLive
+            | crate::PidRouteRelation::StaleGeneration
+            | crate::PidRouteRelation::StaleProducer
+            | crate::PidRouteRelation::FutureEpoch
+            | crate::PidRouteRelation::CorruptTransition
+            | crate::PidRouteRelation::UnexpectedMoving => return None,
+        };
+        if !matches!(current_parent.state(), ResolvedPidRouteState::Active { .. }) {
+            return None;
+        }
+        let outbox = self.cross_sched.as_ref()?;
+        outbox.routed_senders.as_ref()?;
+        let wake_home = outbox
+            .staged_wake_home(&current_parent)
+            .expect("an exact Active ready-link route has a wake home");
+        if !current_parent
+            .producer()
+            .stage_relationship_signal(Signal::Link {
+                from: child.clone(),
+            })
+        {
+            return None;
+        }
+        outbox.record_activity();
+        outbox.record_delivery_stage();
+        assert!(
+            outbox.post_routed_wake(wake_home, current_parent),
+            "an admitted ready link lost its exact-route wake lane"
+        );
+        Some(parent)
     }
 
     fn route_nonresident_cross_sched(&self, signal: CrossSchedSignal) -> CrossSchedRouteOutcome {
@@ -7090,9 +7264,8 @@ impl ProcessTable {
         self.os_signal_inbox.subscribe(pid, sig_name);
     }
 
-    /// Whether the scheduler has OS-signal watchers to arm. Cheap
-    /// enough to sit in the fast-resume gate; `true` forces a normal slot so the
-    /// arm is serviced.
+    /// Whether the scheduler has OS-signal watchers to arm. A `true` result
+    /// keeps the ordinary slot boundary active so the arm is serviced.
     pub fn has_pending_signal_arms(&self) -> bool {
         self.os_signal_inbox.has_pending_arms()
     }
@@ -8683,9 +8856,9 @@ impl ProcessTable {
 
     /// Install the VM-wide cross-scheduler activity tracker.
     ///
-    /// Scheduler-set construction installs one shared tracker in every table.
-    /// Each table writes only its home cell. Bare process-table tests leave it
-    /// absent.
+    /// Production scheduler-set construction installs one shared tracker in
+    /// every `ProcessState`. This standalone `ProcessTable` wrapper composes the
+    /// same state for reference and test use; bare table tests leave it absent.
     pub fn install_cross_sched_activity(&mut self, activity: Arc<CrossSchedulerActivity>) {
         if let Some(outbox) = &mut self.cross_sched {
             outbox.activity = Some(activity);
@@ -10510,9 +10683,9 @@ impl ProcessTable {
     ///
     /// Does NOT change the process status. Wakeup (re-enqueueing into the
     /// scheduler run queue) is the scheduler's responsibility: the scheduler
-    /// inspects `ctx.wakeups` after each slot and calls `pool.wake` for any
-    /// `Waiting` process that has a pending message. This keeps `ProcessTable`
-    /// free of scheduler coupling.
+    /// inspects `ctx.wakeups` after each slot and publishes resident-store lane
+    /// membership for any `Waiting` process that has a pending message. This
+    /// keeps `ProcessTable` free of scheduler coupling.
     ///
     /// Use [`Self::send_with_token`] when the caller has a live seq_trace token
     /// (i.e. from `deliver_send` / `bif_send` paths).
@@ -11026,9 +11199,9 @@ impl ProcessTable {
     /// only when the receiver was actually parked. A Runnable / Running process is
     /// already scheduled (or about to be) and will pick up the message at its next
     /// signal drain; pushing into `pending_wakeups` for it would just feed the
-    /// scheduler an entry whose `wake` is a no-op against the queue-membership
-    /// guard in `Pool::wake` (Pool dedup absorbs the hazard either way; this is the
-    /// cycle-saving half). Shared by every `deliver_external*` door.
+    /// owner a redundant wake nomination. The resident store's membership
+    /// transition is idempotent, but avoiding the nomination saves the extra
+    /// lookup. Shared by every `deliver_external*` door.
     fn wake_external_delivery(&mut self, target: &Pid) {
         let Some(key) = self.packed_local_pid_key(target) else {
             return;
@@ -12492,10 +12665,10 @@ impl ProcessTable {
     }
 
     /// Whether this worker's timer wheel has a timer whose deadline has ARRIVED
-    /// (`peek_earliest_deadline() <= now`), the R2c deadline-aware liveness the
-    /// scheduler fast-resume gate and the JIT native-resume gate share. A
-    /// far-future timer (a `gen_server:call` timeout, a net_kernel ticktime) is
-    /// NOT due and returns `false`.
+    /// (`peek_earliest_deadline() <= now`), the deadline-aware liveness fact an
+    /// ordinary scheduler boundary uses before parking. A far-future timer (a
+    /// `gen_server:call` timeout, a net_kernel ticktime) is NOT due and returns
+    /// `false`.
     ///
     /// Cost: `now_ms()` (a vDSO monotonic read) is consulted ONLY when a timer
     /// is on the wheel; the common timer-free slot short-circuits at
@@ -14700,6 +14873,36 @@ mod tests {
             Some(0),
             "restoration exposes the exact Active owner again"
         );
+        owner.exit_process(&target, ExitReason::Normal);
+    }
+
+    #[test]
+    fn live_pid_without_route_has_no_coordination_static_fallback() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = sibling_table(&owner, atoms);
+        let target = owner.try_spawn(SpawnOpts::default()).unwrap();
+        let (owner_tx, _owner_rx) = Channel::<CrossSchedSignal>::new();
+        let (sibling_tx, _sibling_rx) = Channel::<CrossSchedSignal>::new();
+        owner.install_cross_sched_outbox(
+            0,
+            vec![owner_tx.clone(), sibling_tx.clone()],
+            Box::new(|_| 0),
+        );
+        sibling.install_cross_sched_outbox(1, vec![owner_tx, sibling_tx], Box::new(|_| 0));
+        let inbox_directory = owner.pid_directory_handle().enable_inbox_routes();
+        owner.install_inbox_directory(Arc::clone(&inbox_directory));
+        sibling.install_inbox_directory(inbox_directory);
+
+        assert_eq!(
+            sibling.coordination_owner_home(&target),
+            None,
+            "a live generation missing its route must fail closed"
+        );
+        assert!(!sibling.home_is_local(&target));
+
         owner.exit_process(&target, ExitReason::Normal);
     }
 

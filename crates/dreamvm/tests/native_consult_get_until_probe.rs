@@ -117,10 +117,10 @@ fn runtime() -> Runtime {
 /// bytecode (it has none) while it waits for device replies.
 fn park(sched: &mut Scheduler, pid: &DreamPid) {
     sched
-        .process_table_mut()
-        .get_mut(pid)
-        .expect("process alive")
-        .status = ProcessStatus::Waiting;
+        .test_with_resident_mut_rescheduled(pid, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("process alive");
 }
 
 /// `{Mref, {ok, DevicePid}}` -> the device pid.
@@ -157,16 +157,18 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> Opt
     for _ in 0..tries {
         let _ = sched.run_one();
         let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
+            .test_with_resident(caller, |process| !process.inbox.message_is_empty())
             .unwrap_or(false);
         if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
+            let message = sched
+                .test_with_resident_mut_preserving_membership(caller, |process| {
+                    match process.inbox.try_receive(|_| true) {
+                        RecvResult::Consumed(message) => Some(message),
+                        _ => None,
+                    }
+                })
                 .expect("caller alive");
-            if let RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
+            if let Some(msg) = message {
                 return Some(msg);
             }
         }
@@ -213,8 +215,7 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     let incarnation = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .begin_distribution_incarnation()
         .expect("reserve test distribution incarnation");
     let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
@@ -223,8 +224,7 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
     )
     .expect("reserve exact test identity");
     sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .activate_distribution(&incarnation, &mut reservation)
         .expect("activate test distribution identity");
     // The transient get_until applier autoloads `io_lib` / `erl_scan` off the
@@ -242,25 +242,21 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
     .expect("test process capacity");
     let _ = sched.run_one(); // drain HostOp::Register so file_server_2 resolves
     assert_eq!(
-        sched
-            .process_table()
-            .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0)),
+        sched.test_with_resident_ops(|residents| {
+            residents.whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
+        }),
         Some(RegName::Pid(supervisor_pid.clone())),
         "file_server_2 must register to the native supervisor pid"
     );
 
     // The caller process: parks on the open reply and the io_reply.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    let caller = sched
-        .process_table()
-        .resident_pid(&caller_pid)
-        .expect("caller remains resident");
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
+    let caller = caller_pid.clone();
     park(&mut sched, &caller_pid);
 
     // ---- Open the file through the native host -> a device pid -------------
     let open_mref = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_ref([1, 0, 0])
         .expect("3-word ref");
     let open_mref_key = open_mref.clone();
@@ -278,23 +274,21 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
     ]);
     assert!(
         sched
-            .process_table_mut()
-            .send(&supervisor_pid, open_envelope),
+            .test_with_resident_ops(|residents| { residents.send(&supervisor_pid, open_envelope) }),
         "open envelope must enqueue into file_server_2's mailbox"
     );
     let open_reply =
         poll_for_reply(&mut sched, &caller_pid, 400).expect("open reply must reach the caller");
     let device_pid = extract_open_ok_pid(&open_reply, &open_mref_key);
     assert!(
-        sched.process_table().owns(&device_pid),
-        "the device pid must have a live ProcessTable mailbox slot"
+        sched.test_contains_resident(&device_pid),
+        "the device pid must have a live resident mailbox"
     );
 
     // ---- Drive one get_until ----------------------------------------------
     park(&mut sched, &caller_pid);
     let reply_as = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_ref([2, 0, 0])
         .expect("3-word ref");
     let reply_as_key = reply_as.clone();
@@ -313,7 +307,7 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
         ]),
     ]);
     assert!(
-        sched.process_table_mut().send(&device_pid, get_until_req),
+        sched.test_with_resident_ops(|residents| residents.send(&device_pid, get_until_req)),
         "get_until io_request must enqueue into the device pid's mailbox"
     );
 

@@ -22,24 +22,24 @@
 //!
 //! # Why a pumped scheduler
 //!
-//! Every pg scope is a real process in a real `ProcessTable`: scope creation is
+//! Every pg scope is a real process in a scheduler resident Store: scope creation is
 //! a `SpawnChildRequest` round-trip, and the scope name is bound by a `HostOp`.
 //! Both need something draining them, and the test thread cannot do it while it
 //! is blocking on a host query, so a pump thread owns the scheduler.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
-use dreamvm_distribution::{apply_events_to_table, collect_dist_events};
+use dreamvm_distribution::collect_dist_events;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
 use dreamvm_node::DreamNode;
-use dreamvm_resources::DistInbox;
+use dreamvm_resources::{DistEvent, DistInbox};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term, VmIdentityDomain};
 use erly_erldist_tokio::DistMessage;
@@ -53,58 +53,97 @@ const HOST_NODE: &str = "dream@127.0.0.1";
 const COOKIE: &str = "test_cookie";
 const SCOPE: &str = "pg";
 
-/// A real [`Scheduler`] driven by a background thread for as long as this value
-/// lives, with its process table reachable from the test thread.
+enum SchedulerCommand {
+    ApplyDistEvents(Vec<DistEvent>, std::sync::mpsc::SyncSender<()>),
+    NameIsBound(AtomIndex, std::sync::mpsc::SyncSender<bool>),
+    Stop,
+}
+
+struct SchedulerHandles {
+    wiring: PgSchedulerWiring,
+    identity_domain: VmIdentityDomain,
+    atom_table: Arc<AtomTable>,
+}
+
+/// A real [`Scheduler`] constructed, driven, observed, and dropped on one
+/// background thread for as long as this value lives.
 struct PumpedScheduler {
-    scheduler: Arc<Mutex<Scheduler>>,
-    stop: Arc<AtomicBool>,
+    command: Sender<SchedulerCommand>,
+    wiring: PgSchedulerWiring,
+    identity_domain: VmIdentityDomain,
+    atom_table: Arc<AtomTable>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PumpedScheduler {
     fn start() -> Self {
-        let scheduler = Arc::new(Mutex::new(Scheduler::new(
-            AtomTable::default(),
-            BifTable::new(),
-        )));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pump = Arc::clone(&scheduler);
-        let pump_stop = Arc::clone(&stop);
+        let (command, commands) = channel();
+        let (handles_tx, handles_rx) = sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("pg-wiring-scheduler-pump".to_owned())
             .spawn(move || {
-                while !pump_stop.load(Ordering::Relaxed) {
-                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+                handles_tx
+                    .send(SchedulerHandles {
+                        wiring: PgSchedulerWiring::from_scheduler(&scheduler),
+                        identity_domain: scheduler.vm_identity_domain().clone(),
+                        atom_table: scheduler.arc_atom_table(),
+                    })
+                    .expect("send pg scheduler handles");
+                loop {
+                    while let Ok(command) = commands.try_recv() {
+                        match command {
+                            SchedulerCommand::ApplyDistEvents(events, reply) => {
+                                scheduler.apply_dist_events(events);
+                                let _ = reply.send(());
+                            }
+                            SchedulerCommand::NameIsBound(name, reply) => {
+                                let bound = scheduler.test_with_resident_ops(|residents| {
+                                    residents.whereis_name(&name).is_some()
+                                });
+                                let _ = reply.send(bound);
+                            }
+                            SchedulerCommand::Stop => return,
+                        }
+                    }
+                    let result = scheduler.run_one();
                     // `Drained` is "nothing runnable right now", not "nothing
-                    // left to do" -- the reply may still be in flight on a
-                    // tokio worker -- so it only stops the spin.
+                    // left to do". A reply may still be in flight on a Tokio
+                    // worker, so it only stops the spin.
                     if matches!(result, RunResult::Drained) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
             })
             .expect("pg wiring scheduler pump thread spawns");
+        let handles = handles_rx.recv().expect("receive pg scheduler handles");
         Self {
-            scheduler,
-            stop,
+            command,
+            wiring: handles.wiring,
+            identity_domain: handles.identity_domain,
+            atom_table: handles.atom_table,
             thread: Some(thread),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Scheduler> {
-        self.scheduler.lock().expect("pg test scheduler mutex")
-    }
-
     fn wiring(&self) -> PgSchedulerWiring {
-        PgSchedulerWiring::from_scheduler(&self.lock())
+        self.wiring.clone()
     }
 
     fn identity_domain(&self) -> VmIdentityDomain {
-        self.lock().process_table().identity_domain().clone()
+        self.identity_domain.clone()
     }
 
     fn atom_table(&self) -> Arc<AtomTable> {
-        self.lock().arc_atom_table()
+        Arc::clone(&self.atom_table)
+    }
+
+    fn apply_dist_events(&self, events: Vec<DistEvent>) {
+        let (reply, reply_rx) = sync_channel(0);
+        self.command
+            .send(SchedulerCommand::ApplyDistEvents(events, reply))
+            .expect("pg scheduler command lane remains open");
+        reply_rx.recv().expect("pg scheduler applies dist events");
     }
 
     /// Block until the pg host has bound `SCOPE` to its scope process, so an
@@ -112,12 +151,11 @@ impl PumpedScheduler {
     fn await_scope_name(&self, atom_table: &AtomTable) {
         let scope_idx = atom_table.intern(SCOPE).expect("intern scope name");
         for _ in 0..500 {
-            if self
-                .lock()
-                .process_table()
-                .whereis_name(&scope_idx)
-                .is_some()
-            {
+            let (reply, reply_rx) = sync_channel(0);
+            self.command
+                .send(SchedulerCommand::NameIsBound(scope_idx.clone(), reply))
+                .expect("pg scheduler command lane remains open");
+            if reply_rx.recv().expect("pg scheduler answers name query") {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -128,7 +166,7 @@ impl PumpedScheduler {
 
 impl Drop for PumpedScheduler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.command.send(SchedulerCommand::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -245,12 +283,7 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
             collect_dist_events(&reg_send, &atom_table, &dist_tx, &peer_node).unwrap(),
             "REG_SEND to the scope name must enter the retained inbox"
         );
-        let outcome = apply_events_to_table(
-            dist_rx.drain(),
-            sched.lock().process_table_mut(),
-            &atom_table,
-        );
-        assert_eq!(outcome.delivered, 1, "scope-name delivery must resolve");
+        sched.apply_dist_events(dist_rx.drain());
         // The pump drives the scope process: it drains its mailbox and forwards
         // each term into the host task.
     }
@@ -382,8 +415,8 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
-    // The scheduler is built first so its process table -- and its identity
-    // domain -- is the node's, which is also what the pg host binds to.
+    // The scheduler is built first so its resident Store and identity domain
+    // belong to the node, which is also what the pg host binds to.
     let sched = PumpedScheduler::start();
     let atom_table = sched.atom_table();
     let identity_domain = sched.identity_domain();

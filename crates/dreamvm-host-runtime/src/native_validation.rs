@@ -55,7 +55,7 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
 
 /// Capture one owned resident identity for boot-time protected ETS reads.
 ///
-/// The existing semantic resident snapshot preserves the process table's
+/// The existing semantic resident snapshot preserves the resident store's
 /// iteration order. It transiently clones every resident pid even though ETS
 /// needs only the first identity. Validation runs once before readiness, so
 /// this bounded cold cost avoids adding a parallel first-resident operation.

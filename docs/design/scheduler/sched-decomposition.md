@@ -21,20 +21,22 @@ The BEAM scheduler is composed from three ownership layers:
 Arc<Environment>                 shared by every scheduler in one VM
         |
 Scheduler                       owned by one scheduler thread
-  |- ProcessKernel              process lifecycle and native hosts
-  |- Pool<LatencyPolicy>        BEAM tasks and run queues
+  |- ProcessKernel              process state and resident authority
+  |    |- ProcessState          resident-independent process services
+  |    `- ResidentStore         resident bodies, BEAM tasks, and run lanes
   |- SchedulerIo                scheduler-local ports and inbox receivers
   `- ControllerSet              OTP boot and application services
         |
-Process + Task                  one lifecycle record and one execution record
+ResidentBody                    one process and one execution association
 ```
 
-`Environment` is shared. The process table, run queue, receiving channel
-halves, port table, and slot caches are scheduler-local. Static non-base
-placement is VM-shared coordination state, while each resident and its queue
-token remain owned by one fixed scheduler. Code outside the owner thread
-communicates with a scheduler through typed inboxes rather than borrowing its
-process table.
+`Environment` is shared. `ProcessKernel` owns one `ProcessState` and one
+`ResidentStore`. The Store owns each boxed process body, its optional BEAM
+`Task`, and its sole lane membership. Receiving channel halves, the port table,
+and slot caches remain scheduler-local. Static non-base placement is VM-shared
+coordination state, while each resident remains owned by one fixed scheduler.
+Code outside the owner thread communicates through typed inboxes rather than
+borrowing resident storage.
 
 ## Where code lives
 
@@ -45,7 +47,7 @@ process table.
 | BEAM scheduler shell | `beam.rs` | Construction, public scheduler accessors, and composition of the subsystems below. |
 | Shared VM state | `environment.rs`, `module_registry.rs`, `autoload.rs` | Atoms, BIF tables, code, ETS, registries, configuration, and code-load coordination. |
 | Slot execution | `run_loop/` | Boundary drains, interpreter dispatch, result handling, exit policy, and module-load completion. |
-| Runnable work | `pool.rs`, `queue.rs`, `task.rs` | Priority queues, queue membership, and interpreter task state. |
+| Resident and runnable work | `resident_store.rs`, `task.rs` | Stable resident slots, intrusive priority lanes, exact leases, and interpreter task state. |
 | Scheduler-local I/O | `io.rs` | Port ownership and the receiving sides of distribution and runtime channels. |
 | OTP services | `controllers/` | Boot executor, application controller, and embedded runtime fixtures. |
 | Sibling coordination | `scheduler_set.rs`, `routing.rs`, `affinity.rs` | Scheduler construction, fixed-residency routing, static placement, and affinity policy. |
@@ -66,7 +68,8 @@ scheduler-owned state. A normal slot:
 - selects one runnable process and runs a bounded reduction slot;
 - applies the result, accounts reductions, performs boundary GC, and handles
   lifecycle cleanup; and
-- publishes any wakeups or migrations produced by that work.
+- consumes the lease into one close, park, or queue disposition and publishes
+  resulting wakeups.
 
 Keep I/O, parsing, long native work, and waits away from this thread. Their
 completion returns through a typed inbox and is applied at a later boundary.
@@ -80,11 +83,11 @@ When adding scheduler state, decide its owner before choosing its type:
 - VM-wide immutable or internally synchronized state belongs in
   `Environment`.
 - State touched only by one scheduler thread belongs on `Scheduler`,
-  `ProcessKernel`, `SchedulerIo`, or `Pool`.
-- Process lifecycle state belongs on the single `Process` record; interpreter
-  execution state belongs on its `Task`.
+  `ProcessKernel`, `ResidentStore`, or `SchedulerIo`.
+- Process lifecycle and execution state belong in one `ResidentBody` cohort.
+  A BEAM resident's interpreter state remains in its Store-owned `Task`.
 - Off-thread producers need a typed request and a wake edge, not a shared
-  mutable process table.
+  mutable resident store.
 - Process removal must use the scheduler termination seam so links, monitors,
   ports, resources, native routes, ETS ownership, and tracing are cleaned up in
   one place.

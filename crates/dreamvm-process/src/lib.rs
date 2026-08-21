@@ -1,9 +1,10 @@
 //! BEAM process lifecycle and process-to-process coordination.
 //!
 //! This crate owns each process's lifecycle record, heap, unified inbox,
-//! flags, links, monitors, timers, and native park state, and provides the
-//! per-scheduler [`ProcessTable`] that coordinates spawn, message delivery,
-//! static scheduler placement, registered names, aliases, and exit cleanup.
+//! flags, links, monitors, timers, and native park state. [`ProcessState`]
+//! supplies the resident-independent authority production schedulers compose
+//! with their resident Store. [`ProcessTable`] is the standalone reference
+//! composition of those process semantics.
 //!
 //! Most application authors do not use this crate directly. The application
 //! API called `Node` is provided by `dreamvm-native` and is obtained from
@@ -13,9 +14,9 @@
 //!
 //! # Example
 //!
-//! A process table is the per-scheduler home for resident processes.
-//! Constructing one performs no I/O; spawn, send, link, monitor, and exit
-//! run through it as synchronous table operations.
+//! A process table is the standalone process-layer reference owner.
+//! Constructing one performs no I/O; spawn, send, link, monitor, and exit run
+//! through it as synchronous operations over its own resident records.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -26,8 +27,8 @@
 //! let atoms = Arc::new(AtomTable::default());
 //! let mut table = ProcessTable::new(atoms);
 //!
-//! // Spawn installs the lifecycle record and returns the new pid. The
-//! // owning scheduler then creates the run-queue task for it.
+//! // Spawn installs the complete standalone lifecycle record and returns the
+//! // new pid.
 //! let _child = table.spawn(SpawnOpts::default());
 //! ```
 //!
@@ -54,8 +55,10 @@
 //!
 //! # Main entry points
 //!
-//! - [`ProcessTable`]: the per-scheduler lifecycle coordinator (spawn, send,
-//!   link, monitor, exit, names, aliases, timers, placement).
+//! - [`ProcessState`]: resident-independent names, aliases, timers, placement,
+//!   and cross-owner process coordination.
+//! - [`ProcessTable`]: the standalone reference backend for complete process
+//!   lifecycle operations.
 //! - [`Process`]: the per-process lifecycle record (heap, inbox, flags,
 //!   links, monitors, status).
 //! - [`Inbox`]: the arrival-ordered message and signal queue.

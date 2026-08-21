@@ -3,7 +3,7 @@
 //! The highest-risk seam of the R6 cardinality flip is cross-thread signal
 //! delivery: a process on scheduler A sends to a pid owned by scheduler B, the
 //! send routes onto B's cross-scheduler inbox, and B drains + delivers it under
-//! its own `&mut ProcessTable` -- across a real OS-thread boundary. This test
+//! its own Store-backed resident callback across a real OS-thread boundary. This test
 //! exercises that path with `N` real threads driving `N` real `Scheduler`s
 //! built by [`SchedulerSet`], asserting the BEAM-compat invariants the design
 //! names (multi-scheduler-runtime.md "Acceptance"):
@@ -24,9 +24,10 @@
 //! # Why this drives the transport directly rather than bytecode
 //!
 //! The cross-thread *delivery mechanism* is independent of what bytecode a
-//! process runs: the inbox carries a `CrossSchedSignal::Send`, the drain calls
-//! `table.send` + queues a wakeup. We seed parked receiver processes (a real
-//! `recv`-loop fixture so they are genuine table entries with mailboxes) and
+//! process runs: the inbox carries a `CrossSchedSignal::Send`, the drain applies
+//! callback-backed resident delivery and queues a wakeup. We seed parked
+//! receiver processes (a real `recv`-loop fixture so they are genuine Store
+//! residents with mailboxes) and
 //! route sends to them across schedulers; the assertion is on mailbox contents
 //! after each owning scheduler drains. This isolates the R6 seam (cross-thread
 //! routing + drain) from interpreter semantics, which the existing single-
@@ -38,6 +39,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_process::ExitReason;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{Pid as DreamPid, Term};
 
@@ -50,7 +52,7 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 
 /// A module whose single 0-arity function blocks forever in `receive` -- a
 /// genuine parked receiver with a real mailbox. We never need it to *run* the
-/// receive clause; we only need a live table entry that cross-scheduler `Send`
+/// receive clause; we only need a live resident that cross-scheduler `Send`
 /// signals deliver into. The `Wait` opcode parks the process.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     use dreamvm_ir::Register;
@@ -61,7 +63,7 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     let func_name = atoms.intern("loop").expect("intern function name");
     // A receive that never removes a message: LoopRec with no match path that
     // returns -> Wait -> back to LoopRec. The process parks Waiting on first
-    // entry (empty mailbox) and stays a live table entry with a mailbox that
+    // entry (empty mailbox) and stays a live resident with a mailbox that
     // cross-scheduler `Send` signals accumulate into. We never assert it runs
     // the receive clause; the test reads the mailbox directly.
     let instructions = vec![
@@ -172,27 +174,12 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     );
     assert_eq!(set.len(), N);
 
-    // Seed receivers on each scheduler and record their actual placement.
-    let mut schedulers = set.into_schedulers();
-    let mut receivers_by_sched: Vec<Vec<DreamPid>> = Vec::with_capacity(N);
-    for (k, sched) in schedulers.iter_mut().enumerate() {
-        let pids = spawn_parked_receivers(sched, &format!("s{k}"), RECEIVERS_PER_SCHED);
-        {
-            let mut map = placement.lock().expect("placement map poisoned");
-            for p in &pids {
-                map.insert(local_pid_key(p, sched.vm_identity_domain()), k);
-            }
-        }
-        receivers_by_sched.push(pids);
-    }
-
-    // The full set of (home_index, pid) targets, so each producer thread can
-    // route to every receiver not owned by itself.
-    let all_targets: Vec<(usize, DreamPid)> = receivers_by_sched
-        .iter()
-        .enumerate()
-        .flat_map(|(k, pids)| pids.iter().map(move |p| (k, p.clone())))
-        .collect();
+    // Move every unclaimed scheduler first. Each owner then admits and parks
+    // its own receivers, publishes their exact placement, and waits until all
+    // siblings have done the same before any producer starts routing.
+    let schedulers = set.into_schedulers();
+    let receivers_by_sched = Arc::new(std::sync::Mutex::new(vec![Vec::new(); N]));
+    let receivers_ready = Arc::new(std::sync::Barrier::new(N));
 
     // Barrier-free producer/consumer: each thread runs a loop that (a) routes
     // its remaining sends to sibling-owned receivers and (b) drains its own
@@ -205,15 +192,37 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
     let mut handles = Vec::with_capacity(N);
     for (home, mut sched) in schedulers.into_iter().enumerate() {
-        let targets = all_targets.clone();
+        let placement = Arc::clone(&placement);
+        let receivers_by_sched = Arc::clone(&receivers_by_sched);
+        let receivers_ready = Arc::clone(&receivers_ready);
         let producers_done = Arc::clone(&producers_done);
         let handle = std::thread::Builder::new()
             .name(format!("stress-sched-{home}"))
             .spawn(move || {
+                let resident_baseline = sched.test_resident_count();
+                let local_receivers =
+                    spawn_parked_receivers(&mut sched, &format!("s{home}"), RECEIVERS_PER_SCHED);
+                {
+                    let mut map = placement.lock().expect("placement map poisoned");
+                    for pid in &local_receivers {
+                        map.insert(local_pid_key(pid, sched.vm_identity_domain()), home);
+                    }
+                }
+                receivers_by_sched.lock().expect("receiver map poisoned")[home] =
+                    local_receivers.clone();
+                receivers_ready.wait();
+                let targets: Vec<(usize, DreamPid)> = receivers_by_sched
+                    .lock()
+                    .expect("receiver map poisoned")
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(owner, pids)| pids.iter().map(move |pid| (owner, pid.clone())))
+                    .collect();
+
                 // Producer: route MSGS_PER_PAIR sends to every receiver NOT owned
                 // by this scheduler. The message payload encodes (home, seq) so
                 // the consumer can verify per-sender FIFO. We route via the
-                // scheduler's table outbox (the exact bif_send cross-sched arm).
+                // scheduler's exact cross-scheduler route (the bif_send sibling arm).
                 for (target_home, target) in &targets {
                     if *target_home == home {
                         continue; // skip self-owned receivers
@@ -222,15 +231,12 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                         // payload = home * 1_000_000 + seq, decodable by the
                         // consumer for FIFO + provenance checks.
                         let payload = (home as i64) * 1_000_000 + seq as i64;
-                        let routed =
-                            sched
-                                .process_table()
-                                .try_route_cross_sched(CrossSchedSignal::Send {
-                                    target: target.clone(),
-                                    msg: dreamvm_term::OffHeapTerm::detach(&Term::from(payload)),
-                                    token: dreamvm_sched::StagedToken::Preserve,
-                                    priority: false,
-                                });
+                        let routed = sched.test_try_route_cross_sched(CrossSchedSignal::Send {
+                            target: target.clone(),
+                            msg: dreamvm_term::OffHeapTerm::detach(&Term::from(payload)),
+                            token: dreamvm_sched::StagedToken::Preserve,
+                            priority: false,
+                        });
                         assert!(routed, "a sibling-owned send must route through the inbox");
                     }
                     // Interleave drains so our own inbox does not grow unbounded
@@ -258,8 +264,44 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                         break;
                     }
                 }
-                // Hand the scheduler back so the test can inspect mailboxes.
-                sched
+                // Snapshot owned mailbox values, then destroy the claimed
+                // scheduler on the same thread that drove it.
+                let snapshots = local_receivers
+                    .iter()
+                    .map(|pid| {
+                        let messages = sched
+                            .test_with_resident(pid, |process| process.inbox.peek_all())
+                            .expect("receiver still lives on its scheduler");
+                        let payloads = messages
+                            .into_iter()
+                            .map(|message| match message.view() {
+                                dreamvm_term::ReprView::Int(value) => value,
+                                other => {
+                                    panic!("mailbox payload must be an integer, got {other:?}")
+                                }
+                            })
+                            .collect();
+                        (pid.clone(), payloads)
+                    })
+                    .collect::<Vec<_>>();
+                for pid in &local_receivers {
+                    sched.terminate_process(pid, ExitReason::Kill);
+                    assert!(!sched.test_contains_resident(pid));
+                    assert_eq!(sched.migration_override().get(pid), None);
+                }
+                assert_eq!(sched.test_resident_count(), resident_baseline);
+                {
+                    let mut map = placement.lock().expect("placement map poisoned");
+                    for pid in &local_receivers {
+                        assert_eq!(
+                            map.remove(&local_pid_key(pid, sched.vm_identity_domain())),
+                            Some(home),
+                            "the test resolver retires each exact local row"
+                        );
+                    }
+                }
+                drop(sched);
+                snapshots
             })
             .expect("spawn stress scheduler thread");
         handles.push(handle);
@@ -267,7 +309,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
 
     // Join all threads -- this is the no-deadlock assertion (a hung thread never
     // joins and the test times out).
-    let final_scheds: Vec<Scheduler> = handles
+    let snapshots_by_sched: Vec<Vec<(DreamPid, Vec<i64>)>> = handles
         .into_iter()
         .map(|h| h.join().expect("stress scheduler thread panicked"))
         .collect();
@@ -278,13 +320,8 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // the scheduler that spawned it.
     let expected_per_receiver = (N - 1) * MSGS_PER_PAIR;
     let mut total_delivered = 0usize;
-    for (k, sched) in final_scheds.iter().enumerate() {
-        for pid in &receivers_by_sched[k] {
-            let proc = sched
-                .process_table()
-                .get(pid)
-                .expect("receiver still lives on its scheduler");
-            let msgs = proc.inbox.peek_all();
+    for (k, snapshots) in snapshots_by_sched.iter().enumerate() {
+        for (pid, msgs) in snapshots {
             assert_eq!(
                 msgs.len(),
                 expected_per_receiver,
@@ -299,11 +336,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
             // arrival order, the BEAM message-order invariant under concurrency.
             let mut last_seq_by_sender: std::collections::HashMap<i64, i64> =
                 std::collections::HashMap::new();
-            for m in &msgs {
-                let payload = match m.view() {
-                    dreamvm_term::ReprView::Int(n) => n,
-                    other => panic!("mailbox payload must be an integer, got {other:?}"),
-                };
+            for payload in msgs {
                 let sender = payload / 1_000_000;
                 let seq = payload % 1_000_000;
                 if let Some(prev) = last_seq_by_sender.insert(sender, seq) {
@@ -322,6 +355,10 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
         total_delivered, expected_total,
         "total delivered messages must equal total routed (no loss/dup across \
          {N} threads): expected {expected_total}, got {total_delivered}"
+    );
+    assert!(
+        placement.lock().expect("placement map poisoned").is_empty(),
+        "every detached fixture placement row retires with its resident"
     );
 }
 

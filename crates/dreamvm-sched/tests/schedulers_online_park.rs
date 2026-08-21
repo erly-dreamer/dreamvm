@@ -9,11 +9,21 @@ use std::sync::atomic::Ordering;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::{ProcessStatus, SpawnIntent};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register, lower,
+};
+use dreamvm_process::ProcessStatus;
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("fixture atom cap")
+    }
+}
 
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     let module_name = atoms
@@ -91,10 +101,8 @@ fn spawn_parked_receiver(scheduler: &mut Scheduler, suffix: &str) -> dreamvm_ter
     }
     assert_eq!(
         scheduler
-            .process_table()
-            .get(&pid)
-            .expect("receiver remains resident")
-            .status,
+            .test_with_resident(&pid, |process| process.status.clone())
+            .expect("receiver remains resident"),
         ProcessStatus::Waiting
     );
     pid
@@ -127,23 +135,22 @@ fn reported_offline_owner_runs_pinned_runnable_residue() {
 
     set_online(&schedulers[0], 1);
     assert!(!schedulers[1].is_online());
-    assert!(schedulers[1].process_table().get(&pid).is_some());
-    assert!(schedulers[0].process_table().get(&pid).is_none());
+    assert!(schedulers[1].test_contains_resident(&pid));
+    assert!(!schedulers[0].test_contains_resident(&pid));
 
     for _ in 0..8 {
         let _ = schedulers[1].run_one();
     }
 
-    let resident = schedulers[1]
-        .process_table()
-        .get(&pid)
+    let reductions = schedulers[1]
+        .test_with_resident(&pid, |process| process.reductions)
         .expect("reported-offline owner retains its admitted resident");
     assert!(
-        resident.reductions > 0,
+        reductions > 0,
         "pinned runnable residue must make progress on its reported-offline owner"
     );
     assert!(
-        schedulers[0].process_table().get(&pid).is_none(),
+        !schedulers[0].test_contains_resident(&pid),
         "online-count reporting must not transfer the resident to a sibling"
     );
 }
@@ -171,10 +178,8 @@ fn empty_reported_offline_owner_drains_and_online_readback_changes() {
     }
     assert!(
         schedulers[1]
-            .process_table()
-            .get(&pid)
+            .test_with_resident(&pid, |process| process.reductions)
             .expect("reported-online scheduler retains its resident")
-            .reductions
             > 0
     );
 }
@@ -185,14 +190,11 @@ fn reported_offline_owner_drains_due_timer_for_waiting_resident() {
     let pid = spawn_parked_receiver(&mut schedulers[1], "timer");
     set_online(&schedulers[0], 1);
 
-    let now = dreamvm_timer::now_ms();
-    schedulers[1].process_table_mut().timers_mut().start(
-        now,
-        0,
-        OffHeapTerm::detach(&Term::pid(pid.clone())),
-        OffHeapTerm::detach(&Term::from(73i64)),
-        dreamvm_timer::DeliveryKind::Wrapped,
-    );
+    schedulers[1]
+        .test_with_resident_ops(|residents| {
+            residents.arm_native_timer(&Term::pid(pid.clone()), 0, &Term::from(73i64), true)
+        })
+        .expect("arm resident timer");
 
     let mut exited = false;
     for _ in 0..8 {
@@ -233,34 +235,50 @@ fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident() {
 #[test]
 fn reported_offline_resident_can_admit_a_local_child() {
     let mut schedulers = build_schedulers(2);
-    let (module, function) = busy_loop_module(schedulers[1].atom_table(), "child");
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst"))
+            .expect("parse fairness_spawn_burst");
+    let module = lower(
+        &repr,
+        &TableLowerer(schedulers[1].atom_table()),
+        &BifTable::new(),
+    )
+    .expect("lower fairness_spawn_burst");
     schedulers[1].register_module(std::sync::Arc::new(module.clone()));
+    let baseline = schedulers[1].test_resident_pids();
+    let function = schedulers[1]
+        .atom_table()
+        .intern("run")
+        .expect("intern run");
     let parent = schedulers[1].spawn(
         module,
         EntryPoint {
-            function: function.clone(),
-            args: Vec::new(),
+            function,
+            args: vec![Term::int(1)],
         },
         SpawnOpts::default(),
     );
     set_online(&schedulers[0], 1);
-    let module_name = schedulers[1]
-        .atom_table()
-        .intern("pinned_busy_child")
-        .unwrap();
 
-    let child = schedulers[1]
-        .process_table_mut()
-        .try_spawn_beam_from(
-            &parent,
-            SpawnOpts::default(),
-            SpawnIntent::mfa(module_name, function, Vec::new()),
-        )
-        .expect("a pinned resident can admit its local child");
-    for _ in 0..8 {
+    let mut children = Vec::new();
+    for _ in 0..64 {
         let _ = schedulers[1].run_one();
+        children = schedulers[1]
+            .test_resident_pids()
+            .into_iter()
+            .filter(|pid| !baseline.contains(pid) && pid != &parent)
+            .collect();
+        if !children.is_empty() {
+            break;
+        }
     }
-    assert!(schedulers[1].process_table().get(&child).is_some());
-    assert!(schedulers[1].has_task(&child));
-    assert!(schedulers[0].process_table().get(&child).is_none());
+    assert!(
+        !children.is_empty(),
+        "the reported-offline parent's real BEAM slice must admit its child"
+    );
+    for child in children {
+        assert!(schedulers[1].test_contains_resident(&child));
+        assert!(schedulers[1].has_task(&child));
+        assert!(!schedulers[0].test_contains_resident(&child));
+    }
 }

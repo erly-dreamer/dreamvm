@@ -29,7 +29,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::Term;
 
@@ -69,19 +69,24 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
     let mut heap_per_round = Vec::new();
     for _round in 0..10 {
         for i in 0..500i64 {
-            sched.process_table_mut().send(&pid, structured_message(i));
+            sched.test_with_resident_ops(|residents| {
+                residents.send(&pid, structured_message(i));
+            });
         }
         sched.run_one();
-        let proc = sched
-            .process_table()
-            .get(&pid)
+        let (message_len, heap_cells) = sched
+            .test_with_resident(&pid, |process| {
+                (
+                    process.inbox.message_len(),
+                    process.heap.young_len() + process.heap.old_len(),
+                )
+            })
             .expect("the native host is alive");
         assert_eq!(
-            proc.inbox.message_len(),
-            0,
+            message_len, 0,
             "the drive pass must consume the whole mailbox"
         );
-        heap_per_round.push(proc.heap.young_len() + proc.heap.old_len());
+        heap_per_round.push(heap_cells);
     }
 
     assert!(
@@ -99,15 +104,18 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
 #[test]
 fn spawn_rust_process_forces_off_heap_message_residency() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let (pid, _host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+    let pid = sched
+        .admit_root_rust_host(
+            Sink,
+            RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
+        )
         .expect("test process capacity");
     assert!(
         sched
-            .process_table()
-            .get(&pid)
-            .expect("alive")
-            .flags
-            .message_queue_data_off_heap,
+            .test_with_resident(&pid, |process| {
+                process.flags.message_queue_data_off_heap
+            })
+            .expect("alive"),
         "every native process is off_heap regardless of the SpawnOpts it was handed"
     );
 }

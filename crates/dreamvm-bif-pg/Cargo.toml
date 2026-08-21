@@ -45,10 +45,13 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # Oracle loading (tests/oracle.rs): the committed pg_oracle.toml is asserted
 # entry-by-entry against DREAM's pg BIF surfaces, per ADR 0008.
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
-# tests/common/mod.rs stands the harnesses up on a REAL Scheduler (and so a real
-# ProcessTable) pumped on its own thread, so the host ops the pg substrate move
-# will start emitting have something draining them. Layer 8 -> 7, downward; the
-# scheduler stack is already in the tree through dreamvm-host-runtime.
+# Test harness shutdown sends an exact host-operation quiescence fence before
+# the owner thread consumes its shutdown command.
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+# tests/common/mod.rs stands the harnesses up on a real Scheduler and resident
+# Store pumped on its own thread, so host operations emitted by the pg substrate
+# have an owner draining them. Layer 8 -> 7, downward; the scheduler stack is
+# already in the tree through dreamvm-host-runtime.
 dreamvm-sched = { path = "../dreamvm-sched" }
 # BifTable, the second half of `Scheduler::new`.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }

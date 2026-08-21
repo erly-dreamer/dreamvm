@@ -200,14 +200,12 @@ fn send_trace_event_emitted() {
     );
 
     // Set TRACE_SEND + tracer on the target process.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("process exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_SEND;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_SEND;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("process exists");
 
     // Sync interp's trace_flags cache from the PCB.
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
@@ -269,7 +267,7 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
     let native_term = Term::pid(native_pid.clone());
 
     // A raw tracer: never scheduled, so its mailbox accumulates the send event.
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // The bytecode sender targets the NATIVE pid.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
@@ -281,14 +279,12 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
         },
         SpawnOpts::default(),
     );
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&sender_pid)
-            .expect("sender exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_SEND;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&sender_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_SEND;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("sender exists");
 
     // Drive until the sender exits; the send trace fires synchronously in its
     // send opcode, so the event is in the raw tracer's mailbox by then.
@@ -303,11 +299,8 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
     }
 
     let messages = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
 
     let send_event = messages
         .iter()
@@ -373,17 +366,15 @@ fn recv_trace_event_emitted() {
     );
 
     // Set TRACE_RECEIVE on the receiver.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&receiver_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&receiver_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     // Trace before enqueue: OTP emits from handle_message_enqueued_tracing,
     // whether or not a later receive expression matches the message.
-    sched.process_table_mut().send(&receiver_pid, Term::int(99));
+    sched.test_with_resident_ops(|residents| residents.send(&receiver_pid, Term::int(99)));
 
     let result = drive_until_both_exit(&mut sched, &receiver_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive the recv trace event");
@@ -433,18 +424,16 @@ fn recv_trace_event_emitted_for_native_process() {
             RootRustHostConfig::new(SpawnOpts::default(), "trace-recorder"),
         )
         .expect("test process capacity");
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&native_pid)
-            .expect("native process exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_preserving_membership(&native_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("native process exists");
 
     assert!(
-        sched.process_table_mut().send(&native_pid, Term::int(123)),
+        sched.test_with_resident_ops(|residents| residents.send(&native_pid, Term::int(123))),
         "message delivery to native process"
     );
     let _ = sched.run_one();
@@ -455,11 +444,8 @@ fn recv_trace_event_emitted_for_native_process() {
         "native body receives the original term"
     );
     let events = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert!(
         events.iter().any(|event| {
             matches!(event.view(), ReprView::Tuple(e)
@@ -493,7 +479,7 @@ fn native_receive_installs_and_resets_seq_trace_token() {
             RootRustHostConfig::new(SpawnOpts::default(), "seq-trace-sink"),
         )
         .expect("test process capacity");
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
     let vm = sched.vm_registries();
     assert!(
         vm.system_seq_tracer
@@ -510,21 +496,21 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         recv: true,
         ..SeqTraceToken::default()
     };
-    assert!(sched.process_table_mut().send_msg_token_prio(
-        &native_pid,
-        &Term::int(1),
-        MsgToken::Token(Box::new(arrived)),
-        false,
-    ));
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.settle_signal_message(
+            &native_pid,
+            None,
+            Term::int(1),
+            MsgToken::Token(Box::new(arrived)),
+            false,
+        )
+    }));
+    sched.wake_for_signal(native_pid.clone());
     let _ = sched.run_one();
 
     let installed = sched
-        .process_table()
-        .get(&native_pid)
+        .test_with_resident(&native_pid, |process| process.flags.seq_trace_token.clone())
         .expect("native process exists")
-        .flags
-        .seq_trace_token
-        .as_ref()
         .expect("receive installs token");
     assert_eq!(installed.label, Term::int(77));
     assert_eq!(
@@ -533,11 +519,8 @@ fn native_receive_installs_and_resets_seq_trace_token() {
     );
 
     let events = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("seq tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("seq tracer exists");
     let event = events
         .iter()
         .find(|event| {
@@ -563,39 +546,30 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         "event and installed token must use the exact arrived snapshot: {event:?}"
     );
 
-    assert!(sched.process_table_mut().send_msg_token_prio(
-        &native_pid,
-        &Term::int(9),
-        MsgToken::Undefined,
-        false,
-    ));
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.settle_signal_message(&native_pid, None, Term::int(9), MsgToken::Undefined, false)
+    }));
+    sched.wake_for_signal(native_pid.clone());
     let _ = sched.run_one();
     let preserved = sched
-        .process_table()
-        .get(&native_pid)
+        .test_with_resident(&native_pid, |process| process.flags.seq_trace_token.clone())
         .expect("native process exists")
-        .flags
-        .seq_trace_token
-        .as_ref()
         .expect("undefined token preserves receiver state");
     assert_eq!(preserved.label, Term::int(77));
     assert_eq!(preserved.serial_prev, 4);
 
-    assert!(sched.process_table_mut().send_msg_token_prio(
-        &native_pid,
-        &Term::int(2),
-        MsgToken::Nil,
-        false,
-    ));
+    assert!(sched.test_with_resident_ops(|residents| {
+        residents.settle_signal_message(&native_pid, None, Term::int(2), MsgToken::Nil, false)
+    }));
+    sched.wake_for_signal(native_pid.clone());
     let _ = sched.run_one();
     assert!(
         sched
-            .process_table()
-            .get(&native_pid)
-            .expect("native process exists")
-            .flags
-            .seq_trace_token
-            .is_none(),
+            .test_with_resident(&native_pid, |process| process
+                .flags
+                .seq_trace_token
+                .is_none())
+            .expect("native process exists"),
         "an explicit MsgToken::Nil resets the native receiver token"
     );
     *vm.system_seq_tracer.write().expect("seq tracer registry") = None;
@@ -626,14 +600,12 @@ fn spawn_trace_event_emitted() {
     );
 
     // Set TRACE_PROCS on the spawner.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&spawner_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&spawner_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     // trace_flags synced at slot entry.
 
     // Drive the spawner to exit; it will also drain the child's single slot.
@@ -693,14 +665,12 @@ fn exit_trace_event_emitted() {
     );
 
     // Set TRACE_PROCS on the target.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
     // at the START of each scheduler slot -- no explicit sync needed here.
 
@@ -758,14 +728,12 @@ fn gc_trace_event_emitted() {
     );
 
     // Set TRACE_GC on the target.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_GC;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_GC;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
     // at the START of each scheduler slot -- no explicit sync needed here.
 
@@ -814,7 +782,7 @@ fn gc_trace_start_emitted_before_end() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     // Raw process: never scheduled, accumulates messages in its mailbox.
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
     let target_pid = sched.spawn(
@@ -827,14 +795,12 @@ fn gc_trace_start_emitted_before_end() {
     );
 
     // Enable TRACE_GC on the target, pointing at our raw tracer.
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("target exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_GC;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_GC;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("target exists");
 
     // Drive until the target exits. The tracer is never scheduled -- its
     // mailbox accumulates all gc start + end messages.
@@ -850,11 +816,8 @@ fn gc_trace_start_emitted_before_end() {
 
     // Inspect the raw tracer mailbox.
     let messages = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
 
     // Must have received at least gc_minor_start + gc_minor_end.
     assert!(
@@ -915,7 +878,7 @@ fn return_to_trace_event_emitted() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     // Raw process: never scheduled, accumulates trace messages in its mailbox.
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // Install a `[local]` call-trace breakpoint on `{trace_events, add, 2}`
     // ONLY, the function being RETURNED FROM. `return_to` arms only for LOCAL
@@ -945,14 +908,12 @@ fn return_to_trace_event_emitted() {
     );
 
     let flags = trace_flags::TRACE_CALLS | trace_flags::TRACE_RETURN_TO;
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     // Register the tracee in the default session's tracees map so the session
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
@@ -975,11 +936,8 @@ fn return_to_trace_event_emitted() {
     }
 
     let messages = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
 
     // Partition into `call` (for add/2) and `return_to` (to call_add/2) events.
     let event_kind = |m: &Term| -> Option<String> {
@@ -1070,7 +1028,7 @@ fn stacked_tail_return_to_collapses_to_one() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     // Raw process: never scheduled, accumulates trace messages in its mailbox.
-    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // Install `[local]` call-trace breakpoints on all three stacked-tail
     // callees. `return_to` arms only for LOCAL breakpoints, so the distinct
@@ -1102,14 +1060,12 @@ fn stacked_tail_return_to_collapses_to_one() {
     );
 
     let flags = trace_flags::TRACE_CALLS | trace_flags::TRACE_RETURN_TO;
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&target_pid)
-            .expect("exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("exists");
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -1130,11 +1086,8 @@ fn stacked_tail_return_to_collapses_to_one() {
     }
 
     let messages = sched
-        .process_table()
-        .get(&tracer_pid)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
+        .expect("tracer exists");
 
     let event_kind = |m: &Term| -> Option<String> {
         if let ReprView::Tuple(elems) = m.view()

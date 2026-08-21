@@ -18,10 +18,12 @@ interpreter frames.
 
 ## Ownership
 
-Each scheduler owns its `ProcessTable` by value. The table contains scheduling,
-mailbox, heap, link, monitor, and accounting state in `Process`. Live BEAM
-execution state lives one layer higher in `ProcessImpl`: the current instruction
-pointer, return stack, Y-stack watermark, catch stack, and process dictionary.
+Each scheduler owns one `ProcessState` and one `ResidentStore`. The Store keeps
+mailbox, heap, link, monitor, and accounting state in `Process` together with
+the resident's scheduling membership and execution kind. A BEAM resident's
+live execution state is its Store-owned `Task<ProcessImpl>`: the current
+instruction pointer, return stack, Y-stack watermark, catch stack, and process
+dictionary.
 
 That split determines where an observation is answered:
 
@@ -33,7 +35,7 @@ That split determines where an observation is answered:
 - A process reading its own execution state uses the same builders directly in
   the interpreter.
 
-No scheduler reads a sibling scheduler's process table or interpreter state.
+No scheduler reads a sibling scheduler's resident store or interpreter state.
 The requesting scheduler never blocks while it waits.
 
 ## Request and reply lifecycle

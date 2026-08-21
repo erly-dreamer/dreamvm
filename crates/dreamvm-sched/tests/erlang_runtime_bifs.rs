@@ -17,12 +17,18 @@ use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
 fn erl_path() -> Option<PathBuf> {
-    let erl = dreamvm_test::otp_root().ok()?.join("bin/erl");
+    let erl = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erl")
+        .ok()?;
     erl.is_file().then_some(erl)
 }
 
@@ -107,14 +113,14 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
-/// Run a caller with additional resident table entries that are deliberately
-/// absent from the scheduler pool. This isolates process-table scan cost from
+/// Run a caller with additional taskless residents that deliberately remain
+/// outside the BEAM run lanes. This isolates VM-wide resident scan cost from
 /// the scheduling work of running helper processes.
 fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) -> Term {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     for _ in 0..extra {
-        sched.process_table_mut().spawn(SpawnOpts::default());
+        sched.test_admit_resident(SpawnOpts::default());
     }
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
@@ -204,7 +210,7 @@ fn gc_pair(term: &Term) -> (i64, i64) {
 fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32) -> Term {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
-    sched.process_table_mut().set_max_processes(max_processes);
+    sched.set_max_processes(max_processes);
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
@@ -277,16 +283,10 @@ fn drive_caller_with_shared_process_limit(
     );
     let live_before = schedulers
         .iter()
-        .map(|scheduler| scheduler.process_table().len() as u32)
+        .map(|scheduler| scheduler.test_resident_count() as u32)
         .sum::<u32>();
     let limit = live_before + extra_slots;
-    schedulers[0].process_table().set_max_processes(limit);
-    assert!(
-        schedulers
-            .iter()
-            .all(|scheduler| scheduler.process_table().max_processes() == limit),
-        "every scheduler table must report one shared process limit"
-    );
+    schedulers[0].set_max_processes(limit);
 
     let mut primary = schedulers.remove(0);
     for _ in 0..50_000 {

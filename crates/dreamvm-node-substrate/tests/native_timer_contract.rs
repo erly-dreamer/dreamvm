@@ -129,8 +129,8 @@ fn cancellation_uses_the_arming_wheel_from_a_sibling_host_lane() {
         Some(OWNER_HOME)
     );
 
-    assert!(schedulers[OWNER_HOME].process_table().get(&owner).is_some());
-    assert!(schedulers[DEST_HOME].process_table().get(&owner).is_none());
+    assert!(schedulers[OWNER_HOME].test_contains_resident(&owner));
+    assert!(!schedulers[DEST_HOME].test_contains_resident(&owner));
 
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
     let cancel = std::thread::spawn(move || {
@@ -144,7 +144,7 @@ fn cancellation_uses_the_arming_wheel_from_a_sibling_host_lane() {
             .expect("timer cancellation succeeds")
             .is_some_and(|ms| ms > 0 && ms <= 60_000)
     );
-    assert!(schedulers[OWNER_HOME].process_table().timers().is_empty());
+    assert!(schedulers[OWNER_HOME].time_until_next_timer().is_none());
 }
 
 fn drive_until<T>(schedulers: &mut [Scheduler], reply: &Receiver<T>) -> T {
@@ -172,8 +172,8 @@ fn substrate_on_destination(schedulers: &[Scheduler]) -> DreamSubstrateTx {
 #[test]
 fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-    let owner = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let dest = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let owner = scheduler.test_admit_resident(SpawnOpts::default());
+    let dest = scheduler.test_admit_resident(SpawnOpts::default());
     let mut substrate = DreamSubstrateTx::new(
         scheduler.host_op_sender(),
         scheduler.arc_pid_gen(),
@@ -248,8 +248,8 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
         dreamvm_timer::arming_home_of_ref(&timer_identity),
         Some(OWNER_HOME)
     );
-    assert_eq!(schedulers[OWNER_HOME].process_table().timers().len(), 1);
-    assert!(schedulers[DEST_HOME].process_table().timers().is_empty());
+    assert!(schedulers[OWNER_HOME].time_until_next_timer().is_some());
+    assert!(schedulers[DEST_HOME].time_until_next_timer().is_none());
 
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
     let owner_for_cancel = owner.clone();
@@ -264,7 +264,7 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     cancel.join().expect("timer caller thread");
     let remaining = remaining.expect("timer cancellation succeeds");
     assert!(remaining.is_some_and(|ms| ms > 0 && ms <= 60_000));
-    assert!(schedulers[OWNER_HOME].process_table().timers().is_empty());
+    assert!(schedulers[OWNER_HOME].time_until_next_timer().is_none());
 
     // Unknown references and already-fired timers both return OTP's `false`
     // shape (`None`), but an active timer above returned its actual duration.
@@ -300,27 +300,27 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     fire_call.join().expect("timer caller thread");
     let fired_ref = fired_ref.expect("timer arm succeeds");
     assert_eq!(
-        schedulers[OWNER_HOME]
-            .process_table_mut()
-            .expire_timers(dreamvm_timer::now_ms() + 60_001),
+        schedulers[OWNER_HOME].test_expire_timers(dreamvm_timer::now_ms() + 60_001),
         1
     );
     for _ in 0..8 {
         let _ = schedulers[DEST_HOME].run_one();
     }
-    let destination = schedulers[DEST_HOME]
-        .process_table()
-        .get(&dest)
-        .expect("destination remains alive");
-    assert!(destination.inbox.message_iter().any(|message| {
-        let ReprView::Tuple(elements) = message.view() else {
-            return false;
-        };
-        elements.len() == 3
-            && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "timeout")
-            && matches!(elements[1].view(), ReprView::Ref(ref_ ) if ref_.to_erly() == fired_ref)
-            && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "delivered")
-    }));
+    assert!(
+        schedulers[DEST_HOME]
+            .test_with_resident(&dest, |process| {
+                process.inbox.message_iter().any(|message| {
+                    let ReprView::Tuple(elements) = message.view() else {
+                        return false;
+                    };
+                    elements.len() == 3
+                        && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "timeout")
+                        && matches!(elements[1].view(), ReprView::Ref(ref_ ) if ref_.to_erly() == fired_ref)
+                        && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "delivered")
+                })
+            })
+            .expect("destination remains alive")
+    );
 
     let (spent_tx, spent_rx) = std::sync::mpsc::channel();
     let spent_call = std::thread::spawn(move || {

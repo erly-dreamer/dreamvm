@@ -109,7 +109,10 @@ fn run_dream_two_home() -> Term {
 }
 
 fn run_otp_two_scheduler() -> Option<String> {
-    let otp = dreamvm_test::otp_root().ok()?;
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
     let erl = otp.join("bin/erl");
     erl.is_file().then_some(())?;
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);

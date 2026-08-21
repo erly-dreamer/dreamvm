@@ -1,30 +1,17 @@
-//! Tests for the defensive "Runnable but not in queue" wedge sentinel (task #54).
+//! Regression tests for parked-process wake publication.
 //!
 //! # Background
 //!
-//! The wakeup-loss class of bug (closed in commit
-//! "process,interp,bif: fix wakeup loss on signal delivery to parked process")
-//! is: a producer flips a process's `ProcessStatus` to `Runnable` without
-//! calling `pool.wake`, leaving it in the task map but absent from the run
-//! queue. The scheduler never picks it up; the process hangs silently.
-//!
-//! The sentinel (gated on `#[cfg(debug_assertions)]`) runs at every slot
-//! boundary in `run_one`. It scans the pool's task map for any process with
-//! status `Runnable` that is NOT in `pool.in_queue`. On detection it logs a
-//! `tracing::warn!` and pushes the wedged pid onto `pending_wakeups` so
-//! `drain_table_signal_wakeups` re-enqueues it before `pool.dequeue`.
+//! A producer that makes a parked process runnable must also publish its run
+//! obligation. Otherwise the scheduler can drain while live work is stranded.
+//! These tests exercise the real inbound-distribution path and a correctly
+//! parked resident without manufacturing an impossible split between status
+//! and Store membership.
 //!
 //! # Tests
 //!
-//! - `wedge_sentinel_detects_and_recovers`: injects the exact wedge condition
-//!   (status=Runnable, not in queue) by spawning a process, parking it, then
-//!   flipping its status directly via `process_table_mut()` without calling
-//!   `pool.wake`. Verifies that `run_one` still eventually schedules and
-//!   completes the process (auto-recovery).
-//!
 //! - `no_false_positive_for_legitimately_parked_process`: a `Waiting` process
-//!   (parked on receive) is not flagged by the sentinel even though it is not
-//!   in the run queue.
+//!   stays parked until actual work arrives.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -90,94 +77,6 @@ fn make_scheduler() -> Scheduler {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// The sentinel detects a Runnable-but-unenqueued process and auto-recovers.
-///
-/// Wedge is injected by:
-///   1. Spawn a receive-loop process.
-///   2. Run it once so it parks as `Waiting`.
-///   3. Directly flip its status to `Runnable` via `process_table_mut()`
-///      WITHOUT calling `pool.wake` -- this is the forbidden producer pattern.
-///   4. Send a message so the process has something to receive when it resumes.
-///   5. Call `run_one()` -- the sentinel fires, logs a warning, and pushes the
-///      pid to `pending_wakeups`; `drain_table_signal_wakeups` re-enqueues it.
-///   6. The process runs, receives the message, and exits normally.
-#[test]
-fn wedge_sentinel_detects_and_recovers() {
-    let mut sched = make_scheduler();
-    let (module, func_idx) = receive_any_module(sched.atom_table());
-
-    let pid = sched.spawn(
-        module,
-        EntryPoint {
-            function: func_idx,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-
-    // Slot 1: process hits LoopRec, no message, parks as Waiting.
-    let r1 = sched.run_one();
-    assert!(
-        matches!(r1, RunResult::Waiting(_) | RunResult::Drained),
-        "expected park or drained, got {r1:?}"
-    );
-    assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
-        ProcessStatus::Waiting,
-        "process should be Waiting after first slot"
-    );
-
-    // Inject the wedge: flip status to Runnable without enqueueing.
-    // This is the producer anti-pattern the sentinel exists to catch.
-    sched.process_table_mut().get_mut(&pid).unwrap().status = ProcessStatus::Runnable;
-
-    // Deliver a message so the process has something to receive when it
-    // eventually resumes (otherwise it would park again immediately).
-    let ok_atom = sched.atom_table().intern("ok").expect("intern ok");
-    sched
-        .process_table_mut()
-        .send(&pid, Term::atom_indexed(ok_atom));
-
-    // Slot 2: the sentinel fires here (debug_assertions build), detects the
-    // wedge, and pushes the pid back via pending_wakeups. The process then
-    // runs, receives 'ok', and exits normally.
-    //
-    // In release builds the sentinel is absent; the wedge would hang. This
-    // test only exercises the recovery path in debug builds (where `cargo
-    // test` runs by default).
-    #[cfg(debug_assertions)]
-    {
-        // The sentinel runs inside run_one. After recovery the process should
-        // complete within a bounded number of additional slots.
-        let mut completed = false;
-        for _ in 0..5 {
-            match sched.run_one() {
-                RunResult::Exited(exit_pid, _, _) if exit_pid == pid => {
-                    completed = true;
-                    break;
-                }
-                RunResult::Drained => {
-                    // If the process was recovered and ran to completion
-                    // before this slot call (e.g. the sentinel ran inside
-                    // a prior run_one that returned Drained), that is also
-                    // acceptable -- but we shouldn't hit Drained before the
-                    // process exits.
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            completed,
-            "wedged process should be recovered and run to completion by the sentinel"
-        );
-    }
-
-    // Release builds: just confirm the test does not panic / hang.
-    #[cfg(not(debug_assertions))]
-    let _ = sched.run_one(); // wedge hangs but test infra does not drive it further
-}
-
 /// Regression: an inbound dist message that wakes a parked process must NOT
 /// wedge it (backlog §7, "wakeup-loss wedge").
 ///
@@ -188,16 +87,17 @@ fn wedge_sentinel_detects_and_recovers() {
 ///      `rpc:call` / cross-node `!` does. The scheduler's `drain_dist_inbox`
 ///      delivers it via `deliver_external`, which flips the target
 ///      `Waiting -> Runnable` and pushes it onto `pending_wakeups` WITHOUT
-///      calling `pool.wake` (the enqueue is the scheduler's job).
+///      inserting resident-lane membership (the enqueue is the scheduler's
+///      job).
 ///   3. Run ONE slot. `drain_dist_inbox` runs AFTER the top-of-slot
 ///      `drain_table_signal_wakeups`, so before the fix the woken process sat
 ///      in `pending_wakeups` un-enqueued -- `Runnable` but absent from the run
 ///      queue: the exact wedge the sentinel was papering over (and that a
 ///      release build would lose silently, since the only runnable process
-///      stranded means `pool.dequeue` returns `Drained` and the daemon parks).
+///      stranded means resident dequeue returns empty and the daemon parks).
 ///
 /// The fix adds a SECOND `drain_table_signal_wakeups` after the inbound-event
-/// drains and before `pool.dequeue`, so the woken process is enqueued in the
+/// drains and before resident dequeue, so the woken process is enqueued in the
 /// same slot. The oracle: the wedge sentinel must record ZERO detections across
 /// the wake slot (it runs after the second drain, so a correctly-enqueued
 /// process is never flagged), AND the process must run to completion off that
@@ -219,7 +119,9 @@ fn inbound_dist_send_wakes_parked_process_without_wedge() {
     // Slot 1: process hits LoopRec, empty mailbox, parks Waiting.
     let _ = sched.run_one();
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "process should be Waiting (parked on receive) after the first slot"
     );
@@ -235,13 +137,13 @@ fn inbound_dist_send_wakes_parked_process_without_wedge() {
     // enqueue. `to` is the canonical pid the table is keyed under.
     let ok_atom = sched.atom_table().intern("ok").expect("intern ok");
     sched.dist_inbox_sender().push(DistEvent::Send {
-        to: sched.process_table().get(&pid).unwrap().pid.clone(),
+        to: pid.clone(),
         msg: dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ok_atom)),
         trace_token: None,
     });
 
     // Slot 2: drain_dist_inbox delivers the message and wakes the process; the
-    // second wakeup drain must enqueue it BEFORE pool.dequeue, so this slot
+    // second wakeup drain must enqueue it BEFORE resident dequeue, so this slot
     // actually RUNS the process (it receives 'ok' and returns). Without the fix
     // the process would be Runnable-but-unqueued and this slot would return
     // Drained, stranding it (in debug the sentinel would recover it -- and
@@ -298,7 +200,9 @@ fn no_false_positive_for_legitimately_parked_process() {
         "expected park or drained, got {r1:?}"
     );
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "parked process should be Waiting"
     );
@@ -315,11 +219,13 @@ fn no_false_positive_for_legitimately_parked_process() {
 
     // The process is still alive and Waiting (not exited, not double-run).
     assert!(
-        sched.process_table().contains(&pid),
-        "parked process should still be in the table"
+        sched.test_contains_resident(&pid),
+        "parked process should still be resident"
     );
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "parked process should remain Waiting"
     );

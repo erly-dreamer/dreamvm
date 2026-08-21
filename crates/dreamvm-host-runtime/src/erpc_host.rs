@@ -162,7 +162,7 @@ impl SupervisedErpcHost {
         let drive_pid = supervisor_pid.clone();
         // P2 exit-to-peers: the supervisor pid was minted before this task
         // starts, so the watcher can exit it abnormally on a panic.
-        let exit_route = Some(crate::supervise::HostExitRoute::new(
+        let exit_route = Some(crate::supervise::HostExitRoute::terminal_producer(
             supervisor_pid,
             host_op_tx.clone(),
         ));

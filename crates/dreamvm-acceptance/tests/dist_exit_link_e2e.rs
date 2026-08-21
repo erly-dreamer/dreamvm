@@ -625,7 +625,7 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
             .await
             .expect("clear on n1");
         let target = spawn_target(c2, "drv:spawn_target/0 (nodedown)").await;
-        rpc_call(
+        let linked = rpc_call(
             c1,
             "link_remote",
             vec![target.clone()],
@@ -633,6 +633,11 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
         )
         .await
         .expect("link_remote on n1");
+        assert_eq!(
+            atom_str(&linked).as_deref(),
+            Some("ok"),
+            "link_remote must observe the target-side link barrier"
+        );
         // Hard-kill n2: the dist connection drops and n1's connection-down
         // teardown delivers a `noconnection` exit over the dist link.
         d2.kill9();
@@ -725,20 +730,19 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
             .await
             .expect("clear on n1");
         let target = spawn_target(c2, "drv:spawn_target/0 (link_die)").await;
-        rpc_call(c1, "link_remote", vec![target.clone()], "drv:link_remote/1")
+        let linked = rpc_call(c1, "link_remote", vec![target.clone()], "drv:link_remote/1")
             .await
             .expect("link_remote on n1");
-        // The daemon's post-batch dist flush now drains `pending_dist_links`
-        // BEFORE `pending_dist_sends`, so the outbound DOP_LINK is on the
-        // n1->n2 wire before the RPC reply to this `link_remote` call. The
-        // kill below arrives at n2 over a separate connection (the
-        // prober->n2 RPC channel) and can only be issued once this call
-        // returns (i.e. after the reply, which is behind the DOP_LINK); the
-        // DOP_LINK therefore lands first, the target records n1's link, and
-        // its death sends the reverse DOP_EXIT back. No readiness poll
-        // needed; see the runtime fix in `daemon_cmd.rs` (flush_pending_dist_
-        // links ahead of flush_pending_dist_sends) + OTP `erts_dsig_send_link`
-        // (dist.c:1453, called in-BIF from link_opt at bif.c:371).
+        assert_eq!(
+            atom_str(&linked).as_deref(),
+            Some("ok"),
+            "link_remote must observe the target-side link barrier"
+        );
+        // The coordinator emits DOP_LINK and then sends the target a marker on
+        // the same process and distribution connection. Driver FIFO means the
+        // target can acknowledge that marker only after it has folded the
+        // preceding link. The kill arrives over a separate RPC connection only
+        // after this exact barrier reply.
         rpc_call(c2, "kill_target", vec![target.clone()], "drv:kill_target/1")
             .await
             .expect("kill_target on n2");
@@ -763,7 +767,7 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
             .await
             .expect("clear on n1");
         let target = spawn_target(c2, "drv:spawn_target/0 (unlink)").await;
-        rpc_call(
+        let linked = rpc_call(
             c1,
             "link_remote",
             vec![target.clone()],
@@ -771,9 +775,13 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         )
         .await
         .expect("link_remote on n1");
-        // Same eager-DOP_LINK ordering as the link_die step: the link is on
-        // the n1->n2 wire before this call's reply, so the unlink-id
-        // handshake has a real link to retract.
+        assert_eq!(
+            atom_str(&linked).as_deref(),
+            Some("ok"),
+            "link_remote must observe the target-side link barrier"
+        );
+        // The unlink handshake starts only after the target has folded the
+        // link, so it always retracts a real relationship.
         rpc_call(
             c1,
             "unlink_remote",

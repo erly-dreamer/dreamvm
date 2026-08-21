@@ -2,15 +2,17 @@
 
 - **Lever**: Join the selected RA-3 owner grant to exclusive ownership of the
   selected RA-4 boxed resident without adding shared work to local execution.
-- **Branch**: landed as a safe shadow-only decision packet.
-- **Status**: the borrowing local run lease, recoverable source guard, and
-  move-only pointer envelope close the bounded RA-3/RA-4 ownership prerequisite.
-  Production storage remains separate, while production movement has been
-  deleted.
-- **Current state**: each resident's separate `Process` and `Task` records stay
-  on their static admission scheduler for their complete lifetime. Production
-  has no resident flight, migration payload, or cross-scheduler movement signal.
-- **Selected state**: one scheduler-local owner holds one
+- **Branch**: completed safe decision packet; its compiled feature, source, and
+  example were deleted after selection.
+- **Status**: production adopted the borrowing local run lease and boxed
+  resident, while resident flight and cross-scheduler movement were rejected
+  and deleted.
+- **Current state**: one fixed-home `ResidentStore` joins the boxed
+  `ResidentBody`, exhaustive execution kind, and intrusive lane membership.
+  Production `RunLease` exclusively withdraws that exact resident for a slot
+  or native owner operation. Production has no resident flight, migration
+  payload, or cross-scheduler movement signal.
+- **Historical candidate state**: one scheduler-local owner holds one
   `Box<ResidentBody { Process, Task }>`. A non-cloneable source guard bridges
   extraction to `Accepted -> InFlight`; the channel and installer then move
   that same box authority. Failure enters a bounded VM recovery owner.
@@ -21,56 +23,50 @@
 
 ## Decision
 
-Retain the boxed-pointer transfer protocol for the next production design
-slice. It preserves the RA-4 local-path choice: ordinary execution uses a plain
-scheduler-local owner and a borrowing `RunLease<'a>`. No atomic, lock, queue,
-notification, or recovery-coordinator operation occurs in the fixed local-run
-work. The Rust borrow excludes a second local run lease, extraction, and local
-record mutation until the lease drops. An `Rc` marker additionally makes the
-lease neither `Send` nor `Sync`.
+Production retains the RA-4 local-path choice and deletes the boxed-pointer
+transfer protocol. Ordinary execution uses a scheduler-local Store and a
+borrowing `RunLease<'a>`. No atomic, lock, notification, transfer, or recovery
+coordinator operation occurs in the fixed local-run work. The Rust borrow
+excludes a second local run lease, extraction, and local record mutation until
+the lease settles. Its thread-bound marker makes the lease neither `Send` nor
+`Sync`.
 
-Transfer begins only after RA-6 quiescence publishes roots and a resumable
-effect phase and releases native activation, GC borrowing, and every record
-borrow. The exact accepted grant and VM-domain, PID, directory, route, demand,
-and grant generations are revalidated before extraction. A source-owned guard
-then takes the box. `Accepted -> InFlight` and route-generation advance happen
-while that guard remains armed. Failure or unwind before channel publication
-cannot lose the box: dropping the guard deposits the one owner into bounded VM
-recovery. After `Sender::send`, the real channel owns the move-only envelope.
+In the historical model, transfer begins only after RA-6 quiescence publishes
+roots and a resumable effect phase and releases native activation, GC borrowing,
+and every record borrow. The exact accepted grant and VM-domain, PID,
+directory, route, demand, and grant generations are revalidated before
+extraction. A source-owned guard then takes the box. `Accepted -> InFlight` and
+route-generation advance happen while that guard remains armed. Failure or
+unwind before channel publication cannot lose the box: dropping the guard
+deposits the one owner into bounded VM recovery. After `Sender::send`, the real
+channel owns the move-only envelope.
 
 The recovery coordinator is not part of successful transfer or local
 execution. Failure-side guard, envelope, or installer drop performs one bounded
 deposit, and an owner later polls once to reconcile route and ingress before
-publishing runnable work. This is a shadow recovery mechanism, not a promise
-that a production destructor may allocate, block indefinitely, or report a
-fallible send. Production needs a preallocated or otherwise bounded recovery
-sink with a non-failing ownership handoff.
+publishing runnable work. This is a historical shadow recovery mechanism, not
+a promise that a production destructor may allocate, block indefinitely, or
+report a fallible send. A production adoption would have needed a preallocated
+or otherwise bounded recovery sink with a non-failing ownership handoff.
 
 Grant-cell failure and exhaustion disable balancing for that cell; they do not
 kill or brick the process. The packet executes another local run turn after
 both terminal states. Only explicit process close and VM teardown dispose the
-resident. Scheduler endpoint loss reroutes it.
+model resident. Modelled scheduler endpoint loss reroutes it.
 
-This decision is not permission to add production movement. A move-only signal
-boundary, actual `Send` certification, stable-ingress mapping, and the RA-2 and
-RA-6 production authorities below remain integration prerequisites.
+This decision is not permission to add production movement. The production
+cut adopts the local boxed Store and borrowing lease only; the transfer,
+recovery, and resident-`Send` candidate is rejected.
 
-## Reproduce
+## Retained evidence
 
-Run the deterministic packet and bounded Loom proof with:
-
-```console
-cargo test -p dreamvm-sched --features run-transfer-tournament \
-  run_transfer_tournament --lib
-cargo run -q -p dreamvm-sched --features run-transfer-tournament \
-  --example run_transfer_tournament_packet
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
-  --test loom_run_transfer_lease
-```
-
-The example prints every size, operation counter, outcome, state trace, and
-conservation result. Counts are independent of host load. Opaque allocator and
-operating-system work is not guessed.
+The tables below preserve the deterministic packet's size, operation,
+outcome, state-trace, and conservation evidence. The compiled candidate was
+deleted after selection, so this report is historical rather than a runnable
+benchmark entry point. The retained resources-side Loom coverage exercises
+the selected ingress lifetime laws without restoring resident-transfer
+authority. Counts remain independent of host load; opaque allocator and
+operating-system work was never guessed.
 
 ## Independent authority axes
 
@@ -144,7 +140,7 @@ demand generation, and grant generation. Flight adds the exact advanced route
 generation. Old or foreign capabilities cannot extract, install, recover, or
 resurrect a resident. Demand and route generation refuse wrap.
 
-The exact current 64-bit Linux Rust layouts are:
+The exact selection-time 64-bit Linux Rust layouts were:
 
 | Value | Size | Alignment or note |
 | --- | ---: | --- |
@@ -346,23 +342,23 @@ install and recovery first advance `observed` to `published`, bind the exact
 route epoch, and only then publish runnable work. Process close classifies the
 same pending entries before resident disposal.
 
-Production has more than this one frontier. Adoption must reconcile every
-source activity generation, cross-scheduler control queue, migration-stable
-arrival sequence, pending pre-handoff delivery, wake publication, timer or port
-handoff, and other authority that can precede the migrated process's first
-destination turn. The bounded control demonstrates the required ordering edge;
-it does not claim those current mechanisms have already been collapsed.
+The selection-time production graph had more than this one frontier. A transfer
+adoption would have needed to reconcile every source activity generation,
+cross-scheduler control queue, pending pre-handoff delivery, wake publication,
+timer or port handoff, and other authority before a destination turn. The
+bounded control demonstrated that ordering burden; production movement was
+deleted instead of claiming those mechanisms were collapsed.
 
 ## RA-2 fragment and RA-6 activation connection
 
-RA-2 remains the sole authority for term graphs, fragment attachments,
+At selection time RA-2 was the sole authority for term graphs, fragment attachments,
 manifests, binaries, resources, and literal-generation leases. Those owners are
 roots reachable from `ResidentBody`. Transfer moves the containing resident
 authority; it does not clone, integrate, or release a fragment. Endpoint close
 therefore cannot retire term storage. Process close and VM teardown invoke RA-2
 retirement through the one terminal resident owner.
 
-RA-6 remains the sole authority for generated activation and reconstruction.
+At selection time RA-6 was the sole authority for generated activation and reconstruction.
 `ExecutionState` borrows the resident under the run lease. Before extraction,
 native execution must reach an exact statepoint, publish every live root,
 register, continuation, reduction, interrupt, and committed-effect phase, then
@@ -371,57 +367,15 @@ The destination installs published suspended state and cannot activate code
 until route and ingress reconciliation completes. This proof does not create a
 second root, activation, or statepoint meaning.
 
-## Production deletion and safety prerequisites
+## Production disposition
 
-Production integration must close these seams together:
+Production maps the packet's first two laws to one physical boxed resident and
+one borrowing local lease. It also maps exact generation publication,
+fixed-home endpoint lifecycle, Store-owned queue membership, and composite
+close. The separate process and task maps, by-value migration, and duplicate
+resident owners are deleted.
 
-1. **One physical resident**: replace separate process and task table ownership
-   with one scheduler-local boxed owner without adding shared work to local
-   send, receive, or run.
-2. **Borrowing local lease**: map the Rust borrowing proof to scheduler slots,
-   GC, native activation, yielding BIFs, close, and process inspection. Remote
-   intent may set flags, but cannot obtain a mutable resident borrow.
-3. **Move-only transport**: this shadow prerequisite remains future-facing.
-   Production `MigratableProcess`, its payload, and its cross-scheduler signal
-   arms are deleted. A future whole-resident envelope must preserve move-only
-   authority and cannot restore split `Process` and `Task` transport.
-4. **Audited thread transfer**: the former `MigratableProcess` unsafe transfer
-   certification was deleted with split-record movement. A future persistent
-   resident box is not automatically `Send`. Its certification must include
-   run-lease exclusion, no non-`Send` yielding BIF, complete heap and RA-2 root
-   ownership, native quiescence, and exact destination installation.
-5. **ADR 0009 compliance**: if that certification remains unsafe, put it behind
-   a per-crate feature gate with the required realistic benchmark evidence.
-   Safe builds keep affected processes pinned unless a safe type-level transfer
-   contract removes the unsafe boundary.
-6. **Bounded recovery**: provide a non-failing preallocated or equivalent
-   recovery owner. Do not allocate opportunistically or perform an arbitrary
-   fallible channel send from `Drop`.
-7. **All-frontier ordering**: map the bounded ingress control to every current
-   arrival, source-control, wake, timer, port, and migration frontier before
-   runnable publication.
-8. **Endpoint lifecycle**: distinguish scheduler offline, process close, and VM
-   teardown in production. Scheduler loss reroutes; only lifecycle authority
-   disposes a process.
-9. **Exact generation publication**: atomically bind demand, resident, route,
-   directory, PID, and VM domain to extraction, recovery, and install. Every
-   counter terminalizes before wrap.
-10. **Production evidence**: add feature-off-zero-cost counters, real fixture
-    ordering and exit coverage, fault injection, process-density measurement,
-    and matched throughput only after the ownership mapping is complete.
-
-The integration change must update ADR 0014 and ADR 0022, the scheduler and
-resource crate contracts, migration and routing tests, and the unsafe review at
-the same time. It must delete the old duplicate resident owners rather than
-retaining a permanent bridge. References earlier in this tournament to
-cloneable migration authority describe the historical transport seam; the
-current envelope authority is move-only.
-
-## Stop and reopen conditions
-
-Reopen the selection if production mapping requires a shared resident lock or
-atomic on local execution, cannot provide bounded recovery without allocation,
-cannot make the real resident safely transferable under ADR 0009, needs a
-global ordering fence, or makes scheduler endpoint loss observable as process
-death. Otherwise the next work is an integrated RA-2/RA-6 vertical proof, not
-more optimization of current by-value migration.
+Production deliberately does not map resident flight, transfer recovery, or
+resident `Send`. A claimed live Store stays on its home thread. Reopening
+movement would require a fresh coordinated ADR and new bounded evidence; this
+completed packet is not standing authority for that work.

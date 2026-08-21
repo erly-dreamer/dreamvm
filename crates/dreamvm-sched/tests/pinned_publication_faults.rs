@@ -14,8 +14,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_resources::fault_inject::{self, Point};
-use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 static FAULT_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -138,16 +138,9 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
         .name(format!("pinned-fault-sender-{suffix}"))
         .spawn(move || {
             sender_start.wait();
-            assert!(
-                sender
-                    .process_table()
-                    .try_route_cross_sched(CrossSchedSignal::Send {
-                        target,
-                        msg: OffHeapTerm::detach(&Term::from(37i64)),
-                        token: dreamvm_sched::StagedToken::Preserve,
-                        priority: false,
-                    })
-            );
+            assert!(sender.test_with_resident_ops(|residents| {
+                residents.send(&target, Term::from(37i64))
+            }));
             publication_tx
                 .send(())
                 .expect("the receiver retains its publication completion lane");

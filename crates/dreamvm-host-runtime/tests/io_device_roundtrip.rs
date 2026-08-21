@@ -2,8 +2,8 @@
 //! over the `NodeSubstrate` seam, end to end, against the REAL pieces -- no
 //! mocks of the VM:
 //!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so C2's
-//!   `drain_host_ops` applies the reply `HostOp::Send` under `&mut`);
+//! - a real `dreamvm_sched::Scheduler` owning its resident Store and process
+//!   services (so the reply `HostOp::Send` reaches the exact resident);
 //! - the real erly `erly_io_host_core::IoHost` decoding the `{io_request, ...}`
 //!   envelope and rendering chardata to the sink;
 //! - the real `dreamvm_node_substrate::DreamSubstrateTx` pushing the
@@ -30,8 +30,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{IoRequest, IoSink, SubstrateWiring, SupervisedIoHost};
 use dreamvm_process::{RegName, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term as DreamTerm};
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
@@ -81,9 +80,12 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     // (1) Spawn the supervisor RustProcess to get the pid group_leader resolves
     //     to (the device pid).
     let (supervised, inbound) = SupervisedIoHost::new();
-    let (device_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let device_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "io-device-roundtrip"),
+        )
+        .expect("test process capacity");
 
     // (2) Register group_leader -> device_pid and launch the drive task with the
     //     capturing sink as the device backend.
@@ -108,7 +110,7 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     // (3) Resolve group_leader -> the device pid (proves the name binding).
     let resolved =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("group_leader"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
@@ -122,14 +124,13 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     // (4) A synthetic caller mailbox that receives the io_reply. This test
     // does not install a scheduler task for the caller; scheduler wakeup
     // behavior has its own tests in `dreamvm-sched`.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // {io_request, CallerPid, MRef, {put_chars, unicode, "Ahoy"}} -- exactly what
     // io:put_chars sends to a process's group leader (io.erl::io_request, the
     // chars rendered as a charlist of codepoints).
     let mref = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_ref([7, 0, 0])
         .expect("valid test ref");
     let chars = "Ahoy".chars().rev().fold(DreamTerm::nil(), |tail, c| {
@@ -142,17 +143,13 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         DreamTerm::tuple(vec![atom_term("put_chars"), atom_term("unicode"), chars]),
     ]);
     assert!(
-        sched.process_table_mut().send(&device_pid, request),
+        sched.test_with_resident_ops(|residents| residents.send(&device_pid, request)),
         "io_request must enqueue into the device's mailbox"
     );
 
     // (5) Drive the supervisor's mailbox -> handle_message forwards to the tokio
     //     task; the device renders to the sink and pushes HostOp::Send.
-    let replies = host.drive(sched.process_table_mut());
-    assert!(
-        replies.is_empty(),
-        "the io device replies via HostOp::Send, never inline handle_message returns"
-    );
+    let _ = sched.run_one();
 
     // (6) Poll run_one until the io_reply drains into the caller's mailbox.
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
@@ -190,19 +187,13 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
 fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
-                return msg;
-            }
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|_| true)
+            })
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
+            return msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -100,69 +100,6 @@ fn phase4_application_ensure_all_started_elixir() {
         elixir_root.display()
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Chain A #36 keystone: with the Rust-AC intercept retired, the boot
-    // script must start the real OTP `application_controller.beam` gen_server
-    // via a kernelProcess directive before `application:ensure_all_started`
-    // can be answered.
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for phase4 boot");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-
-    // Phase 4 DoD: `application:ensure_all_started(elixir)` returns `{ok, _}`,
-    // the Elixir `:logger` application boots, and a `Logger.info/1`-style
-    // log call routes through the configured handler chain. The landmine
-    // (`logger:macro_log` short-circuiting before user handlers run; see
-    // backlog.md *Known bugs (latent)*) surfaces here if it fires.
-    // The DREAM logger preamble (KernelProcess(logger_server) + suppress
-    // logger_std_h + add dreamvm_log_handler), then the kernel/elixir/logger
-    // boot and the probe log call. Helper from dreamvm_logging owns the
-    // preamble shape (see make_logger_preamble); the local additions are
-    // just the ensure_all_started steps and the assertion driver.
-    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
-        name: atom("application_controller"),
-        module: atom("application_controller"),
-        function: atom("start"),
-        args: vec![packed_kernel],
-    })];
-    instructions.extend(dreamvm_logging::make_logger_preamble(true));
-    instructions.extend([
-        // Boot kernel, elixir, and Elixir :logger.
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("kernel"))],
-        }),
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("elixir"))],
-        }),
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("logger"))],
-        }),
-        // Phase 4 DoD: exercise the handler chain. Use OTP `logger:log/2`
-        // directly (Elixir's `Logger.info/1` macro expands to a call into
-        // the OTP logger module after the `:logger` application's handlers
-        // are installed).
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("logger"),
-            function: atom("log"),
-            args: vec![
-                erly_etf::Term::Atom(atom("info")),
-                erly_etf::Term::Binary(b"phase4 probe: logger handler chain check".to_vec()),
-            ],
-        }),
-    ]);
-    let script = make_script(instructions);
-
     // Chain A #36 keystone: with the real OTP AC now driving boot, the
     // boot-driver process recurses deeper through apply_fun than the prior
     // Rust-AC intercept path. Run on a scoped thread with the larger
@@ -170,11 +107,54 @@ fn phase4_application_ensure_all_started_elixir() {
     // 8 MiB OS stack overflows during Inspect.Algebra recursion through
     // apply_fun (see `BEAM_INTERP_STACK_SIZE` doc + backlog
     // *BEAM-compat bugs (substantial substrate)*).
-    let outcome = std::thread::scope(|s| {
+    let (outcome, elixir_running, logger_running) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("phase4-bootexec".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on the code path for phase4 boot");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+                    name: atom("application_controller"),
+                    module: atom("application_controller"),
+                    function: atom("start"),
+                    args: vec![packed_kernel],
+                })];
+                instructions.extend(dreamvm_logging::make_logger_preamble(true));
+                for application in ["kernel", "elixir", "logger"] {
+                    instructions.push(BootInstruction::Apply(ApplyEntry {
+                        module: atom("application"),
+                        function: atom("ensure_all_started"),
+                        args: vec![erly_etf::Term::Atom(atom(application))],
+                    }));
+                }
+                instructions.push(BootInstruction::Apply(ApplyEntry {
+                    module: atom("logger"),
+                    function: atom("log"),
+                    args: vec![
+                        erly_etf::Term::Atom(atom("info")),
+                        erly_etf::Term::Binary(
+                            b"phase4 probe: logger handler chain check".to_vec(),
+                        ),
+                    ],
+                }));
+                let outcome = BootExecutor::new(&mut sched).run(&make_script(instructions));
+                let (elixir_running, logger_running) = if outcome.is_ok() {
+                    (
+                        sched.is_application_running("elixir"),
+                        sched.is_application_running("logger"),
+                    )
+                } else {
+                    (false, false)
+                };
+                (outcome, elixir_running, logger_running)
+            })
             .expect("spawn phase4 boot driver thread")
             .join()
             .expect("phase4 boot driver thread panicked")
@@ -187,13 +167,13 @@ fn phase4_application_ensure_all_started_elixir() {
     // Chain A #36 item 4: running checks via `ac_tab` lookup of
     // `{application_master, AppName}` (OTP `application_controller.erl:462`).
     assert!(
-        sched.is_application_running("elixir"),
+        elixir_running,
         "phase4 probe: apply returned normally but elixir is NOT running \
          per `ac_tab` lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the \
          dispatch trace."
     );
     assert!(
-        sched.is_application_running("logger"),
+        logger_running,
         "phase4 probe: elixir runs but `:logger` is NOT running per `ac_tab` \
          lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
     );

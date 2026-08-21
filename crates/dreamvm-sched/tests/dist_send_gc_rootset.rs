@@ -5,12 +5,12 @@
 //!
 //! `RemotePid ! Msg` (and `exit/2` / `spawn_request` to a remote target) cannot
 //! reach the dist transport from the BIF layer, so the BIF parks the message on
-//! the table-global `ProcessTable::pending_dist_sends` queue; the daemon loop
+//! the process-state distribution outbox; the daemon loop
 //! drains it and ETF-encodes it AFTER the BEAM slot returns. Under the
 //! `unsafe-arena` copying collector the parked `msg` was built inside the
 //! sending process's slot, so its cons cells are arena-resident in that
 //! process's young `Region`. The slot-boundary GC ran WITHOUT rooting
-//! `pending_dist_sends`, so it bulk-reclaimed those arena cells -- and the
+//! the outbound send queue, so it bulk-reclaimed those arena cells. The
 //! daemon then encoded a dangling term. That is the GAP-9-class use-after-free
 //! that segfaults the EPMD-hosting daemon under sustained inbound dist-RPC churn
 //! (a remote send while the sending process keeps allocating across slots, so a
@@ -26,11 +26,11 @@
 //!
 //! Drives a real bytecode module through the scheduler:
 //!   1. build `[42]` (arena-resident under the flip) in X(1),
-//!   2. `erlang:send(RemotePid, [42])` -- parks it on `pending_dist_sends`
+//!   2. `erlang:send(RemotePid, [42])` parks it in the distribution outbox
 //!      because `RemotePid` lives on a different node than this scheduler,
 //!   3. build a large list to force several slot-boundary collections.
 //!
-//! Then it drains `pending_dist_sends` and asserts the parked `msg` is still
+//! Then it drains the distribution outbox and asserts the parked `msg` is still
 //! structurally `[42]`. Without the rootset fix the head cell is reclaimed by the
 //! GC in step 3 and the drained term is garbage (and under ASan a
 //! heap-use-after-free). This is the deterministic in-process analogue of the
@@ -51,7 +51,7 @@ use dreamvm_term::{Pid, ReprView, Term};
 /// `erlang:garbage_collect/0` sets the caller's `gc_requested` + `pending_self_gc`
 /// one-shot, so the interpreter yields and the scheduler runs the slot-boundary
 /// collection on this exact process -- the deterministic moment the parked,
-/// arena-resident `[42]` would be reclaimed if `pending_dist_sends` is not in the
+/// arena-resident `[42]` would be reclaimed if the outbound send is not in the
 /// rootset. We also keep a freshly-built throwaway list (`X(2) = [1,2,3]`) live
 /// only until the send, so the young region has real content to relocate, making
 /// the missing-root reclaim of `[42]` observable rather than a no-op empty sweep.
@@ -71,7 +71,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
             tail: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::nil())),
             dst: Register::X(1),
         },
-        // erlang:send(X(0)=RemotePid, X(1)=[42]) -> parks on pending_dist_sends
+        // erlang:send(X(0)=RemotePid, X(1)=[42]) parks in the distribution outbox
         // (RemotePid is on another node, so it cannot deliver locally).
         Instruction::CallExt {
             arity: 2,
@@ -125,7 +125,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
 }
 
 /// A pid on a DIFFERENT node than the scheduler's (`nonode@nohost`), so a send
-/// to it routes to `pending_dist_sends` instead of a local mailbox.
+/// to it routes to the distribution outbox instead of a local mailbox.
 fn remote_pid() -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"other@host").expect("valid node atom");
     Pid::external(erly_symbols::Pid::new(node, 7, 0, 1))
@@ -165,11 +165,11 @@ fn parked_remote_send_survives_slot_boundary_gc() {
     // list was being built. Without the rootset fix the `[42]` cons cell was
     // bulk-reclaimed and this read is a use-after-free (garbage / SIGSEGV under
     // ASan); with the fix the GC traced + rewrote it, so it is still `[42]`.
-    let parked = sched.process_table_mut().take_pending_dist_sends();
+    let parked = sched.dist_outbox().take_sends();
     assert_eq!(
         parked.len(),
         1,
-        "exactly one remote send must have been parked on pending_dist_sends"
+        "exactly one remote send must have been parked in the distribution outbox"
     );
     let msg = &parked[0].msg;
     match msg.view() {
@@ -191,7 +191,7 @@ fn parked_remote_send_survives_slot_boundary_gc() {
 
     // Process is gone; nothing left runnable.
     assert!(
-        !sched.process_table().contains(&pid),
+        !sched.test_contains_resident(&pid),
         "the sender exited and was removed from the table"
     );
 }

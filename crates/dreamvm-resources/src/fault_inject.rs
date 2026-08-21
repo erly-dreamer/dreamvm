@@ -39,9 +39,10 @@ pub enum Point {
     /// boundary independently of payload delivery.
     AfterStageBeforeWake = 0,
     /// In `drain_table_signal_wakeups`, AFTER a parked target's status is flipped
-    /// `Waiting -> Runnable` but BEFORE `pool.wake` enqueues it. Widening this
-    /// exposes any window where a concurrent thread observes the `Runnable` status
-    /// yet the pid is not on the owner run queue (the wedge class).
+    /// `Waiting -> Runnable` but BEFORE the resident-store wake inserts its lane
+    /// membership. Widening this exposes any window where a concurrent thread
+    /// observes the `Runnable` status yet the pid is not on the owner run queue
+    /// (the wedge class).
     AfterStatusFlipBeforeWake = 1,
     /// In the `Wake`-drain arm, BEFORE `ingest` folds the producer into the mailbox.
     /// Widening this lets a stage land between the wake hint being drained and

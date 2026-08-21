@@ -1,7 +1,7 @@
 //! ERTS break-menu state-dump rendering (the `p`/`i`/`l`/`d`/`D`/`k` keys).
 //!
 //! The SIGINT/break handler (`dreamvm-cli`) runs on the tokio signal task,
-//! which does not own the `ProcessTable`, code server, or ETS registry: those
+//! which does not own the resident store, code server, or ETS registry: those
 //! live on the scheduler thread, so the handler cannot snapshot live VM state
 //! directly. Instead it sends a
 //! [`dreamvm_node_substrate::SubstrateQuery::BreakInfo`] over the existing
@@ -75,7 +75,13 @@ impl Scheduler {
             .collect();
 
         let covered: HashSet<String> = modules.iter().map(|(n, _, _)| n.clone()).collect();
-        let dispatch = Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
+        let dispatch = Arc::clone(
+            self.env
+                .modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dispatch_table(),
+        );
         for (_, dm) in dispatch.iter() {
             let name = dm.name.atom().as_str().to_owned();
             if !covered.contains(&name) {
@@ -140,7 +146,7 @@ impl Scheduler {
         SystemInfoShared::new(atoms, module_count, ets_tables, code_words)
     }
 
-    /// Snapshot the fields owned by this scheduler's process table.
+    /// Snapshot the fields owned by this scheduler's resident store.
     pub(crate) fn break_system_info_process_stats(&self) -> SystemInfoProcessStats {
         let stats = self.kernel.resident_memory_stats();
         SystemInfoProcessStats {
@@ -151,7 +157,7 @@ impl Scheduler {
 
     /// Render one process in the `break.c::print_process_info` layout. Shared by
     /// the `p` (proc info) and `k` (process killer) dumps. `current_function` is
-    /// resolved from the scheduler task pool (the live program counter), exactly
+    /// resolved from the resident Store task (the live program counter), exactly
     /// as `fill_crashdump` does it.
     fn render_one_process(
         &self,
@@ -159,20 +165,23 @@ impl Scheduler {
         pid: &dreamvm_term::Pid,
         s: &dreamvm_process::ProcessSnapshot,
     ) {
-        let current_function = self.pool.get_task(pid).and_then(|task| {
-            let module = task
-                .interp
-                .dispatch_module
-                .as_ref()
-                .or(task.interp.module.as_ref())?;
-            let func = module.function_at_ip(task.interp.ip)?;
-            Some(format!(
-                "{}:{}/{}",
-                module.name.atom().as_str(),
-                func.name.atom().as_str(),
-                func.arity
-            ))
-        });
+        let current_function = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                let module = task
+                    .interp
+                    .dispatch_module
+                    .as_ref()
+                    .or(task.interp.module.as_ref())?;
+                let func = module.function_at_ip(task.interp.ip)?;
+                Some(format!(
+                    "{}:{}/{}",
+                    module.name.atom().as_str(),
+                    func.name.atom().as_str(),
+                    func.arity
+                ))
+            })
+            .flatten();
 
         let _ = writeln!(out, "=proc:{}", s.pid);
         let _ = writeln!(out, "State: {}", s.state);
@@ -604,14 +613,13 @@ mod tests {
         use dreamvm_process::SpawnOpts;
 
         let mut sched = scheduler();
-        let named = sched.process_table_mut().spawn(SpawnOpts::default());
+        let named = sched.test_admit_resident(SpawnOpts::default());
         let name = sched
             .atom_table()
             .intern("break_named_taskless")
             .expect("test atom fits");
         sched
-            .process_table_mut()
-            .register_name(name, named.clone())
+            .test_with_resident_ops(|residents| residents.register_name(name, named.clone()))
             .expect("taskless process accepts a registered name");
         let entries = sched.render_break_process_entries();
         assert!(
@@ -652,13 +660,10 @@ mod tests {
         use dreamvm_process::{ExitReason, SpawnOpts};
 
         let mut sched = scheduler();
-        let victim = sched.process_table_mut().spawn(SpawnOpts::default());
-        let victim_pid = sched
-            .process_table()
-            .resident_pid(&victim)
-            .expect("victim remains resident");
+        let victim = sched.test_admit_resident(SpawnOpts::default());
+        let victim_pid = victim.clone();
         assert!(
-            sched.process_table().is_alive(&victim),
+            sched.test_with_resident_ops(|residents| residents.is_alive(&victim)),
             "victim must start alive"
         );
 
@@ -667,9 +672,9 @@ mod tests {
             "killing a live local process must report the signal was delivered"
         );
         // The queued signal is an untrappable Kill from the break menu.
-        let proc = sched.process_table_mut().get_mut(&victim).unwrap();
-        let sig = proc
-            .next_signal()
+        let sig = sched
+            .test_with_resident_mut_preserving_membership(&victim, |process| process.next_signal())
+            .flatten()
             .expect("a kill Exit signal must be queued");
         assert!(
             matches!(
@@ -685,8 +690,7 @@ mod tests {
 
         // A pid that is not in the live table cannot be killed.
         let ghost = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(999_999, 0)
             .expect("valid absent local pid");
         assert!(
@@ -733,8 +737,7 @@ mod tests {
         let mut sched = scheduler();
         // A fresh owner pid on the local node.
         let owner = sched
-            .process_table()
-            .identity_domain()
+            .vm_identity_domain()
             .mint_pid(7, 0)
             .expect("valid local port owner");
         let config = PortConfig {

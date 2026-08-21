@@ -144,11 +144,12 @@ ownership contract for future x86 address widths or other supported targets.
 The migration must not reserve an address bit by assuming the allocator can
 never return it.
 
-The current process region is reached through a thread-local raw pointer. It
-exists because a `Process` can move when its containing table rehashes while a
-plain `Term` carries no storage lifetime. Stable indirection protects the
-region allocation, but the thread-local ambient allocator and lifetime gap are
-symptoms of the owning-word design. They are not part of the selected kernel.
+The current process region is reached through a thread-local raw pointer.
+Production `RunLease` keeps the exact boxed resident alive and excludes Store
+close or restoration while the pointer is installed, but a plain `Term`
+carries no storage lifetime. Stable indirection protects the region allocation,
+while the thread-local ambient allocator and lifetime gap remain symptoms of
+the owning-word design. They are not part of the selected kernel.
 
 ### Collector and root structure
 
@@ -168,14 +169,16 @@ immutable exact-count plan covers every typed segment after the arena's
 physical collection gate, or before the safe collector's snapshot prediction.
 The adapter checks its one mutable enumeration against that plan before a
 collector can move anything. Exhaustive owner splits on
-the process, interpreter, scheduler task and pool, process table, inbox, and
-timer wheel make a newly retained field fail to compile until it is classified.
-The outer process kernel additionally checks its native-fiber and opaque
-Rust-host registries before minting the execution-owner authority required by
-a running or hibernating scope. The move-only authority retains shared borrows
-of those registries in the typed zero bundle through collection. The same split
-returns the process table as a disjoint mutable borrow, so registry mutation
-cannot make the absence proof stale while collection rewrites process roots.
+`ProcessState`, the exact Store-owned `Process` and `Task`, the resident body,
+inbox, timer wheel, and remaining Store containers make a newly retained field
+fail to compile until it is classified. The outer process kernel additionally
+checks its native-fiber and opaque Rust-host registries before minting the
+execution-owner authority required by a running or hibernating scope. The
+move-only authority retains shared borrows of those registries in the typed
+zero bundle through collection. `RunLease` keeps the exact boxed resident and
+the Store exclusively borrowed while `ProcessState` remains a disjoint mutable
+owner, so registry mutation cannot make the absence proof stale while
+collection rewrites process roots.
 
 The collector packet showed that a simple non-moving first-fit heap can retain
 holes and perform poorly even when total free capacity is sufficient. Its
@@ -531,9 +534,8 @@ without manufacturing a process word or a collector root.
   reference. Fragment and literal lifetimes use their separate exact owners.
 - A non-cloneable exclusive execution/collection authority grants mutation of
   one exact process, owner generation, scope epoch, and root scope. C1/V1a can
-  mint that abstract
-  authority from the current scheduler's exclusive mutable task/process
-  boundary; C3's production `RunLease` later becomes its sole mint.
+  mint that abstract authority only from C3's production `RunLease`, the sole
+  scheduler execution and collection mint.
 - A public root scope grants only call-bounded semantic projection and
   construction, never direct access to a raw word or owner table.
 
@@ -547,10 +549,10 @@ adds an eight-byte owner beside them. The owner cannot live in
 
 Every owner has fixed hot process-space authority. Deferred descriptors use
 lazy paged cold storage in 5b. Attachment storage remains an unselected 5c
-extension. The current by-value process can use a lazy move-stable owner
-allocation; a boxed C3 resident can reopen an inline owner. Those placements,
-exact 48-byte and 64-byte controls, page geometry, and tiny-fragment layout
-remain private measured choices.
+extension. The production boxed C3 resident can use a lazy move-stable owner
+allocation or reopen an inline owner. Those placements, exact 48-byte and
+64-byte controls, page geometry, and tiny-fragment layout remain private
+measured choices.
 
 Three nonzero, nonwrapping clocks are separate types and authorities:
 
@@ -1801,10 +1803,11 @@ Every scope then adds the shared process roots: the active sequential-trace
 label, on-heap inbox message and token slots, deferred builders, pending
 dictionary writes, and I/O options. Off-heap inbox fragments, signals,
 distribution queues, monitor tags, and timer payloads remain detached and are
-classified without traversal. `ProcessImpl`, `Task`, `Pool`, `Process`,
-`ProcessFlags`, `ProcessRareState`, `Inbox`, `ProcessTable`, and `TimerWheel`
-all use exhaustive patterns without `..`; nested retained record proofs extend
-that compile-time tripwire to distribution and timer entries.
+classified without traversal. `ProcessImpl`, `Task`, `Process`,
+`ProcessFlags`, `ProcessRareState`, `Inbox`, `ProcessState`, `ResidentBody`,
+`ResidentStore`, and `TimerWheel` all use exhaustive patterns without `..`;
+nested retained record proofs extend that compile-time tripwire to distribution
+and timer entries.
 
 An opaque native execution owner is not called root-free. `Resume` exposes an
 exhaustive raw-term visitor, but safe Rust cannot enumerate arbitrary user

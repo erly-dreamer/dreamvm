@@ -52,20 +52,28 @@ use dreamvm_term::{ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
+/// Locate `erlc` in the pinned OTP installation.
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
 /// Locate `escript` in the selected OTP installation.
 fn escript_path() -> Option<PathBuf> {
-    let escript = dreamvm_test::otp_root().ok()?.join("bin/escript");
+    let escript = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("escript")
+        .ok()?;
     escript.is_file().then_some(escript)
 }
 
 fn otp_app_ebin(app: &str) -> PathBuf {
-    dreamvm_test::otp_app_ebin(app).expect("required OTP application must be installed")
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .and_then(|otp| otp.app_ebin(app))
+        .expect("required OTP application must be installed")
 }
 
 /// Locate the selected OTP installation's stdlib ebin directory.

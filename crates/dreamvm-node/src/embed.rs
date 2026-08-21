@@ -396,10 +396,10 @@ mod multi_scheduler_tests {
             SpawnOpts::default(),
         );
         scheduler
-            .process_table_mut()
-            .get_mut(&pid)
-            .expect("new relationship probe remains resident")
-            .status = ProcessStatus::Suspended;
+            .test_with_resident_mut_rescheduled(&pid, |process| {
+                process.status = ProcessStatus::Suspended;
+            })
+            .expect("new relationship probe remains resident");
         pid
     }
 
@@ -750,7 +750,6 @@ mod multi_scheduler_tests {
                     .intern(self.name.as_str())
                     .expect("registered monitor name is internable");
                 scheduler
-                    .process_table_mut()
                     .register_name(name, original.clone())
                     .expect("test name starts unregistered");
                 self.ready
@@ -775,13 +774,11 @@ mod multi_scheduler_tests {
                 live_targets.push(original.clone());
             }
             for target in &live_targets {
-                let signals = {
-                    let process = scheduler
-                        .process_table_mut()
-                        .get_mut(target)
-                        .expect("live inbound monitor target remains resident");
-                    std::iter::from_fn(|| process.next_signal()).collect::<Vec<_>>()
-                };
+                let signals = scheduler
+                    .test_with_resident_mut_preserving_membership(target, |process| {
+                        std::iter::from_fn(|| process.next_signal()).collect::<Vec<_>>()
+                    })
+                    .expect("live inbound monitor target remains resident");
                 for signal in signals {
                     match signal {
                         Signal::Monitor {
@@ -790,17 +787,17 @@ mod multi_scheduler_tests {
                             registered_name,
                         } => {
                             scheduler
-                                .process_table_mut()
-                                .get_mut(target)
-                                .expect("monitor target remains resident")
-                                .record_incoming_monitor(ref_id, by, registered_name);
+                                .test_with_resident_mut_preserving_membership(target, |process| {
+                                    process.record_incoming_monitor(ref_id, by, registered_name);
+                                })
+                                .expect("monitor target remains resident");
                         }
                         Signal::Demonitor { ref_id } => {
                             scheduler
-                                .process_table_mut()
-                                .get_mut(target)
-                                .expect("demonitor target remains resident")
-                                .remove_incoming_monitor(&ref_id);
+                                .test_with_resident_mut_preserving_membership(target, |process| {
+                                    process.remove_incoming_monitor(&ref_id)
+                                })
+                                .expect("demonitor target remains resident");
                         }
                         other => panic!("unexpected signal on inert monitor target: {other:?}"),
                     }
@@ -811,18 +808,19 @@ mod multi_scheduler_tests {
             let current_monitors: HashMap<(u32, (u32, u32)), DreamPid> = live_targets
                 .iter()
                 .flat_map(|target| {
+                    let target_key = target
+                        .local_parts(identity_domain)
+                        .expect("a monitored test target belongs to this VM");
                     scheduler
-                        .process_table()
-                        .get(target)
-                        .into_iter()
-                        .flat_map(|process| process.rare_opt())
-                        .flat_map(|rare| rare.monitors_in.keys())
-                        .map(|ref_| {
-                            let target_key = target
-                                .local_parts(identity_domain)
-                                .expect("a monitored test target belongs to this VM");
-                            ((ref_.ids()[0], target_key), target.clone())
+                        .test_with_resident(target, |process| {
+                            process
+                                .rare_opt()
+                                .into_iter()
+                                .flat_map(|rare| rare.monitors_in.keys())
+                                .map(|ref_| ((ref_.ids()[0], target_key), target.clone()))
+                                .collect::<Vec<_>>()
                         })
+                        .unwrap_or_default()
                 })
                 .collect();
             for (key, target) in &current_monitors {
@@ -849,9 +847,10 @@ mod multi_scheduler_tests {
                     .atom_table()
                     .intern(self.name.as_str())
                     .expect("registered monitor name remains internable");
-                assert!(scheduler.process_table_mut().unregister_name(&name));
+                assert!(
+                    scheduler.test_with_resident_ops(|residents| residents.unregister_name(&name))
+                );
                 scheduler
-                    .process_table_mut()
                     .register_name(name, replacement)
                     .expect("replacement takes the released name");
                 self.rename_done
@@ -898,16 +897,15 @@ mod multi_scheduler_tests {
                 return;
             }
             self.sent = true;
-            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let from = scheduler.test_admit_resident(SpawnOpts::default());
             scheduler
-                .process_table_mut()
-                .get_mut(&from)
-                .expect("new sender remains resident on its worker")
-                .status = ProcessStatus::Suspended;
+                .test_with_resident_mut_rescheduled(&from, |process| {
+                    process.status = ProcessStatus::Suspended;
+                })
+                .expect("new sender remains resident on its worker");
             assert_eq!(
                 scheduler
-                    .process_table()
-                    .identity_domain()
+                    .vm_identity_domain()
                     .wire_identity()
                     .node()
                     .as_str(),
@@ -916,8 +914,9 @@ mod multi_scheduler_tests {
             );
             let target = Term::pid(self.target.clone());
             scheduler
-                .process_table_mut()
-                .deliver_send(&from, &target, &Term::int(4242), false)
+                .test_with_resident_ops(|residents| {
+                    residents.deliver_send(&from, &target, &Term::int(4242), false)
+                })
                 .expect("ordinary BEAM send resolution queues the remote target");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -963,7 +962,7 @@ mod multi_scheduler_tests {
             }
 
             if self.watcher.is_none() {
-                let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let watcher = scheduler.test_admit_resident(SpawnOpts::default());
                 let watched_name_indices = self.watched_name.as_ref().map(|name| {
                     (
                         scheduler
@@ -978,11 +977,6 @@ mod multi_scheduler_tests {
                 });
                 let completion_ref = self.completion_ref.clone();
                 let cancel_ref = self.cancel_ref.clone();
-                let process = scheduler
-                    .process_table_mut()
-                    .get_mut(&watcher)
-                    .expect("new watcher remains resident on its worker");
-                process.status = ProcessStatus::Suspended;
                 let target = match watched_name_indices {
                     Some((name, node)) => OutgoingMonitorTarget::Name {
                         name,
@@ -991,21 +985,25 @@ mod multi_scheduler_tests {
                     },
                     None => OutgoingMonitorTarget::Pid(self.target.clone()),
                 };
-                process
-                    .rare_mut()
-                    .monitors_out
-                    .insert(completion_ref, target.clone());
-                process.rare_mut().monitors_out.insert(cancel_ref, target);
+                scheduler
+                    .test_with_resident_mut_rescheduled(&watcher, |process| {
+                        process.status = ProcessStatus::Suspended;
+                        process
+                            .rare_mut()
+                            .monitors_out
+                            .insert(completion_ref, target.clone());
+                        process.rare_mut().monitors_out.insert(cancel_ref, target);
+                    })
+                    .expect("new watcher remains resident on its worker");
 
                 for ref_ in [&self.completion_ref, &self.cancel_ref] {
-                    scheduler
-                        .process_table_mut()
-                        .pending_dist_monitors
-                        .push(PendingDistMonitor {
+                    scheduler.test_with_resident_ops(|residents| {
+                        residents.queue_dist_monitor(PendingDistMonitor {
                             watcher: watcher.clone(),
                             target: monitor_target(&self.target, self.watched_name.as_ref()),
                             ref_: ref_.clone(),
                         });
+                    });
                 }
                 self.setup
                     .send((scheduler.scheduler_id().get(), watcher.clone()))
@@ -1018,29 +1016,24 @@ mod multi_scheduler_tests {
                 self.cancelled = true;
                 let cancel_ref = self.cancel_ref.clone();
                 scheduler
-                    .process_table_mut()
-                    .get_mut(watcher)
-                    .expect("suspended watcher remains resident")
-                    .rare_mut()
-                    .monitors_out
-                    .remove(&cancel_ref);
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_demonitors
-                    .push(PendingDistDemonitor {
+                    .test_with_resident_mut_preserving_membership(watcher, |process| {
+                        process.rare_mut().monitors_out.remove(&cancel_ref);
+                    })
+                    .expect("suspended watcher remains resident");
+                scheduler.test_with_resident_ops(|residents| {
+                    residents.queue_dist_demonitor(PendingDistDemonitor {
                         watcher: watcher.clone(),
                         target: monitor_target(&self.target, self.watched_name.as_ref()),
                         ref_: self.cancel_ref.clone(),
                     });
+                });
             }
 
             if self.reported_down {
                 return;
             }
             let saw_expected_down = scheduler
-                .process_table()
-                .get(watcher)
-                .is_some_and(|process| {
+                .test_with_resident(watcher, |process| {
                     process_has_monitor_down(
                         process,
                         &self.completion_ref,
@@ -1048,7 +1041,8 @@ mod multi_scheduler_tests {
                         self.watched_name.as_ref(),
                         "finished",
                     )
-                });
+                })
+                .unwrap_or(false);
             if saw_expected_down {
                 self.reported_down = true;
                 self.down
@@ -1091,15 +1085,16 @@ mod multi_scheduler_tests {
             }
             self.queued = true;
 
-            let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let watcher = scheduler.test_admit_resident(SpawnOpts::default());
             let monitor_ref = self.ref_.clone();
             scheduler
-                .process_table_mut()
-                .get_mut(&watcher)
-                .expect("new watcher remains resident on scheduler 2")
-                .rare_mut()
-                .monitors_out
-                .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
+                .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                    process
+                        .rare_mut()
+                        .monitors_out
+                        .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
+                })
+                .expect("new watcher remains resident on scheduler 2");
 
             let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
@@ -1116,14 +1111,13 @@ mod multi_scheduler_tests {
                         .expect("test still awaits the connect result");
                 })),
             });
-            scheduler
-                .process_table_mut()
-                .pending_dist_monitors
-                .push(PendingDistMonitor {
+            scheduler.test_with_resident_ops(|residents| {
+                residents.queue_dist_monitor(PendingDistMonitor {
                     watcher: watcher.clone(),
                     target: DistMonitorTarget::Pid(self.target.clone()),
                     ref_: self.ref_.clone(),
                 });
+            });
             self.setup
                 .send((scheduler.scheduler_id().get(), watcher))
                 .expect("test still awaits worker setup");
@@ -1161,29 +1155,29 @@ mod multi_scheduler_tests {
                 return;
             }
             self.queued = true;
-            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let from = scheduler.test_admit_resident(SpawnOpts::default());
             scheduler
-                .process_table_mut()
-                .get_mut(&from)
-                .expect("new exit sender remains resident on its worker")
-                .status = ProcessStatus::Suspended;
+                .test_with_resident_mut_rescheduled(&from, |process| {
+                    process.status = ProcessStatus::Suspended;
+                })
+                .expect("new exit sender remains resident on its worker");
             let target_node = NodeName::parse(self.target.node_atom().as_str()).unwrap();
-            scheduler.process_table_mut().pending_dist_exits.extend([
-                PendingDistExit {
+            scheduler.test_with_resident_ops(|residents| {
+                residents.queue_dist_exit(PendingDistExit {
                     target_node: target_node.clone(),
                     from: from.clone(),
                     to: DistExitTarget::Pid(self.target.clone()),
                     reason: OffHeapTerm::detach(&Term::atom(Atom::known("worker_pid_exit"))),
                     priority: false,
-                },
-                PendingDistExit {
+                });
+                residents.queue_dist_exit(PendingDistExit {
                     target_node,
                     from,
                     to: DistExitTarget::Alias(self.alias.clone()),
                     reason: OffHeapTerm::detach(&Term::atom(Atom::known("worker_alias_exit"))),
                     priority: true,
-                },
-            ]);
+                });
+            });
             self.source
                 .send(scheduler.scheduler_id().get())
                 .expect("test still awaits the exit producer");
@@ -1235,20 +1229,19 @@ mod multi_scheduler_tests {
                     (&unlinker, &self.unlink_target),
                     (&exit_receiver, &self.exit_target),
                 ] {
-                    let process = scheduler
-                        .process_table_mut()
-                        .get_mut(local)
-                        .expect("new linker remains resident on scheduler 2");
-                    process.flags.trap_exit = true;
-                    process.rare_mut().links.insert(remote.clone());
                     scheduler
-                        .process_table_mut()
-                        .pending_dist_links
-                        .push(PendingDistLink {
+                        .test_with_resident_mut_preserving_membership(local, |process| {
+                            process.flags.trap_exit = true;
+                            process.rare_mut().links.insert(remote.clone());
+                        })
+                        .expect("new linker remains resident on scheduler 2");
+                    scheduler.test_with_resident_ops(|residents| {
+                        residents.queue_dist_link(PendingDistLink {
                             target_node: NodeName::parse(remote.node_atom().as_str()).unwrap(),
                             local: local.clone(),
                             remote: remote.clone(),
                         });
+                    });
                 }
                 self.setup
                     .send((
@@ -1266,29 +1259,27 @@ mod multi_scheduler_tests {
                 self.unlink_queued = true;
                 const UNLINK_ID: u64 = 73;
                 scheduler
-                    .process_table_mut()
-                    .get_mut(unlinker)
-                    .expect("suspended unlinker remains resident")
-                    .rare_mut()
-                    .links_unlinking
-                    .insert(self.unlink_target.clone(), UNLINK_ID);
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_unlinks
-                    .push(PendingDistUnlink {
+                    .test_with_resident_mut_preserving_membership(unlinker, |process| {
+                        process
+                            .rare_mut()
+                            .links_unlinking
+                            .insert(self.unlink_target.clone(), UNLINK_ID);
+                    })
+                    .expect("suspended unlinker remains resident");
+                scheduler.test_with_resident_ops(|residents| {
+                    residents.queue_dist_unlink(PendingDistUnlink {
                         target_node: NodeName::parse(self.unlink_target.node_atom().as_str())
                             .unwrap(),
                         id: UNLINK_ID,
                         local: unlinker.clone(),
                         remote: self.unlink_target.clone(),
                     });
+                });
             }
 
             if !self.reported_ack
                 && scheduler
-                    .process_table()
-                    .get(unlinker)
-                    .is_some_and(|process| {
+                    .test_with_resident(unlinker, |process| {
                         let queued = process.inbox.signal_iter().any(|signal| {
                             matches!(signal, Signal::UnlinkAck { from, id }
                                 if from.node_atom() == self.unlink_target.node_atom()
@@ -1301,6 +1292,7 @@ mod multi_scheduler_tests {
                         });
                         queued || applied
                     })
+                    .unwrap_or(false)
             {
                 self.reported_ack = true;
                 self.unlink_ack
@@ -1314,15 +1306,14 @@ mod multi_scheduler_tests {
                 .expect("exit receiver was initialized");
             if !self.reported_exit
                 && scheduler
-                    .process_table()
-                    .get(exit_receiver)
-                    .is_some_and(|process| {
+                    .test_with_resident(exit_receiver, |process| {
                         let applied = process
                             .rare_opt()
                             .is_some_and(|rare| !rare.links.contains(&self.exit_target));
                         process_has_link_exit(process, &self.exit_target, "peer_finished")
                             || applied
                     })
+                    .unwrap_or(false)
             {
                 self.reported_exit = true;
                 self.peer_exit
@@ -1366,7 +1357,7 @@ mod multi_scheduler_tests {
                 return;
             }
             if self.watcher.is_none() {
-                let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let watcher = scheduler.test_admit_resident(SpawnOpts::default());
                 let watched_name_indices = self.watched_name.as_ref().map(|name| {
                     (
                         scheduler
@@ -1380,11 +1371,6 @@ mod multi_scheduler_tests {
                     )
                 });
                 let monitor_ref = self.ref_.clone();
-                let process = scheduler
-                    .process_table_mut()
-                    .get_mut(&watcher)
-                    .expect("new watcher remains resident on scheduler 2");
-                process.status = ProcessStatus::Suspended;
                 let target = match watched_name_indices {
                     Some((name, node)) => OutgoingMonitorTarget::Name {
                         name,
@@ -1393,15 +1379,19 @@ mod multi_scheduler_tests {
                     },
                     None => OutgoingMonitorTarget::Pid(self.target.clone()),
                 };
-                process.rare_mut().monitors_out.insert(monitor_ref, target);
                 scheduler
-                    .process_table_mut()
-                    .pending_dist_monitors
-                    .push(PendingDistMonitor {
+                    .test_with_resident_mut_rescheduled(&watcher, |process| {
+                        process.status = ProcessStatus::Suspended;
+                        process.rare_mut().monitors_out.insert(monitor_ref, target);
+                    })
+                    .expect("new watcher remains resident on scheduler 2");
+                scheduler.test_with_resident_ops(|residents| {
+                    residents.queue_dist_monitor(PendingDistMonitor {
                         watcher: watcher.clone(),
                         target: monitor_target(&self.target, self.watched_name.as_ref()),
                         ref_: self.ref_.clone(),
                     });
+                });
                 self.setup
                     .send((scheduler.scheduler_id().get(), watcher.clone()))
                     .expect("test still awaits failed monitor setup");
@@ -1411,9 +1401,7 @@ mod multi_scheduler_tests {
             let watcher = self.watcher.as_ref().expect("watcher was initialized");
             if !self.reported_down
                 && scheduler
-                    .process_table()
-                    .get(watcher)
-                    .is_some_and(|process| {
+                    .test_with_resident(watcher, |process| {
                         process_has_monitor_down(
                             process,
                             &self.ref_,
@@ -1422,6 +1410,7 @@ mod multi_scheduler_tests {
                             "noconnection",
                         )
                     })
+                    .unwrap_or(false)
             {
                 self.reported_down = true;
                 self.down
@@ -1466,36 +1455,32 @@ mod multi_scheduler_tests {
             if self.owner.is_none() {
                 let owner = spawn_suspended_scheduler_process(scheduler);
                 let monitor_ref = self.ref_.clone();
-                let process = scheduler
-                    .process_table_mut()
-                    .get_mut(&owner)
-                    .expect("new relationship owner remains on scheduler 2");
-                process.flags.trap_exit = true;
-                process
-                    .flags
-                    .monitor_nodes_subscribe(MonitorNodesOpts::BARE);
-                process.rare_mut().links.insert(self.target.clone());
-                process
-                    .rare_mut()
-                    .monitors_out
-                    .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
-                let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
                 scheduler
-                    .process_table_mut()
-                    .pending_dist_links
-                    .push(PendingDistLink {
+                    .test_with_resident_mut_preserving_membership(&owner, |process| {
+                        process.flags.trap_exit = true;
+                        process
+                            .flags
+                            .monitor_nodes_subscribe(MonitorNodesOpts::BARE);
+                        process.rare_mut().links.insert(self.target.clone());
+                        process
+                            .rare_mut()
+                            .monitors_out
+                            .insert(monitor_ref, OutgoingMonitorTarget::Pid(self.target.clone()));
+                    })
+                    .expect("new relationship owner remains on scheduler 2");
+                let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
+                scheduler.test_with_resident_ops(|residents| {
+                    residents.queue_dist_link(PendingDistLink {
                         target_node: peer.clone(),
                         local: owner.clone(),
                         remote: self.target.clone(),
                     });
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_monitors
-                    .push(PendingDistMonitor {
+                    residents.queue_dist_monitor(PendingDistMonitor {
                         watcher: owner.clone(),
                         target: DistMonitorTarget::Pid(self.target.clone()),
                         ref_: self.ref_.clone(),
                     });
+                });
                 self.setup
                     .send((scheduler.scheduler_id().get(), owner.clone()))
                     .expect("test still awaits worker relationship setup");
@@ -1506,13 +1491,23 @@ mod multi_scheduler_tests {
                 return;
             }
             let owner = self.owner.as_ref().expect("owner initialized");
-            let Some(process) = scheduler.process_table().get(owner) else {
+            let Some((link_exit, monitor_down, node_down)) =
+                scheduler.test_with_resident(owner, |process| {
+                    (
+                        process_has_link_exit(process, &self.target, "noconnection"),
+                        process_has_monitor_down(
+                            process,
+                            &self.ref_,
+                            &self.target,
+                            None,
+                            "noconnection",
+                        ),
+                        process_has_nodedown(process, &self.target.node_atom()),
+                    )
+                })
+            else {
                 return;
             };
-            let link_exit = process_has_link_exit(process, &self.target, "noconnection");
-            let monitor_down =
-                process_has_monitor_down(process, &self.ref_, &self.target, None, "noconnection");
-            let node_down = process_has_nodedown(process, &self.target.node_atom());
             if link_exit && monitor_down && node_down {
                 self.reported = true;
                 self.completed
@@ -1605,15 +1600,15 @@ mod multi_scheduler_tests {
                 return;
             }
             if self.owner.is_none() {
-                let owner = scheduler.process_table_mut().spawn(SpawnOpts::default());
-                let process = scheduler
-                    .process_table_mut()
-                    .get_mut(&owner)
+                let owner = scheduler.test_admit_resident(SpawnOpts::default());
+                scheduler
+                    .test_with_resident_mut_rescheduled(&owner, |process| {
+                        process.status = ProcessStatus::Suspended;
+                        process
+                            .flags
+                            .monitor_nodes_subscribe(MonitorNodesOpts::BARE);
+                    })
                     .expect("new node observer remains on scheduler 2");
-                process.status = ProcessStatus::Suspended;
-                process
-                    .flags
-                    .monitor_nodes_subscribe(MonitorNodesOpts::BARE);
                 self.ready
                     .send((scheduler.scheduler_id().get(), owner.clone()))
                     .expect("test still awaits node observer setup");
@@ -1621,10 +1616,11 @@ mod multi_scheduler_tests {
             }
 
             let owner = self.owner.as_ref().expect("observer initialized");
-            let Some(process) = scheduler.process_table().get(owner) else {
+            let Some(counts) = scheduler.test_with_resident(owner, |process| {
+                process_node_event_counts(process, &self.peer)
+            }) else {
                 return;
             };
-            let counts = process_node_event_counts(process, &self.peer);
             if counts != self.last_counts {
                 self.last_counts = counts;
                 self.observed
@@ -1681,11 +1677,12 @@ mod multi_scheduler_tests {
                 })),
             });
 
-            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let from = scheduler.test_admit_resident(SpawnOpts::default());
             let target = Term::pid(self.target.clone());
             scheduler
-                .process_table_mut()
-                .deliver_send(&from, &target, &Term::int(5150), false)
+                .test_with_resident_ops(|residents| {
+                    residents.deliver_send(&from, &target, &Term::int(5150), false)
+                })
                 .expect("the pending noconnect send queues its remote payload");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -1722,11 +1719,12 @@ mod multi_scheduler_tests {
             if !self.worker {
                 return;
             }
-            let from = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let from = scheduler.test_admit_resident(SpawnOpts::default());
             let target = Term::pid(self.target.clone());
             scheduler
-                .process_table_mut()
-                .deliver_send(&from, &target, &Term::int(9090), false)
+                .test_with_resident_ops(|residents| {
+                    residents.deliver_send(&from, &target, &Term::int(9090), false)
+                })
                 .expect("shutdown send queues on its worker");
             self.source
                 .send(scheduler.scheduler_id().get())
@@ -1760,45 +1758,44 @@ mod multi_scheduler_tests {
             }
 
             if self.requester.is_none() {
-                let requester = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let requester = scheduler.test_admit_resident(SpawnOpts::default());
                 scheduler
-                    .process_table_mut()
-                    .get_mut(&requester)
-                    .expect("new spawn requester remains resident on scheduler 2")
-                    .status = ProcessStatus::Suspended;
+                    .test_with_resident_mut_rescheduled(&requester, |process| {
+                        process.status = ProcessStatus::Suspended;
+                    })
+                    .expect("new spawn requester remains resident on scheduler 2");
                 let request_ref = scheduler
                     .vm_identity_domain()
                     .mint_ref([81, 0, 0])
                     .expect("valid local ref");
-                assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
-                    &requester,
-                    request_ref.clone(),
-                    DistSpawnReplyState {
-                        peer_node: self.target_node.clone(),
-                        reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known(
-                            "worker_spawn_reply"
-                        ))),
-                        no_smsg: false,
-                        no_emsg: false,
-                        link: false,
-                        monitor: false,
-                        monitor_tag: None,
-                    },
-                ));
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_spawn_requests
-                    .push(PendingDistSpawnRequest {
-                        target_node: self.target_node.clone(),
-                        from: requester.clone(),
-                        group_leader: requester.clone(),
-                        module: Atom::known("erlang"),
-                        function: Atom::known("node"),
-                        arity: 0,
-                        args: OffHeapTerm::detach(&Term::nil()),
-                        request_ref: request_ref.clone(),
-                        options: OffHeapTerm::detach(&Term::nil()),
-                    });
+                assert!(scheduler.test_with_resident_ops(|residents| {
+                    residents.record_dist_spawn_reply_state(
+                        &requester,
+                        request_ref.clone(),
+                        DistSpawnReplyState {
+                            peer_node: self.target_node.clone(),
+                            reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known(
+                                "worker_spawn_reply",
+                            ))),
+                            no_smsg: false,
+                            no_emsg: false,
+                            link: false,
+                            monitor: false,
+                            monitor_tag: None,
+                        },
+                    )
+                }));
+                scheduler.test_queue_dist_spawn_request(PendingDistSpawnRequest {
+                    target_node: self.target_node.clone(),
+                    from: requester.clone(),
+                    group_leader: requester.clone(),
+                    module: Atom::known("erlang"),
+                    function: Atom::known("node"),
+                    arity: 0,
+                    args: OffHeapTerm::detach(&Term::nil()),
+                    request_ref: request_ref.clone(),
+                    options: OffHeapTerm::detach(&Term::nil()),
+                });
                 self.setup
                     .send((
                         scheduler.scheduler_id().get(),
@@ -1814,34 +1811,41 @@ mod multi_scheduler_tests {
             }
             let (requester, request_ref) = self.requester.as_ref().expect("request initialized");
             let status = scheduler
-                .process_table()
-                .get(requester)
-                .into_iter()
-                .flat_map(|process| process.inbox.message_iter())
-                .find_map(|message| {
-                    let ReprView::Tuple(parts) = message.view() else {
-                        return None;
-                    };
-                    if parts.len() != 4
-                        || !matches!(parts[0].view(), ReprView::Atom(tag) if tag.atom().as_str() == "worker_spawn_reply")
-                        || !matches!(parts[1].view(), ReprView::Ref(ref_) if ref_ == request_ref)
-                    {
-                        return None;
-                    }
-                    match parts[2].view() {
-                        ReprView::Atom(status) => Some(status.atom().as_str().to_owned()),
-                        _ => None,
-                    }
-                });
+                .test_with_resident(requester, |process| {
+                    process.inbox.message_iter().find_map(|message| {
+                        let ReprView::Tuple(parts) = message.view() else {
+                            return None;
+                        };
+                        if parts.len() != 4
+                            || !matches!(parts[0].view(), ReprView::Atom(tag) if tag.atom().as_str() == "worker_spawn_reply")
+                            || !matches!(parts[1].view(), ReprView::Ref(ref_) if ref_ == request_ref)
+                        {
+                            return None;
+                        }
+                        match parts[2].view() {
+                            ReprView::Atom(status) => Some(status.atom().as_str().to_owned()),
+                            _ => None,
+                        }
+                    })
+                })
+                .flatten();
             if let Some(status) = status {
                 self.reported_reply = true;
                 self.reply
                     .send((scheduler.scheduler_id().get(), status))
                     .expect("test still awaits worker spawn reply");
-            } else if !scheduler
-                .process_table()
-                .has_dist_spawn_reply_state(requester, request_ref)
-            {
+            } else if !scheduler.test_with_resident_ops(|residents| {
+                let Some(state) = residents.take_dist_spawn_reply_state(requester, request_ref)
+                else {
+                    return false;
+                };
+                assert!(residents.record_dist_spawn_reply_state(
+                    requester,
+                    request_ref.clone(),
+                    state,
+                ));
+                true
+            }) {
                 self.reported_reply = true;
                 self.reply
                     .send((
@@ -1905,13 +1909,16 @@ mod multi_scheduler_tests {
                 return;
             }
 
+            let replies = scheduler.dist_outbox().take_spawn_replies();
+            let child = replies
+                .iter()
+                .find(|reply| reply.request_id == self.request_ref)
+                .and_then(|reply| reply.result.clone());
+            for reply in replies {
+                scheduler.test_queue_dist_spawn_reply(reply);
+            }
             if self.child.is_none()
-                && let Some(child) = scheduler
-                    .process_table()
-                    .pending_dist_spawn_req_replies
-                    .iter()
-                    .find(|reply| reply.request_id == self.request_ref)
-                    .and_then(|reply| reply.result.clone())
+                && let Some(child) = child
             {
                 self.spawned
                     .send((scheduler.scheduler_id().get(), child.clone()))
@@ -1965,43 +1972,42 @@ mod multi_scheduler_tests {
                 return;
             }
             if self.requester.is_none() {
-                let requester = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let requester = scheduler.test_admit_resident(SpawnOpts::default());
                 scheduler
-                    .process_table_mut()
-                    .get_mut(&requester)
-                    .expect("new spawn requester remains resident on scheduler 2")
-                    .status = ProcessStatus::Suspended;
+                    .test_with_resident_mut_rescheduled(&requester, |process| {
+                        process.status = ProcessStatus::Suspended;
+                    })
+                    .expect("new spawn requester remains resident on scheduler 2");
                 let request_ref = scheduler
                     .vm_identity_domain()
                     .mint_ref([83, 0, 0])
                     .expect("valid local ref");
-                assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
-                    &requester,
-                    request_ref.clone(),
-                    DistSpawnReplyState {
-                        peer_node: self.target_node.clone(),
-                        reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known("spawn_reply"))),
-                        no_smsg: false,
-                        no_emsg: false,
-                        link: true,
-                        monitor: true,
-                        monitor_tag: None,
-                    },
-                ));
-                scheduler
-                    .process_table_mut()
-                    .pending_dist_spawn_requests
-                    .push(PendingDistSpawnRequest {
-                        target_node: self.target_node.clone(),
-                        from: requester.clone(),
-                        group_leader: requester.clone(),
-                        module: Atom::known("erlang"),
-                        function: Atom::known("node"),
-                        arity: 0,
-                        args: OffHeapTerm::detach(&Term::nil()),
-                        request_ref: request_ref.clone(),
-                        options: OffHeapTerm::detach(&link_monitor_opts()),
-                    });
+                assert!(scheduler.test_with_resident_ops(|residents| {
+                    residents.record_dist_spawn_reply_state(
+                        &requester,
+                        request_ref.clone(),
+                        DistSpawnReplyState {
+                            peer_node: self.target_node.clone(),
+                            reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known("spawn_reply"))),
+                            no_smsg: false,
+                            no_emsg: false,
+                            link: true,
+                            monitor: true,
+                            monitor_tag: None,
+                        },
+                    )
+                }));
+                scheduler.test_queue_dist_spawn_request(PendingDistSpawnRequest {
+                    target_node: self.target_node.clone(),
+                    from: requester.clone(),
+                    group_leader: requester.clone(),
+                    module: Atom::known("erlang"),
+                    function: Atom::known("node"),
+                    arity: 0,
+                    args: OffHeapTerm::detach(&Term::nil()),
+                    request_ref: request_ref.clone(),
+                    options: OffHeapTerm::detach(&link_monitor_opts()),
+                });
                 self.setup
                     .send((
                         scheduler.scheduler_id().get(),
@@ -2016,20 +2022,23 @@ mod multi_scheduler_tests {
                 let (requester, request_ref) =
                     self.requester.as_ref().expect("request initialized");
                 let state = scheduler
-                    .process_table_mut()
-                    .take_dist_spawn_reply_state(requester, request_ref)
+                    .test_with_resident_ops(|residents| {
+                        residents.take_dist_spawn_reply_state(requester, request_ref)
+                    })
                     .expect("published request still owns reply state");
-                scheduler.process_table().record_dist_spawn_cleanup(
-                    requester.clone(),
-                    request_ref.clone(),
-                    DistSpawnCleanupState {
-                        peer_node: state.peer_node,
-                        link: state.link,
-                        monitor: state.monitor,
-                        abandoned: true,
-                        exit_reason: None,
-                    },
-                );
+                scheduler.test_with_resident_ops(|residents| {
+                    residents.record_dist_spawn_cleanup(
+                        requester.clone(),
+                        request_ref.clone(),
+                        DistSpawnCleanupState {
+                            peer_node: state.peer_node,
+                            link: state.link,
+                            monitor: state.monitor,
+                            abandoned: true,
+                            exit_reason: None,
+                        },
+                    );
+                });
                 self.cleanup_recorded = true;
                 self.abandoned
                     .send(scheduler.scheduler_id().get())

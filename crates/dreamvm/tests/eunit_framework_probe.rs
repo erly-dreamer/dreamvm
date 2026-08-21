@@ -86,14 +86,6 @@ fn eunit_framework_driver_matches_otp_oracle() {
     // the kernel/stdlib base. Add every OTP ebin so they load on demand.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    let driver_bytes = dreamvm_test_fixtures::fixture_bytes("eunit_framework_driver");
-    preload_bytes(&mut sched, "eunit_framework_driver", driver_bytes);
-
     // Bring up the non-interactive `user` I/O server before booting the driver,
     // as the daemon does before dispatching `-run`/`-s`. eunit's reporter
     // (`eunit_tty`) writes its progress via `io:fwrite` to the test process's
@@ -110,17 +102,6 @@ fn eunit_framework_driver_matches_otp_oracle() {
             args: vec![],
         })],
     };
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("eunit-user-io-bringup".into())
-            .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&user_io_boot))
-            .expect("spawn user-io bring-up thread")
-            .join()
-            .expect("user-io bring-up thread panicked")
-    })
-    .expect("dreamvm_user_io:ensure_kernel_io must register the user io server");
-
     let script = BootScript {
         name: "eunit_framework_driver".into(),
         version: "1.0".into(),
@@ -137,7 +118,21 @@ fn eunit_framework_driver_matches_otp_oracle() {
         std::thread::Builder::new()
             .name("eunit-framework-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                preload_bytes(
+                    &mut sched,
+                    "eunit_framework_driver",
+                    dreamvm_test_fixtures::fixture_bytes("eunit_framework_driver"),
+                );
+                BootExecutor::new(&mut sched)
+                    .run(&user_io_boot)
+                    .expect("dreamvm_user_io:ensure_kernel_io must register the user io server");
+                BootExecutor::new(&mut sched).run(&script)
+            })
             .expect("spawn eunit-framework probe thread")
             .join()
             .expect("eunit-framework probe thread panicked")

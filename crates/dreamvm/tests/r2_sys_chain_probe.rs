@@ -211,44 +211,6 @@ fn r2_sys_chain_suspend_change_code_resume() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-    // Seed the logger ETS table so `logger_config:get(Tid, _)` succeeds without
-    // a live `logger_server`. The gen_statem and supervisor sys-message paths
-    // emit log events through `logger:log_allowed/4` -> `logger_config:get/2`
-    // (`ets:lookup`); without the seeded table that lookup raises `badarg`.
-    // This is the same seeding `Vm::run_scheduled` performs for the gen_server /
-    // gen_statem lifecycle tests in `crates/dreamvm/src/lib.rs`.
-    sched.init_otp_logger_ets();
-
-    // Preload the four R2 fixtures: the driver + the three behaviour modules.
-    // (gen / proc_lib / sys / gen_server / gen_statem / supervisor autoload
-    // from the OTP code path.)
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "r2_sys_chain_driver",
-        dreamvm_test_fixtures::fixture_bytes("r2_sys_chain_driver"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r2_sys_gen_server",
-        dreamvm_test_fixtures::fixture_bytes("r2_sys_gen_server"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r2_sys_gen_statem",
-        dreamvm_test_fixtures::fixture_bytes("r2_sys_gen_statem"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r2_sys_supervisor",
-        dreamvm_test_fixtures::fixture_bytes("r2_sys_supervisor"),
-    );
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-
     // The sys-chain involves selective receives (every gen:call) which needs
     // the full interp stack, so spawn + drive on a large-stack thread.
     let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
@@ -256,6 +218,28 @@ fn r2_sys_chain_suspend_change_code_resume() {
             .name("r2-sys-chain-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                sched.init_otp_logger_ets();
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "r2_sys_chain_driver",
+                    dreamvm_test_fixtures::fixture_bytes("r2_sys_chain_driver"),
+                );
+                for fixture in [
+                    "r2_sys_gen_server",
+                    "r2_sys_gen_statem",
+                    "r2_sys_supervisor",
+                ] {
+                    preload_bytes(
+                        &mut sched,
+                        fixture,
+                        dreamvm_test_fixtures::fixture_bytes(fixture),
+                    );
+                }
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

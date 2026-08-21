@@ -1,6 +1,6 @@
 //! End-to-end tests for the read-only `code_server` query host.
 //!
-//! A real scheduler, process table, code host, and substrate transport serve a
+//! A real Store-backed scheduler, code host, and substrate transport serve a
 //! committed `.beam` through the `{code_call, ...}` protocol. The returned
 //! bytes are parsed, lowered, loaded, and executed. A second test sends the
 //! `'$gen_call'` `all_loaded` request through the ordinary reply path. Neither
@@ -18,8 +18,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedCodeHost};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{RegName, SpawnOpts};
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
 use erly_code_host_core::ModuleEntry;
 use erly_symbols::{Atom, Ref as ErlRef};
@@ -73,9 +72,12 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
 
     // Spawn the supervisor RustProcess to get the pid code_server resolves to.
     let (supervised, inbound) = SupervisedCodeHost::new();
-    let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "code-server-roundtrip"),
+        )
+        .expect("test process capacity");
 
     // Register code_server -> supervisor_pid and launch the drive task with
     // the committed module snapshot.
@@ -99,7 +101,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // Resolve code_server -> the supervisor pid.
     let server_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("code_server"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
@@ -113,7 +115,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // A synthetic caller mailbox that receives the reply. This test does not
     // install a scheduler task for the caller; scheduler wakeup behavior has
     // its own tests in `dreamvm-sched`.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // This is the request code_server:call/1 sends after monitoring code_server
     // (code_server.erl:162).
@@ -123,17 +125,13 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
         DreamTerm::tuple(vec![atom_term("get_object_code"), atom_term("arith")]),
     ]);
     assert!(
-        sched.process_table_mut().send(&server_pid, request),
+        sched.test_with_resident_ops(|residents| residents.send(&server_pid, request)),
         "code_call must enqueue into code_server's mailbox"
     );
 
-    // Drive the supervisor's mailbox; the host looks up the snapshot and
-    // pushes HostOp::Send.
-    let replies = host.drive(sched.process_table_mut());
-    assert!(
-        replies.is_empty(),
-        "the code host replies via HostOp::Send, never inline handle_message returns"
-    );
+    // Drive the scheduler-owned host so it looks up the snapshot and pushes
+    // HostOp::Send.
+    let _ = sched.run_one();
 
     // Poll run_one until the reply drains into the caller's mailbox.
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
@@ -198,9 +196,12 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
         common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(GEN_CALL_NODE));
 
     let (supervised, inbound) = SupervisedCodeHost::new();
-    let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "code-server-gen-call"),
+        )
+        .expect("test process capacity");
 
     SupervisedCodeHost::start(
         supervisor_pid.clone(),
@@ -219,14 +220,14 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
 
     let server_pid =
         match sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("code_server"), 0, 0))
         {
             Some(RegName::Pid(p)) => p,
             other => panic!("code_server must resolve, got {other:?}"),
         };
 
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // {'$gen_call', {CallerPid, Mref}, all_loaded} -- the bare-atom request.
     let mref = ErlRef::new(atom(GEN_CALL_NODE), 0, &[9, 0, 0]).expect("3-word ref");
@@ -239,11 +240,11 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
         atom_term("all_loaded"),
     ]);
     assert!(
-        sched.process_table_mut().send(&server_pid, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(&server_pid, envelope)),
         "gen_call must enqueue into code_server's mailbox"
     );
 
-    let _ = host.drive(sched.process_table_mut());
+    let _ = sched.run_one();
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {Mref, [{arith, Filename}]} -- the bare-Mref tag form.
@@ -278,19 +279,13 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
-                return msg;
-            }
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|_| true)
+            })
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
+            return msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

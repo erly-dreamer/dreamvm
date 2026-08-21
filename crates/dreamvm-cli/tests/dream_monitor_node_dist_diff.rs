@@ -116,7 +116,10 @@ fn mn_lines(out: &str) -> Vec<String> {
 /// Arm order is load-bearing in one place: `cancelled` leaves the peer
 /// disconnected, which is exactly the cold-but-reachable state `cold_reachable`
 /// needs in order to prove that arming a watch *connects* rather than reporting
-/// the node down.
+/// the node down. The parent process arms a control watch before the child
+/// disconnects and waits for its own `nodedown` before starting the cold arm.
+/// `disconnect_node/1` may return before the connection teardown is visible,
+/// so the control message is the ordering barrier between those two arms.
 fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
     format!(
         "Pr=fun(K,V) -> io:format(\"MN=~s|~p~n\",[K,V]) end, \
@@ -140,9 +143,13 @@ fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
                                            true=erlang:monitor_node(P,false), \
                                            true=erlang:disconnect_node(P), Drain(0) end)), \
          pong=net_adm:ping(P), \
+         true=erlang:monitor_node(P,true), \
          Pr(\"cancelled\", Run(fun() -> true=erlang:monitor_node(P,true), \
                                        true=erlang:monitor_node(P,false), \
                                        true=erlang:disconnect_node(P), Drain(0) end)), \
+         receive {{nodedown,P}} -> ok \
+                 after 20000 -> erlang:error(disconnect_barrier_timeout) end, \
+         true=erlang:monitor_node(P,false), \
          Pr(\"cold_reachable\", Run(fun() -> false=lists:member(P,nodes()), \
                                             true=erlang:monitor_node(P,true), \
                                             {{Drain(0), lists:member(P,nodes())}} end)), \

@@ -36,6 +36,16 @@ Flattened metadata follows `logger_formatter`: printable Latin-1 list values
 are emitted as text, while non-printable lists and other terms retain their
 structural rendering.
 
+An uncaught error-class exception enters the same OTP logger chain through an
+emulator event. Before terminal cleanup retires the resident, the scheduler
+captures only its pid, group leader, and raw `system_logger` destination.
+Transient apply routing gets the exception first; a consumed result emits no
+report. Otherwise the detached snapshot produces the standard five-element
+`logger_proxy` event after retirement, preserving the dying process in `pid`
+and its group leader in `gl` without retaining Process or Store authority. A
+captured logger pid is revalidated at delivery, with OTP's registered `logger`
+fallback if that pid has gone stale.
+
 The crate provides the native `error_logger` accessors that need VM settings:
 `get_format_depth/0`, `limit_term/1`, and `warning_map/0`. Legacy report and
 message calls run through OTP's `error_logger.beam`, which feeds the normal
@@ -133,7 +143,7 @@ The crate owns the serializable `CrashDump` model and two encodings:
 - OTP-shaped text produced through `erly-crashdump-encode`.
 
 Composition roots populate the model using snapshots from the scheduler,
-process table, code server, ETS, ports, distribution, memory counters, build
+ProcessState, resident Store, code server, ETS, ports, distribution, memory counters, build
 information (including each native entry's Rustler-shim choice), and
 recent-event ring. Missing information remains absent or
 empty; it is never invented. The text format follows OTP section syntax, but

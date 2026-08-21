@@ -57,7 +57,7 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     let mut peer = connect_peer.await.expect("peer task completes");
     assert_eq!(node.connection_count(), 1);
 
-    scheduler.process_table_mut().set_dist_spawn_cleanup_limit(
+    scheduler.test_set_dist_spawn_cleanup_limit(
         DistributedSpawnCleanupLimit::new(1).expect("non-zero test limit"),
     );
     let requester = scheduler
@@ -71,26 +71,20 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         abandoned: true,
         exit_reason: None,
     };
-    assert!(
-        scheduler.process_table().record_dist_spawn_cleanup(
-            requester.clone(),
-            scheduler
-                .vm_identity_domain()
-                .mint_ref_words(&[1])
-                .expect("scheduler test ref"),
-            cleanup()
-        )
-    );
-    assert!(
-        !scheduler.process_table().record_dist_spawn_cleanup(
-            requester,
-            scheduler
-                .vm_identity_domain()
-                .mint_ref_words(&[2])
-                .expect("scheduler test ref"),
-            cleanup()
-        )
-    );
+    let first_ref = scheduler
+        .vm_identity_domain()
+        .mint_ref_words(&[1])
+        .expect("scheduler test ref");
+    assert!(scheduler.test_with_resident_ops(|residents| {
+        residents.record_dist_spawn_cleanup(requester.clone(), first_ref, cleanup())
+    }));
+    let second_ref = scheduler
+        .vm_identity_domain()
+        .mint_ref_words(&[2])
+        .expect("scheduler test ref");
+    assert!(!scheduler.test_with_resident_ops(|residents| {
+        residents.record_dist_spawn_cleanup(requester, second_ref, cleanup())
+    }));
 
     node.drive_scheduler_once(&mut scheduler)
         .await
@@ -158,12 +152,8 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     // Node-down is scheduler-owned. One slot applies it and retires the
     // registry entries that belonged to the quarantined connection.
     let _ = scheduler.run_one();
-    assert_eq!(scheduler.process_table().dist_spawn_cleanup_len(), 0);
-    assert!(
-        !scheduler
-            .process_table()
-            .dist_spawn_cleanup_peer_quarantined(&peer_name)
-    );
+    assert_eq!(scheduler.test_dist_spawn_cleanup_len(), 0);
+    assert!(!scheduler.dist_spawn_cleanup_peer_quarantined(&peer_name));
 
     let closed = tokio::time::timeout(Duration::from_secs(2), async {
         loop {

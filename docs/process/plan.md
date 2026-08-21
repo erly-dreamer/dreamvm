@@ -104,11 +104,12 @@ The complete v0.8 baseline exposes order-of-magnitude gaps in Phoenix scheduler
 saturation, socket-list construction, process and message protocols,
 application compilation, binary parsing, and sieve. Performance work now begins
 with counter-first attribution rather than selecting another speculative
-optimization. The first tooling wave builds an exact live native-code lifetime
-index, native profile attribution, scheduler fast-resume decline counters, and
-term and GC ownership counters. The first investigation wave tests the Phoenix
-idle-socket and scheduler counterfactuals while decomposing socket-list and
-process/message work in parallel.
+optimization. The first tooling wave built an exact live native-code lifetime
+index, native profile attribution, scheduler decline counters, and term and GC
+ownership counters. The C3 authority cut then deleted the raw fast-resume probe
+with its split task and quiet-state assumptions. The first investigation wave
+tests the Phoenix idle-socket and scheduler counterfactuals while decomposing
+socket-list and process/message work in parallel.
 
 The active plan continuously adds and re-ranks evidenced owners. It clears the
 10x class before treating 4x rows as the primary frontier, banks improvements
@@ -134,18 +135,23 @@ kinds, typed host child admission, exhaustive substrate-query handling, narrow
 process services, queue-consuming run leases, per-sender-target ordering, wake
 and park, close, consuming quiescence, owner-granted movable transfer, and
 pinned final-thread terminalization. Production now uses the generation-stamped
-PID lifecycle, call-scoped `ResidentOps`, and exact typed host child admission.
-The joined boxed resident, queue membership, complete substrate-query cutover,
-`RunLease`, and scheduler movement remain open.
+PID lifecycle, call-scoped `ResidentOps`, exact typed host child admission, and
+the joined resident cut. `ProcessKernel` owns resident-independent
+`ProcessState` beside one scheduler-local `ResidentStore`. The Store owns every
+boxed body, BEAM task, and lane membership, and exact `RunLease` is the sole
+mutable resident authority. The complete unclaimed scheduler may move to its
+final owner before the first run; Store home claim then fixes boot, drive,
+terminal close, shutdown, and drop to that thread. Resident movement remains a
+separate inactive precursor with no production consumer.
 ADR 0045 selects the same-pid Rust-to-BEAM consumer across those authorities;
 its production packages remain open.
 `RootInventory` is already a production authority and precursor. The one-way
 family bridge, move-only transport, `DemandCell`, and owner-grant authority are
 production-safe precursors, but their target consumers are not integrated.
-Term representation, collector and Fragment paths, resident layout and
-adoption, scheduler consumption of owner grants, runtime consumption of
-compiler and statepoint schemas, and scheduler-shared text and code-lifetime
-integration remain inactive precursors or unfinished.
+Term representation, collector and Fragment paths, scheduler consumption of
+owner grants, runtime consumption of compiler and statepoint schemas, and
+scheduler-shared text and code-lifetime integration remain inactive precursors
+or unfinished.
 
 ADR 0048 now governs production replacement across the arc. Each complete
 authority cuts over directly; repository history supplies comparison and
@@ -157,37 +163,28 @@ checks every temporary runtime-shim marker against the strict central ledger,
 including ID uniqueness, exact tracked source paths, and the marker-row
 bijection.
 
-The current C3 resident checkpoint has converged the seam and has NOT cut the
-field. The remaining storage-local sites are the field switch itself: kernel
-admission and resident visitors, the run slice, the pool task and membership
-owner, the GC owner split, and the boot seat. `RunLease` holds
-`&mut ResidentStore`, so post-cut it mutably borrows the store for the whole
-slice and those operations have to move to the lease in the same coherent
-series. A second store seeded alongside the table would be ADR 0048's forbidden
-second owner.
+The C3 resident field cut is now production. Admission, pending activation,
+owner-local visitors, BEAM slot dispatch, GC root enumeration, boot seating,
+native host and fiber driving, and terminal removal all use the Store. The old
+`Pool`, `PriorityQueue`, task map, raw scheduler `ProcessTable` accessors, and
+production table-backed `ResidentOps` binds are deleted. The standalone
+`ProcessTable` remains the process-layer reference backend and direct-test
+fixture; it is not scheduler authority.
 
-Two scope items the plan did not previously carry, both found by measurement
-rather than reading. **`ResidentStore` has zero production consumers today** -
-its only non-doc reference outside its own file is behind `#[allow(dead_code)]`
-- so the cut is the first moment the arena, the run lanes, the lease lifecycle,
-the seat machinery and the exit close carry production traffic, all at once. And
-`Scheduler::process_table{,_mut}` is a second storage surface that a `.table`
-census structurally cannot see. The former node-driver cluster now claims
-resident-independent distribution state through `Scheduler::dist_outbox()`.
-The remaining CLI capacity, boot assertion, relationship-flush, reconnect, and
-message-observation callers now use narrow scheduler or outbox operations. A
-fresh compiler-driven rename census is the field-cut gate rather than a durable
-source parser. The large external test compatibility tier and this crate's
-storage-local implementation callers remain; they migrate with the field cut
-without reopening a production composition surface.
+Native residents remain parked and are exact-leased only while their host or
+fiber attachment is driven. They never enter BEAM run lanes. Exit, halt,
+construction rollback, and scheduler shutdown share composite terminal
+selection and close. Shutdown first recovers an unwind-abandoned body, then
+attempts every resident on its owner thread while retaining the first panic
+until lifecycle state, attachments, body destruction, directory death, and
+`+P` release have been settled.
 
-The run queue moves into the store in the same series. The store already writes
-a queued disposition on every peer wake, so leaving its lanes inert would leave
-three structures expressing one membership and turn a lease disposition into a
-live panic path driven by state nothing dequeues. The BEAM task moves with its
-process into `ResidentBody::Active(Beam)`, so one boxed resident owns execution
-state and membership under `RunLease`. Task seating becomes a scoped resident
-visit, and the field cut deletes `Pool` together with its task map and queue.
+The former inline same-process continuation and raw fast-resume and fiber-gate
+probes are deleted. Production conservatively returns to ordinary Store
+selection after every slot. Reopening fused continuation requires an exact
+expected-resident Store selector and fairness evidence, not a second queue,
+task map, or quiet-state authority. Owner-granted live movement, transfer
+fences, and recovery remain later runtime-continuation work.
 
 The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
 packets. A feature-gated term-only `RegionSetOwner` owns the publication
@@ -271,10 +268,10 @@ ADR 0050 selects one `NativeCodeService` per VM as the sole P3 text store and
 P4 binding-directory authority. The code server retains generation lifecycle
 and each exact module/literal owner, while activations and continuations own
 outstanding binding leases. P3 and P4 proof work may proceed while unreachable,
-but the production switch follows C1, the complete C3 resident cutover with
-production `RunLease`, and an initial C5 packet that selects the exact
-execution-word-safe product, verifier, roots, reductions, yield, resume, and
-typed exits. Its first surface is
+but the production switch follows C1 and an initial C5 packet that selects the
+exact execution-word-safe product, verifier, roots, reductions, yield, resume,
+and typed exits. The production `RunLease` prerequisite is now satisfied. Its
+first surface is
 committed-generation scheduled local `Call`, `CallOnly`, collapsed `CallLast`,
 and same-binding fused recursion. Entry consumes `RunLease`; yield or
 suspension returns it, and resume consumes a fresh one. Every other route is
@@ -282,9 +279,8 @@ interpreter-only. The service and bounded P3 store are implemented as an
 unreachable VM-local ownership proof with no production request route. The
 code server now implements the P4 postcommit generation-record and seal
 prerequisite, but exposes no take-by-name or native consumer. The P4 service
-directory, `BindingOpen`, C5 product, exact literal/material-owner join,
-completed C3, and production cutover are not implemented. The eventual switch
-deletes the
+directory, `BindingOpen`, C5 product, exact literal/material-owner join, and
+production cutover are not implemented. The eventual switch deletes the
 rejection-only `LegacyOwningAbi12` tag plus residual global, thread-local,
 per-scheduler, raw-target, and graveyard source. Later AOT submits the same
 closed object and manifest through this service.

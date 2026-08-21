@@ -93,6 +93,16 @@ test-group = 'latency-differentials'
 filter = 'test(dream_code_queries_answer_at_event_latency)'
 threads-required = "num-test-threads"
 
+# This differential boots a fresh application controller for each restart-mode
+# row, then observes whether the application top's exit terminates the node.
+# Under crate or workspace concurrency the probe's timer can win the scheduler
+# slot before the controller folds the linked EXIT, producing a false
+# survivable verdict. Reserve the complete nextest pool so the fixed OTP
+# observation window measures the VM rather than unrelated test load.
+[[profile.default.overrides]]
+filter = 'test(application_crash_matrix_matches_otp)'
+threads-required = "num-test-threads"
+
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli)'
 test-group = 'cli-subprocesses'

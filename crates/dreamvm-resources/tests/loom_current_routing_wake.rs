@@ -182,8 +182,8 @@ enum Status {
 }
 
 /// Scheduler-owned state. It is never shared between loom threads because the
-/// production `Process`, `pending_wakeups`, and `Pool::in_queue` are mutated by
-/// one scheduler owner in serial slot order.
+/// production resident body, pending wakeups, and Store lane membership are
+/// mutated by one scheduler owner in serial slot order.
 struct Resident {
     key: LocalPidKey,
     producer: Arc<StableProducer>,
@@ -214,7 +214,7 @@ impl Resident {
         count
     }
 
-    /// Mirror `pending_wakeups` application plus `Pool::in_queue` coalescing.
+    /// Mirror pending-wakeup application plus Store lane coalescing.
     fn apply_wake(&mut self) {
         let _ = self.ingest();
         match self.status {

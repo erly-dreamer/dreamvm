@@ -8,10 +8,10 @@
 //! # The runtime child-spawn seam
 //!
 //! The Tokio supervisor task owns the restart state, but spawning a child needs
-//! the scheduler's mutable process table. Each start therefore sends a
-//! [`SpawnChildRequest`] to the scheduler and waits off the scheduler thread for
-//! the pid and initialization acknowledgement. The scheduler remains free to
-//! run and answer the request.
+//! the scheduler's mutable resident authority. Each start therefore sends a
+//! [`SpawnChildRequest`] to the scheduler and waits off the scheduler thread
+//! for the pid and initialization acknowledgement. The scheduler remains free
+//! to run and answer the request.
 //!
 //! # Lifecycle
 //!
@@ -400,7 +400,7 @@ impl SpawnedChild {
 /// One child admission plan paired with its scheduler-side start metadata.
 ///
 /// This is the move-only product accepted by [`ChildFactory`]. It exposes only
-/// typed single-child construction; the scheduler and its process table never
+/// typed single-child construction; the scheduler and its resident authority never
 /// cross the factory boundary.
 #[doc(hidden)]
 pub struct PlannedChild {
@@ -485,7 +485,7 @@ impl PlannedChild {
 ///
 /// Called once per restart. `Fn` permits repeated planning, while the returned
 /// [`PlannedChild`] and its builder are each move-only and can seat only their
-/// one reserved child. The factory never receives a scheduler or process table.
+/// one reserved child. The factory never receives a scheduler or resident authority.
 /// The error is [`ChildSpawnError`] so an init failure remains typed.
 pub type ChildFactory = Arc<dyn Fn() -> Result<PlannedChild, ChildSpawnError> + Send + Sync>;
 
@@ -500,7 +500,7 @@ pub struct SupervisedChildSpec {
 
 /// The `RustProcess` that supervises a supervisor's drive task.
 ///
-/// Its `ProcessTable` pid is the supervisor's `self_pid`, so the `{'DOWN', ...}`
+/// Its resident pid is the supervisor's `self_pid`, so the `{'DOWN', ...}`
 /// signals from monitored children (the monitors are established FROM this pid)
 /// land in this process's mailbox; the scheduler drives them through
 /// [`Self::handle_message`], which forwards each to the drive task. On exit
@@ -558,7 +558,7 @@ impl RustProcess for SupervisedSupervisor {
 /// Application code uses [`Node::spawn_supervisor`](crate::Node::spawn_supervisor).
 /// This hidden helper exists for scheduler integration tests that deliberately
 /// own and poll one slot. It uses the same Pending, activation, initialization,
-/// and ready transaction as the public API and has no direct process-table
+/// and ready transaction as the public API and has no direct resident-authority
 /// construction path.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -700,7 +700,7 @@ pub(crate) fn seat_supervisor_initializing(
         let spawn_child_tx = runtime_authority.child_spawner();
         let pid_gen = runtime_authority.pid_generator();
         let atom_table = runtime_authority.atom_table();
-        let exit_route = Some(host_op_tx.exit_route(&drive_pid));
+        let exit_route = Some(host_op_tx.terminal_producer_exit_route(&drive_pid));
         crate::supervise::spawn_supervised(
             &runtime,
             "supervisor",

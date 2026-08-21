@@ -37,8 +37,8 @@ fn make_scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
 }
 
-/// A trivial one-instruction module (`return`). Spawned to seat a pid in the
-/// `ProcessTable` as the `system_monitor` target; never run, so its mailbox is
+/// A trivial one-instruction module (`return`). Spawned to seat a Store
+/// resident as the `system_monitor` target; never run, so its mailbox is
 /// inspected exactly as `apply_dist_events` left it.
 fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atom_table.intern("busy_dist_mon").expect("intern");
@@ -78,6 +78,10 @@ fn spawn_and_arm_monitor(sched: &mut Scheduler, flag: &str) -> DreamPid {
     let canon = dreamvm_bif_erlang::trace::canonicalize_system_monitor_opts(&opts)
         .expect("flag list must canonicalize");
     dreamvm_bif_erlang::trace::set_system_monitor(Some(mon_pid.clone()), canon);
+    assert!(
+        sched.test_with_resident_ops(|residents| residents.is_alive(&mon_pid)),
+        "the owner claims home while observing its installed monitor"
+    );
     mon_pid
 }
 
@@ -110,21 +114,20 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
         dist_port: dist_port(),
     }]);
 
-    let proc = sched
-        .process_table()
-        .get(&mon_pid)
+    let msg = sched
+        .test_with_resident(&mon_pid, |proc| {
+            assert_eq!(
+                proc.inbox.message_len(),
+                1,
+                "an armed busy_dist_port monitor must receive exactly one message"
+            );
+            proc.inbox
+                .peek_all()
+                .into_iter()
+                .next()
+                .expect("one message")
+        })
         .expect("monitor process present");
-    assert_eq!(
-        proc.inbox.message_len(),
-        1,
-        "an armed busy_dist_port monitor must receive exactly one message"
-    );
-    let msg = proc
-        .inbox
-        .peek_all()
-        .into_iter()
-        .next()
-        .expect("one message");
 
     // `{monitor, SusPid, busy_dist_port, DistPort}` -- OTP TUPLE4.
     let ReprView::Tuple(elems) = msg.view() else {
@@ -172,15 +175,15 @@ fn busy_dist_port_without_flag_is_discarded() {
         dist_port: dist_port(),
     }]);
 
-    let proc = sched
-        .process_table()
-        .get(&mon_pid)
+    sched
+        .test_with_resident(&mon_pid, |proc| {
+            assert_eq!(
+                proc.inbox.message_len(),
+                0,
+                "a busy_dist_port event must be discarded when only busy_port is armed"
+            );
+        })
         .expect("monitor process present");
-    assert_eq!(
-        proc.inbox.message_len(),
-        0,
-        "a busy_dist_port event must be discarded when only busy_port is armed"
-    );
 
     dreamvm_bif_erlang::trace::set_system_monitor(None, Term::nil());
     dreamvm_bif_erlang::vm_registries::clear_current_vm();

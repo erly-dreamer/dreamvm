@@ -1,7 +1,7 @@
 # 0033: The fiber tier (one audited `unsafe impl Send` + the fiber park arms)
 
 Status: Accepted (implemented with increments D3.1-D3.4; fixed-residency
-amendment 2026-08-14)
+amendment 2026-08-14; C3 Store-home amendment 2026-08-21)
 Date: 2026-07-12
 
 Relates to: ADR 0029 (the v0.8 interop architecture: the fiber tier
@@ -143,6 +143,30 @@ boot executor through `-eval`, `-s`, and `-run`. Each action waits for a
 monitored native fiber to finish before halting; the `-s` and `-run` cases load
 their MFA from a committed Erlang fixture.
 
+### Amendment (2026-08-21): C3 fixes Store home before fiber boot
+
+The C3 resident authority cut supersedes the deferred-first-poll mechanism in
+the earlier amendment. `ResidentStore` now owns every resident body, BEAM task,
+and run-lane membership. Its first run claims one home thread, and every later
+lease, fiber poll, composite close, shutdown sweep, and destructor remains on
+that owner. A complete `Scheduler` may move only while it is unclaimed and
+before any run entry. Runtime assembly therefore moves the whole scheduler to
+its final thread before boot rather than driving boot and relocating afterward.
+
+`Scheduler::set_defer_fiber_polls` and `claim_fiber_home_thread` are deleted.
+There is no early-ready native-fiber path: every native fiber admission waits
+for the real body initialization acknowledgement. A failure before that
+acknowledgement is returned as initialization failure, and the exact startup
+cleanup ticket remains attached until composite terminal close settles it.
+
+The retained `unsafe impl Send for FiberFuture` now supports only transport of
+an unpolled future inside that complete unclaimed scheduler graph. The hard
+thread stamp remains an independent check on every poll and drop. It does not
+authorize moving a claimed scheduler, a live resident, or an independently
+detached fiber. The maintained proofs move an unclaimed scheduler to a
+dedicated owner, create and deposit the fiber on that owner's thread-local
+registry, and keep first poll through terminal destruction there.
+
 ## Decision 2: the resume protocol is an ambient per-poll channel
 
 The trap seam polls futures WITHOUT process access (noop waker;
@@ -202,12 +226,10 @@ fibers panic IN the poll) and becomes `exit`-class
   admission scheduler. Any future owner-granted transfer must classify fibers
   as immovable and terminalize them on that owner. The thread stamps remain
   the independent tripwire and are hard assertions in release builds.
-- **A host that relocates its `Scheduler` between OS threads MUST defer
-  fiber polls across the move** (`set_defer_fiber_polls` /
-  `claim_fiber_home_thread`; see the amendment). Any new drive path that
-  takes final ownership of a scheduler has to claim its home thread, or a
-  deferred fiber is stranded. The daemon avoids this protocol by never
-  relocating its primary scheduler.
+- A host may move only a complete unclaimed `Scheduler`, before its first run.
+  The first run claims Store home; boot, fiber initialization, every poll,
+  composite close, shutdown, and drop then stay on that final owner. There is
+  no deferral or post-drive relocation protocol.
 - The take-first arm is the precedent for further fiber park kinds
   (eval-completion, timer+refs combinations): a `FiberPark` variant +
   a readiness check in the fiber poll wrap, never a change to A5.

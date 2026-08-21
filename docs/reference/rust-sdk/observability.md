@@ -12,7 +12,7 @@ functions as `:erlang.process_info/2`, `:sys.get_state/1`, and
 ## Read the BEAM process view
 
 `process_info/2` works for native pids because every native process has a
-mailbox and an entry in the VM process table:
+mailbox and an exact resident entry in its scheduler's Store:
 
 ```erlang
 process_info(Pid, [
@@ -57,7 +57,7 @@ back to `native_info/1`:
 ```
 
 The enumeration is live rather than snapshot-based. Each continuation reads
-the current process table again. If native processes start or stop during a
+current resident state again. If native processes start or stop during a
 multi-page walk, restart the walk when an exact current set matters.
 
 Pass a pid to `native_info/1` for the native-only fields:
@@ -91,7 +91,7 @@ The fields are:
 A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
 neither a pid nor a continuation raises `badarg`.
 
-`native_info/0` and continuation calls scan the process table. The result is
+`native_info/0` and continuation calls scan resident state. The result is
 bounded, but the scan is O(number of processes). A pid lookup is O(1), plus
 the small registered import and interception lists included in its result.
 

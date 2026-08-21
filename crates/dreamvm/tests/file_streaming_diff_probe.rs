@@ -156,11 +156,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
-                let has_trap_waiting = sched.process_table().iter_pids().any(|pid| {
+                let has_trap_waiting = sched.test_resident_pids().into_iter().any(|pid| {
                     sched
-                        .process_table()
-                        .get(&pid)
-                        .map(|p| p.status == ProcessStatus::TrapWaiting)
+                        .test_with_resident(&pid, |process| {
+                            process.status == ProcessStatus::TrapWaiting
+                        })
                         .unwrap_or(false)
                 });
                 if has_trap_waiting {
@@ -349,7 +349,7 @@ fn file_streaming_surface_matches_otp_inner() {
     let fs2_name = sched.atom_table().intern("file_server_2").expect("atom");
     assert!(
         matches!(
-            sched.process_table().whereis_name(&fs2_name),
+            sched.test_with_resident_ops(|residents| residents.whereis_name(&fs2_name)),
             Some(RegName::Pid(_))
         ),
         "file_server_2 must be registered after kernel boot"

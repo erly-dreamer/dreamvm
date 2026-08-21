@@ -55,13 +55,11 @@ fn two_schedulers_have_disjoint_socket_registries() {
     let (tx_a, rx_a) = channel();
     let (tx_b, rx_b) = channel();
     let owner_a = sched_a
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_pid(100, 0)
         .expect("valid VM A owner");
     let owner_b = sched_b
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_pid(200, 0)
         .expect("valid VM B owner");
 
@@ -140,13 +138,11 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
 
     // Deliberately COLLIDING destination pid -- same number in both VMs.
     let colliding_a = sched_a
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_pid(7, 0)
         .expect("valid VM A destination");
     let colliding_b = sched_b
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_pid(7, 0)
         .expect("valid VM B destination");
     assert_eq!(
@@ -155,10 +151,10 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     );
     assert!(
         colliding_a
-            .local_parts(sched_b.process_table().identity_domain())
+            .local_parts(sched_b.vm_identity_domain())
             .is_none()
             && colliding_b
-                .local_parts(sched_a.process_table().identity_domain())
+                .local_parts(sched_a.vm_identity_domain())
                 .is_none(),
         "the colliding terms must retain distinct VM authority"
     );

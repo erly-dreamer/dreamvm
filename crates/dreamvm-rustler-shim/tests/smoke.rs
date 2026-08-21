@@ -1198,32 +1198,18 @@ async fn admitted_dirty_queries_route_across_scheduler_homes() {
     )
     .into_schedulers();
 
-    let caller = schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    let target = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let caller = schedulers[0].test_admit_resident(SpawnOpts::default());
+    let target = schedulers[1].test_admit_resident(SpawnOpts::default());
     let caller_identity = caller.clone();
     let target_identity = target.clone();
-    let residency = schedulers[0].migration_override();
-    residency
-        .prepare_fresh_set(&caller, 0)
-        .expect("fresh caller placement")
-        .publish();
-    residency
-        .prepare_fresh_set(&target, 1)
-        .expect("fresh target placement")
-        .publish();
-    assert!(!schedulers[0].process_table().home_is_local(&target));
-    assert!(schedulers[1].process_table().home_is_local(&target));
+    assert!(!schedulers[0].test_contains_resident(&target));
+    assert!(schedulers[1].test_contains_resident(&target));
 
     let name = schedulers[0]
         .atom_table()
         .intern("rustler_dirty_cross_home")
         .unwrap();
     schedulers[1]
-        .process_table_mut()
         .register_name(AtomIndex::pack(name.atom().clone(), 0, 0), target.clone())
         .unwrap();
 
@@ -1274,23 +1260,10 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
     )
     .into_schedulers();
 
-    let caller = schedulers[0]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
-    let target = schedulers[1]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let caller = schedulers[0].test_admit_resident(SpawnOpts::default());
+    let target = schedulers[1].test_admit_resident(SpawnOpts::default());
     let caller_identity = caller.clone();
     let target_identity = target.clone();
-    let residency = schedulers[0].migration_override();
-    residency
-        .prepare_fresh_set(&caller, 0)
-        .expect("fresh caller placement")
-        .publish();
-    residency
-        .prepare_fresh_set(&target, 1)
-        .expect("fresh target placement")
-        .publish();
 
     let bifs = schedulers[0].arc_environment().bifs.bif_table.clone();
     let bif = bifs
@@ -1326,11 +1299,8 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
     loop {
         let _ = schedulers[1].run_one();
         let received = schedulers[1]
-            .process_table()
-            .get(&target)
-            .expect("target remains live")
-            .inbox
-            .peek_all();
+            .test_with_resident(&target, |process| process.inbox.peek_all())
+            .expect("target remains live");
         if received == vec![dreamvm_term::Term::int(73)] {
             break;
         }
@@ -1355,8 +1325,8 @@ async fn admitted_dirty_body_finishes_but_send_rejects_after_caller_starts_exiti
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
     );
-    let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let target = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let caller = scheduler.test_admit_resident(SpawnOpts::default());
+    let target = scheduler.test_admit_resident(SpawnOpts::default());
     let caller_identity = caller.clone();
     let target_identity = target.clone();
     let bifs = scheduler.arc_environment().bifs.bif_table.clone();
@@ -1381,10 +1351,10 @@ async fn admitted_dirty_body_finishes_but_send_rejects_after_caller_starts_exiti
         tokio::task::yield_now().await;
     }
     scheduler
-        .process_table_mut()
-        .get_mut(&caller)
-        .expect("caller remains represented while exiting")
-        .transition_to_exiting(ExitStatusReason { is_normal: false });
+        .test_with_resident_mut_rescheduled(&caller, |process| {
+            process.transition_to_exiting(ExitStatusReason { is_normal: false });
+        })
+        .expect("caller remains represented while exiting");
     DIRTY_EXITING_SEND_RELEASE.store(true, std::sync::atomic::Ordering::Release);
 
     let returned = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -1402,11 +1372,8 @@ async fn admitted_dirty_body_finishes_but_send_rejects_after_caller_starts_exiti
     assert!(matches!(returned.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
     assert!(
         scheduler
-            .process_table()
-            .get(&target)
-            .expect("target remains live")
-            .inbox
-            .message_is_empty(),
+            .test_with_resident(&target, |process| process.inbox.message_is_empty())
+            .expect("target remains live"),
         "an exiting dirty caller must not publish its payload"
     );
 }

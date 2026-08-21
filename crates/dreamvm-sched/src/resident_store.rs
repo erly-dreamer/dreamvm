@@ -15,6 +15,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 use dreamvm_process::{
@@ -30,7 +31,10 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, VmIdentityDomain};
 #[cfg(feature = "beam")]
 use crate::Task;
 use crate::host_attachment::HostAttachmentKey;
-use crate::spawn_child::{ChildDriveGate, ExactChildCleanup, StartupTerminalSelection};
+use crate::spawn_child::{
+    ChildDriveGate, ChildExecutionKind, ExactChildCleanup, StartupCloseTicket,
+    StartupTerminalSelection,
+};
 #[cfg(feature = "beam")]
 use dreamvm_fiber::FiberFuture;
 
@@ -174,6 +178,27 @@ enum Membership {
     },
 }
 
+impl Membership {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Parked => {}
+            Self::Queued(gap) => {
+                let _: &QueueGap = gap;
+            }
+            Self::Leased { lease, origin }
+            | Self::Closing { lease, origin }
+            | Self::RecoveryPending { lease, origin } => {
+                let _: &LeaseGeneration = lease;
+                let _: &LeaseOrigin = origin;
+            }
+            Self::Vacant { free_next } => {
+                let _: &SlotId = free_next;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RecoveryMarker {
     address: ResidentAddress,
@@ -192,6 +217,13 @@ impl Lane {
         head: SlotId::NONE,
         tail: SlotId::NONE,
     };
+
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        let Self { head, tail } = self;
+        let _: &SlotId = head;
+        let _: &SlotId = tail;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -199,6 +231,10 @@ pub(crate) struct FiberAttachmentGeneration(u64);
 
 impl FiberAttachmentGeneration {
     pub(crate) const INITIAL: Self = Self(1);
+
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
 
     pub(crate) fn checked_next(self) -> Option<Self> {
         self.0.checked_add(1).map(Self)
@@ -230,10 +266,6 @@ impl FiberAttachmentKey {
         })
     }
 
-    pub(crate) const fn directory_generation(self) -> DirectoryGeneration {
-        self.directory
-    }
-
     pub(crate) const fn attachment_generation(self) -> FiberAttachmentGeneration {
         self.attachment
     }
@@ -246,12 +278,6 @@ impl FiberAttachmentKey {
     ) -> bool {
         Self::validated(identity_domain, pid, directory, self.attachment) == Some(self)
     }
-}
-
-/// Exact parked native parent while BEAM is the sole active execution mode.
-pub(crate) enum ParkedAttachment {
-    RustHost(HostAttachmentKey),
-    Fiber(FiberAttachmentKey),
 }
 
 /// Post-seat construction authority before one execution owner activates.
@@ -269,6 +295,7 @@ pub(crate) enum PendingPlan {
         drive_gate: Option<ChildDriveGate>,
         cleanup: Option<ExactChildCleanup>,
     },
+    #[cfg_attr(feature = "beam", allow(dead_code))]
     Fiber {
         attachment: FiberAttachmentKey,
         drive_gate: Option<ChildDriveGate>,
@@ -280,11 +307,9 @@ pub(crate) enum PendingPlan {
 pub(crate) enum ActiveExecution {
     Taskless,
     #[cfg(feature = "beam")]
-    Beam {
-        execution: Box<Task<crate::LatencyPolicy>>,
-        parked_parent: Option<ParkedAttachment>,
-    },
+    Beam(Box<Task<crate::LatencyPolicy>>),
     RustHost(HostAttachmentKey),
+    #[cfg_attr(feature = "beam", allow(dead_code))]
     Fiber(FiberAttachmentKey),
 }
 
@@ -299,20 +324,147 @@ pub(crate) enum ResidentExecution {
 pub(crate) enum ResidentExecutionKind {
     PendingSpawn,
     Taskless,
+    #[cfg(feature = "beam")]
     Beam,
     RustHost,
     Fiber,
 }
 
+/// Typed reason a leased resident cannot mint Store GC-root authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(feature = "beam")]
+pub(crate) enum ResidentRootAuthorityBlock {
+    Execution(ResidentExecutionKind),
+}
+
+/// Owner-minted proof for detached resident-store state.
+///
+/// The proof can be minted only while the exact collecting resident is leased
+/// out of the arena. The mint exhaustively classifies the Store and withdrawn
+/// body so adding another detached field forces the root contract to be
+/// revisited before collection compiles.
+#[cfg(feature = "beam")]
+pub(crate) struct BeamResidentStoreRootAuthority<'scope> {
+    _scope: PhantomData<&'scope mut ()>,
+}
+
+#[cfg(feature = "beam")]
+impl BeamResidentStoreRootAuthority<'_> {
+    pub(crate) fn retain(&self) {}
+
+    /// Mint one exclusive child proof for a single root inventory.
+    ///
+    /// The parent remains bound to the withdrawn body for the whole run lease,
+    /// while this borrow prevents two inventories from claiming that body at
+    /// once. Sequential running and hibernate inventories can therefore each
+    /// obtain a fresh proof without making the authority cloneable or letting
+    /// it escape the lease projection.
+    pub(crate) fn reborrow(&mut self) -> BeamResidentStoreRootAuthority<'_> {
+        BeamResidentStoreRootAuthority {
+            _scope: PhantomData,
+        }
+    }
+}
+
+/// Exact Store-side zero-root proof for one taskless resident projection.
+///
+/// This is deliberately a different type from the BEAM proof. A taskless
+/// inventory cannot accidentally omit a live interpreter task merely because
+/// some other leased resident happened to be enumerable.
+#[cfg(feature = "beam")]
+pub(crate) struct TasklessResidentStoreRootAuthority<'scope> {
+    _scope: PhantomData<&'scope mut ()>,
+}
+
+#[cfg(feature = "beam")]
+impl TasklessResidentStoreRootAuthority<'_> {
+    pub(crate) fn retain(&self) {}
+}
+
 impl ResidentExecution {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::PendingSpawn(plan) => {
+                let _: &PendingPlan = plan;
+                let _: fn(&PendingPlan) = PendingPlan::assert_gc_field_contract;
+            }
+            Self::Active(execution) => {
+                let _: &ActiveExecution = execution;
+                let _: fn(&ActiveExecution) = ActiveExecution::assert_gc_field_contract;
+            }
+        }
+    }
+
     fn kind(&self) -> ResidentExecutionKind {
         match self {
             Self::PendingSpawn(_) => ResidentExecutionKind::PendingSpawn,
             Self::Active(ActiveExecution::Taskless) => ResidentExecutionKind::Taskless,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam { .. }) => ResidentExecutionKind::Beam,
+            Self::Active(ActiveExecution::Beam(_)) => ResidentExecutionKind::Beam,
             Self::Active(ActiveExecution::RustHost(_)) => ResidentExecutionKind::RustHost,
             Self::Active(ActiveExecution::Fiber(_)) => ResidentExecutionKind::Fiber,
+        }
+    }
+}
+
+impl PendingPlan {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        match self {
+            #[cfg(feature = "beam")]
+            Self::Beam(intent) => {
+                let _: &SpawnIntent = intent;
+            }
+            #[cfg(feature = "beam")]
+            Self::BeamFiber {
+                fiber,
+                drive_gate,
+                cleanup,
+            } => {
+                let _: &Option<FiberFuture> = fiber;
+                let _: &Option<ChildDriveGate> = drive_gate;
+                let _: &Option<ExactChildCleanup> = cleanup;
+            }
+            Self::RustHost {
+                attachment,
+                drive_gate,
+                cleanup,
+            } => {
+                let _: &HostAttachmentKey = attachment;
+                let _: &Option<ChildDriveGate> = drive_gate;
+                let _: &Option<ExactChildCleanup> = cleanup;
+            }
+            Self::Fiber {
+                attachment,
+                drive_gate,
+                cleanup,
+            } => {
+                let _: &FiberAttachmentKey = attachment;
+                let _: &Option<ChildDriveGate> = drive_gate;
+                let _: &Option<ExactChildCleanup> = cleanup;
+            }
+        }
+        let _: fn(&ExactChildCleanup) = ExactChildCleanup::assert_gc_field_contract;
+        let _: fn(&ChildDriveGate) = ChildDriveGate::assert_gc_field_contract;
+    }
+}
+
+impl ActiveExecution {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Taskless => {}
+            #[cfg(feature = "beam")]
+            Self::Beam(execution) => {
+                let _: &Task<crate::LatencyPolicy> = execution;
+            }
+            Self::RustHost(key) => {
+                let _: &HostAttachmentKey = key;
+            }
+            Self::Fiber(key) => {
+                let _: &FiberAttachmentKey = key;
+            }
         }
     }
 }
@@ -342,7 +494,7 @@ impl ResidentExecution {
                 Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
             }
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam { .. }) if process.flags.is_fiber => {
+            Self::Active(ActiveExecution::Beam(_)) if process.flags.is_fiber => {
                 Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
             }
             #[cfg(not(feature = "beam"))]
@@ -370,16 +522,26 @@ impl ResidentExecution {
             }
             Self::Active(ActiveExecution::Taskless) => ResidentTerminalAttachment::None,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam { parked_parent, .. }) => match parked_parent {
-                None => ResidentTerminalAttachment::None,
-                Some(ParkedAttachment::RustHost(key)) => ResidentTerminalAttachment::RustHost(*key),
-                Some(ParkedAttachment::Fiber(key)) => ResidentTerminalAttachment::Fiber(*key),
-            },
+            Self::Active(ActiveExecution::Beam(_)) => ResidentTerminalAttachment::None,
         }
     }
 
     fn priority(&self, process: &Process) -> QueuePriority {
         Self::priority_value(process.flags.priority)
+    }
+
+    /// Whether this execution owner may hold authoritative run-lane
+    /// membership.
+    ///
+    /// Native hosts and fibers are driven in their own stable registry order
+    /// while their resident bodies remain parked. Taskless and pending bodies
+    /// have no interpreter execution to dispatch and cannot enter a lane.
+    fn may_enter_run_lane(&self) -> bool {
+        #[cfg(feature = "beam")]
+        if matches!(self, Self::Active(ActiveExecution::Beam(_))) {
+            return true;
+        }
+        false
     }
 
     fn priority_value(priority: ProcessPriority) -> QueuePriority {
@@ -408,15 +570,12 @@ impl ResidentExecution {
             | Self::Active(ActiveExecution::Fiber(attachment)) => fiber(*attachment),
             Self::Active(ActiveExecution::Taskless) => true,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam { parked_parent, .. }) => {
-                parked_parent.as_ref().is_none_or(|parent| match parent {
-                    ParkedAttachment::RustHost(key) => host(*key),
-                    ParkedAttachment::Fiber(key) => fiber(*key),
-                })
-            }
+            Self::Active(ActiveExecution::Beam(_)) => true,
         }
     }
 
+    #[cfg(test)]
+    #[cfg(all(test, feature = "test-observability"))]
     fn has_external_attachment(&self) -> bool {
         match self {
             #[cfg(feature = "beam")]
@@ -424,7 +583,7 @@ impl ResidentExecution {
             Self::PendingSpawn(PendingPlan::RustHost { .. } | PendingPlan::Fiber { .. }) => true,
             Self::Active(ActiveExecution::Taskless) => false,
             #[cfg(feature = "beam")]
-            Self::Active(ActiveExecution::Beam { parked_parent, .. }) => parked_parent.is_some(),
+            Self::Active(ActiveExecution::Beam(_)) => false,
             Self::Active(ActiveExecution::RustHost(_) | ActiveExecution::Fiber(_)) => true,
         }
     }
@@ -450,7 +609,7 @@ impl ResidentExecution {
             #[cfg(feature = "beam")]
             (
                 RuntimeResidentPhase::Active,
-                Self::Active(ActiveExecution::Beam { .. }),
+                Self::Active(ActiveExecution::Beam(_)),
                 InitialMembership::Queued,
             ) => true,
             _ => false,
@@ -466,7 +625,7 @@ pub(crate) struct ResidentBody {
     drop_probe: Option<ResidentDropProbe>,
     /// Execution and every detached root precede `process` so terminal drop
     /// retires tasks and attachment associations before their heap owner.
-    pub(crate) execution: ResidentExecution,
+    execution: ResidentExecution,
     /// Monitor tags move with their owning resident. Keeping these tags in a
     /// scheduler-global map made the previous split-record migration lose
     /// resident-owned detached terms.
@@ -481,32 +640,6 @@ pub(crate) struct ResidentBody {
     pub(crate) process: Process,
 }
 
-/// Owned process-exit facts captured while the exact resident lease is armed.
-///
-/// The snapshot is scheduler-private because it joins concrete resident body
-/// state with later cross-resident emissions. Nothing in the process layer can
-/// use it to recover a resident body or publish lifecycle state.
-pub(crate) struct ResidentExitEffects {
-    pub(crate) links: Vec<Pid>,
-    pub(crate) monitors_in: Vec<(DreamRef, Pid, Option<dreamvm_term::AtomIndex>)>,
-    pub(crate) monitors_out: Vec<(DreamRef, dreamvm_process::OutgoingMonitorTarget)>,
-    pub(crate) suspended_by: Vec<Pid>,
-    pub(crate) suspending_local: Vec<Pid>,
-    pub(crate) suspending_remote: Vec<Pid>,
-    pub(crate) pending_introspect: Vec<dreamvm_process::PendingIntrospect>,
-    pub(crate) failed_system_tasks: Vec<(Pid, dreamvm_term::Term, &'static str)>,
-    pub(crate) failed_system_signals: Vec<dreamvm_process::Signal>,
-    pub(crate) post_fatal_relationships: Vec<dreamvm_process::Signal>,
-    pub(crate) receive_timer: Option<DreamRef>,
-    pub(crate) fiber_wake_timer: Option<DreamRef>,
-    pub(crate) exit_seq_token: Option<dreamvm_process::SeqTraceToken>,
-}
-
-/// Allocation-complete buffers for one exact resident exit snapshot.
-pub(crate) struct PreparedResidentExitEffects {
-    effects: ResidentExitEffects,
-}
-
 #[cfg(test)]
 struct ResidentDropProbe;
 
@@ -518,6 +651,41 @@ impl Drop for ResidentDropProbe {
 }
 
 impl ResidentBody {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            execution,
+            monitor_tags,
+            startup_cleanup,
+            startup_drive_gate,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            process,
+        } = self;
+        #[cfg(test)]
+        let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
+        #[cfg(test)]
+        let _: &Option<ResidentDropProbe> = drop_probe;
+        let _: &ResidentExecution = execution;
+        let _: &HashMap<DreamRef, OffHeapTerm> = monitor_tags;
+        let _: &Option<ExactChildCleanup> = startup_cleanup;
+        let _: &Option<ChildDriveGate> = startup_drive_gate;
+        let _: &bool = pending_self_gc;
+        let _: &bool = pending_self_system_task;
+        let _: &bool = pending_self_signal_drain;
+        let _: &Process = process;
+        let _: fn(&ResidentExecution) = ResidentExecution::assert_gc_field_contract;
+        let _: fn(&ExactChildCleanup) = ExactChildCleanup::assert_gc_field_contract;
+        let _: fn(&ChildDriveGate) = ChildDriveGate::assert_gc_field_contract;
+        let _: for<'a> fn(&'a mut Process) -> dreamvm_process::ProcessGcRootParts<'a> =
+            Process::split_gc_roots;
+    }
+
     pub(crate) fn new(process: Process, mut execution: ResidentExecution) -> Box<Self> {
         let (startup_cleanup, startup_drive_gate) = match &mut execution {
             #[cfg(feature = "beam")]
@@ -612,6 +780,28 @@ impl ResidentSlot {
             slot_generation: SlotGeneration::INITIAL,
         }
     }
+
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            key,
+            directory_generation,
+            route_epoch,
+            resident_generation,
+            body,
+            membership,
+            slot_generation,
+        } = self;
+        let _: &ResidentKey = key;
+        let _: &Option<DirectoryGeneration> = directory_generation;
+        let _: &Option<RouteEpoch> = route_epoch;
+        let _: &ResidentGeneration = resident_generation;
+        let _: &Option<Box<ResidentBody>> = body;
+        let _: &Membership = membership;
+        let _: &SlotGeneration = slot_generation;
+        let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
+        let _: fn(&Membership) = Membership::assert_gc_field_contract;
+    }
 }
 
 #[derive(Debug)]
@@ -619,10 +809,9 @@ pub(crate) enum ResidentSeatError {
     ForeignPid,
     ProcessIdentity,
     StaleDirectory,
-    Route(PidMigrationError),
+    Route(#[allow(dead_code)] PidMigrationError),
     Duplicate,
     Allocation,
-    Capacity,
     SlotCoordinateExhausted,
     SlotGenerationExhausted,
     ResidentGenerationExhausted,
@@ -647,7 +836,7 @@ pub(crate) enum PeerDisposition {
     Queued {
         front: bool,
     },
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-observability"))]
     Close,
 }
 
@@ -669,6 +858,7 @@ impl ResidentAddress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(feature = "beam")]
 struct DequeuePlan {
     address: ResidentAddress,
     rotations: usize,
@@ -704,6 +894,13 @@ struct PendingResidentIndex {
 }
 
 impl PendingResidentIndex {
+    #[cfg(feature = "beam")]
+    fn assert_gc_field_contract(&self) {
+        let Self { order, members } = self;
+        let _: &Vec<ResidentAddress> = order;
+        let _: &HashSet<SlotId> = members;
+    }
+
     fn prepare_insert(&mut self, slot: SlotId) -> Result<bool, ResidentSeatError> {
         if self.members.contains(&slot) {
             return Ok(false);
@@ -737,6 +934,7 @@ impl PendingResidentIndex {
 /// Capacity-complete, generation-validated insertion borrow for one resident.
 pub(crate) struct PreparedResidentSeat<'store> {
     store: &'store mut ResidentStore,
+    #[cfg(test)]
     pid: Pid,
     address: ResidentAddress,
     next_slot_generation: SlotGeneration,
@@ -753,7 +951,6 @@ pub(crate) struct PreparedRuntimeResidentSeat<'store, 'publication> {
     candidate: RuntimeResidentCandidate,
     publication: &'publication RuntimePidPublication,
     execution: ResidentExecution,
-    membership: InitialMembership,
     enqueue: Option<EnqueuePlan>,
     pending_spawn: bool,
 }
@@ -773,17 +970,20 @@ pub(crate) struct CommittedResidentSeat<'store> {
 }
 
 /// Armed resident half of one SchedulerSet initial-route adoption.
+#[cfg(feature = "beam")]
 pub(crate) struct CommittedResidentInitialRoute<'store> {
     store: Option<&'store mut ResidentStore>,
     address: ResidentAddress,
 }
 
+#[cfg(feature = "beam")]
 impl CommittedResidentInitialRoute<'_> {
     pub(crate) fn commit(mut self) {
         self.store = None;
     }
 }
 
+#[cfg(feature = "beam")]
 impl Drop for CommittedResidentInitialRoute<'_> {
     fn drop(&mut self) {
         let Some(store) = self.store.take() else {
@@ -822,21 +1022,33 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             candidate,
             publication,
             execution,
-            membership: _,
             enqueue,
             pending_spawn,
         } = self;
         let mut process = candidate
             .into_process(publication)
             .expect("a prepared runtime seat retains its exact candidate");
-        process.status = match publication.phase() {
-            RuntimeResidentPhase::Active => dreamvm_process::ProcessStatus::Runnable,
-            RuntimeResidentPhase::PendingSpawn => dreamvm_process::ProcessStatus::Created,
+        process.status = match (&execution, publication.phase()) {
+            (
+                ResidentExecution::Active(ActiveExecution::Fiber(_)),
+                RuntimeResidentPhase::Active,
+            ) => {
+                process.flags.is_fiber = true;
+                dreamvm_process::ProcessStatus::TrapWaiting
+            }
+            (ResidentExecution::Active(_), RuntimeResidentPhase::Active) => {
+                dreamvm_process::ProcessStatus::Runnable
+            }
+            (ResidentExecution::PendingSpawn(_), RuntimeResidentPhase::PendingSpawn) => {
+                dreamvm_process::ProcessStatus::Created
+            }
+            _ => unreachable!("a prepared runtime seat validated its phase"),
         };
         let body = ResidentBody::new(process, execution);
         let PreparedResidentSeat {
             store,
-            pid: _,
+            #[cfg(test)]
+                pid: _,
             address,
             next_slot_generation,
             limited,
@@ -889,10 +1101,6 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
 }
 
 impl CommittedResidentSeat<'_> {
-    pub(crate) fn address(&self) -> ResidentAddress {
-        self.address
-    }
-
     /// Disarm private rollback after the directory publication succeeds.
     pub(crate) fn commit(mut self) -> ResidentAddress {
         self.store = None;
@@ -936,6 +1144,7 @@ impl Drop for CommittedResidentSeat<'_> {
 }
 
 impl PreparedResidentSeat<'_> {
+    #[cfg(test)]
     pub(crate) fn publish(
         self,
         body: Box<ResidentBody>,
@@ -951,6 +1160,9 @@ impl PreparedResidentSeat<'_> {
         ) {
             return Err((ResidentSeatError::ProcessIdentity, body));
         }
+        if membership == InitialMembership::Queued && !body.execution.may_enter_run_lane() {
+            return Err((ResidentSeatError::AdmissionMismatch, body));
+        }
         let enqueue = if membership == InitialMembership::Queued {
             match self
                 .store
@@ -965,6 +1177,7 @@ impl PreparedResidentSeat<'_> {
         Ok(self.publish_validated(body, enqueue))
     }
 
+    #[cfg(test)]
     fn publish_validated(
         self,
         body: Box<ResidentBody>,
@@ -972,7 +1185,8 @@ impl PreparedResidentSeat<'_> {
     ) -> ResidentAddress {
         let Self {
             store,
-            pid: _,
+            #[cfg(test)]
+                pid: _,
             address,
             next_slot_generation,
             limited,
@@ -1016,6 +1230,23 @@ impl PreparedResidentSeat<'_> {
     }
 }
 
+/// Synchronized read-only projection of one Store's queued membership.
+///
+/// Sibling schedulers may sample this count for VM statistics, but only the
+/// Store home mutates lane links or the corresponding counter.
+#[derive(Clone)]
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentRunQueueObserver {
+    depth: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "beam")]
+impl ResidentRunQueueObserver {
+    pub(crate) fn len(&self) -> usize {
+        self.depth.load(Ordering::Acquire)
+    }
+}
+
 /// One scheduler's stable-slot resident and run-membership authority.
 pub(crate) struct ResidentStore {
     identity_domain: VmIdentityDomain,
@@ -1026,6 +1257,7 @@ pub(crate) struct ResidentStore {
     arena: Vec<ResidentSlot>,
     free_head: SlotId,
     lanes: [Lane; 3],
+    queued_depth: Arc<AtomicUsize>,
     next_lease_generation: LeaseGeneration,
     next_resident_generation: ResidentGeneration,
     recovery: Option<RecoveryMarker>,
@@ -1035,6 +1267,10 @@ pub(crate) struct ResidentStore {
     pending_spawn: PendingResidentIndex,
     pending_introspect: PendingResidentIndex,
     pending_trap: PendingResidentIndex,
+    #[cfg(feature = "test-observability")]
+    wake_observation: crate::authority_observation::WakeMembershipCounters,
+    #[cfg(feature = "test-observability")]
+    resident_observation: dreamvm_process::authority_observation::ResidentLookupCounters,
     #[cfg(test)]
     dequeue_validation_visits: Cell<usize>,
     #[cfg(test)]
@@ -1044,23 +1280,20 @@ pub(crate) struct ResidentStore {
 }
 
 impl ResidentStore {
-    /// Consume staged wake obligations into authoritative run membership.
+    /// Test the raw membership half of staged wake consumption.
     ///
     /// Duplicate or already-queued residents retain their existing queue
     /// position. The reusable buffer is restored after the pass, so a busy
     /// scheduler does not allocate a new wake vector per slot.
     ///
-    /// This is the MEMBERSHIP half only. It queues every parked nominee, and
-    /// deliberately applies no eligibility rule: a `Suspended` resident, a
-    /// plain-trap `TrapWaiting` resident with nothing to receive, and a
-    /// resident whose task the scheduler has not seated are all queued here
-    /// just like a `Waiting` receiver. The scheduler's own wake drain owns
-    /// that translation (`run_loop::drain`'s classification of each nominee
-    /// before it enqueues), and the run loop must keep owning it when the
-    /// store becomes the resident owner. Calling this in its place schedules
-    /// residents BEAM says are not runnable, which the backend differential
-    /// cannot see: it compares against the table's wake NOMINATIONS, which
-    /// over-approximate for exactly this reason.
+    /// This is the MEMBERSHIP half only. It attempts to queue every parked
+    /// nominee without applying BEAM status eligibility. The central
+    /// `finish_queued` guard still rejects taskless and native execution, so
+    /// only an active BEAM resident can enter a lane. Production's wake drain
+    /// owns the status translation (`run_loop::drain` classifies each nominee
+    /// before linking it). Calling this test helper in its place could schedule
+    /// an active BEAM resident whose status says it is not runnable.
+    #[cfg(test)]
     pub(crate) fn drain_pending_wakeups(&mut self) -> Result<usize, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
@@ -1073,8 +1306,9 @@ impl ResidentStore {
                 continue;
             };
             if matches!(lease.origin, LeaseOrigin::Parked) {
-                lease.finish_queued(false);
-                queued = queued.saturating_add(1);
+                if lease.finish_queued(false) {
+                    queued = queued.saturating_add(1);
+                }
             } else {
                 lease.restore_origin()?;
             }
@@ -1099,6 +1333,7 @@ impl ResidentStore {
             arena: Vec::new(),
             free_head: SlotId::NONE,
             lanes: [Lane::EMPTY; 3],
+            queued_depth: Arc::new(AtomicUsize::new(0)),
             next_lease_generation: LeaseGeneration(1),
             next_resident_generation: ResidentGeneration::INITIAL,
             recovery: None,
@@ -1108,6 +1343,11 @@ impl ResidentStore {
             pending_spawn: PendingResidentIndex::default(),
             pending_introspect: PendingResidentIndex::default(),
             pending_trap: PendingResidentIndex::default(),
+            #[cfg(feature = "test-observability")]
+            wake_observation: crate::authority_observation::WakeMembershipCounters::default(),
+            #[cfg(feature = "test-observability")]
+            resident_observation:
+                dreamvm_process::authority_observation::ResidentLookupCounters::default(),
             #[cfg(test)]
             dequeue_validation_visits: Cell::new(0),
             #[cfg(test)]
@@ -1125,6 +1365,23 @@ impl ResidentStore {
         self.index.is_empty()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued_depth.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn queued_count(&self) -> usize {
+        self.queued_depth.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn run_queue_observer(&self) -> ResidentRunQueueObserver {
+        ResidentRunQueueObserver {
+            depth: Arc::clone(&self.queued_depth),
+        }
+    }
+
     /// Bind live execution and terminal destruction to the final scheduler
     /// thread after the aggregate scheduler ownership graph has moved there.
     pub(crate) fn claim_current_thread(&mut self) -> Result<(), ResidentSeatError> {
@@ -1139,6 +1396,85 @@ impl ResidentStore {
         }
     }
 
+    /// Ensure one active BEAM resident owns a runnable lane token.
+    ///
+    /// Existing queued membership is coalesced without moving the resident.
+    /// Only a parked active BEAM body can acquire a new token; native,
+    /// taskless, pending, leased, closing, and recovery residents fail closed.
+    #[cfg(feature = "beam")]
+    pub(crate) fn ensure_beam_queued(
+        &mut self,
+        pid: &Pid,
+        front: bool,
+    ) -> Result<bool, ResidentSeatError> {
+        self.require_home()?;
+        let Some(address) = self.observe(pid)? else {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_missing_task();
+            return Ok(false);
+        };
+        let slot = &self.arena[address.slot.index()];
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if !matches!(
+            &body.execution,
+            ResidentExecution::Active(ActiveExecution::Beam(_))
+        ) {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_missing_task();
+            return Ok(false);
+        }
+        match slot.membership {
+            Membership::Queued(_) => {
+                #[cfg(feature = "test-observability")]
+                self.wake_observation.record_coalesce();
+                Ok(true)
+            }
+            Membership::Parked => {
+                let lease = self.lease(address)?;
+                assert!(lease.finish_queued(front));
+                #[cfg(feature = "test-observability")]
+                self.wake_observation.record_enqueue();
+                Ok(true)
+            }
+            Membership::Leased { .. }
+            | Membership::Closing { .. }
+            | Membership::Vacant { .. }
+            | Membership::RecoveryPending { .. } => Err(ResidentSeatError::StaleDirectory),
+        }
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) const fn wake_observation(
+        &self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.wake_observation.snapshot()
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn take_wake_observation(
+        &mut self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.wake_observation.take()
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn resident_authority_observation(
+        &self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.resident_observation.snapshot()
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn take_resident_authority_observation(
+        &self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.resident_observation.take()
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
         std::mem::take(&mut self.pending_fiber_apply_cancels)
     }
@@ -1162,6 +1498,7 @@ impl ResidentStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_seat(
         &mut self,
         pid: &Pid,
@@ -1190,17 +1527,15 @@ impl ResidentStore {
     /// run in: the child is created at a scheduler boundary, from a drain.
     ///
     /// This is deliberately a separate operation rather than a parentless arm
-    /// of [`RunLease::admit_beam_child`]. That one requires the parent's own
+    /// of [`ActiveBeamResidentScope::admit_beam_child`]. That one requires the parent's own
     /// lease and is right to refuse without it -- a LOCAL spawn genuinely does
     /// run in the parent's slice, and a caller reaching it unleased genuinely
     /// is a scheduler bug. Widening it would delete a real check to serve a
     /// case that is not the same case.
     ///
-    /// The child is seated `PendingSpawn` and PARKED, matching the standalone
-    /// table, whose parentless spawn leaves the child `Created` and off every
-    /// run queue. The caller owes it the wake nomination the table's own
-    /// boundary spawn makes, and the pool's drain owns the translation from
-    /// that nomination to a run-queue entry.
+    /// The child is seated `PendingSpawn` and parked. The caller owes it the
+    /// wake nomination that activates the intent, and the Store translates
+    /// that nomination into exact run-lane membership.
     #[cfg(feature = "beam")]
     pub(crate) fn admit_boundary_beam_child(
         &mut self,
@@ -1284,7 +1619,6 @@ impl ResidentStore {
             candidate,
             publication,
             execution,
-            membership,
             enqueue,
             pending_spawn,
         })
@@ -1404,6 +1738,7 @@ impl ResidentStore {
         self.next_resident_generation = resident;
         Ok(PreparedResidentSeat {
             store: self,
+            #[cfg(test)]
             pid: pid.clone(),
             address,
             next_slot_generation,
@@ -1562,6 +1897,11 @@ impl ResidentStore {
         !self.limited_residents.is_empty()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn pending_wakeup_nominations(&self) -> &[Pid] {
+        &self.pending_wakeups
+    }
+
     /// Hand a drained wake buffer back so the steady state reuses one
     /// allocation.
     ///
@@ -1569,6 +1909,7 @@ impl ResidentStore {
     /// is the membership half only and the run loop owns the eligibility
     /// translation, so the run loop drains through
     /// [`Self::take_pending_wakeups`] and returns the buffer here.
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_wakeups_buffer(&mut self, buffer: Vec<Pid>) {
         debug_assert!(
             buffer.is_empty(),
@@ -1592,121 +1933,6 @@ impl ResidentStore {
                     .ok_or(ResidentSeatError::StaleDirectory)
             })
             .collect()
-    }
-
-    /// Snapshot residents at or above one effective pending-work limit.
-    ///
-    /// Signal overload wins when both limits are reached, matching the
-    /// scheduler's terminal-reason priority before the resident-store switch.
-    pub(crate) fn pending_work_overloads(
-        &self,
-        defaults: dreamvm_process::PendingWorkLimits,
-    ) -> Result<
-        Vec<(
-            Pid,
-            dreamvm_process::PendingWorkKind,
-            dreamvm_process::PendingWorkLimit,
-        )>,
-        ResidentSeatError,
-    > {
-        let mut overloaded = Vec::new();
-        let mut inspect = |slot| -> Result<(), ResidentSeatError> {
-            let address = self.current_address(slot)?;
-            let body = self.arena[address.slot.index()]
-                .body
-                .as_ref()
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            let limits = defaults.tightened_with(body.process.pending_work_limits());
-            if let Some(limit) = limits
-                .pending_signals()
-                .filter(|limit| body.process.pending_signal_len() as u64 >= limit.get())
-            {
-                overloaded.push((
-                    body.process.pid.clone(),
-                    dreamvm_process::PendingWorkKind::PendingSignals,
-                    limit,
-                ));
-            } else if let Some(limit) = limits
-                .pending_messages()
-                .filter(|limit| body.process.pending_message_len() as u64 >= limit.get())
-            {
-                overloaded.push((
-                    body.process.pid.clone(),
-                    dreamvm_process::PendingWorkKind::PendingMessages,
-                    limit,
-                ));
-            }
-            Ok(())
-        };
-        if !defaults.is_empty() {
-            for slot in self.index.values().copied() {
-                inspect(slot)?;
-            }
-        } else {
-            for slot in self.limited_residents.iter().copied() {
-                inspect(slot)?;
-            }
-        }
-        Ok(overloaded)
-    }
-
-    /// Snapshot residents at or above their effective pending-message limit.
-    pub(crate) fn pending_message_overloads(
-        &self,
-        defaults: dreamvm_process::PendingWorkLimits,
-    ) -> Result<Vec<(Pid, dreamvm_process::PendingWorkLimit)>, ResidentSeatError> {
-        let mut overloaded = Vec::new();
-        let mut inspect = |slot| -> Result<(), ResidentSeatError> {
-            let address = self.current_address(slot)?;
-            let body = self.arena[address.slot.index()]
-                .body
-                .as_ref()
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            let Some(limit) = defaults
-                .tightened_with(body.process.pending_work_limits())
-                .pending_messages()
-            else {
-                return Ok(());
-            };
-            if body.process.pending_message_len() as u64 >= limit.get() {
-                overloaded.push((body.process.pid.clone(), limit));
-            }
-            Ok(())
-        };
-        if defaults.pending_messages().is_some() {
-            for slot in self.index.values().copied() {
-                inspect(slot)?;
-            }
-        } else {
-            for slot in self.limited_residents.iter().copied() {
-                inspect(slot)?;
-            }
-        }
-        Ok(overloaded)
-    }
-
-    /// Return one owned resident identity for a scheduler-scoped observation.
-    pub(crate) fn first_resident_pid(&self) -> Option<Pid> {
-        self.index.values().find_map(|slot| {
-            self.arena[slot.index()]
-                .body
-                .as_ref()
-                .map(|body| body.process.pid.clone())
-        })
-    }
-
-    /// Observe one resident's owned memory scalar without exposing its body.
-    pub(crate) fn process_memory_bytes(
-        &self,
-        pid: &Pid,
-    ) -> Result<Option<usize>, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
-            return Ok(None);
-        };
-        Ok(self.arena[address.slot.index()]
-            .body
-            .as_ref()
-            .map(|body| body.process.memory_bytes()))
     }
 
     pub(crate) fn resident_pid_if_alive(
@@ -1749,13 +1975,246 @@ impl ResidentStore {
         read: impl FnOnce(&Process) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
+            #[cfg(feature = "test-observability")]
+            self.resident_observation.record_read(false);
+            return Ok(None);
+        };
+        #[cfg(feature = "test-observability")]
+        self.resident_observation.record_read(true);
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        Ok(Some(read(&body.process)))
+    }
+
+    pub(crate) fn resident_execution_kind(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<ResidentExecutionKind>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.resident_body(address).execution.kind()))
+    }
+
+    /// Read the exact fiber attachment retained by one idle resident.
+    ///
+    /// This is an internal half-proof for scalar test observation. It returns
+    /// no mutable authority and fails closed while the body is leased out.
+    pub(crate) fn resident_fiber_attachment(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<FiberAttachmentKey>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.arena[address.slot.index()].body.as_ref() else {
+            return Ok(None);
+        };
+        Ok(match body.execution.terminal_attachment() {
+            ResidentTerminalAttachment::Fiber(key) => Some(key),
+            ResidentTerminalAttachment::None | ResidentTerminalAttachment::RustHost(_) => None,
+        })
+    }
+
+    /// Clone the entry intent from one exact pending BEAM resident.
+    ///
+    /// The Store retains the authoritative plan until task installation
+    /// commits. Scheduler preparation may therefore resolve modules and build
+    /// the task without taking the execution payload or exposing a general
+    /// execution projection. Exact activation consumes the retained plan and
+    /// rejects a resident which changed identity or execution class meanwhile.
+    #[cfg(feature = "beam")]
+    pub(crate) fn pending_beam_intent(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<SpawnIntent>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let body = self.resident_body(address);
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = &body.execution else {
+            return Ok(None);
+        };
+        Ok(Some(intent.clone()))
+    }
+
+    /// Read the BEAM task co-owned by one idle resident.
+    ///
+    /// This is an owner-thread observation between interpreter slots. A leased
+    /// resident has no body in the arena and therefore fails closed instead of
+    /// exposing the task while a run scope is active.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_beam_task<R>(
+        &self,
+        pid: &Pid,
+        read: impl FnOnce(&Task<crate::LatencyPolicy>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
         let body = self.arena[address.slot.index()]
             .body
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        Ok(Some(read(&body.process)))
+        let ResidentExecution::Active(ActiveExecution::Beam(execution)) = &body.execution else {
+            return Ok(None);
+        };
+        Ok(Some(read(execution)))
+    }
+
+    /// Mutate the BEAM task co-owned by one idle resident and restore its exact
+    /// prior membership.
+    ///
+    /// The task is projected only from a real lease. The callback cannot
+    /// escape its higher-ranked scope, and an unwind leaves the ordinary
+    /// recovery marker armed rather than silently republishing stale queue
+    /// adjacency.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_beam_task_mut<R>(
+        &mut self,
+        pid: &Pid,
+        write: impl FnOnce(&mut Task<crate::LatencyPolicy>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        if self.resident_execution_kind(pid)? != Some(ResidentExecutionKind::Beam) {
+            return Ok(None);
+        }
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        let value = lease
+            .with_active_beam(|scope| {
+                let (task, _roots, _resident) = scope.into_parts();
+                write(task)
+            })
+            .expect("an execution-kind-checked resident projects its BEAM task");
+        lease.restore_origin()?;
+        Ok(Some(value))
+    }
+
+    /// Count active BEAM task residents while the owner is between slots.
+    #[cfg(feature = "beam")]
+    pub(crate) fn beam_task_count(&self) -> usize {
+        self.arena
+            .iter()
+            .filter_map(|slot| slot.body.as_deref())
+            .filter(|body| {
+                matches!(
+                    body.execution,
+                    ResidentExecution::Active(ActiveExecution::Beam(_))
+                )
+            })
+            .count()
+    }
+
+    /// Find a module retained by an active BEAM resident.
+    ///
+    /// The shared dispatch table remains authoritative. This stopped-owner
+    /// fallback exists for low-level schedulers whose direct module was never
+    /// registered there.
+    #[cfg(feature = "beam")]
+    pub(crate) fn beam_module_named(
+        &self,
+        name: &dreamvm_term::AtomIndex,
+    ) -> Option<Arc<dreamvm_ir::DreamModule>> {
+        self.arena.iter().find_map(|slot| {
+            let body = slot.body.as_deref()?;
+            let ResidentExecution::Active(ActiveExecution::Beam(execution)) = &body.execution
+            else {
+                return None;
+            };
+            (&execution.module.name == name).then(|| Arc::clone(&execution.module))
+        })
+    }
+
+    /// Activate one exact pending BEAM resident and publish its first lane
+    /// token only after the caller publishes external directory state.
+    ///
+    /// The resident is genuinely leased during the transition. The pending
+    /// plan and prior process status are restored before unwinding if external
+    /// publication panics, so no half-seated task or run membership survives.
+    #[cfg(feature = "beam")]
+    pub(crate) fn activate_pending_beam(
+        &mut self,
+        pid: &Pid,
+        task: Task<crate::LatencyPolicy>,
+        publish_external: impl FnOnce(&ProcessStatus),
+    ) -> Result<bool, ResidentSeatError> {
+        self.require_home()?;
+        let Some(address) = self.observe(pid)? else {
+            return Ok(false);
+        };
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if !matches!(
+            &body.execution,
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(_))
+        ) || !matches!(
+            body.process.status,
+            ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Suspended
+        ) || body.process.spawn_intent.is_some()
+            || task.pid != body.process.pid
+        {
+            return Ok(false);
+        }
+
+        let mut lease = self.lease(address)?;
+        let restored_status = lease.process().status.clone();
+        let active_status = if restored_status == ProcessStatus::Suspended {
+            ProcessStatus::Suspended
+        } else {
+            ProcessStatus::Runnable
+        };
+        let prior = std::mem::replace(
+            &mut lease.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+        );
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = prior else {
+            unreachable!("pending BEAM activation was prevalidated before leasing")
+        };
+        lease.process_mut().status = active_status;
+
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_external(&lease.process().status);
+        }));
+        if let Err(payload) = published {
+            let active = std::mem::replace(
+                &mut lease.body_mut().execution,
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+            );
+            let ResidentExecution::Active(ActiveExecution::Beam(execution)) = active else {
+                unreachable!("the private activation retains its exact BEAM task")
+            };
+            drop(execution);
+            lease.process_mut().status = restored_status;
+            lease.restore_origin()?;
+            std::panic::resume_unwind(payload);
+        }
+
+        if lease.process().status == ProcessStatus::Suspended {
+            lease.finish_parked();
+        } else {
+            lease.finish_queued(true);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn resident_startup_drive_allowed(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<bool>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.resident_body(address)
+                .startup_drive_gate
+                .as_ref()
+                .is_none_or(ChildDriveGate::is_released),
+        ))
     }
 
     /// Mutate one resident under a lease that republishes its exact prior
@@ -1779,6 +2238,9 @@ impl ResidentStore {
         pid: &Pid,
         write: impl FnOnce(&mut Process) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
+        #[cfg(feature = "test-observability")]
+        self.resident_observation
+            .record_writes(usize::from(self.observe(pid)?.is_some()), 1);
         let Some(mut lease) = self.lease_pid(pid)? else {
             return Ok(None);
         };
@@ -1825,7 +2287,8 @@ impl ResidentStore {
 
     /// Read any resident while no resident is leased.
     ///
-    /// This is the lease-less counterpart to [`RunLease::visit_any_process`].
+    /// This is the lease-less counterpart to
+    /// [`ActiveBeamResidentScope::visit_any_process`].
     /// With no body held out of the arena there is no current resident to
     /// special-case and no withdrawal ledger to consult, so the shared store
     /// borrow reaches every slot directly.
@@ -1838,9 +2301,13 @@ impl ResidentStore {
             .observe(pid)
             .expect("an idle resident callback observes a coherent store")
         else {
+            #[cfg(feature = "test-observability")]
+            self.resident_observation.record_read(false);
             visit(None);
             return;
         };
+        #[cfg(feature = "test-observability")]
+        self.resident_observation.record_read(true);
         visit(Some(&self.resident_body(address).process));
     }
 
@@ -1854,9 +2321,13 @@ impl ResidentStore {
             .observe_key(key)
             .expect("an idle resident callback observes a coherent store")
         else {
+            #[cfg(feature = "test-observability")]
+            self.resident_observation.record_read(false);
             visit(None);
             return;
         };
+        #[cfg(feature = "test-observability")]
+        self.resident_observation.record_read(true);
         visit(Some(&self.resident_body(address).process));
     }
 
@@ -1870,6 +2341,15 @@ impl ResidentStore {
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
+        #[cfg(feature = "test-observability")]
+        self.resident_observation.record_writes(
+            usize::from(
+                self.observe(pid)
+                    .expect("an idle resident callback observes a coherent store")
+                    .is_some(),
+            ),
+            1,
+        );
         let Some(mut lease) = self
             .lease_pid(pid)
             .expect("an idle resident callback observes a coherent store")
@@ -1907,7 +2387,8 @@ impl ResidentStore {
 
     /// Mutate one resident and name its exact membership, with no lease held.
     ///
-    /// This is the lease-less counterpart to [`RunLease::with_peer_body_mut`].
+    /// This is the lease-less counterpart to
+    /// [`ActiveBeamResidentScope::with_peer_body_mut`].
     /// A caller which changes runnable, parked, or terminal state must use
     /// this surface rather than [`Self::with_resident_mut`], because under the
     /// store the run lanes *are* the membership.
@@ -1923,8 +2404,10 @@ impl ResidentStore {
         match disposition {
             PeerDisposition::Restore => lease.restore_origin()?,
             PeerDisposition::Parked => lease.finish_parked(),
-            PeerDisposition::Queued { front } => lease.finish_queued(front),
-            #[cfg(test)]
+            PeerDisposition::Queued { front } => {
+                let _queued = lease.finish_queued(front);
+            }
+            #[cfg(all(test, feature = "test-observability"))]
             PeerDisposition::Close => {
                 return Err(ResidentSeatError::StaleDirectory);
             }
@@ -1932,30 +2415,11 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
-    /// Retire one resident of this owner while no resident is leased.
-    ///
-    /// This is the lease-less counterpart to
-    /// [`RunLease::begin_close_with_claim`]. Most removals reach the
-    /// store from a slot boundary rather than from inside the dying
-    /// resident's own slice -- a cascade, a kill, a shutdown sweep -- so the
-    /// resident is leased for the close alone. Answers `false` when the pid
-    /// names no resident, leaving the caller's claim unspent.
-    pub(crate) fn retire_resident(
-        &mut self,
-        pid: &Pid,
-        directory_claim: ResidentCloseClaim,
-    ) -> Result<bool, ResidentSeatError> {
-        let Some(lease) = self.lease_pid(pid)? else {
-            return Ok(false);
-        };
-        lease.begin_close_with_claim(directory_claim).finish();
-        Ok(true)
-    }
-
     /// Mutate two residents as one operation, with no lease held.
     ///
     /// The first resident is leased and the second withdrawn beneath it, so
-    /// the unwind ordering matches [`RunLease::with_two_peer_bodies_mut`]
+    /// the unwind ordering matches
+    /// [`ActiveBeamResidentScope::with_two_peer_bodies_mut`]
     /// exactly one resident higher up.
     pub(crate) fn with_two_resident_bodies_mut<R>(
         &mut self,
@@ -2052,31 +2516,12 @@ impl ResidentStore {
         std::mem::take(&mut self.pending_wakeups)
     }
 
-    /// Select the largest local resident using the legacy deterministic tie.
-    pub(crate) fn largest_process_memory(&self) -> Result<Option<(Pid, usize)>, ResidentSeatError> {
-        let mut largest: Option<(Pid, usize)> = None;
-        for slot in self.index.values().copied() {
-            let address = self.current_address(slot)?;
-            let body = self.arena[address.slot.index()]
-                .body
-                .as_ref()
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            let candidate = (body.process.pid.clone(), body.process.memory_bytes());
-            if largest.as_ref().is_none_or(|(pid, bytes)| {
-                candidate.1 > *bytes
-                    || (candidate.1 == *bytes
-                        && (candidate.0.id(), candidate.0.serial()) < (pid.id(), pid.serial()))
-            }) {
-                largest = Some(candidate);
-            }
-        }
-        Ok(largest)
-    }
-
+    #[cfg(test)]
     pub(crate) fn stopped_len(&self) -> usize {
         self.index.len()
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn stopped_resident_routes(
         &self,
     ) -> Vec<(
@@ -2101,6 +2546,7 @@ impl ResidentStore {
     }
 
     /// Adopt the initial route in the concrete slot before directory publish.
+    #[cfg(feature = "beam")]
     pub(crate) fn install_initial_route(
         &mut self,
         pid: &Pid,
@@ -2177,6 +2623,7 @@ impl ResidentStore {
         })
     }
 
+    #[cfg(all(test, feature = "test-observability"))]
     pub(crate) fn mark_pending(
         &mut self,
         address: ResidentAddress,
@@ -2249,6 +2696,7 @@ impl ResidentStore {
         self.free_head = address.slot;
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn dequeue(&mut self) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
@@ -2304,6 +2752,7 @@ impl ResidentStore {
     /// Ordinary dequeue remains blocked while any recovery is pending. The
     /// scheduler must either restore the saved membership or reclaim the exact
     /// address and select a fresh parked, queued, or terminal disposition.
+    #[cfg(test)]
     pub(crate) fn recover(
         &mut self,
         address: ResidentAddress,
@@ -2383,6 +2832,7 @@ impl ResidentStore {
         }
     }
 
+    #[cfg(feature = "beam")]
     fn prevalidate_dequeue(&self, lane: QueueLane) -> Result<DequeuePlan, ResidentSeatError> {
         let head = self.lanes[lane.index()].head;
         let Membership::Queued(head_gap) = self.arena[head.index()].membership else {
@@ -2521,6 +2971,7 @@ impl ResidentStore {
         Ok(())
     }
 
+    #[cfg(feature = "beam")]
     fn apply_rotations(&mut self, rotations: usize) {
         for _ in 0..rotations {
             let slot_id = self.lanes[QueueLane::Normal.index()].head;
@@ -2611,6 +3062,7 @@ impl ResidentStore {
             next: SlotId::NONE,
         });
         self.lanes[lane.index()].tail = slot_id;
+        self.queued_depth.fetch_add(1, Ordering::Release);
     }
 
     fn enqueue_existing_front(
@@ -2637,6 +3089,7 @@ impl ResidentStore {
             next: head,
         });
         self.lanes[lane.index()].head = slot_id;
+        self.queued_depth.fetch_add(1, Ordering::Release);
     }
 
     fn prevalidate_gap(&self, slot_id: SlotId, gap: QueueGap) -> Result<(), ResidentSeatError> {
@@ -2689,6 +3142,8 @@ impl ResidentStore {
             self.arena[gap.next.index()].membership = Membership::Queued(next);
         }
         self.arena[slot_id.index()].membership = Membership::Parked;
+        let previous = self.queued_depth.fetch_sub(1, Ordering::Release);
+        assert!(previous > 0, "queued depth cannot underflow");
     }
 
     fn restore_recovery_body(
@@ -2853,6 +3308,7 @@ impl ResidentStore {
             self.arena[gap.next.index()].membership = Membership::Queued(next);
         }
         self.arena[slot_id.index()].membership = Membership::Queued(gap);
+        self.queued_depth.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -2903,6 +3359,23 @@ impl<'store> RunLease<'store> {
             .expect("an armed lease owns its body")
     }
 
+    /// Replace the execution variant in an invariant-fault unit fixture.
+    ///
+    /// Production code has no execution replacement capability. Tests that
+    /// exercise typed attachment and variant mismatch failures need to build
+    /// deliberately inconsistent residents before invoking the fail-closed
+    /// preflight.
+    #[cfg(test)]
+    pub(crate) fn replace_execution_for_test(&mut self, execution: ResidentExecution) {
+        self.body_mut().execution = execution;
+    }
+
+    /// Observe the exact terminal attachment in an invariant-fault fixture.
+    #[cfg(test)]
+    pub(crate) fn terminal_attachment_for_test(&self) -> ResidentTerminalAttachment {
+        self.body().execution.terminal_attachment()
+    }
+
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
     }
@@ -2913,6 +3386,125 @@ impl<'store> RunLease<'store> {
 
     pub(crate) fn process_mut(&mut self) -> &mut Process {
         &mut self.body_mut().process
+    }
+
+    pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
+        self.body().execution.terminal_attachment()
+    }
+
+    pub(crate) fn execution_kind(&self) -> ResidentExecutionKind {
+        self.body().execution.kind()
+    }
+
+    #[cfg(feature = "beam")]
+    fn validate_gc_root_authority(&self) -> Result<(), ResidentRootAuthorityBlock> {
+        self.prevalidate();
+        match &self.body().execution {
+            #[cfg(feature = "beam")]
+            ResidentExecution::Active(ActiveExecution::Beam(_))
+            | ResidentExecution::Active(ActiveExecution::Taskless) => {}
+            execution => {
+                return Err(ResidentRootAuthorityBlock::Execution(execution.kind()));
+            }
+        }
+        let ResidentStore {
+            identity_domain,
+            directory,
+            home,
+            home_thread,
+            index,
+            arena,
+            free_head,
+            lanes,
+            queued_depth,
+            next_lease_generation,
+            next_resident_generation,
+            recovery,
+            pending_wakeups,
+            pending_fiber_apply_cancels,
+            limited_residents,
+            pending_spawn,
+            pending_introspect,
+            pending_trap,
+            #[cfg(feature = "test-observability")]
+            wake_observation,
+            #[cfg(feature = "test-observability")]
+            resident_observation,
+            #[cfg(test)]
+            dequeue_validation_visits,
+            #[cfg(test)]
+            fail_next_exit_ingress_prepare,
+            #[cfg(all(test, feature = "test-observability"))]
+            fail_next_beam_child_publication,
+        } = self.store();
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Arc<PidDirectory> = directory;
+        let _: &usize = home;
+        let _: &Option<ThreadId> = home_thread;
+        let _: &ResidentIndex = index;
+        let _: &Vec<ResidentSlot> = arena;
+        let _: &SlotId = free_head;
+        let _: &[Lane; 3] = lanes;
+        let _: &Arc<AtomicUsize> = queued_depth;
+        let _: &LeaseGeneration = next_lease_generation;
+        let _: &ResidentGeneration = next_resident_generation;
+        let _: &Option<RecoveryMarker> = recovery;
+        let _: &Vec<Pid> = pending_wakeups;
+        let _: &Vec<Pid> = pending_fiber_apply_cancels;
+        let _: &HashSet<SlotId> = limited_residents;
+        let _: &PendingResidentIndex = pending_spawn;
+        let _: &PendingResidentIndex = pending_introspect;
+        let _: &PendingResidentIndex = pending_trap;
+        #[cfg(feature = "test-observability")]
+        let _: &crate::authority_observation::WakeMembershipCounters = wake_observation;
+        #[cfg(feature = "test-observability")]
+        let _: &dreamvm_process::authority_observation::ResidentLookupCounters =
+            resident_observation;
+        let _: fn(&ResidentSlot) = ResidentSlot::assert_gc_field_contract;
+        let _: fn(&Lane) = Lane::assert_gc_field_contract;
+        let _: fn(&PendingResidentIndex) = PendingResidentIndex::assert_gc_field_contract;
+        #[cfg(test)]
+        let _: &Cell<usize> = dequeue_validation_visits;
+        #[cfg(test)]
+        let _: &bool = fail_next_exit_ingress_prepare;
+        #[cfg(all(test, feature = "test-observability"))]
+        let _: &bool = fail_next_beam_child_publication;
+        let ResidentBody {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            execution: _,
+            monitor_tags,
+            startup_cleanup,
+            startup_drive_gate,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            process: _,
+        } = self.body();
+        #[cfg(test)]
+        let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
+        #[cfg(test)]
+        let _: &Option<ResidentDropProbe> = drop_probe;
+        let _: &HashMap<DreamRef, OffHeapTerm> = monitor_tags;
+        let _: &Option<ExactChildCleanup> = startup_cleanup;
+        let _: &Option<ChildDriveGate> = startup_drive_gate;
+        let _: &bool = pending_self_gc;
+        let _: &bool = pending_self_system_task;
+        let _: &bool = pending_self_signal_drain;
+        let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
+        Ok(())
+    }
+
+    /// Validate that this exact withdrawn body may mint a Store root scope.
+    ///
+    /// The result carries no authority. Root authority is still minted only
+    /// inside the higher-ranked Beam or taskless projection which immediately
+    /// consumes it with the same resident body.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prevalidate_gc_root_scope(&self) -> Result<(), ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()
     }
 
     /// Project one active BEAM execution without hollowing out its resident.
@@ -2931,6 +3523,8 @@ impl<'store> RunLease<'store> {
         if kind != ResidentExecutionKind::Beam {
             return Err(kind);
         }
+        self.validate_gc_root_authority()
+            .expect("an unparked active BEAM lease has enumerable Store roots");
 
         let address = self.address;
         let lease_generation = self.lease_generation;
@@ -2946,7 +3540,7 @@ impl<'store> RunLease<'store> {
                 drop_probe: _,
             execution,
             monitor_tags,
-            startup_cleanup: _,
+            startup_cleanup,
             startup_drive_gate: _,
             pending_self_gc,
             pending_self_system_task,
@@ -2956,19 +3550,25 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its resident body");
-        let ResidentExecution::Active(ActiveExecution::Beam {
-            execution,
-            parked_parent,
-        }) = execution
-        else {
+        let ResidentExecution::Active(ActiveExecution::Beam(execution)) = execution else {
             unreachable!("the execution kind was classified before projection")
         };
+        let startup_child_kind = process
+            .flags
+            .is_fiber
+            .then_some(crate::spawn_child::ChildExecutionKind::BeamFiber);
 
         Ok(run(ActiveBeamLeaseScope {
             task: execution.as_mut(),
+            store_roots: BeamResidentStoreRootAuthority {
+                _scope: PhantomData,
+            },
             resident: ActiveBeamResidentScope {
-                parked_parent,
+                execution_kind: ResidentExecutionKind::Beam,
+                startup_child_kind,
+                terminal_attachment: ResidentTerminalAttachment::None,
                 monitor_tags,
+                startup_cleanup,
                 pending_self_gc,
                 pending_self_system_task,
                 pending_self_signal_drain,
@@ -2982,198 +3582,98 @@ impl<'store> RunLease<'store> {
         }))
     }
 
-    pub(crate) fn prepare_exit_ingress(
+    /// Consume one exact taskless GC scope without letting its Store proof
+    /// outlive the withdrawn resident body.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_taskless_gc_scope<R>(
         &mut self,
-    ) -> Result<
-        (
-            Vec<dreamvm_process::StagedEntry>,
-            dreamvm_process::PreparedExitSignals,
-        ),
-        dreamvm_process::PrepareExitError,
-    > {
-        #[cfg(test)]
-        if std::mem::take(&mut self.store_mut().fail_next_exit_ingress_prepare) {
-            return Err(dreamvm_process::PrepareExitError::Allocation(
-                Vec::<u8>::new()
-                    .try_reserve(usize::MAX)
-                    .expect_err("the injected capacity exceeds isize::MAX"),
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()?;
+        if self.body().execution.kind() != ResidentExecutionKind::Taskless {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
             ));
         }
-        self.process_mut().prepare_exit_ingress()
+        Ok(run(
+            &mut self
+                .body
+                .as_deref_mut()
+                .expect("an armed lease owns its body")
+                .process,
+            TasklessResidentStoreRootAuthority {
+                _scope: PhantomData,
+            },
+        ))
     }
 
-    /// Reserve every resident-proportional exit-snapshot buffer.
+    /// Project resident semantics from any exact active lease.
     ///
-    /// Inbox-owned signal buffers are reserved while admission is serialized
-    /// by `Process::prepare_exit_ingress`; this prepares only body-owned facts.
-    pub(crate) fn prepare_exit_effects(
+    /// Native hosts, native fibers, and taskless runtime residents never enter
+    /// a BEAM run lane, but their signal and terminal paths still need the
+    /// same current-resident callback binding as an interpreter slice. This
+    /// consuming fresh scope lends no execution payload and therefore cannot
+    /// drive or replace the resident's concrete execution owner.
+    pub(crate) fn with_exact_resident<R>(
         &mut self,
-    ) -> Result<PreparedResidentExitEffects, ResidentSeatError> {
-        let process = self.process();
-        let mut effects = ResidentExitEffects {
-            links: Vec::new(),
-            monitors_in: Vec::new(),
-            monitors_out: Vec::new(),
-            suspended_by: Vec::new(),
-            suspending_local: Vec::new(),
-            suspending_remote: Vec::new(),
-            pending_introspect: Vec::new(),
-            failed_system_tasks: Vec::new(),
-            failed_system_signals: Vec::new(),
-            post_fatal_relationships: Vec::new(),
-            receive_timer: None,
-            fiber_wake_timer: None,
-            exit_seq_token: None,
-        };
-        if let Some(rare) = process.rare_opt() {
-            effects
-                .links
-                .try_reserve_exact(rare.links.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .monitors_in
-                .try_reserve_exact(rare.monitors_in.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .monitors_out
-                .try_reserve_exact(rare.monitors_out.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .suspended_by
-                .try_reserve_exact(rare.suspenders.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .suspending_local
-                .try_reserve_exact(rare.suspending.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .suspending_remote
-                .try_reserve_exact(rare.suspending_remote.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .pending_introspect
-                .try_reserve_exact(rare.pending_introspect.len())
-                .map_err(|_| ResidentSeatError::Allocation)?;
-            effects
-                .failed_system_tasks
-                .try_reserve_exact(
-                    rare.pending_system_gc
-                        .len()
-                        .checked_add(rare.pending_system_code_checks.len())
-                        .ok_or(ResidentSeatError::Capacity)?,
-                )
-                .map_err(|_| ResidentSeatError::Allocation)?;
-        }
-        let fiber_apply_runner = process.fiber_park().and_then(|park| match park {
-            dreamvm_process::FiberPark::ResolverPending { runner }
-            | dreamvm_process::FiberPark::EvalPending { runner, .. } => runner.clone(),
-            _ => None,
-        });
-        if fiber_apply_runner.is_some() {
-            self.store_mut()
-                .pending_fiber_apply_cancels
-                .try_reserve(1)
-                .map_err(|_| ResidentSeatError::Allocation)?;
-        }
-        Ok(PreparedResidentExitEffects { effects })
-    }
-
-    /// Consume the preallocated buffers after ingress is sealed and folded.
-    pub(crate) fn capture_exit_effects(
-        &mut self,
-        status: dreamvm_process::ExitStatusReason,
-        prepared: PreparedResidentExitEffects,
-        prepared_signals: dreamvm_process::PreparedExitSignals,
-    ) -> ResidentExitEffects {
-        let mut effects = prepared.effects;
-        let (relationships, system_tasks) = prepared_signals.into_parts();
-        effects.post_fatal_relationships = relationships;
-        effects.failed_system_signals = system_tasks;
-        let process = self.process_mut();
-        if process.rare_opt().is_some() {
-            for signal in &effects.post_fatal_relationships {
-                match signal {
-                    dreamvm_process::Signal::Unlink { from, .. } => {
-                        let rare = process.rare_mut();
-                        if !rare.links_unlinking.contains_key(from) {
-                            rare.links.remove(from);
-                            rare.priority_links.remove(from);
-                        }
-                    }
-                    dreamvm_process::Signal::Demonitor { ref_id, .. } => {
-                        process.remove_incoming_monitor(ref_id);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let fiber_apply_runner = process.fiber_park().and_then(|park| match park {
-            dreamvm_process::FiberPark::ResolverPending { runner }
-            | dreamvm_process::FiberPark::EvalPending { runner, .. } => runner.clone(),
-            _ => None,
-        });
-        if let Some(rare) = process.rare_opt() {
-            effects.links.extend(rare.links.iter().cloned());
-            effects.links.sort();
-            effects
-                .monitors_in
-                .extend(rare.monitors_in.iter().map(|(reference, observer)| {
-                    (
-                        reference.clone(),
-                        observer.clone(),
-                        rare.name_monitors_in.get(reference).cloned(),
-                    )
-                }));
-            effects.monitors_out.extend(
-                rare.monitors_out
-                    .iter()
-                    .map(|(reference, target)| (reference.clone(), target.clone())),
-            );
-            effects.suspended_by.extend(rare.suspenders.keys().cloned());
-            effects
-                .suspending_local
-                .extend(rare.suspending.iter().cloned());
-            effects
-                .suspending_remote
-                .extend(rare.suspending_remote.iter().cloned());
-            effects.fiber_wake_timer = rare.fiber_wake_timer.clone();
-        }
-        effects.exit_seq_token = process.advance_seq_trace_for_send().map(|mut token| {
-            token.detach_label_off_heap();
-            token
-        });
-
-        let process = self.process_mut();
-        if let Some(rare) = process.rare_opt_mut() {
-            effects
-                .pending_introspect
-                .append(&mut rare.pending_introspect);
-            for request in rare.pending_system_gc.drain(..) {
-                effects.failed_system_tasks.push((
-                    request.requester,
-                    request.request_id.into_term(),
-                    "garbage_collect",
-                ));
-            }
-            for request in rare.pending_system_code_checks.drain(..) {
-                effects.failed_system_tasks.push((
-                    request.requester,
-                    request.request_id.into_term(),
-                    "check_process_code",
-                ));
-            }
-        }
-        effects.receive_timer = process.take_armed_receive_timer();
-        effects.fiber_wake_timer = process.take_fiber_wake_timer().or(effects.fiber_wake_timer);
-        process.transition_to_exiting(status);
-
-        if let Some(runner) = fiber_apply_runner.as_ref() {
-            self.store_mut()
-                .pending_fiber_apply_cancels
-                .push(runner.clone());
-        }
-
-        effects
+        run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>) -> R,
+    ) -> R {
+        self.prevalidate();
+        let execution_kind = self.body().execution.kind();
+        let terminal_attachment = self.body().execution.terminal_attachment();
+        let address = self.address;
+        let lease_generation = self.lease_generation;
+        let origin = &mut self.origin;
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("an armed lease retains its resident store");
+        let ResidentBody {
+            #[cfg(test)]
+                terminal_status_drop_probe: _,
+            #[cfg(test)]
+                drop_probe: _,
+            #[cfg(feature = "beam")]
+            execution,
+            #[cfg(not(feature = "beam"))]
+                execution: _,
+            monitor_tags,
+            #[cfg(feature = "beam")]
+            startup_cleanup,
+            #[cfg(not(feature = "beam"))]
+                startup_cleanup: _,
+            startup_drive_gate: _,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            process,
+        } = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its resident body");
+        #[cfg(feature = "beam")]
+        let startup_child_kind = execution.startup_child_kind(process);
+        run(ActiveBeamResidentScope {
+            execution_kind,
+            #[cfg(feature = "beam")]
+            startup_child_kind,
+            terminal_attachment,
+            monitor_tags,
+            #[cfg(feature = "beam")]
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            process,
+            store,
+            address,
+            lease_generation,
+            origin,
+            _thread_bound: PhantomData,
+        })
     }
 
     /// Validate the resident-owned startup terminal against its exact body.
@@ -3187,6 +3687,20 @@ impl<'store> RunLease<'store> {
             .is_some_and(|kind| {
                 cleanup.matches(&self.body().process.pid, self.address.directory, kind)
             })
+    }
+
+    /// Match one receipt-side close to this resident's exact startup owner.
+    pub(crate) fn startup_cleanup_matches_close(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        ticket: &Arc<StartupCloseTicket>,
+    ) -> bool {
+        self.body()
+            .startup_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.matches_close(pid, generation, kind, ticket))
     }
 
     /// Select the exact startup terminal before the one-way PID close claim.
@@ -3212,11 +3726,43 @@ impl<'store> RunLease<'store> {
         }
     }
 
+    /// Whether this exact resident's sealed child runtime may be driven.
+    ///
+    /// Activation installs the runtime before the caller consumes the owner's
+    /// activation claim. The retained drive gate keeps that installed runtime
+    /// inert until claim consumption publishes it.
     pub(crate) fn startup_drive_allowed(&self) -> bool {
         self.body()
             .startup_drive_gate
             .as_ref()
             .is_none_or(ChildDriveGate::is_released)
+    }
+
+    /// Join one receipt-side startup request to this exact pending resident.
+    ///
+    /// Admission seats the execution owner before its cleanup sender is
+    /// available. This closes that transaction by installing the move-only
+    /// resident half of the same ticket before the receipt can escape.
+    pub(crate) fn install_startup_cleanup(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        cleanup: ExactChildCleanup,
+    ) -> Result<(), ExactChildCleanup> {
+        let body = self.body();
+        let matches = self.addresses_pid(pid)
+            && self.address.directory == generation
+            && body.process.status == ProcessStatus::Created
+            && body.startup_cleanup.is_none()
+            && body.startup_drive_gate.is_some()
+            && body.execution.startup_child_kind(&body.process) == Some(kind)
+            && cleanup.matches(pid, generation, kind);
+        if !matches {
+            return Err(cleanup);
+        }
+        self.body_mut().startup_cleanup = Some(cleanup);
+        Ok(())
     }
 
     /// Activate one exact native child without releasing its startup terminal.
@@ -3313,10 +3859,16 @@ impl<'store> RunLease<'store> {
         &mut self,
         pid: &Pid,
         generation: DirectoryGeneration,
-    ) -> Result<(FiberFuture, ProcessPriority), ResidentSeatError> {
+        expected_gate: &ChildDriveGate,
+    ) -> Result<FiberFuture, ResidentSeatError> {
         if !self.addresses_pid(pid)
             || self.address.directory != generation
             || self.process().status != ProcessStatus::Created
+            || self
+                .body()
+                .startup_drive_gate
+                .as_ref()
+                .is_none_or(|current| !current.same_gate(expected_gate))
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -3326,7 +3878,7 @@ impl<'store> RunLease<'store> {
             return Err(ResidentSeatError::AdmissionMismatch);
         };
         let fiber = fiber.take().ok_or(ResidentSeatError::AdmissionMismatch)?;
-        Ok((fiber, self.process().flags.priority))
+        Ok(fiber)
     }
 
     #[cfg(feature = "beam")]
@@ -3359,13 +3911,9 @@ impl<'store> RunLease<'store> {
         {
             return false;
         }
-        self.body_mut().execution = ResidentExecution::Active(ActiveExecution::Beam {
-            execution: Box::new(task),
-            parked_parent: None,
-        });
+        self.body_mut().execution =
+            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
         self.process_mut().flags.is_fiber = true;
-        self.process_mut()
-            .set_fiber_park(dreamvm_process::FiberPark::StartupWaiting);
         self.process_mut().status = ProcessStatus::TrapWaiting;
         true
     }
@@ -3393,7 +3941,7 @@ impl<'store> RunLease<'store> {
                 ) => *attachment == expected,
                 #[cfg(feature = "beam")]
                 (
-                    ResidentExecution::Active(ActiveExecution::Beam { .. }),
+                    ResidentExecution::Active(ActiveExecution::Beam(_)),
                     crate::spawn_child::ChildExecutionKind::BeamFiber,
                 ) => self.process().flags.is_fiber,
                 #[cfg(not(feature = "beam"))]
@@ -3446,57 +3994,12 @@ impl<'store> RunLease<'store> {
         }
     }
 
-    pub(crate) fn finish_pending_child_ready(
-        &mut self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        kind: crate::spawn_child::ChildExecutionKind,
-    ) -> bool {
-        if !self.addresses_pid(pid) || self.address.directory != generation {
-            return false;
-        }
-        let execution_matches = match (&self.body().execution, kind) {
-            (
-                ResidentExecution::Active(ActiveExecution::RustHost(current)),
-                crate::spawn_child::ChildExecutionKind::RustHost(expected),
-            ) => *current == expected,
-            #[cfg(feature = "beam")]
-            (
-                ResidentExecution::Active(ActiveExecution::Beam { .. }),
-                crate::spawn_child::ChildExecutionKind::BeamFiber,
-            ) => self.process().flags.is_fiber,
-            #[cfg(not(feature = "beam"))]
-            (
-                ResidentExecution::Active(ActiveExecution::Fiber(_)),
-                crate::spawn_child::ChildExecutionKind::NativeFiber,
-            ) => true,
-            _ => false,
-        };
-        if !execution_matches
-            || self
-                .body()
-                .startup_cleanup
-                .as_ref()
-                .is_none_or(|cleanup| !cleanup.matches(pid, generation, kind))
-        {
-            return false;
-        }
-        #[cfg(feature = "beam")]
-        if kind == crate::spawn_child::ChildExecutionKind::BeamFiber
-            && !self.release_beam_fiber_startup_wait(pid, generation)
-        {
-            return false;
-        }
-        self.body_mut().startup_cleanup.take();
-        true
-    }
-
     /// Admit one BEAM child through the exact current-parent lease.
     ///
     /// Every allocation and relationship capacity check precedes the private
     /// resident install. The parent mutation and resident seat stay armed for
     /// rollback until directory publication makes the child live.
-    #[cfg(feature = "beam")]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn admit_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -3556,31 +4059,16 @@ impl<'store> RunLease<'store> {
         Ok(Some(child))
     }
 
-    /// Admit one BEAM child with no local parent while this lease is armed.
-    ///
-    /// The lease revalidates itself first and then hands the admission to the
-    /// store, exactly as the parent-slice admission does: seating a new
-    /// resident does not touch the withdrawn body.
-    #[cfg(feature = "beam")]
-    pub(crate) fn admit_boundary_beam_child(
-        &mut self,
-        state: &mut ProcessState,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Pid, SpawnLimitError> {
-        self.prevalidate();
-        self.store_mut()
-            .admit_boundary_beam_child(state, opts, intent)
-    }
-
     fn addresses_pid(&self, pid: &Pid) -> bool {
         ResidentKey::from_pid(&self.store().identity_domain, pid) == Some(self.address.key)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_current_pid(&self, pid: &Pid) -> bool {
         self.addresses_pid(pid)
     }
 
+    #[cfg(test)]
     fn addresses_key(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         ResidentKey::from_local_key(&self.store().identity_domain, key) == Some(self.address.key)
     }
@@ -3592,6 +4080,7 @@ impl<'store> RunLease<'store> {
         }
     }
 
+    #[cfg(test)]
     fn address_by_key(
         &self,
         key: &dreamvm_process::LocalPidKey,
@@ -3605,60 +4094,13 @@ impl<'store> RunLease<'store> {
         self.store().current_address(slot).map(Some)
     }
 
-    pub(crate) fn visit_process(
-        &self,
-        pid: &Pid,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        if self.addresses_pid(pid) {
-            visit(Some(self.process()));
-        } else {
-            visit(None);
-        }
-    }
-
-    pub(crate) fn visit_process_mut(
-        &mut self,
-        pid: &Pid,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        if self.addresses_pid(pid) {
-            visit(Some(self.process_mut()));
-        } else {
-            visit(None);
-        }
-    }
-
-    pub(crate) fn visit_process_by_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        if self.addresses_key(key) {
-            visit(Some(self.process()));
-        } else {
-            visit(None);
-        }
-    }
-
-    pub(crate) fn visit_process_by_key_mut(
-        &mut self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        if self.addresses_key(key) {
-            visit(Some(self.process_mut()));
-        } else {
-            visit(None);
-        }
-    }
-
     /// Read any resident of this owner without withdrawing its body.
     ///
     /// A lease holds the current body out of the arena, so every other slot is
     /// reachable through the shared store borrow. Reads therefore need neither
     /// the withdrawal ledger nor a mutable lease, which is what lets shared
     /// `ResidentOps` callbacks observe a peer under `&self`.
+    #[cfg(test)]
     pub(crate) fn visit_any_process(
         &self,
         pid: &Pid,
@@ -3678,31 +4120,9 @@ impl<'store> RunLease<'store> {
         visit(Some(&self.read_peer_body(peer).process));
     }
 
-    pub(crate) fn visit_any_process_mut(
-        &mut self,
-        pid: &Pid,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        if self.addresses_pid(pid) {
-            visit(Some(self.process_mut()));
-            return;
-        }
-        let Some(peer) = self
-            .address_by_pid(pid)
-            .expect("an active resident callback observes a coherent store")
-        else {
-            visit(None);
-            return;
-        };
-        self.with_peer_mut(peer, |_, peer| {
-            visit(Some(&mut peer.process));
-            ((), PeerDisposition::Restore)
-        })
-        .expect("an active resident callback restores its exact peer");
-    }
-
     /// Read any resident of this owner by packed local key, without a
     /// withdrawal. See [`RunLease::visit_any_process`].
+    #[cfg(test)]
     pub(crate) fn visit_any_process_by_key(
         &self,
         key: &dreamvm_process::LocalPidKey,
@@ -3726,6 +4146,7 @@ impl<'store> RunLease<'store> {
     ///
     /// The address is revalidated first, so a stale coordinate cannot alias a
     /// recycled slot.
+    #[cfg(test)]
     fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
         assert_ne!(
             peer.slot, self.address.slot,
@@ -3740,187 +4161,42 @@ impl<'store> RunLease<'store> {
             .expect("a nonleased resident slot retains its body")
     }
 
-    pub(crate) fn visit_any_process_by_key_mut(
-        &mut self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        if self.addresses_key(key) {
-            visit(Some(self.process_mut()));
-            return;
-        }
-        let Some(peer) = self
-            .address_by_key(key)
-            .expect("an active resident callback observes a coherent store")
-        else {
-            visit(None);
-            return;
-        };
-        self.with_peer_mut(peer, |_, peer| {
-            visit(Some(&mut peer.process));
-            ((), PeerDisposition::Restore)
-        })
-        .expect("an active resident callback restores its exact peer");
-    }
-
-    pub(crate) fn resident_pids(&self) -> Vec<Pid> {
-        self.store()
-            .index
-            .values()
-            .copied()
-            .map(|slot| {
-                if slot == self.address.slot {
-                    self.process().pid.clone()
-                } else {
-                    self.store().arena[slot.index()]
-                        .body
-                        .as_ref()
-                        .expect("a nonleased resident slot retains its body")
-                        .process
-                        .pid
-                        .clone()
-                }
-            })
-            .collect()
-    }
-
-    pub(crate) fn resident_count(&self) -> usize {
-        self.store().index.len()
-    }
-
-    /// Visit every resident without allocating a PID staging vector.
-    pub(crate) fn visit_residents(&self, mut visit: impl for<'resident> FnMut(&'resident Process)) {
-        visit(self.process());
-        for (index, slot) in self.store().arena.iter().enumerate() {
-            if index == self.address.slot.index() {
-                continue;
-            }
-            if let Some(body) = slot.body.as_deref() {
-                visit(&body.process);
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
         self.store().has_pending(kind)
     }
 
-    /// Reserve a pending-index insertion for one resident under this lease.
-    ///
-    /// The two arms cannot share a validation. `ResidentStore::
-    /// prevalidate_address` re-derives the address from the SEATED slot, and
-    /// the leased resident's body is withdrawn from the arena, so asking it
-    /// about the lease's own address always answers `StaleDirectory` -- and
-    /// the caller reads that as "no such resident". The leased arm therefore
-    /// uses the lease's own authority, which is the check that knows a
-    /// withdrawn body is the correct state.
-    ///
-    /// The leased arm is not a rare one: a trap future that returns
-    /// `Poll::Pending` inside a slice republishes the resident running that
-    /// slice, and the failure is silent -- the resident is simply never
-    /// polled again.
-    pub(crate) fn prepare_pending_pid(
-        &mut self,
-        pid: &Pid,
-        kind: PendingResidentKind,
-    ) -> Result<PreparedPendingResident, ResidentSeatError> {
-        let address = if self.addresses_pid(pid) {
-            self.prevalidate();
-            self.address
-        } else {
-            let address = self
-                .address_by_pid(pid)?
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            self.store().prevalidate_address(address)?;
-            address
-        };
-        let insert = self
-            .store_mut()
-            .pending_index_mut(kind)
-            .prepare_insert(address.slot)?;
-        Ok(PreparedPendingResident {
-            address,
-            kind,
-            insert,
-        })
-    }
-
-    pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
-        self.store_mut().commit_prepared_pending(prepared);
-    }
-
-    /// Drain one publication index into the exact resident PIDs it named.
-    ///
-    /// The leased resident can be its own candidate -- a slice that parks
-    /// itself on a trap publishes its own address -- and its body is
-    /// withdrawn from the arena, so the lease answers for its own slot and
-    /// the store answers for every other.
-    pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
-        let current = self.address;
-        let published = self.store_mut().take_pending(kind);
-        let mut pids = Vec::with_capacity(published.len());
-        for address in published {
-            if address.slot == current.slot {
-                if address == current {
-                    pids.push(self.process().pid.clone());
-                }
-                continue;
-            }
-            if self.store().prevalidate_address(address).is_ok() {
-                pids.push(self.read_peer_body(address).process.pid.clone());
-            }
-        }
-        pids
-    }
-
-    pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        self.store_mut().take_pending_wakeups()
-    }
-
-    pub(crate) fn has_pending_wakeups(&self) -> bool {
-        self.store().has_pending_wakeups()
-    }
-
-    pub(crate) fn queue_wakeup(&mut self, pid: Pid) {
-        self.store_mut().queue_wakeup(pid);
-    }
-
-    pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
-        self.store_mut().queue_fiber_apply_cancel(runner);
-    }
-
+    #[cfg(test)]
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
         self.body_mut().monitor_tags.insert(monitor_ref, tag);
     }
 
-    pub(crate) fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.body_mut().monitor_tags.remove(monitor_ref)
-    }
-
-    pub(crate) fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.body_mut().monitor_tags.remove(monitor_ref);
-    }
-
+    #[cfg(test)]
     pub(crate) fn request_self_gc(&mut self) {
         self.body_mut().pending_self_gc = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn take_self_gc(&mut self) -> bool {
         std::mem::take(&mut self.body_mut().pending_self_gc)
     }
 
+    #[cfg(test)]
     pub(crate) fn request_self_system_task(&mut self) {
         self.body_mut().pending_self_system_task = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn take_self_system_task(&mut self) -> bool {
         std::mem::take(&mut self.body_mut().pending_self_system_task)
     }
 
+    #[cfg(test)]
     pub(crate) fn request_self_signal_drain(&mut self) {
         self.body_mut().pending_self_signal_drain = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn take_self_signal_drain(&mut self) -> bool {
         std::mem::take(&mut self.body_mut().pending_self_signal_drain)
     }
@@ -3966,23 +4242,6 @@ impl<'store> RunLease<'store> {
     /// ordinary field updates. Operations which change runnable, parked, or
     /// terminal state must use this surface so a changed process status cannot
     /// be restored into stale queue membership.
-    pub(crate) fn with_peer_process_mut<R>(
-        &mut self,
-        pid: &Pid,
-        visit: impl FnOnce(&mut Process, &mut Process) -> (R, PeerDisposition),
-    ) -> Result<Option<R>, ResidentSeatError> {
-        if self.addresses_pid(pid) {
-            return Err(ResidentSeatError::Duplicate);
-        }
-        let Some(peer) = self.address_by_pid(pid)? else {
-            return Ok(None);
-        };
-        self.with_peer_mut(peer, |current, peer| {
-            visit(&mut current.process, &mut peer.process)
-        })
-        .map(Some)
-    }
-
     pub(crate) fn with_peer_body_mut<R>(
         &mut self,
         pid: &Pid,
@@ -4005,6 +4264,7 @@ impl<'store> RunLease<'store> {
     /// lease's saved gap. This narrow surface exists for semantic operations
     /// such as an I/O-reply intercept which must retire both halves of a
     /// monitor owned by two residents other than the current sender.
+    #[cfg(test)]
     pub(crate) fn with_two_peer_bodies_mut<R>(
         &mut self,
         first: &Pid,
@@ -4079,8 +4339,12 @@ impl<'store> RunLease<'store> {
         slot.membership = Membership::Parked;
     }
 
-    pub(crate) fn finish_queued(mut self, front: bool) {
+    pub(crate) fn finish_queued(mut self, front: bool) -> bool {
         self.prevalidate();
+        if !self.body().execution.may_enter_run_lane() {
+            self.finish_parked();
+            return false;
+        }
         let priority = self.body().execution.priority(&self.body().process);
         let plan = self
             .store()
@@ -4092,6 +4356,7 @@ impl<'store> RunLease<'store> {
         slot.body = Some(body);
         slot.membership = Membership::Parked;
         self.store_mut().enqueue_prevalidated(address.slot, plan);
+        true
     }
 
     pub(crate) fn restore_origin(mut self) -> Result<(), ResidentSeatError> {
@@ -4168,7 +4433,7 @@ impl<'store> RunLease<'store> {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-observability"))]
     fn begin_close(self) -> Result<CloseTransaction<'store>, Self> {
         self.prevalidate();
         if self.body().execution.has_external_attachment() {
@@ -4221,7 +4486,6 @@ impl Drop for RunLease<'_> {
 /// separate method, so a semantic peer callback cannot recover or replace it.
 pub(crate) struct CurrentResidentProjection<'scope> {
     pub(crate) process: &'scope mut Process,
-    pub(crate) monitor_tags: &'scope mut HashMap<DreamRef, OffHeapTerm>,
 }
 
 /// Fresh-scope projection of one active BEAM [`RunLease`].
@@ -4232,6 +4496,7 @@ pub(crate) struct CurrentResidentProjection<'scope> {
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamLeaseScope<'scope> {
     task: &'scope mut Task<crate::LatencyPolicy>,
+    store_roots: BeamResidentStoreRootAuthority<'scope>,
     resident: ActiveBeamResidentScope<'scope>,
 }
 
@@ -4241,10 +4506,15 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
         self,
     ) -> (
         &'scope mut Task<crate::LatencyPolicy>,
+        BeamResidentStoreRootAuthority<'scope>,
         ActiveBeamResidentScope<'scope>,
     ) {
-        let Self { task, resident } = self;
-        (task, resident)
+        let Self {
+            task,
+            store_roots,
+            resident,
+        } = self;
+        (task, store_roots, resident)
     }
 }
 
@@ -4253,10 +4523,14 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
 /// This half carries the current process, resident-local state, guarded peer
 /// store, and saved queue origin. It deliberately cannot recover or replace
 /// the task lent beside it by [`ActiveBeamLeaseScope::into_parts`].
-#[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamResidentScope<'scope> {
-    parked_parent: &'scope mut Option<ParkedAttachment>,
+    execution_kind: ResidentExecutionKind,
+    #[cfg(feature = "beam")]
+    startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
+    terminal_attachment: ResidentTerminalAttachment,
     monitor_tags: &'scope mut HashMap<DreamRef, OffHeapTerm>,
+    #[cfg(feature = "beam")]
+    startup_cleanup: &'scope mut Option<ExactChildCleanup>,
     pending_self_gc: &'scope mut bool,
     pending_self_system_task: &'scope mut bool,
     pending_self_signal_drain: &'scope mut bool,
@@ -4268,25 +4542,69 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
-#[cfg(feature = "beam")]
 impl ActiveBeamResidentScope<'_> {
+    pub(crate) fn resident_execution_kind(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<ResidentExecutionKind>, ResidentSeatError> {
+        if self.process().pid == *pid {
+            return Ok(Some(self.execution_kind));
+        }
+        self.store.resident_execution_kind(pid)
+    }
+
     pub(crate) fn process(&self) -> &Process {
         self.process
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn process_mut(&mut self) -> &mut Process {
         self.process
     }
 
-    pub(crate) const fn address(&self) -> ResidentAddress {
+    #[cfg(feature = "beam")]
+    pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
+        self.terminal_attachment
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn directory_generation(&self) -> DirectoryGeneration {
+        self.address.directory
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address(&self) -> ResidentAddress {
         self.address
     }
 
-    pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
-        match self.parked_parent.as_ref() {
-            None => ResidentTerminalAttachment::None,
-            Some(ParkedAttachment::RustHost(key)) => ResidentTerminalAttachment::RustHost(*key),
-            Some(ParkedAttachment::Fiber(key)) => ResidentTerminalAttachment::Fiber(*key),
+    #[cfg(feature = "beam")]
+    pub(crate) fn prevalidate_close(&self) -> Result<(), ResidentSeatError> {
+        self.prevalidate()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn startup_cleanup_matches(&self) -> bool {
+        let Some(cleanup) = self.startup_cleanup.as_ref() else {
+            return true;
+        };
+        let Some(kind) = self.startup_child_kind else {
+            return false;
+        };
+        cleanup.matches(&self.process.pid, self.address.directory, kind)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn select_startup_terminal(&mut self, reason: dreamvm_process::ExitReason) -> bool {
+        let Some(cleanup) = self.startup_cleanup.as_mut() else {
+            return true;
+        };
+        match cleanup.select_runtime_terminal(reason) {
+            Ok(StartupTerminalSelection::CloseSelected) => true,
+            Ok(StartupTerminalSelection::ReadyWon) => {
+                self.startup_cleanup.take();
+                true
+            }
+            Err(()) => false,
         }
     }
 
@@ -4350,14 +4668,14 @@ impl ActiveBeamResidentScope<'_> {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let attachment_matches = match self.parked_parent.as_ref() {
-            None => true,
-            Some(ParkedAttachment::RustHost(key)) => key.matches(
+        let attachment_matches = match self.terminal_attachment {
+            ResidentTerminalAttachment::None => true,
+            ResidentTerminalAttachment::RustHost(key) => key.matches(
                 &self.store.identity_domain,
                 &self.process.pid,
                 self.address.directory,
             ),
-            Some(ParkedAttachment::Fiber(key)) => key.matches(
+            ResidentTerminalAttachment::Fiber(key) => key.matches(
                 &self.store.identity_domain,
                 &self.process.pid,
                 self.address.directory,
@@ -4650,7 +4968,6 @@ impl ActiveBeamResidentScope<'_> {
         let mut peer = PeerWithdrawal::new(self.store, peer_address)?;
         let current = CurrentResidentProjection {
             process: self.process,
-            monitor_tags: self.monitor_tags,
         };
         let (value, disposition) = visit(current, peer.body_mut());
         peer.finish(
@@ -4703,7 +5020,6 @@ impl ActiveBeamResidentScope<'_> {
         let (first, second) = peers.bodies_mut();
         let current = CurrentResidentProjection {
             process: self.process,
-            monitor_tags: self.monitor_tags,
         };
         let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             visit(current, first, second)
@@ -4722,6 +5038,7 @@ impl ActiveBeamResidentScope<'_> {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn admit_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -4772,6 +5089,7 @@ impl ActiveBeamResidentScope<'_> {
         Ok(Some(child))
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn admit_boundary_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -5096,6 +5414,29 @@ impl<'store> PeerWithdrawal<'store> {
             }
             PeerDisposition::Queued { front } => {
                 self.prevalidate()?;
+                if !self
+                    .body
+                    .as_ref()
+                    .expect("an armed peer withdrawal owns its body")
+                    .execution
+                    .may_enter_run_lane()
+                {
+                    let repaired = self.repair_current_origin_after_withdrawal(*current_origin)?;
+                    self.commit_current_origin(
+                        current_address,
+                        current_lease,
+                        current_origin,
+                        repaired,
+                    );
+                    let body = self
+                        .body
+                        .take()
+                        .expect("an armed peer withdrawal owns its body");
+                    let slot = &mut self.store.arena[self.address.slot.index()];
+                    slot.body = Some(body);
+                    slot.membership = Membership::Parked;
+                    return Ok(());
+                }
                 let removed = self.repair_current_origin_after_withdrawal(*current_origin)?;
                 let priority = self
                     .body
@@ -5127,7 +5468,7 @@ impl<'store> PeerWithdrawal<'store> {
                 self.store.enqueue_prevalidated(self.address.slot, plan);
                 Ok(())
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "test-observability"))]
             PeerDisposition::Close => {
                 self.prevalidate()?;
                 let repaired = self.repair_current_origin_after_withdrawal(*current_origin)?;
@@ -5334,12 +5675,6 @@ pub(crate) struct CloseTransaction<'store> {
 }
 
 impl CloseTransaction<'_> {
-    pub(crate) fn body(&self) -> &ResidentBody {
-        self.body
-            .as_deref()
-            .expect("an armed close owns its resident body")
-    }
-
     pub(crate) fn body_mut(&mut self) -> &mut ResidentBody {
         self.body
             .as_deref_mut()
@@ -5350,6 +5685,7 @@ impl CloseTransaction<'_> {
         self.body_mut().startup_cleanup.take()
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(self) {
         let dropped = self.finish_contained();
         if let Err(payload) = dropped {
@@ -5362,8 +5698,7 @@ impl CloseTransaction<'_> {
     ///
     /// Composite terminal ownership uses the result to preserve an earlier
     /// callback or detached-payload panic while still publishing `Dead` and
-    /// releasing `+P`. The ordinary [`Self::finish`] surface retains its
-    /// current resume-on-return behavior.
+    /// releasing `+P`.
     pub(crate) fn finish_contained(mut self) -> std::thread::Result<()> {
         self.finish_inner()
     }
@@ -5455,7 +5790,6 @@ const _: fn() = || {
     let _ = <RunLease<'static> as AmbiguousIfSend<_>>::probe;
     #[cfg(feature = "beam")]
     let _ = <ActiveBeamLeaseScope<'static> as AmbiguousIfSend<_>>::probe;
-    #[cfg(feature = "beam")]
     let _ = <ActiveBeamResidentScope<'static> as AmbiguousIfSend<_>>::probe;
     let _ = <PeerWithdrawal<'static> as AmbiguousIfSend<_>>::probe;
     let _ = <CloseTransaction<'static> as AmbiguousIfSend<_>>::probe;
@@ -5518,14 +5852,13 @@ mod tests {
                 &self.table.spawn_defaults().get(),
             );
             process.flags.priority = priority;
-            (
-                pid,
-                generation,
-                ResidentBody::new(
-                    process,
-                    ResidentExecution::Active(ActiveExecution::Taskless),
-                ),
-            )
+            #[cfg(feature = "beam")]
+            let execution = ResidentExecution::Active(ActiveExecution::Beam(Box::new(
+                active_beam_task(&pid, self.table.atom_table()),
+            )));
+            #[cfg(not(feature = "beam"))]
+            let execution = ResidentExecution::Active(ActiveExecution::Taskless);
+            (pid, generation, ResidentBody::new(process, execution))
         }
 
         fn seat(
@@ -5588,10 +5921,13 @@ mod tests {
                 &self.table.spawn_defaults().get(),
             );
             process.flags.priority = priority;
-            let body = ResidentBody::new(
-                process,
-                ResidentExecution::Active(ActiveExecution::Taskless),
-            );
+            #[cfg(feature = "beam")]
+            let execution = ResidentExecution::Active(ActiveExecution::Beam(Box::new(
+                active_beam_task(&pid, self.table.atom_table()),
+            )));
+            #[cfg(not(feature = "beam"))]
+            let execution = ResidentExecution::Active(ActiveExecution::Taskless);
+            let body = ResidentBody::new(process, execution);
             let prepared = self
                 .store
                 .prepare_seat(&pid, generation, None, &body.process)
@@ -5612,21 +5948,14 @@ mod tests {
             vec![Instruction::Return],
             LabelOffsets::from_iter([(Label(1), 0)]),
         ));
-        Task::new(
-            pid.clone(),
-            InterpreterProcess::new(pid.clone()),
-            module,
-            crate::Priority::Normal,
-        )
+        Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), module)
     }
 
     #[cfg(feature = "beam")]
     fn install_active_beam(lease: &mut RunLease<'_>, atoms: &AtomTable) {
         let task = active_beam_task(&lease.process().pid, atoms);
-        lease.body_mut().execution = ResidentExecution::Active(ActiveExecution::Beam {
-            execution: Box::new(task),
-            parked_parent: None,
-        });
+        lease.body_mut().execution =
+            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
     }
 
     fn runtime_state_and_store(home: usize) -> (ProcessState, ResidentStore) {
@@ -5663,14 +5992,14 @@ mod tests {
 
         lease
             .with_active_beam(|scope| {
-                let (task, mut residents) = scope.into_parts();
+                let (task, _roots, mut residents) = scope.into_parts();
                 assert_eq!(residents.address(), address);
                 assert_eq!(residents.process().pid, current);
                 assert_eq!(
                     residents.terminal_attachment(),
                     ResidentTerminalAttachment::None
                 );
-                task.priority = crate::Priority::High;
+                task.interp.stack_words = 17;
                 residents.process_mut().flags.trap_exit = true;
                 assert!(
                     residents
@@ -5692,8 +6021,8 @@ mod tests {
             .expect("current resident restored");
         lease
             .with_active_beam(|scope| {
-                let (task, residents) = scope.into_parts();
-                assert_eq!(task.priority, crate::Priority::High);
+                let (task, _roots, residents) = scope.into_parts();
+                assert_eq!(task.interp.stack_words, 17);
                 assert!(residents.process().flags.trap_exit);
             })
             .expect("the active task stays installed without a placeholder");
@@ -5705,6 +6034,65 @@ mod tests {
             .expect("peer resident restored");
         assert!(peer.process().flags.trap_exit);
         peer.finish_parked();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn active_beam_scope_projects_the_exact_startup_child_kind() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let (_, sibling_address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let mut lease = fixture.store.lease(address).expect("current resident");
+        install_active_beam(&mut lease, fixture.table.atom_table());
+
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, resident) = scope.into_parts();
+                assert!(resident.startup_cleanup_matches());
+            })
+            .expect("ordinary BEAM projects without startup cleanup");
+
+        lease.body_mut().startup_cleanup = Some(ExactChildCleanup::new(
+            pid.clone(),
+            address.directory_generation(),
+            crate::spawn_child::ChildExecutionKind::BeamFiber,
+        ));
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, resident) = scope.into_parts();
+                assert!(
+                    !resident.startup_cleanup_matches(),
+                    "ordinary BEAM cannot satisfy a BEAM-fiber cleanup"
+                );
+            })
+            .expect("the active BEAM execution remains exact");
+
+        lease.body_mut().process.flags.is_fiber = true;
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, resident) = scope.into_parts();
+                assert!(
+                    resident.startup_cleanup_matches(),
+                    "the Process fiber flag and active BEAM execution project BeamFiber"
+                );
+            })
+            .expect("the active BEAM fiber remains exact");
+
+        lease.body_mut().startup_cleanup = Some(ExactChildCleanup::new(
+            pid,
+            sibling_address.directory_generation(),
+            crate::spawn_child::ChildExecutionKind::BeamFiber,
+        ));
+        lease
+            .with_active_beam(|scope| {
+                let (_, _, resident) = scope.into_parts();
+                assert!(
+                    !resident.startup_cleanup_matches(),
+                    "a foreign directory generation must fail closed"
+                );
+            })
+            .expect("the active BEAM fiber remains exact");
+        lease.finish_parked();
     }
 
     #[cfg(feature = "beam")]
@@ -5755,6 +6143,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_execution_dispositions_never_enter_run_lanes() {
+        let mut fixture = Fixture::new();
+        let (rejected_pid, rejected_generation, mut rejected_body) =
+            fixture.body(ProcessPriority::Normal);
+        let rejected_key = HostAttachmentKey::validated(
+            fixture.table.identity_domain(),
+            &rejected_pid,
+            rejected_generation,
+        )
+        .expect("the rejected host fixture belongs to this VM");
+        rejected_body.execution =
+            ResidentExecution::Active(ActiveExecution::RustHost(rejected_key));
+        let prepared = fixture
+            .store
+            .prepare_seat(
+                &rejected_pid,
+                rejected_generation,
+                None,
+                &rejected_body.process,
+            )
+            .expect("the exact native admission preflights its seat");
+        let (error, rejected_body) = prepared
+            .publish(rejected_body, InitialMembership::Queued)
+            .expect_err("a native admission cannot publish directly into a run lane");
+        assert!(matches!(error, ResidentSeatError::AdmissionMismatch));
+        assert!(matches!(
+            rejected_body.execution,
+            ResidentExecution::Active(ActiveExecution::RustHost(key)) if key == rejected_key
+        ));
+        assert!(
+            !fixture
+                .store
+                .resident_pids()
+                .expect("a rejected admission leaves the Store coherent")
+                .contains(&rejected_pid)
+        );
+        assert_eq!(fixture.store.run_queue_observer().len(), 0);
+
+        let (current_pid, current_address) =
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let (host_pid, host_address) =
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let host_key = HostAttachmentKey::validated(
+            fixture.table.identity_domain(),
+            &host_pid,
+            host_address.directory_generation(),
+        )
+        .expect("the host fixture belongs to this VM");
+        let mut host = fixture.store.lease(host_address).expect("host resident");
+        host.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(
+            host_key,
+        )));
+        assert!(!host.finish_queued(false));
+        assert_eq!(fixture.store.run_queue_observer().len(), 0);
+
+        let (fiber_pid, fiber_address) =
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let fiber_key = FiberAttachmentKey::validated(
+            fixture.table.identity_domain(),
+            &fiber_pid,
+            fiber_address.directory_generation(),
+            FiberAttachmentGeneration::INITIAL,
+        )
+        .expect("the fiber fixture belongs to this VM");
+        let mut fiber = fixture.store.lease(fiber_address).expect("fiber resident");
+        fiber.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::Fiber(
+            fiber_key,
+        )));
+        assert!(!fiber.finish_queued(true));
+        assert_eq!(fixture.store.run_queue_observer().len(), 0);
+
+        fixture.store.queue_wakeup(host_pid.clone());
+        fixture.store.queue_wakeup(fiber_pid.clone());
+        assert_eq!(fixture.store.drain_pending_wakeups().unwrap(), 0);
+        assert_eq!(fixture.store.run_queue_observer().len(), 0);
+
+        let mut current = fixture
+            .store
+            .lease(current_address)
+            .expect("current resident");
+        assert!(
+            current
+                .with_peer_body_mut(&host_pid, |_, _| {
+                    ((), PeerDisposition::Queued { front: false })
+                })
+                .expect("the native peer remains coherent")
+                .is_some()
+        );
+        current.finish_parked();
+        assert_eq!(fixture.store.run_queue_observer().len(), 0);
+
+        for pid in [current_pid, host_pid, fiber_pid] {
+            let lease = fixture
+                .store
+                .lease_pid(&pid)
+                .expect("the native-lane fixture stays coherent")
+                .expect("every fixture resident remains parked");
+            lease.finish_parked();
+        }
+    }
+
     #[cfg(feature = "beam")]
     #[test]
     fn active_beam_scope_panic_recovers_the_exact_fifo_position() {
@@ -5767,8 +6257,8 @@ mod tests {
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = lease.with_active_beam(|scope| {
-                let (task, _) = scope.into_parts();
-                task.priority = crate::Priority::High;
+                let (task, _roots, _residents) = scope.into_parts();
+                task.interp.stack_words = 23;
                 panic!("injected active BEAM callback panic");
             });
         }));
@@ -5823,43 +6313,6 @@ mod tests {
         assert!(publication.try_publish());
         let _ = resident.commit();
         (pid, generation)
-    }
-
-    #[test]
-    fn exit_effect_capacity_combines_gc_and_code_check_cohorts() {
-        let (mut state, mut store) = runtime_state_and_store(0);
-        let (pid, _) = publish_runtime_taskless(&mut state, &mut store);
-        store.claim_current_thread().unwrap();
-        let requester = pid.clone();
-        let mut lease = store.lease_pid(&pid).unwrap().unwrap();
-        lease
-            .process_mut()
-            .push_pending_system_gc(dreamvm_process::PendingSystemGc {
-                requester: requester.clone(),
-                request_id: OffHeapTerm::detach(&dreamvm_term::Term::int(1)),
-            });
-        lease.process_mut().push_pending_system_code_check(
-            dreamvm_process::PendingSystemCodeCheck {
-                requester,
-                request_id: OffHeapTerm::detach(&dreamvm_term::Term::int(2)),
-                module: dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("mod"), 0, 0),
-            },
-        );
-
-        let prepared = lease.prepare_exit_effects().expect("combined capacity");
-        let (staged, prepared_signals) = lease
-            .process_mut()
-            .prepare_exit_ingress()
-            .expect("empty ingress preflights");
-        assert!(staged.is_empty());
-        let prepared_signals = lease.process().capture_exit_signals(prepared_signals);
-        let effects = lease.capture_exit_effects(
-            dreamvm_process::ExitStatusReason { is_normal: true },
-            prepared,
-            prepared_signals,
-        );
-        assert_eq!(effects.failed_system_tasks.len(), 2);
-        lease.finish_parked();
     }
 
     #[test]
@@ -6156,17 +6609,18 @@ mod tests {
         );
     }
 
-    /// The recorded per-resident store cost, named by collector arm.
+    /// The recorded per-resident store cost for the selected collector arm.
     ///
-    /// `unsafe-arena` widens `Process` by eight bytes, and it is the arm the
-    /// shipped binaries build, so a density figure without its arm named is
-    /// ambiguous by exactly that much. Both arms are pinned rather than one,
-    /// because the safe arm is what `cargo test -p dreamvm-sched` runs and the
-    /// arena arm is what the VM actually costs.
-    #[cfg(feature = "unsafe-arena")]
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
+    /// The C3 switch does not change source layout. The pre-cut terminal
+    /// preparation tree already measured 1,240 bytes in the safe arm, so its
+    /// 1,232-byte guard was stale. The unsafe arm is 1,248 bytes because its
+    /// `Process` is eight bytes larger and that delta is not absorbed by
+    /// `ResidentBody` padding. `Process` retains its independent exact
+    /// 808/816-byte guards.
     #[cfg(not(feature = "unsafe-arena"))]
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1232;
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
+    #[cfg(feature = "unsafe-arena")]
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1248;
 
     /// D1's density reading, taken with the switch fresh rather than only at
     /// the density slice.
@@ -6189,8 +6643,7 @@ mod tests {
         assert!(
             slot + body <= RECORDED_LIVE_RESIDENT_BYTES,
             "a live resident costs {} bytes of store structure, over the \
-             recorded {RECORDED_LIVE_RESIDENT_BYTES}-byte baseline for this \
-             collector arm",
+             recorded {RECORDED_LIVE_RESIDENT_BYTES}-byte baseline",
             slot + body
         );
         assert!(
@@ -6982,58 +7435,6 @@ mod tests {
             .store
             .lease(new)
             .expect("new resident")
-            .finish_parked();
-    }
-
-    #[cfg(feature = "test-observability")]
-    #[test]
-    fn slot_reuse_cannot_rewrite_captured_name_monitor_identity() {
-        let mut fixture = Fixture::new();
-        let observer = fixture.table.spawn(SpawnOpts::default());
-        let monitor_ref = fixture.table.mint_ref();
-        let name = fixture
-            .table
-            .atom_table()
-            .intern("slot_reuse_name")
-            .expect("atom table capacity");
-        let (_, old) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
-        let mut lease = fixture.store.lease(old).expect("live resident");
-        lease.process_mut().record_incoming_monitor(
-            monitor_ref.clone(),
-            observer.clone(),
-            Some(name.clone()),
-        );
-        let prepared = lease.prepare_exit_effects().expect("exit effects reserve");
-        let (staged, prepared_signals) = lease
-            .process_mut()
-            .prepare_exit_ingress()
-            .expect("empty ingress preflights");
-        assert!(staged.is_empty());
-        let prepared_signals = lease.process().capture_exit_signals(prepared_signals);
-        let effects = lease.capture_exit_effects(
-            dreamvm_process::ExitStatusReason { is_normal: true },
-            prepared,
-            prepared_signals,
-        );
-        let close = match lease.begin_close() {
-            Ok(close) => close,
-            Err(_) => panic!("taskless resident has no external attachment"),
-        };
-        close.finish();
-
-        let (_, replacement) =
-            fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
-        assert_eq!(old.slot, replacement.slot);
-        assert_ne!(old.slot_generation, replacement.slot_generation);
-        assert_eq!(
-            effects.monitors_in,
-            vec![(monitor_ref, observer, Some(name))],
-            "detached exit traffic retains semantic name identity across slot reuse"
-        );
-        fixture
-            .store
-            .lease(replacement)
-            .expect("replacement resident")
             .finish_parked();
     }
 

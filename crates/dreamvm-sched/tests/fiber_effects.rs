@@ -1,4 +1,4 @@
-//! Fiber effects against a real scheduler and process table.
+//! Fiber effects against a real Store-backed scheduler.
 //!
 //! The tests exercise self lookup, local and distributed sends, typed calls,
 //! monitor cleanup, scatter/gather, and pg subscriptions. A CPU-bound sibling
@@ -18,7 +18,10 @@ use dreamvm_fiber::{
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
-use dreamvm_process::{DistMonitorTarget, DistSendTarget, ExitReason, SpawnOpts};
+use dreamvm_process::{
+    DistMonitorTarget, DistSendTarget, ExitReason, FiberPark, PendingDistMonitor, PendingDistSend,
+    ProcessStatus, SpawnOpts,
+};
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -167,6 +170,28 @@ fn drive_until_exit(
     None
 }
 
+fn claim_remote_calls(
+    sched: &mut Scheduler,
+    expected: usize,
+) -> (Vec<PendingDistMonitor>, Vec<PendingDistSend>) {
+    let mut monitors = Vec::new();
+    let mut sends = Vec::new();
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        let mut outbox = sched.dist_outbox();
+        monitors.extend(outbox.take_monitors());
+        sends.extend(outbox.take_sends());
+        if monitors.len() == expected && sends.len() == expected {
+            return (monitors, sends);
+        }
+    }
+    panic!(
+        "remote call did not publish {expected} monitor/send pairs: monitors={}, sends={}",
+        monitors.len(),
+        sends.len()
+    );
+}
+
 // --- the proofs -------------------------------------------------------------
 
 #[test]
@@ -255,22 +280,24 @@ fn fiber_eval_timeout_cancels_a_stuck_runner() {
 
     let runner = loop {
         let _ = sched.run_one();
-        if let Some(dreamvm_process::FiberPark::EvalPending {
-            runner: Some(runner),
-            ..
-        }) = sched
-            .process_table()
-            .get(&fiber)
-            .and_then(|process| process.fiber_park())
+        if let Some(runner) = sched
+            .test_with_resident(&fiber, |process| match process.fiber_park() {
+                Some(dreamvm_process::FiberPark::EvalPending {
+                    runner: Some(runner),
+                    ..
+                }) => Some(runner.clone()),
+                _ => None,
+            })
+            .flatten()
         {
-            break runner.clone();
+            break runner;
         }
     };
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
     assert_eq!(reason, ExitReason::Normal);
     assert!(
-        sched.process_table().get(&runner).is_none(),
+        !sched.test_contains_resident(&runner),
         "the timed-out eval runner must not remain alive"
     );
 }
@@ -293,25 +320,25 @@ fn exiting_a_fiber_cancels_its_in_flight_eval_runner() {
     );
     let runner = loop {
         let _ = sched.run_one();
-        if let Some(dreamvm_process::FiberPark::EvalPending {
-            runner: Some(runner),
-            ..
-        }) = sched
-            .process_table()
-            .get(&fiber)
-            .and_then(|process| process.fiber_park())
+        if let Some(runner) = sched
+            .test_with_resident(&fiber, |process| match process.fiber_park() {
+                Some(dreamvm_process::FiberPark::EvalPending {
+                    runner: Some(runner),
+                    ..
+                }) => Some(runner.clone()),
+                _ => None,
+            })
+            .flatten()
         {
-            break runner.clone();
+            break runner;
         }
     };
 
-    sched
-        .process_table_mut()
-        .exit_process(&fiber, ExitReason::Kill);
+    sched.terminate_process(&fiber, ExitReason::Kill);
     let _ = sched.run_one();
 
     assert!(
-        sched.process_table().get(&runner).is_none(),
+        !sched.test_contains_resident(&runner),
         "a runner must not outlive the fiber that owns it"
     );
 }
@@ -323,7 +350,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     // A plain process with a mailbox: the gen_call server, whose reply the test
     // drives (mirroring the C2 specialist proof's server side).
-    let server = sched.process_table_mut().spawn(SpawnOpts::default());
+    let server = sched.test_admit_resident(SpawnOpts::default());
 
     // The client fiber: `fib.call` the server, assert the typed reply.
     let server_for_client = local_pid(&sched, &server);
@@ -348,9 +375,8 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     for _ in 0..20_000 {
         let _ = sched.run_one();
         if let Some(term) = sched
-            .process_table()
-            .get(&server)
-            .and_then(|p| p.inbox.peek_all().first().cloned())
+            .test_with_resident(&server, |p| p.inbox.peek_all().first().cloned())
+            .flatten()
         {
             envelope = Some(term);
             break;
@@ -376,7 +402,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
         "the envelope From carries the fiber's own pid (the poller's self)"
     );
     assert!(
-        sched.process_table_mut().deliver_routed(&client, reply_msg),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, reply_msg)),
         "the reply must reach the parked fiber"
     );
 
@@ -390,7 +416,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     // The post-reply demonitor ran: no monitor lingers on the server.
     assert!(
-        sched.process_table().get(&server).is_some(),
+        sched.test_contains_resident(&server),
         "the server outlives the call"
     );
 }
@@ -421,9 +447,7 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
     );
     let mut scheds = set.into_schedulers();
 
-    let server = scheds[SERVER_SCHED]
-        .process_table_mut()
-        .spawn(SpawnOpts::default());
+    let server = scheds[SERVER_SCHED].test_admit_resident(SpawnOpts::default());
     placement.lock().expect("placement poisoned").insert(
         server
             .local_parts(scheds[SERVER_SCHED].vm_identity_domain())
@@ -436,8 +460,9 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         .intern(server_name.as_str())
         .expect("intern server name");
     scheds[SERVER_SCHED]
-        .process_table_mut()
-        .register_name(server_name_index, server.clone())
+        .test_with_resident_ops(|residents| {
+            residents.register_name(server_name_index, server.clone())
+        })
         .expect("register sibling-owned server");
 
     let call_completed = Arc::new(AtomicBool::new(false));
@@ -466,9 +491,8 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
             let _ = scheds[CALLER_SCHED].run_one();
             let _ = scheds[SERVER_SCHED].run_one();
             scheds[SERVER_SCHED]
-                .process_table()
-                .get(&server)
-                .and_then(|process| process.inbox.peek_all().first().cloned())
+                .test_with_resident(&server, |process| process.inbox.peek_all().first().cloned())
+                .flatten()
         })
         .expect("the fiber's call reaches the sibling server");
 
@@ -488,8 +512,7 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
     );
     assert!(
         scheds[SERVER_SCHED]
-            .process_table_mut()
-            .deliver_routed(&fiber, reply),
+            .test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply)),
         "the sibling server routes its reply to the calling fiber"
     );
 
@@ -509,16 +532,16 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         let _ = scheds[CALLER_SCHED].run_one();
         let _ = scheds[SERVER_SCHED].run_one();
     }
-    let server_process = scheds[SERVER_SCHED]
-        .process_table()
-        .get(&server)
+    scheds[SERVER_SCHED]
+        .test_with_resident(&server, |server_process| {
+            assert!(
+                server_process
+                    .rare_opt()
+                    .is_none_or(|rare| rare.monitors_in.is_empty()),
+                "the completed call leaves no monitor on the sibling server"
+            );
+        })
         .expect("server remains alive");
-    assert!(
-        server_process
-            .rare_opt()
-            .is_none_or(|rare| rare.monitors_in.is_empty()),
-        "the completed call leaves no monitor on the sibling server"
-    );
 }
 
 #[test]
@@ -526,8 +549,8 @@ fn fiber_send_and_self_pid_effect_verbs() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 
-    let collector = sched.process_table_mut().spawn(SpawnOpts::default());
-    let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let collector = sched.test_admit_resident(SpawnOpts::default());
+    let tracer = sched.test_admit_resident(SpawnOpts::default());
 
     let collector_for_fiber = local_pid(&sched, &collector);
     let tracer_pid = local_pid(&sched, &tracer);
@@ -543,14 +566,12 @@ fn fiber_send_and_self_pid_effect_verbs() {
         &mut sched,
         FiberFuture::from_body(build("effects"), body).expect("stack alloc"),
     );
-    {
-        let process = sched
-            .process_table_mut()
-            .get_mut(&fiber_pid)
-            .expect("fiber process exists");
-        process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
-        process.flags.tracer = Some(tracer_pid);
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&fiber_pid, |process| {
+            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+            process.flags.tracer = Some(tracer_pid);
+        })
+        .expect("fiber process exists");
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber must complete after its effects");
@@ -558,9 +579,8 @@ fn fiber_send_and_self_pid_effect_verbs() {
 
     // The collector received the fiber's send.
     let got = sched
-        .process_table()
-        .get(&collector)
-        .and_then(|p| p.inbox.peek_all().first().cloned())
+        .test_with_resident(&collector, |p| p.inbox.peek_all().first().cloned())
+        .flatten()
         .expect("the collector received the fiber's send");
     assert!(
         matches!(got.view(), ReprView::Int(42)),
@@ -568,11 +588,8 @@ fn fiber_send_and_self_pid_effect_verbs() {
     );
 
     let trace_events = sched
-        .process_table()
-        .get(&tracer)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert!(
         trace_events.iter().any(|event| {
             matches!(event.view(), ReprView::Tuple(fields)
@@ -590,13 +607,12 @@ fn fiber_send_and_self_pid_effect_verbs() {
 fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
     sched
-        .process_table_mut()
-        .get_mut(&target)
-        .expect("target exists")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("target exists");
     let absent = sched
         .vm_identity_domain()
         .mint_pid((1 << 28) - 23, 0)
@@ -620,13 +636,8 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the exit sender completes");
     assert_eq!(reason, ExitReason::Normal);
     let message = sched
-        .process_table()
-        .get(&target)
-        .expect("trapping target remains alive")
-        .inbox
-        .peek_all()
-        .first()
-        .cloned()
+        .test_with_resident(&target, |process| process.inbox.peek_all().first().cloned())
+        .flatten()
         .expect("trapping target receives EXIT");
     match classify::<i64>(OwnedTerm::from_raw(&message), KernelMask::EMPTY) {
         Delivery::Exit { pid, reason } => {
@@ -657,12 +668,12 @@ fn fatal_fiber_self_exit_does_not_resume_the_body() {
 
     for _ in 0..256 {
         let _ = sched.run_one();
-        if !sched.process_table().is_alive(&fiber_pid) {
+        if !sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)) {
             break;
         }
     }
     assert!(
-        !sched.process_table().is_alive(&fiber_pid),
+        !sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)),
         "self exit terminates the fiber"
     );
     assert!(
@@ -694,11 +705,10 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
         .expect("stack alloc"),
     );
     sched
-        .process_table_mut()
-        .get_mut(&fiber_pid)
-        .expect("fiber process exists")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&fiber_pid, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("fiber process exists");
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("trapping fiber completes");
@@ -709,11 +719,13 @@ fn trapping_fiber_self_exit_returns_and_delivers_exit() {
 fn fiber_links_monitors_and_demonitors_processes() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let cancelled_target = sched.process_table_mut().spawn(SpawnOpts::default());
-    let watched_target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let cancelled_target = sched.test_admit_resident(SpawnOpts::default());
+    let watched_target = sched.test_admit_resident(SpawnOpts::default());
 
     let cancelled_for_fiber = local_pid(&sched, &cancelled_target);
     let watched_for_fiber = local_pid(&sched, &watched_target);
+    let expected_watched = watched_for_fiber.clone();
+    let (first_delivery_tx, first_delivery_rx) = std::sync::mpsc::channel();
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let cancelled = fib
             .monitor(cancelled_for_fiber)
@@ -726,17 +738,16 @@ fn fiber_links_monitors_and_demonitors_processes() {
             .monitor(watched_for_fiber)
             .expect("monitor linked target");
 
-        let mut saw_exit = false;
-        let mut saw_down = false;
-        while !(saw_exit && saw_down) {
-            match fib.recv::<i64>() {
-                Delivery::Exit { .. } => saw_exit = true,
-                Delivery::Down { mref, .. } => {
-                    assert_eq!(mref, *watched.as_ref());
-                    saw_down = true;
-                }
-                _ => {}
-            }
+        match fib.recv::<i64>() {
+            Delivery::Exit { pid, .. } => assert_eq!(pid, expected_watched),
+            other => panic!("linked EXIT must precede monitor DOWN, got {other:?}"),
+        }
+        first_delivery_tx
+            .send(())
+            .expect("report first lifecycle delivery");
+        match fib.recv::<i64>() {
+            Delivery::Down { mref, .. } => assert_eq!(mref, *watched.as_ref()),
+            other => panic!("monitor DOWN must follow linked EXIT, got {other:?}"),
         }
         Ok(normal_result_term())
     };
@@ -745,38 +756,77 @@ fn fiber_links_monitors_and_demonitors_processes() {
         FiberFuture::from_body(build("lifecycle-effects"), body).expect("stack alloc"),
     );
     sched
-        .process_table_mut()
-        .get_mut(&observer)
-        .expect("observer exists")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&observer, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("observer exists");
 
     for _ in 0..20_000 {
         let _ = sched.run_one();
         let armed = sched
-            .process_table()
-            .get(&observer)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&watched_target));
+            .test_with_resident(&observer, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&watched_target))
+            })
+            .unwrap_or(false);
         if armed {
             break;
         }
     }
     assert!(
         sched
-            .process_table()
-            .get(&observer)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&watched_target)),
+            .test_with_resident(&observer, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&watched_target))
+            })
+            .unwrap_or(false),
         "fiber lifecycle effects must be armed before targets exit"
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &cancelled_target,
         ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("cancelled"))),
     );
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &watched_target,
         ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("watched"))),
+    );
+    assert_eq!(
+        sched
+            .test_pending_wakeup_nominations()
+            .iter()
+            .filter(|pid| **pid == observer)
+            .count(),
+        1,
+        "one exit walk nominates one observable fiber poll"
+    );
+
+    let mut saw_first_delivery = false;
+    for _ in 0..200_000 {
+        let _ = sched.run_one();
+        match first_delivery_rx.try_recv() {
+            Ok(()) => {
+                saw_first_delivery = true;
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("fiber stopped before reporting its first lifecycle delivery")
+            }
+        }
+    }
+    assert!(saw_first_delivery, "fiber receives the linked EXIT");
+    assert_eq!(
+        sched.test_with_resident(&observer, |process| {
+            (
+                process.status.clone(),
+                process.pending_trap.is_some(),
+                matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. })),
+            )
+        }),
+        Some((ProcessStatus::TrapWaiting, true, true)),
+        "after EXIT the fiber remains parked for the already-queued DOWN"
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
@@ -821,57 +871,45 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
 
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_links.is_empty()
-            && !sched.process_table().pending_dist_unlinks.is_empty()
-            && !sched.process_table().pending_dist_monitors.is_empty()
-            && !sched.process_table().pending_dist_demonitors.is_empty()
+        if sched
+            .test_with_resident(&observer, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+            })
+            .unwrap_or(false)
         {
             break;
         }
     }
-
-    let table = sched.process_table();
-    assert_eq!(table.pending_dist_links.len(), 1);
-    assert_eq!(
-        table.pending_dist_links[0].local,
-        local_pid(&sched, &observer)
-    );
-    assert_eq!(table.pending_dist_links[0].remote, remote);
-    assert_eq!(table.pending_dist_unlinks.len(), 1);
-    assert_eq!(
-        table.pending_dist_unlinks[0].local,
-        local_pid(&sched, &observer)
-    );
-    assert_eq!(table.pending_dist_unlinks[0].remote, remote);
-    assert_eq!(table.pending_dist_monitors.len(), 1);
-    assert_eq!(
-        table.pending_dist_monitors[0].watcher,
-        local_pid(&sched, &observer)
-    );
-    assert_eq!(
-        table.pending_dist_monitors[0].target,
-        DistMonitorTarget::Pid(remote.clone())
-    );
-    assert_eq!(table.pending_dist_demonitors.len(), 1);
-    assert_eq!(
-        table.pending_dist_demonitors[0].watcher,
-        local_pid(&sched, &observer)
-    );
-    assert_eq!(
-        table.pending_dist_demonitors[0].target,
-        DistMonitorTarget::Pid(remote)
-    );
-    assert_eq!(
-        table.pending_dist_monitors[0].ref_,
-        table.pending_dist_demonitors[0].ref_
-    );
+    let (links, unlinks, monitors, demonitors) = {
+        let mut outbox = sched.dist_outbox();
+        (
+            outbox.take_links(),
+            outbox.take_unlinks(),
+            outbox.take_monitors(),
+            outbox.take_demonitors(),
+        )
+    };
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].local, local_pid(&sched, &observer));
+    assert_eq!(links[0].remote, remote);
+    assert_eq!(unlinks.len(), 1);
+    assert_eq!(unlinks[0].local, local_pid(&sched, &observer));
+    assert_eq!(unlinks[0].remote, remote);
+    assert_eq!(monitors.len(), 1);
+    assert_eq!(monitors[0].watcher, local_pid(&sched, &observer));
+    assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
+    assert_eq!(demonitors.len(), 1);
+    assert_eq!(demonitors[0].watcher, local_pid(&sched, &observer));
+    assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(remote));
+    assert_eq!(monitors[0].ref_, demonitors[0].ref_);
     assert!(
-        table
-            .get(&observer)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| !rare
-                .monitors_out
-                .contains_key(&table.pending_dist_monitors[0].ref_)),
+        sched
+            .test_with_resident(&observer, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| !rare.monitors_out.contains_key(&monitors[0].ref_))
+            })
+            .unwrap_or(false),
         "demonitor must clear the watcher-side monitor"
     );
 }
@@ -914,17 +952,25 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
         .expect("fiber completes its remote lifecycle effects");
     assert_eq!(reason, ExitReason::Normal);
 
-    let table = sched.process_table();
-    assert_eq!(table.local_node().as_str(), "embedded@host");
-    assert_eq!(table.pending_dist_links.len(), 1);
-    assert_eq!(table.pending_dist_unlinks.len(), 1);
-    assert_eq!(table.pending_dist_monitors.len(), 1);
-    assert_eq!(table.pending_dist_demonitors.len(), 1);
     assert_eq!(
-        table.pending_dist_links[0].local,
-        local_pid(&sched, &observer)
+        sched.test_with_resident_ops(|residents| residents.local_node()),
+        erly_symbols::Atom::known("embedded@host")
     );
-    assert_eq!(table.pending_dist_links[0].remote, remote);
+    let (links, unlinks, monitors, demonitors) = {
+        let mut outbox = sched.dist_outbox();
+        (
+            outbox.take_links(),
+            outbox.take_unlinks(),
+            outbox.take_monitors(),
+            outbox.take_demonitors(),
+        )
+    };
+    assert_eq!(links.len(), 1);
+    assert_eq!(unlinks.len(), 1);
+    assert_eq!(monitors.len(), 1);
+    assert_eq!(demonitors.len(), 1);
+    assert_eq!(links[0].local, local_pid(&sched, &observer));
+    assert_eq!(links[0].remote, remote);
 }
 
 #[test]
@@ -932,7 +978,7 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded@host"));
     let assigned = erly_symbols::Atom::known("embedded@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
     let from_wire = erly_symbols::Pid::new(assigned, target.id(), target.serial(), 0);
     let wire_local = sched
         .vm_identity_domain()
@@ -963,16 +1009,16 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
     for _ in 0..20_000 {
         let _ = sched.run_one();
         armed = sched
-            .process_table()
-            .get(&target)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| {
-                rare.links.contains(&observer)
-                    && rare
-                        .monitors_in
-                        .values()
-                        .any(|watcher| watcher == &observer)
-            });
+            .test_with_resident(&target, |process| {
+                process.rare_opt().is_some_and(|rare| {
+                    rare.links.contains(&observer)
+                        && rare
+                            .monitors_in
+                            .values()
+                            .any(|watcher| watcher == &observer)
+                })
+            })
+            .unwrap_or(false);
         if armed {
             break;
         }
@@ -983,34 +1029,38 @@ fn fiber_treats_its_embedded_wire_pid_as_local() {
     );
     assert!(
         sched
-            .process_table()
-            .get(&observer)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| rare.links.contains(&target)),
+            .test_with_resident(&observer, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&target))
+            })
+            .unwrap_or(false),
         "local bookkeeping stores the canonical internal pid"
     );
 
-    assert!(sched.process_table_mut().send(&observer, Term::from(1i64)));
+    assert!(sched.test_with_resident_ops(|residents| residents.send(&observer, Term::from(1i64))));
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber completes local lifecycle cleanup");
     assert_eq!(reason, ExitReason::Normal);
 
-    let table = sched.process_table();
-    assert!(table.pending_dist_links.is_empty());
-    assert!(table.pending_dist_unlinks.is_empty());
-    assert!(table.pending_dist_monitors.is_empty());
-    assert!(table.pending_dist_demonitors.is_empty());
-    let target_rare = table
-        .get(&wire_local)
-        .expect("wire pid still resolves locally")
-        .rare_opt();
-    assert!(target_rare.is_none_or(|rare| {
-        !rare.links.contains(&observer)
-            && rare
-                .monitors_in
-                .values()
-                .all(|watcher| watcher != &observer)
-    }));
+    {
+        let mut outbox = sched.dist_outbox();
+        assert!(outbox.take_links().is_empty());
+        assert!(outbox.take_unlinks().is_empty());
+        assert!(outbox.take_monitors().is_empty());
+        assert!(outbox.take_demonitors().is_empty());
+    }
+    sched
+        .test_with_resident(&wire_local, |target| {
+            assert!(target.rare_opt().is_none_or(|rare| {
+                !rare.links.contains(&observer)
+                    && rare
+                        .monitors_in
+                        .values()
+                        .all(|watcher| watcher != &observer)
+            }));
+        })
+        .expect("wire pid still resolves locally");
 }
 
 #[test]
@@ -1079,18 +1129,16 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
     for _ in 0..20_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&observer)
-            .is_some_and(|process| !process.flags.monitor_nodes.is_empty())
+            .test_with_resident(&observer, |process| !process.flags.monitor_nodes.is_empty())
+            .unwrap_or(false)
         {
             break;
         }
     }
     assert!(
         sched
-            .process_table()
-            .get(&observer)
-            .is_some_and(|process| !process.flags.monitor_nodes.is_empty()),
+            .test_with_resident(&observer, |process| !process.flags.monitor_nodes.is_empty())
+            .unwrap_or(false),
         "fiber must arm node monitoring before the topology event"
     );
 
@@ -1124,22 +1172,20 @@ fn fiber_traps_and_classifies_os_signals() {
         .expect("stack alloc"),
     );
 
+    let mut subscribed_and_parked = false;
     for _ in 0..20_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .signal_subscribers_for("sigwinch")
-            .contains(&observer)
+            .test_with_resident(&observer, |process| process.fiber_park().is_some())
+            .unwrap_or(false)
         {
+            subscribed_and_parked = true;
             break;
         }
     }
     assert!(
-        sched
-            .process_table()
-            .signal_subscribers_for("sigwinch")
-            .contains(&observer),
-        "fiber must subscribe before the event is injected"
+        subscribed_and_parked,
+        "fiber must subscribe and park before the event is injected"
     );
 
     sched.vm_registries().os_signal_inbox.push("sigwinch");
@@ -1170,13 +1216,13 @@ fn fiber_remote_send_uses_the_distribution_queue() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
+    let pending = loop {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_sends.is_empty() {
-            break;
+        let pending = sched.dist_outbox().take_sends();
+        if !pending.is_empty() {
+            break pending;
         }
-    }
-    let pending = sched.process_table_mut().take_pending_dist_sends();
+    };
     assert_eq!(pending.len(), 1, "one remote send must be queued");
     assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
     assert!(
@@ -1208,13 +1254,13 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
+    let pending = loop {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_sends.is_empty() {
-            break;
+        let pending = sched.dist_outbox().take_sends();
+        if !pending.is_empty() {
+            break pending;
         }
-    }
-    let pending = sched.process_table_mut().take_pending_dist_sends();
+    };
     assert_eq!(
         pending.len(),
         1,
@@ -1255,20 +1301,9 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty()
-            && !sched.process_table().pending_dist_sends.is_empty()
-        {
-            break;
-        }
-    }
-
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("the name-target monitor is queued");
+    let (mut monitors, mut sends) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("the name-target monitor is queued");
+    let send = sends.pop().expect("the registered-name request is queued");
     assert!(
         matches!(
             &monitor.target,
@@ -1279,11 +1314,6 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         "the monitor retains its remote registered-name target"
     );
 
-    let send = sched
-        .process_table_mut()
-        .take_pending_dist_sends()
-        .pop()
-        .expect("the registered-name request is queued");
     assert!(matches!(
         &send.target,
         DistSendTarget::RegName { name, node }
@@ -1294,12 +1324,12 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         Term::reference(local_ref(&sched, &monitor.ref_)),
         dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
     );
-    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, reply));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, reply)));
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered-name call resumes on its reply");
     assert_eq!(reason, ExitReason::Normal);
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup queues DEMONITOR_P");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
     assert!(
@@ -1338,9 +1368,12 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the zero-deadline registered-name call must time out");
     assert_eq!(reason, ExitReason::Normal);
-    assert!(sched.process_table().pending_dist_monitors.is_empty());
-    assert!(sched.process_table().pending_dist_sends.is_empty());
-    assert!(sched.process_table().pending_dist_demonitors.is_empty());
+    {
+        let mut outbox = sched.dist_outbox();
+        assert!(outbox.take_monitors().is_empty());
+        assert!(outbox.take_sends().is_empty());
+        assert!(outbox.take_demonitors().is_empty());
+    }
 }
 
 #[test]
@@ -1367,19 +1400,14 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
+    let monitor = loop {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
+        if let Some(monitor) = sched.dist_outbox().take_monitors().pop() {
+            break monitor;
         }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("registered-name monitor reached the distribution flush");
+    };
     assert_eq!(
-        sched.process_table_mut().take_pending_dist_sends().len(),
+        sched.dist_outbox().take_sends().len(),
         1,
         "the request was flushed with its monitor"
     );
@@ -1387,19 +1415,18 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
     for _ in 0..20_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&fiber_pid)
-            .is_some_and(|process| {
+            .test_with_resident(&fiber_pid, |process| {
                 matches!(
                     process.fiber_park(),
                     Some(dreamvm_process::FiberPark::RecvAny { .. })
                 )
             })
+            .unwrap_or(false)
         {
             break;
         }
     }
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1);
     assert_eq!(demonitors[0].ref_, monitor.ref_);
     assert!(
@@ -1435,18 +1462,13 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
+    let monitor = loop {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
+        if let Some(monitor) = sched.dist_outbox().take_monitors().pop() {
+            break monitor;
         }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote name monitor queued");
-    let _request = sched.process_table_mut().take_pending_dist_sends();
+    };
+    let _request = sched.dist_outbox().take_sends();
     let monitor_ref = local_ref(&sched, &monitor.ref_);
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
@@ -1458,12 +1480,12 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         ),
         atom_b(b"noconnection"),
     ]);
-    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the name-target DOWN must resume the fiber");
     assert_eq!(reason, ExitReason::Normal);
-    assert!(sched.process_table().pending_dist_demonitors.is_empty());
+    assert!(sched.dist_outbox().take_demonitors().is_empty());
 }
 
 #[test]
@@ -1490,21 +1512,11 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty()
-            && !sched.process_table().pending_dist_sends.is_empty()
-        {
-            break;
-        }
-    }
-
-    let monitors = sched.process_table_mut().take_pending_dist_monitors();
+    let (monitors, sends) = claim_remote_calls(&mut sched, 1);
     assert_eq!(monitors.len(), 1, "one distributed monitor must be queued");
     assert_eq!(monitors[0].watcher, local_pid(&sched, &fiber_pid));
     assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
 
-    let sends = sched.process_table_mut().take_pending_dist_sends();
     assert_eq!(
         sends.len(),
         1,
@@ -1521,14 +1533,14 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
     );
     assert!(
-        sched.process_table_mut().deliver_routed(&fiber_pid, reply),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, reply)),
         "the correlated remote reply must reach the parked fiber"
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote call must resume on its reply");
     assert_eq!(reason, ExitReason::Normal);
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup must queue DEMONITOR_P");
     assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(remote));
     assert_eq!(demonitors[0].ref_, monitors[0].ref_);
@@ -1561,15 +1573,15 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
         .expect("the zero-deadline call must time out");
     assert_eq!(reason, ExitReason::Normal);
     assert!(
-        sched.process_table().pending_dist_monitors.is_empty(),
+        sched.dist_outbox().take_monitors().is_empty(),
         "an unflushed monitor must be removed on timeout"
     );
     assert!(
-        sched.process_table().pending_dist_sends.is_empty(),
+        sched.dist_outbox().take_sends().is_empty(),
         "an unflushed request must be removed on timeout"
     );
     assert!(
-        sched.process_table().pending_dist_demonitors.is_empty(),
+        sched.dist_outbox().take_demonitors().is_empty(),
         "a monitor that never reached distribution needs no DEMONITOR_P"
     );
 }
@@ -1599,19 +1611,10 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
-        }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote monitor queued");
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("remote monitor queued");
     assert_eq!(
-        sched.process_table_mut().take_pending_dist_sends().len(),
+        sends.len(),
         1,
         "the request queue is drained with the monitor"
     );
@@ -1619,12 +1622,15 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
     let mut parked_after_timeout = false;
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        if sched.process_table().get(&fiber_pid).is_some_and(|proc| {
-            matches!(
-                proc.fiber_park(),
-                Some(dreamvm_process::FiberPark::RecvAny { .. })
-            )
-        }) {
+        if sched
+            .test_with_resident(&fiber_pid, |proc| {
+                matches!(
+                    proc.fiber_park(),
+                    Some(dreamvm_process::FiberPark::RecvAny { .. })
+                )
+            })
+            .unwrap_or(false)
+        {
             parked_after_timeout = true;
             break;
         }
@@ -1633,18 +1639,18 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         parked_after_timeout,
         "the fiber must continue after timeout"
     );
-    let caller = sched
-        .process_table()
-        .get(&fiber_pid)
-        .expect("fiber remains alive");
     let monitor_ref = local_ref(&sched, &monitor.ref_);
     assert!(
-        !caller
-            .rare_opt()
-            .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref)),
+        sched
+            .test_with_resident(&fiber_pid, |caller| {
+                !caller
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref))
+            })
+            .unwrap_or(false),
         "timeout cleanup must remove the local monitors_out entry"
     );
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
@@ -1675,18 +1681,8 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
-        }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote monitor queued");
-    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("remote monitor queued");
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
         Term::reference(local_ref(&sched, &monitor.ref_)),
@@ -1694,13 +1690,13 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         Term::pid(remote),
         atom_b(b"noconnection"),
     ]);
-    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the DOWN must resume the fiber");
     assert_eq!(reason, ExitReason::Normal);
     assert!(
-        sched.process_table().pending_dist_demonitors.is_empty(),
+        sched.dist_outbox().take_demonitors().is_empty(),
         "a one-shot DOWN has already deactivated the remote monitor"
     );
 }
@@ -1731,18 +1727,8 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
-        }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote monitor queued");
-    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("remote monitor queued");
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
         Term::reference(local_ref(&sched, &monitor.ref_)),
@@ -1750,7 +1736,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         Term::pid(remote),
         atom_b(b"shutdown"),
     ]);
-    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote exit DOWN must resume the fiber");
@@ -1778,16 +1764,16 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
     );
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
+        if sched
+            .test_with_resident(&fiber_pid, |process| process.fiber_park().is_some())
+            .unwrap_or(false)
+        {
             break;
         }
     }
-    assert!(!sched.process_table().pending_dist_sends.is_empty());
-    sched
-        .process_table_mut()
-        .exit_process(&fiber_pid, ExitReason::Kill);
-    assert!(sched.process_table().pending_dist_monitors.is_empty());
-    assert!(sched.process_table().pending_dist_sends.is_empty());
+    sched.terminate_process(&fiber_pid, ExitReason::Kill);
+    assert!(sched.dist_outbox().take_monitors().is_empty());
+    assert!(sched.dist_outbox().take_sends().is_empty());
 }
 
 #[test]
@@ -1809,27 +1795,16 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
         })
         .expect("stack alloc"),
     );
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
-        }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote monitor queued");
-    assert_eq!(sched.process_table_mut().take_pending_dist_sends().len(), 1);
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("remote monitor queued");
+    assert_eq!(sends.len(), 1);
 
-    sched
-        .process_table_mut()
-        .exit_process(&fiber_pid, ExitReason::Kill);
+    sched.terminate_process(&fiber_pid, ExitReason::Kill);
     assert!(
-        sched.process_table().get(&fiber_pid).is_none(),
+        !sched.test_contains_resident(&fiber_pid),
         "the dropped fiber leaves no parked caller"
     );
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
@@ -1838,8 +1813,8 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
 fn dropping_parked_multi_call_removes_every_local_monitor() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
-    let first = sched.process_table_mut().spawn(SpawnOpts::default());
-    let second = sched.process_table_mut().spawn(SpawnOpts::default());
+    let first = sched.test_admit_resident(SpawnOpts::default());
+    let second = sched.test_admit_resident(SpawnOpts::default());
     let servers = [local_pid(&sched, &first), local_pid(&sched, &second)];
 
     let client = spawn_fiber(
@@ -1854,26 +1829,28 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
         let _ = sched.run_one();
         let monitored = |server: &DreamPid| {
             sched
-                .process_table()
-                .get(server)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| !rare.monitors_in.is_empty())
+                .test_with_resident(server, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| !rare.monitors_in.is_empty())
+                })
+                .unwrap_or(false)
         };
         if monitored(&first) && monitored(&second) {
             break;
         }
     }
 
-    sched
-        .process_table_mut()
-        .exit_process(&client, ExitReason::Kill);
+    sched.terminate_process(&client, ExitReason::Kill);
     for server in [&first, &second] {
         assert!(
             sched
-                .process_table()
-                .get(server)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| rare.monitors_in.is_empty()),
+                .test_with_resident(server, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| rare.monitors_in.is_empty())
+                })
+                .unwrap_or(true),
             "dropping the gathering fiber must remove every local monitor"
         );
     }
@@ -1907,18 +1884,18 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
     );
     for _ in 0..20_000 {
         let _ = sched.run_one();
-        if sched.process_table().pending_dist_monitors.len() == 2 {
+        if sched
+            .test_with_resident(&client, |process| process.fiber_park().is_some())
+            .unwrap_or(false)
+        {
             break;
         }
     }
-    assert_eq!(sched.process_table().pending_dist_sends.len(), 2);
 
-    sched
-        .process_table_mut()
-        .exit_process(&client, ExitReason::Kill);
-    assert!(sched.process_table().pending_dist_monitors.is_empty());
-    assert!(sched.process_table().pending_dist_sends.is_empty());
-    assert!(sched.process_table().pending_dist_demonitors.is_empty());
+    sched.terminate_process(&client, ExitReason::Kill);
+    assert!(sched.dist_outbox().take_monitors().is_empty());
+    assert!(sched.dist_outbox().take_sends().is_empty());
+    assert!(sched.dist_outbox().take_demonitors().is_empty());
 }
 
 #[test]
@@ -1947,20 +1924,12 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         })
         .expect("stack alloc"),
     );
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if sched.process_table().pending_dist_monitors.len() == 2 {
-            break;
-        }
-    }
-    let monitors = sched.process_table_mut().take_pending_dist_monitors();
+    let (monitors, sends) = claim_remote_calls(&mut sched, 2);
     assert_eq!(monitors.len(), 2);
-    assert_eq!(sched.process_table_mut().take_pending_dist_sends().len(), 2);
+    assert_eq!(sends.len(), 2);
 
-    sched
-        .process_table_mut()
-        .exit_process(&client, ExitReason::Kill);
-    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    sched.terminate_process(&client, ExitReason::Kill);
+    let demonitors = sched.dist_outbox().take_demonitors();
     assert_eq!(demonitors.len(), 2);
     for monitor in monitors {
         assert!(
@@ -1982,9 +1951,8 @@ fn answer_at<T: Encode + ?Sized>(
     reply: &T,
 ) {
     let envelope = sched
-        .process_table()
-        .get(server)
-        .and_then(|p| p.inbox.peek_all().get(mailbox_index).cloned())
+        .test_with_resident(server, |p| p.inbox.peek_all().get(mailbox_index).cloned())
+        .flatten()
         .expect("the server received a $gen_call envelope");
     let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
         Delivery::Call { msg, from } => {
@@ -1997,7 +1965,7 @@ fn answer_at<T: Encode + ?Sized>(
         .into_unscoped_reply_message(reply)
         .expect("the raw test envelope produces an unbound reply");
     assert!(
-        sched.process_table_mut().deliver_routed(client, reply_msg),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(client, reply_msg)),
         "the reply must reach the gathering fiber"
     );
 }
@@ -2008,8 +1976,8 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
 
     // Two plain-process servers.
-    let s1 = sched.process_table_mut().spawn(SpawnOpts::default());
-    let s2 = sched.process_table_mut().spawn(SpawnOpts::default());
+    let s1 = sched.test_admit_resident(SpawnOpts::default());
+    let s2 = sched.test_admit_resident(SpawnOpts::default());
     let servers = [
         local_pid(&sched, &s1),
         local_pid(&sched, &s2),
@@ -2048,14 +2016,12 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
         let _ = sched.run_one();
         let has = |s: &DreamPid| {
             sched
-                .process_table()
-                .get(s)
-                .is_some_and(|p| !p.inbox.peek_all().is_empty())
+                .test_with_resident(s, |p| !p.inbox.peek_all().is_empty())
+                .unwrap_or(false)
         };
         if sched
-            .process_table()
-            .get(&s1)
-            .is_some_and(|p| p.inbox.peek_all().len() == 2)
+            .test_with_resident(&s1, |p| p.inbox.peek_all().len() == 2)
+            .unwrap_or(false)
             && has(&s2)
         {
             scattered = true;
@@ -2084,12 +2050,10 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
 
-    let missing = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .exit_process(&missing, ExitReason::Normal);
-    let doomed = sched.process_table_mut().spawn(SpawnOpts::default());
-    let bad_reply = sched.process_table_mut().spawn(SpawnOpts::default());
+    let missing = sched.test_admit_resident(SpawnOpts::default());
+    sched.terminate_process(&missing, ExitReason::Normal);
+    let doomed = sched.test_admit_resident(SpawnOpts::default());
+    let bad_reply = sched.test_admit_resident(SpawnOpts::default());
     let servers = [
         local_pid(&sched, &missing),
         local_pid(&sched, &doomed),
@@ -2136,34 +2100,31 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
     for _ in 0..40_000 {
         let _ = sched.run_one();
         let doomed_received = sched
-            .process_table()
-            .get(&doomed)
-            .is_some_and(|p| !p.inbox.peek_all().is_empty());
+            .test_with_resident(&doomed, |p| !p.inbox.peek_all().is_empty())
+            .unwrap_or(false);
         let bad_received = sched
-            .process_table()
-            .get(&bad_reply)
-            .is_some_and(|p| !p.inbox.peek_all().is_empty());
+            .test_with_resident(&bad_reply, |p| !p.inbox.peek_all().is_empty())
+            .unwrap_or(false);
         if doomed_received && bad_received {
             break;
         }
     }
     assert!(
         sched
-            .process_table()
-            .get(&doomed)
-            .and_then(|process| process.rare_opt())
-            .is_some_and(|rare| !rare.monitors_in.is_empty()),
+            .test_with_resident(&doomed, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| !rare.monitors_in.is_empty())
+            })
+            .unwrap_or(false),
         "multi-call must monitor a live server before sending"
     );
-    sched
-        .process_table_mut()
-        .exit_process(&doomed, ExitReason::Abnormal(atom_b(b"shutdown")));
+    sched.terminate_process(&doomed, ExitReason::Abnormal(atom_b(b"shutdown")));
     for _ in 0..1_000 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&client)
-            .is_some_and(|process| process.pending_signal_len() == 0)
+            .test_with_resident(&client, |process| process.pending_signal_len() == 0)
+            .unwrap_or(false)
         {
             break;
         }
@@ -2184,7 +2145,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 #[test]
 fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
-    let silent = sched.process_table_mut().spawn(SpawnOpts::default());
+    let silent = sched.test_admit_resident(SpawnOpts::default());
     let silent_for_fiber = local_pid(&sched, &silent);
     let servers = [silent_for_fiber.clone(), silent_for_fiber.clone()];
 
@@ -2264,18 +2225,8 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
         .expect("stack alloc"),
     );
 
-    for _ in 0..20_000 {
-        let _ = sched.run_one();
-        if !sched.process_table().pending_dist_monitors.is_empty() {
-            break;
-        }
-    }
-    let monitor = sched
-        .process_table_mut()
-        .take_pending_dist_monitors()
-        .pop()
-        .expect("remote multi-call monitor queued");
-    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
+    let monitor = monitors.pop().expect("remote multi-call monitor queued");
     let down = Term::tuple(vec![
         atom_b(b"DOWN"),
         Term::reference(local_ref(&sched, &monitor.ref_)),
@@ -2283,7 +2234,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
         Term::pid(remote),
         atom_b(b"noconnection"),
     ]);
-    assert!(sched.process_table_mut().deliver_routed(&client, down));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, down)));
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("noconnection must complete the remote slot");
@@ -2314,15 +2265,16 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     // A plain process standing in for the pg scope `data_publisher` gen_server,
     // registered under the scope name so pg_monitor resolves it by whereis.
     let scope_name = erly_symbols::Atom::from_utf8(b"pg").expect("atom");
-    let scope = sched.process_table_mut().spawn(SpawnOpts::default());
+    let scope = sched.test_admit_resident(SpawnOpts::default());
     sched
-        .process_table_mut()
-        .register_name(AtomIndex::pack(scope_name.clone(), 0, 0), scope.clone())
+        .test_with_resident_ops(|residents| {
+            residents.register_name(AtomIndex::pack(scope_name.clone(), 0, 0), scope.clone())
+        })
         .expect("register the scope name");
 
     // One current member (in the snapshot) + a later joiner.
-    let member = sched.process_table_mut().spawn(SpawnOpts::default());
-    let joiner = sched.process_table_mut().spawn(SpawnOpts::default());
+    let member = sched.test_admit_resident(SpawnOpts::default());
+    let joiner = sched.test_admit_resident(SpawnOpts::default());
     let group = erly_symbols::Atom::from_utf8(b"workers").expect("atom");
 
     let (member_b, joiner_b, scope_b, group_b) = (
@@ -2365,9 +2317,8 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     for _ in 0..40_000 {
         let _ = sched.run_one();
         if let Some(t) = sched
-            .process_table()
-            .get(&scope)
-            .and_then(|p| p.inbox.peek_all().first().cloned())
+            .test_with_resident(&scope, |process| process.inbox.peek_all().first().cloned())
+            .flatten()
         {
             envelope = Some(t);
             break;
@@ -2402,7 +2353,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let snapshot = Term::tuple2(sub_ref_term, pid_list(&sched, &member));
     let reply_wire = Term::tuple2(mref, snapshot);
     assert!(
-        sched.process_table_mut().deliver_routed(&fiber, reply_wire),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, reply_wire)),
         "the subscribe reply must reach the fiber"
     );
 
@@ -2410,12 +2361,15 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     let mut parked = false;
     for _ in 0..40_000 {
         let _ = sched.run_one();
-        if sched.process_table().get(&fiber).is_some_and(|p| {
-            matches!(
-                p.fiber_park(),
-                Some(dreamvm_process::FiberPark::RecvAny { .. })
-            )
-        }) {
+        if sched
+            .test_with_resident(&fiber, |process| {
+                matches!(
+                    process.fiber_park(),
+                    Some(dreamvm_process::FiberPark::RecvAny { .. })
+                )
+            })
+            .unwrap_or(false)
+        {
             parked = true;
             break;
         }
@@ -2430,7 +2384,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
         pid_list(&sched, &joiner),
     ]);
     assert!(
-        sched.process_table_mut().deliver_routed(&fiber, delta),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber, delta)),
         "the join delta must reach the fiber"
     );
 

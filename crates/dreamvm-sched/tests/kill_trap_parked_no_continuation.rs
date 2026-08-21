@@ -188,27 +188,25 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term
         },
         SpawnOpts::default(),
     );
-    if trap_exit && let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.flags.trap_exit = true;
+    if trap_exit {
+        sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+            process.flags.trap_exit = true;
+        });
     }
 
     let mut parked = false;
     for _ in 0..200 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&victim)
-            .is_some_and(|p| p.status == ProcessStatus::TrapWaiting)
+            .test_with_resident(&victim, |p| p.status == ProcessStatus::TrapWaiting)
+            .unwrap_or(false)
         {
             parked = true;
             break;
         }
     }
     assert!(parked, "the victim must park on the trapping BIF");
-    let w = sched
-        .process_table()
-        .get(&watcher)
-        .map(|p| p.status.clone());
+    let w = sched.test_with_resident(&watcher, |p| p.status.clone());
     assert!(
         matches!(w, Some(ProcessStatus::Waiting)),
         "the watcher must be parked on its receive before the signal; got {w:?}"
@@ -226,8 +224,11 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, dreamvm_term::Pid, dreamvm_term
 /// or a watcher that woke out of its `receive` (it consumes and returns).
 fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
     for _ in 0..400 {
-        if let Some(p) = sched.process_table().get(watcher)
-            && (p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting))
+        if sched
+            .test_with_resident(watcher, |p| {
+                p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting)
+            })
+            .unwrap_or(false)
         {
             return true;
         }
@@ -237,9 +238,10 @@ fn drive_and_watch(sched: &mut Scheduler, watcher: &dreamvm_term::Pid) -> bool {
     }
     // One last look after the loop.
     sched
-        .process_table()
-        .get(watcher)
-        .is_some_and(|p| p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting))
+        .test_with_resident(watcher, |p| {
+            p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting)
+        })
+        .unwrap_or(false)
 }
 
 /// THE CONTRACT: an unconditional `kill` to a trap-parked process terminates it
@@ -250,29 +252,30 @@ fn a_kill_signal_to_a_trap_parked_process_runs_no_continuation() {
     let (mut sched, victim, watcher) = park_a_victim(false);
 
     sched
-        .process_table_mut()
-        .get_mut(&victim)
-        .expect("victim alive")
-        .push_signal(Signal::Exit {
-            from: sender_pid(999),
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&victim, |process| {
+            process.push_signal(Signal::Exit {
+                from: sender_pid(999),
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("victim alive");
     // Drive the wakeup exactly as the production signal path does (this is the
     // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
     sched.wake_for_signal(victim.clone());
 
     let received = drive_and_watch(&mut sched, &watcher);
 
-    let status = sched.process_table().get(&victim).map(|p| p.status.clone());
+    let status = sched.test_with_resident(&victim, |p| p.status.clone());
     assert!(
         sched
-            .process_table()
-            .get(&victim)
-            .is_none_or(|p| matches!(p.status, ProcessStatus::Exited | ProcessStatus::Exiting(_))),
+            .test_with_resident(&victim, |p| {
+                matches!(p.status, ProcessStatus::Exited | ProcessStatus::Exiting(_))
+            })
+            .unwrap_or(true),
         "an unconditional kill must terminate the trap-parked victim; status={status:?}"
     );
     assert!(
@@ -297,17 +300,17 @@ fn an_abnormal_exit_to_a_non_trapping_parked_process_runs_no_continuation() {
     };
 
     sched
-        .process_table_mut()
-        .get_mut(&victim)
-        .expect("victim alive")
-        .push_signal(Signal::Exit {
-            from: sender_pid(998),
-            reason: die,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&victim, |process| {
+            process.push_signal(Signal::Exit {
+                from: sender_pid(998),
+                reason: die,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("victim alive");
     // Drive the wakeup exactly as the production signal path does (this is the
     // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
     sched.wake_for_signal(victim.clone());
@@ -332,17 +335,17 @@ fn a_trappable_exit_still_abandons_the_trap_and_resumes() {
     };
 
     sched
-        .process_table_mut()
-        .get_mut(&victim)
-        .expect("victim alive")
-        .push_signal(Signal::Exit {
-            from: sender_pid(997),
-            reason: shutdown,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&victim, |process| {
+            process.push_signal(Signal::Exit {
+                from: sender_pid(997),
+                reason: shutdown,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("victim alive");
     // Drive the wakeup exactly as the production signal path does (this is the
     // `Scheduler::wake_for_signal` route into `interrupt_trap_with_exit_signal`).
     sched.wake_for_signal(victim.clone());

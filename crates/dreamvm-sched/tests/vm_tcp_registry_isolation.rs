@@ -19,8 +19,8 @@ fn independent_vms_own_tcp_registries_despite_colliding_nonode_pids() {
     let b_registry = b.tcp_registry();
 
     assert!(!Arc::ptr_eq(&a_registry, &b_registry));
-    let pid_a = a.process_table_mut().spawn(SpawnOpts::default());
-    let pid_b = b.process_table_mut().spawn(SpawnOpts::default());
+    let pid_a = a.test_admit_resident(SpawnOpts::default());
+    let pid_b = b.test_admit_resident(SpawnOpts::default());
     assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
 
     let sibling = a.new_sibling(SchedulerId(2));

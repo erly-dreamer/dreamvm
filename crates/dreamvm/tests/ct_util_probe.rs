@@ -87,15 +87,6 @@ fn common_test_runtime_smoke() {
     // io_lib.beam, etc. all load on demand.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Preload the ct_util_probe fixture (the Erlang driver).
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("ct_util_probe");
-    preload_bytes(&mut sched, "ct_util_probe", probe_bytes);
-
     let script = BootScript {
         name: "ct_util_probe".into(),
         version: "1.0".into(),
@@ -112,7 +103,18 @@ fn common_test_runtime_smoke() {
         std::thread::Builder::new()
             .name("ct-util-probe-bootexec".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                preload_bytes(
+                    &mut sched,
+                    "ct_util_probe",
+                    dreamvm_test_fixtures::fixture_bytes("ct_util_probe"),
+                );
+                BootExecutor::new(&mut sched).run(&script)
+            })
             .expect("spawn ct-util probe thread")
             .join()
             .expect("ct-util probe thread panicked")

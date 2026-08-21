@@ -1,13 +1,13 @@
 //! Cross-scheduler signal transport: [`CrossSchedSignal`] and its MPSC
 //! [`Channel`].
 //!
-//! `ProcessTable` is per-scheduler:
-//! scheduler A owns the process map for the VM-bound pids *it* runs.
-//! A send/signal targeting a pid owned by scheduler B cannot reach B's table
-//! directly (`&mut self` single-owner). The mechanism is a per-scheduler MPSC
-//! inbox carrying [`CrossSchedSignal`] values to the owning scheduler, drained
-//! at slot boundaries. The scheduler set supplies the residency-aware routing
-//! policy, including static initial-placement overrides.
+//! ProcessState and the resident Store are per-scheduler. Scheduler A owns the
+//! state and residents for the VM-bound pids *it* runs. A send or signal
+//! targeting a pid owned by scheduler B cannot reach those authorities
+//! directly. The mechanism is a per-scheduler MPSC inbox carrying
+//! [`CrossSchedSignal`] values to the owning scheduler, drained at slot
+//! boundaries. The scheduler set supplies the residency-aware routing policy,
+//! including static initial-placement overrides.
 //!
 //! # Placement
 //!
@@ -122,7 +122,7 @@ impl CrossSchedMonitorObject {
 
 /// A signal destined for a process owned by a (possibly different) scheduler.
 ///
-/// A one-scheduler VM keeps every local delivery on the direct process-table
+/// A one-scheduler VM keeps every local delivery on the direct resident-owner
 /// path. With sibling schedulers, the residency resolver sends this envelope
 /// to the current owner and wakes that scheduler's inbox drain.
 ///
@@ -395,7 +395,7 @@ pub enum CrossSchedSignal {
     /// (`Process::suspenders`), which is only mutable under the target's owning
     /// scheduler's `&mut`. A suspender on a different scheduler therefore cannot
     /// apply the suspend itself; it routes this request to the owner, whose drain
-    /// applies `ProcessTable::suspend_target` (incrementing the count, flipping
+    /// applies the shared suspend operation (incrementing the count, flipping
     /// the target to `Suspended`) and acks the boolean result back via the shared
     /// [`Self::IntrospectReply`] reply path so the trapped synchronous
     /// caller resumes. The `unless_suspending` opt is resolved at the owner
@@ -405,7 +405,7 @@ pub enum CrossSchedSignal {
     /// a `introspect_reply_waiters[req_ref]` slot, the owner routes an
     /// `IntrospectReply { target: requester, req_ref, result }` home -- rather than
     /// building a second request/reply primitive. Never enqueued at N=1 / for a
-    /// self-owned target (the BIF applies the suspend against its own table
+    /// self-owned target (the BIF applies the suspend against its own resident
     /// directly there).
     SuspendProcess {
         /// The process to suspend (owning-scheduler-local).
@@ -422,7 +422,7 @@ pub enum CrossSchedSignal {
 
     /// A `resume_process` request routed to the owning scheduler of a
     /// sibling-owned target (`erlang:resume_process/1` at N>1). The mirror of
-    /// [`Self::SuspendProcess`]: the owner applies `ProcessTable::resume_target`
+    /// [`Self::SuspendProcess`]: the owner applies the shared resume operation
     /// (decrementing this suspender's count, re-enqueuing the target when the
     /// total hits zero) and acks the result -- `true`, or `badarg` when the
     /// requester holds no suspend on the target (OTP's "no previous suspend or
@@ -444,9 +444,9 @@ pub enum CrossSchedSignal {
     /// process exits, its owning scheduler releases the suspends it held. The
     /// per-suspender count lives on each target's `Process` record, mutable only
     /// under the target's owning `&mut`; for a co-resident target the exit path
-    /// releases it inline (`ProcessTable::release_suspends_by`), but for a
+    /// releases it inline through the common resident-owner walk, but for a
     /// sibling-owned target it cannot, so it routes this signal to the owner,
-    /// whose drain applies `ProcessTable::release_suspend_of` (dropping the dead
+    /// whose drain releases the exact suspend (dropping the dead
     /// suspender's full nested count on the target and resuming the target if its
     /// total thereby reaches zero).
     ///
@@ -468,7 +468,7 @@ pub enum CrossSchedSignal {
     /// the scheduler that armed the timer.
     ///
     /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
-    /// single-owner (`&mut ProcessTable`), so a caller on a different scheduler
+    /// single-owner inside ProcessState, so a caller on a different scheduler
     /// cannot consult it directly. The timer ref
     /// carries the arming scheduler's home (OTP's word-one thread-id field; see
     /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes the request to

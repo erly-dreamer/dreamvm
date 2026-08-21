@@ -90,7 +90,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
     let _ = sched.run_one();
     let resolved =
         sched
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0));
     assert_eq!(
         resolved,
@@ -100,7 +100,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
 
     // A synthetic caller mailbox receives the reply. This test does not install
     // an interpreter task; runnable wake behavior has scheduler-level coverage.
-    let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
     let mref_identity = common::local_ref(&sched, mref.clone());
@@ -118,7 +118,7 @@ fn install_file_server_2_serves_read_file_under_run_one() {
     // Deliver into file_server_2's mailbox (post-whereis send) and let the
     // scheduler's OWN run_one drive the host -- no manual host.drive here.
     assert!(
-        sched.process_table_mut().send(&supervisor_pid, envelope),
+        sched.test_with_resident_ops(|residents| residents.send(&supervisor_pid, envelope)),
         "envelope must enqueue into file_server_2's mailbox"
     );
 
@@ -153,19 +153,13 @@ fn install_file_server_2_serves_read_file_under_run_one() {
 fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let has_msg = sched
-            .process_table()
-            .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
-            .unwrap_or(false);
-        if has_msg {
-            let proc = sched
-                .process_table_mut()
-                .get_mut(caller)
-                .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
-                return msg;
-            }
+        let received = sched
+            .test_with_resident_mut_preserving_membership(caller, |process| {
+                process.inbox.try_receive(|_| true)
+            })
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
+            return msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

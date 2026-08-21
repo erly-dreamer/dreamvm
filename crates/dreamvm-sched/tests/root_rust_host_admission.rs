@@ -71,10 +71,8 @@ fn sibling_root_host_publishes_and_retires_its_exact_static_home() {
     };
 
     assert_eq!(placement.get(&routed), Some(1));
-    assert_eq!(owner.process_table().resolve_home(&routed), Some(1));
-    assert_eq!(sibling.process_table().resolve_home(&routed), Some(1));
-    assert!(owner.process_table().contains(&routed));
-    assert!(!sibling.process_table().contains(&routed));
+    assert!(owner.test_contains_resident(&routed));
+    assert!(!sibling.test_contains_resident(&routed));
 
     owner.terminate_process(&routed, ExitReason::Kill);
     assert_eq!(placement.get(&routed), None);
@@ -85,6 +83,25 @@ fn sibling_root_host_publishes_and_retires_its_exact_static_home() {
 
 #[test]
 fn sibling_root_name_race_keeps_one_exact_live_host() {
+    struct AdmissionReport {
+        index: usize,
+        baseline: usize,
+        admitted: Option<dreamvm_term::Pid>,
+        existing: Option<dreamvm_term::Pid>,
+    }
+
+    struct OwnerReport {
+        index: usize,
+        registered: Option<RegName>,
+        resident_count: usize,
+        contains_winner: bool,
+        winner_has_limits: Option<bool>,
+        registered_after_close: Option<RegName>,
+        resident_count_after_close: usize,
+        contains_winner_after_close: bool,
+        placement_after_close: Option<usize>,
+    }
+
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let name = primary
         .atom_table()
@@ -92,19 +109,29 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
         .expect("atom capacity");
     let schedulers = SchedulerSet::build(primary, 2).into_schedulers();
     let barrier = Arc::new(Barrier::new(2));
+    let inspect_barrier = Arc::new(Barrier::new(2));
+    let cleanup_barrier = Arc::new(Barrier::new(2));
     let limits = PendingWorkLimits::new()
         .with_pending_messages(PendingWorkLimit::new(1).expect("positive pending-message limit"));
     let drops = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let (admission_tx, admission_rx) = std::sync::mpsc::channel();
+    let mut winner_senders = Vec::new();
 
     let handles: Vec<_> = schedulers
         .into_iter()
         .zip(drops.iter())
-        .map(|(mut scheduler, drops)| {
+        .enumerate()
+        .map(|(index, (mut scheduler, drops))| {
             let barrier = Arc::clone(&barrier);
+            let inspect_barrier = Arc::clone(&inspect_barrier);
+            let cleanup_barrier = Arc::clone(&cleanup_barrier);
             let drops = Arc::clone(drops);
             let name = name.clone();
+            let admission_tx = admission_tx.clone();
+            let (winner_tx, winner_rx) = std::sync::mpsc::channel();
+            winner_senders.push(winner_tx);
             std::thread::spawn(move || {
-                let baseline = scheduler.process_table().len();
+                let baseline = scheduler.test_resident_count();
                 barrier.wait();
                 let result = scheduler.admit_root_rust_host(
                     RootProbe {
@@ -118,65 +145,84 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
                         },
                         "sibling_root",
                     )
-                    .registered(name),
+                    .registered(name.clone()),
                 );
-                (scheduler, baseline, result)
+                let (admitted, existing) = match result {
+                    Ok(pid) => (Some(pid), None),
+                    Err(RootRustHostAdmissionError::Name {
+                        existing: Some(RegName::Pid(pid)),
+                        ..
+                    }) => (None, Some(pid)),
+                    Err(error) => panic!("unexpected root admission result: {error}"),
+                };
+                let owns_winner = admitted.is_some();
+                admission_tx
+                    .send(AdmissionReport {
+                        index,
+                        baseline,
+                        admitted: admitted.clone(),
+                        existing: existing.clone(),
+                    })
+                    .expect("the coordinator awaits both admission results");
+                drop(admission_tx);
+                let winner = winner_rx
+                    .recv()
+                    .expect("the coordinator publishes the winning PID");
+                let registered = scheduler.process_services().whereis_name(&name);
+                let resident_count = scheduler.test_resident_count();
+                let contains_winner = scheduler.test_contains_resident(&winner);
+                let winner_has_limits = scheduler.test_with_resident(&winner, |process| {
+                    !process.pending_work_limits().is_empty()
+                });
+                inspect_barrier.wait();
+                if owns_winner {
+                    scheduler.terminate_process(&winner, ExitReason::Kill);
+                }
+                cleanup_barrier.wait();
+                let report = OwnerReport {
+                    index,
+                    registered,
+                    resident_count,
+                    contains_winner,
+                    winner_has_limits,
+                    registered_after_close: scheduler.process_services().whereis_name(&name),
+                    resident_count_after_close: scheduler.test_resident_count(),
+                    contains_winner_after_close: scheduler.test_contains_resident(&winner),
+                    placement_after_close: scheduler.migration_override().get(&winner),
+                };
+                drop(scheduler);
+                report
             })
         })
         .collect();
-    let mut outcomes: Vec<_> = handles
-        .into_iter()
-        .map(|handle| handle.join().expect("root admission thread"))
+    drop(admission_tx);
+    let admissions: Vec<_> = (0..2)
+        .map(|_| {
+            admission_rx
+                .recv()
+                .expect("each owner reports one admission result")
+        })
         .collect();
 
-    let winner = outcomes
+    let winner = admissions
         .iter()
-        .find_map(|(_, _, result)| result.as_ref().ok().cloned())
+        .find_map(|report| report.admitted.clone())
         .expect("one root admission wins");
     assert_eq!(
-        outcomes
+        admissions
             .iter()
-            .filter(|(_, _, result)| result.is_ok())
+            .filter(|report| report.admitted.is_some())
             .count(),
         1
     );
     assert_eq!(
-        outcomes
+        admissions
             .iter()
-            .filter(|(_, _, result)| matches!(
-                result,
-                Err(RootRustHostAdmissionError::Name {
-                    existing: Some(RegName::Pid(pid)),
-                    ..
-                }) if pid == &winner
-            ))
+            .filter(|report| report.existing.as_ref() == Some(&winner))
             .count(),
         1,
         "the loser reports the exact active sibling holder"
     );
-
-    for (scheduler, baseline, result) in &outcomes {
-        assert_eq!(
-            scheduler.process_services().whereis_name(&name),
-            Some(RegName::Pid(winner.clone()))
-        );
-        if result.is_ok() {
-            assert_eq!(scheduler.process_table().len(), baseline + 1);
-            assert!(scheduler.process_table().contains(&winner));
-            assert!(
-                scheduler
-                    .process_table()
-                    .has_pending_work_limited_processes()
-            );
-        } else {
-            assert_eq!(scheduler.process_table().len(), *baseline);
-            assert!(
-                !scheduler
-                    .process_table()
-                    .has_pending_work_limited_processes()
-            );
-        }
-    }
     assert_eq!(
         drops
             .iter()
@@ -185,14 +231,42 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
         1,
         "only the rejected host is dropped before scheduler teardown"
     );
+    for sender in winner_senders {
+        sender
+            .send(winner.clone())
+            .expect("each owner waits for the winning PID");
+    }
+    let owner_reports: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("root admission thread"))
+        .collect();
 
-    outcomes.clear();
+    for report in &owner_reports {
+        assert_eq!(report.registered, Some(RegName::Pid(winner.clone())));
+        let admission = admissions
+            .iter()
+            .find(|admission| admission.index == report.index)
+            .expect("each owner has one admission result");
+        if admission.admitted.is_some() {
+            assert_eq!(report.resident_count, admission.baseline + 1);
+            assert!(report.contains_winner);
+            assert_eq!(report.winner_has_limits, Some(true));
+        } else {
+            assert_eq!(report.resident_count, admission.baseline);
+            assert!(!report.contains_winner);
+            assert_eq!(report.winner_has_limits, None);
+        }
+        assert_eq!(report.registered_after_close, None);
+        assert_eq!(report.resident_count_after_close, admission.baseline);
+        assert!(!report.contains_winner_after_close);
+        assert_eq!(report.placement_after_close, None);
+    }
     assert_eq!(
         drops
             .iter()
             .map(|count| count.load(Ordering::SeqCst))
             .sum::<usize>(),
         2,
-        "scheduler teardown drops the sole admitted host exactly once"
+        "the rejected and admitted hosts each drop exactly once"
     );
 }

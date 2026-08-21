@@ -44,7 +44,7 @@ use crate::socket_delivery::{self, SocketDeliveryWaker};
 /// A process-attributed send staged while a trap builds its completion.
 ///
 /// The scheduler drains these sends immediately after polling the trap, while
-/// it owns the process table. This keeps resume-only effects such as
+/// it owns ProcessState and the resident Store. This keeps resume-only effects such as
 /// `prim_file:list_dir/1` filename warnings out of blocking workers without
 /// widening a trap future's public result protocol.
 #[doc(hidden)]
@@ -89,7 +89,7 @@ thread_local! {
 /// by its completion builder.
 ///
 /// The scheduler is the sole production caller. Keeping collection scoped to
-/// the poll means a worker cannot acquire process-table authority, and a
+/// the poll means a worker cannot acquire resident authority, and a
 /// pending trap cannot leak effects into a later process's resume.
 #[doc(hidden)]
 pub fn collect_resume_effects<R>(

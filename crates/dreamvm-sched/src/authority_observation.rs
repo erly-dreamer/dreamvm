@@ -52,7 +52,7 @@ impl SchedulerAuthoritySnapshot {
         wake_membership_attempts => "Wake operations that consulted run-queue membership.",
         wake_membership_enqueues => "Wake operations that inserted a new run-queue token.",
         wake_membership_coalesces => "Wake operations suppressed by existing queue membership.",
-        wake_missing_tasks => "Wake operations whose pool had no resident Task.",
+        wake_missing_tasks => "Wake operations whose Store had no active BEAM Task.",
         routed_wake_observations => "Exact routed wakes re-resolved by this scheduler.",
         routed_wake_current => "Exact routed wakes whose observation remained current.",
         routed_wake_superseded => "Exact routed wakes restamped after a valid route advance.",

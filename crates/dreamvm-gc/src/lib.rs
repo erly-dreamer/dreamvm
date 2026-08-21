@@ -9,8 +9,8 @@
 //! Most application authors do not use this crate directly. The `dreamvm`
 //! runtime drives collection through the scheduler and gathers roots at each
 //! collection point; application code uses the `dreamvm-native` facade.
-//! `dreamvm-gc` is for runtime integrations that own the process table and the
-//! scheduler drive loop.
+//! `dreamvm-gc` is for runtime integrations that own exact process roots and a
+//! scheduler collection boundary.
 //!
 //! # Example
 //!

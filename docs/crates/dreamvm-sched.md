@@ -5,7 +5,7 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
-process table, and coordinates sibling scheduler threads.
+ProcessState and resident Store, and coordinates sibling scheduler threads.
 
 The crate has two build shapes:
 
@@ -16,25 +16,23 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
-The nondefault `pid-layout-tournament` and `run-transfer-tournament` features
-add maintainer-only shadow kernels over synthetic resident ownership. They are
-not additional runtime shapes and change no production scheduling, directory,
-PID, inbox, or movement behavior. The completed owner-granted balancing packet
-is retained as a historical performance report rather than compiled dead code.
+The completed PID-layout and run-transfer tournaments are retained as
+historical performance reports. Their compiled candidate kernels and Cargo
+features were deleted after selection. They are not runtime shapes and grant
+no production scheduling, directory, PID, inbox, or movement authority.
 
-Scheduler dev-dependencies consume `dreamvm-test` and
-`dreamvm-test-harness` with their defaults disabled. Their standalone defaults
-still select the production arena, but the term-heap matrix can compile the
-focused scheduler unit tests under the mutually exclusive
+Scheduler dev-dependencies consume `dreamvm-test-harness` with its defaults
+disabled. Standalone test dependencies still select the production arena, but
+the term-heap matrix can compile focused scheduler unit tests under the
+mutually exclusive
 `term-heap-kernel-migration` feature. The matrix asserts both sides of that
 feature graph before running the tests, so a future dev-dependency cannot
 silently restore `unsafe-arena` or `legacy-owning-term-abi`.
 
-The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
-tables, the first narrow `ProcessServices` handle, host ingress, native hosts,
-the nonresident file-device service, timers, resource-owner capabilities, and
-VM-scoped reply identity. It adds the interpreter pool and BEAM runtime
-services around that kernel.
+The BEAM `Scheduler` contains `ProcessKernel` as the common owner of
+ProcessState, ResidentStore, host ingress, native attachments, the nonresident
+file-device service, timers, resource-owner capabilities, and VM-scoped reply
+identity. It adds BEAM runtime and I/O services around that kernel.
 
 Application authors should normally enter through `dreamvm-native::Vm`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
@@ -73,59 +71,53 @@ Accepted decisions that define this contract include:
 One `Scheduler` owns mutable state that may only be touched by its scheduler
 thread:
 
-- `Pool<LatencyPolicy>`, including the run queue and each process's `Task`.
-- `ProcessTable`, the canonical lifecycle records for processes resident on
-  this scheduler.
+- `ProcessState`, the resident-independent PID, name, alias, timer, and
+  lifecycle services for this scheduler.
+- `ResidentStore`, the canonical fixed-home slots, BEAM Tasks, execution
+  classifications, and run-lane membership for this scheduler.
 - `SchedulerIo`, including the port table and the receiving halves of
   distribution, host-operation, substrate-query, child-spawn, and
   cross-scheduler channels, plus the module-preparation completion channel.
 - One optional nonresident file-device service. Its concrete context can
   publish an already reserved device mailbox, classify mailbox liveness, and
   consume one native message. It receives no PID, resident attachment, raw
-  process-table handle, or exit callback. `ProcessTable` remains the sole
+  resident Store handle or exit callback. The resident Store remains the sole
   mailbox and lifecycle owner.
 - Per-scheduler caches, scratch buffers, slot counters, profiling state, and
   async-BIF caller attribution.
 
-The boundary adds one nullable service pointer per BEAM scheduler and one
-pointer check to the existing native-driver quiet guard. The box exists only on
-the scheduler that installs `file_server_2`; no resident, process, mailbox, or
-ordinary queue entry gains a field or per-slot operation.
+The box exists only on the scheduler that installs `file_server_2`; no
+resident, process, mailbox, or ordinary queue entry gains a field or per-slot
+operation.
 
-`Task` contains interpreter execution state, its loaded code-generation anchor,
-priority, and scheduler bookkeeping. It deliberately does not contain a second
-`Process`. Mailbox, heap, links, monitors, signals, flags, and lifecycle status
-live once, in `ProcessTable`.
+`Task` contains interpreter execution state and its loaded code-generation
+anchor. It deliberately does not contain a second `Process`. Each
+`ResidentBody` owns the Task beside the one `Process`; mailbox, heap, links,
+monitors, signals, flags, and lifecycle status live only in that Process.
 
-ADR 0043 selects the replacement ownership contract. The complete boxed
-resident now exists in `resident_store.rs`, but no production path reaches it:
-the scheduler still owns residents through `ProcessTable`. The typed
-pending-BEAM-spawn admission slice is in production: the process table publishes a `Created` process with its
-detached intent already installed, and the scheduler consumes that intent to
-install a task before making the child runnable. Ordinary parentless direct
-admission also has a bounded production precursor. Checked arity and exact
-module-entry resolution happen before admission; a private
-`ReservedBeamProcess` then joins move-only pool capacity, `ReservedProcess`,
-the built task, and any exact placement-override shard until one no-error tail.
-The existing panicking `spawn` wrappers are temporary owned adapters over the
-typed `try_spawn` methods, not the final C3 API. One scheduler-local
-`ResidentStore` eventually owns one exact stable slot and boxed-body cohort
+ADR 0043 selects this ownership contract. Typed pending-BEAM-spawn admission
+publishes a `Created` resident with its detached intent already installed, and
+the scheduler consumes that intent to install a Task before making the child
+runnable. Checked arity and exact module-entry resolution happen before direct
+admission; a private transaction then joins move-only Store capacity,
+`ReservedProcess`, the built Task, and any exact placement-override shard until
+one no-error tail. One scheduler-local `ResidentStore` owns one exact stable
+slot and boxed-body cohort
 containing one `Process`, one queue-membership state, and one exhaustive
 post-seat `PendingSpawn` plan, `Taskless`, lazy out-of-line `Beam` task, active
 `RustHost`, or active `Fiber` state. The BEAM pending plan owns the moved
 `SpawnIntent`; host and fiber plans own the exact attachment plus their closed
-activation, generation, and cleanup baton. A BEAM-active resident may retain
-at most its exact parked Rust-host or fiber parent attachment. Exact-generation
-attachment stores may retain opaque host or thread-affine fiber payloads and
-pin movement without owning another process lifecycle. Generated and JIT
+activation, generation, and cleanup baton. Exact-generation attachment stores
+retain opaque host or thread-affine fiber payloads without owning another
+process lifecycle. Generated and JIT
 continuations remain inside the real BEAM task. No generic `Native` or
 standalone continuation kind exists until a real owner justifies a fresh
 representation, root, lifecycle, generation, and density packet. A
 non-cloneable, thread-bound `RunLease` is the only mutable resident authority.
 
 The [physical shape](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
-is selected, and `resident_store.rs` implements it ahead of the switch that
-opens it to production. This layer owns one
+is selected and implemented in production by `resident_store.rs`. This layer
+owns one
 `HashMap<ResidentKey, SlotId>` plus a stable slot-id arena whose slots contain
 one `Option<Box<ResidentBody>>`, slot generation, intrusive queue links, and
 the exhaustive parked, queued, leased, closing, vacant, or `RecoveryPending`
@@ -164,13 +156,14 @@ consumes only the `ResidentRetirement` returned by the common owner walk, then
 establishes `Exited` before detaching an external payload. External payload,
 selected startup runtime, and resident-body destruction are each contained;
 `Dead`, `+P` release, and startup-ticket completion still happen before the
-chronologically first panic is returned for late resume. This machinery has no
-production caller until the field cut replaces the table-backed terminal path.
+chronologically first panic is returned for late resume. Production exit,
+halt, host, fiber, and shutdown paths all converge on this composite close.
 
 The scheduler's resident callback context is the store-backed half of
-`dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks run under
-it as the same body `ProcessTable` runs. Writing one resident derives its
-run-lane membership from the status the write leaves behind, because under the
+`dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks share the
+same body as the standalone `ProcessTable` implementation. Writing one
+resident derives its run-lane membership from the status the write leaves
+behind, because under the
 store the run lanes *are* the scheduling state and the walks flip a peer to
 runnable inside an opaque visitor: not-runnable to runnable takes queued
 membership, runnable to not-runnable leaves every lane, and an unchanged
@@ -181,7 +174,7 @@ disposition its own slice applies.
 The common walk does not retire storage through that borrowed context. It
 returns a move-only `ResidentRetirement` containing the exact PID and directory
 claim. A run-slice caller then recovers its actual `RunLease` from the context
-by value and consumes `begin_close_with_claim(self, claim).finish()`. A
+by value and consumes the composite contained terminal. A
 boundary removal recovers the unleased store and leases the named resident for
 the same consuming close. The consuming close transitions the resident process
 to `Exited` before destroying any `ResidentBody` field, matching the table
@@ -209,14 +202,13 @@ the two belong to one visit. The only shape left that cannot become a scoped
 visit is the semantic operations that reach the resident half through
 `ResidentOps`.
 
-A task seat looked like a second such shape and is not. The seat token borrows
+A Task seat is part of the same Store transaction. The seat token borrows
 the process only to write its status, snapshot the status to restore, assert it
 at publication, and restore it if the tail unwinds; it does not outlive the
 publication tail, which is a handful of statements. What the tail also needs is
-disjoint from the resident owner: the task admission borrows the pool, and both
-the directory-activation and placement capabilities borrow handles returned BY
-VALUE rather than borrowing the owner. So the whole tail moves inside the visit
-and the seat's borrow is the visit's own.
+disjoint from the resident body: directory activation and placement
+capabilities are owned handles rather than borrows of the Store. The whole tail
+therefore stays inside the visit and the seat's borrow is the visit's own.
 
 The two nonresident boundaries, the file-device bridge and the NIF resource
 callback environment, name an owner rather than a table. Each genuinely needs
@@ -226,43 +218,38 @@ observing liveness and delivering a message are resident work), so each carries
 the pair as one value: its owner's `ResidentOps` binding, made once by the
 driving kernel with no current resident, because neither boundary drives a
 slice. Seating a runtime mailbox is the owner's own transaction rather than the
-caller's, since the process record is built from state the caller cannot reach:
-the table installs a reserved process directly, and the store joins the armed
-private reservation to a runtime candidate and publishes the pid only once the
-slot is installed. A resource destructor's send is likewise the owner's, and it
+caller's, since the process record is built from state the caller cannot reach.
+The Store joins the armed private reservation to a runtime candidate and
+publishes the pid only once the slot is installed. A resource destructor's
+send is likewise the owner's, and it
 is deliberately distinct from a process-bound NIF send: OTP runs destructors in
 a no-process environment, so there is no caller-liveness question and no sender
 trace, while target admission is unchanged.
 
-Reading resident-independent state names the state half rather than the
-resident owner it is reached through, because `ProcessTable` and `ProcessState`
-share about a hundred method names and inherent resolution silently picks the
-table's. Most of those pairs are the same body reaching the same field, since
-the table shares no field name with the state and every `self.<field>` in its
-copies is already an autoderef. Three are not, and the differing arity is the
-tell in each: child name registration asks its residents whether the child is
-alive before writing the registry, because OTP answers `notalive` for a process
+Reading resident-independent state names `ProcessState` rather than the
+resident owner it is reached through. The standalone `ProcessTable` composes
+the same state authority for process-layer tests. Child name registration asks
+its residents whether the child is alive before writing the registry, because
+OTP answers `notalive` for a process
 the live set still lists; and both private reservers grow the resident map and
 the pending-work-limited set before `+P` admission, derive the physical resident
 home from the owner's own routing, and bind the reservation to that owner's
-unforgeable seat authority. A store-backed owner owes all four of those, and
-none of them is a rename.
+unforgeable seat authority. The production Store discharges those obligations
+inside one admission transaction.
 
-Those three have kernel-level forms, so no production call site chooses between
-the halves and the cut has one body per operation to redirect. Child name
-registration is already owner-agnostic: it asks its residents for the
-observed-alive answer and hands it to the state half. The two reservers still
-forward, and a store-backed owner discharges their three obligations
+Those operations have kernel-level forms, so no production call site chooses
+between storage backends. Child name registration asks its residents for the
+observed-alive answer and hands it to ProcessState. Store reservers discharge
+their obligations
 differently: its slot and limited-set capacity is retained by the seat
 preparation after admission rather than before, which is equivalent only
 because the admission lives in a move-only reservation whose drop releases it;
 its home is the store's own; and refusing a reservation that still carries a
-table seat is the store's counterpart of the seat authority.
+table seat is the Store's counterpart of the seat authority.
 
 The scheduler-owned operations that are neither a resident visit nor a state
 read fall into four groups. Each has an owner entry whose documentation names
-what the store owes it, so the cut redirects one body per operation rather than
-deciding per call site. Publication of pending work (traps, spawn intents,
+what the Store owes it. Publication of pending work (traps, spawn intents,
 parked introspection) is already the store's `PendingResidentKind`, and both
 owners now answer it through the same seam: publishing, parking a resident on a
 trap, and draining each candidate class are resident-owner operations, so the
@@ -279,8 +266,9 @@ race. Reserving a publication for the resident whose slice is running has to use
 the LEASE's own authority rather than the store's seated-slot revalidation: the
 leased body is withdrawn from the arena, so re-deriving its address from the
 slot reports it absent, and a publication that silently answers "no such
-resident" leaves a trap-parked resident that is never polled again. The whole timer group is now written once on the owner seam and both owners run
-it, which needed only a narrow addition to the state half: one payload-free
+resident" leaves a trap-parked resident that is never polled again. The whole
+timer group is now written once on the owner seam and both owners run it, which
+needed only a narrow addition to the state half: one payload-free
 resident deadline. Three of the four fired kinds deliver no message at all and
 act on the resident directly, which is exactly why they are owner work rather
 than a state call, and each carries a stale-ref guard because the wheel keeps
@@ -301,16 +289,14 @@ Resolving one effective limit still has to read the cached defaults and answer
 from them before reaching any resident. Resident enumeration splits deliberately
 in two, an owned pid vector for a caller that keeps identities past the walk and
 an allocation-free scan for a per-iteration question. Wake nomination and the
-fiber-apply cancel queue are complete: the store now also returns a drained wake
-buffer, which previously existed only inside its own drain and not as an
-operation the run loop could call. That run-loop drain stays where it is,
-because the store's same-named drain queues any parked nominee without the
-eligibility translation the pool applies.
+fiber-apply cancel queue are Store-owned. The run-loop drain preserves producer
+ordering, classifies execution, and links only active BEAM residents into run
+lanes.
 
 Delivery and distribution are a fifth group, and none of them splits into
 halves. Each needs the state half's directory, routing, alias or name registry
-AND the target resident's mailbox in one operation, so none becomes a
-`ProcessState` call after the cut and none becomes a pure resident visit; they
+AND the target resident's mailbox in one operation, so none is a pure
+`ProcessState` call or a pure resident visit; they
 stay owner methods whose bodies reach residents through a visit instead of a
 local pid map. Two of them are deliberately not folded into the semantic
 surface's similarly named operation: a protocol DOWN for a monitor that
@@ -364,12 +350,9 @@ Two more observe what the scheduler's own readers consume: a wake nomination
 and the self-directed system-task one-shot both have to be readable without
 being taken, or the assertion changes what the drain under test then sees.
 
-A pending-spawn seat's publication does change once the run lanes are the
-membership: today it enqueues through the pool, and under the store the lane
-insert is the visit's disposition instead, named once rather than performed
-beside the visit. That orders the lane insert strictly after the directory
-activation the seat already waits for, where today the two are only ordered by
-adjacent statements.
+A pending-spawn seat publishes execution and run-lane membership together.
+The lane insert is the visit's disposition, ordered strictly after exact
+directory activation.
 
 The slice's own binding needs a shape the boundary binding does not. A boundary
 consumer takes its `ResidentOps` for the duration of one scoped call and lets it
@@ -381,8 +364,8 @@ alternative, making that field a borrow, ripples through every BIF. The
 value-shaped binding exists and the differential's leased arm uses it, so the
 shape is proven before anything depends on it.
 
-The production switch still must prove VM, PID, directory, route, lifecycle,
-resident, slot, and lease generations, attachment recovery, and final-thread
+The production Store validates VM, PID, directory, route, lifecycle, resident,
+slot, and lease generations, attachment recovery, and final-thread
 terminalization. The arena grows by checked geometric growth and recycles
 vacant slots through a free list, bounded by the `+P` limit the PID directory
 already enforces. Reservation and shrink policy remain an integrated density
@@ -415,21 +398,18 @@ drop the root. Terminal old-cell notices are inert and release only their own
 pins; no live `Posted` notice may disappear during transport cleanup. These
 laws remain production integration work.
 
-Before that storage flip, composition extracts `ProcessServices` from the
-current table, kernel, and scheduler aggregates. The first production packet is
-integrated. `ProcessKernel::from_table` captures the table's canonical VM
-identity and node-global name registry once and roots the resulting handle
-beside the table. Each production `ProcessBifCtx` borrows that handle, while
-scheduler, interpreter, native-host, and port paths use it for reference
-minting, node identity, local-PID canonicalization, and registered-name reads or
-removals. Named-node boot and the CLI's native-host collision checks borrow the
-same rooted handle instead of resident storage. Boot-driver setup also
-validates its new PID through the service-backed VM identity and resolves its
-optional group leader through the shared name registry, taking `user` when it is
-registered and `init` otherwise. The scheduler's
-VM-identity projection is backed by the handle as well. The handle cannot
-perform resident lookup, liveness, arrival admission, routing, wake, queue
-membership, close, or transfer.
+Runtime composition derives `ProcessServices` from `ProcessState` and roots the
+resulting handle beside `ProcessState` and the resident Store. Each production
+`ProcessBifCtx` borrows that handle, while scheduler, interpreter, native-host,
+and port paths use it for reference minting, node identity, local-PID
+canonicalization, and registered-name reads or removals. Named-node boot and
+the CLI's native-host collision checks borrow the same rooted handle instead of
+resident storage. Boot-driver setup also validates its new PID through the
+service-backed VM identity and resolves its optional group leader through the
+shared name registry, taking `user` when it is registered and `init` otherwise.
+The scheduler's VM-identity projection is backed by the handle as well. The
+handle cannot perform resident lookup, liveness, arrival admission, routing,
+wake, queue membership, close, or transfer.
 
 Interactive `.erlang` ordering is also scheduler-owned. The CLI can arm and
 complete that semantic transition but cannot retain the VM's
@@ -438,21 +418,17 @@ marks the shared gate started before it drains subscribers, then uses one
 call-scoped `ResidentOps` bind to validate each exact local resident and send
 `{init, started}` with wake enabled. Dead subscribers are inert, sibling
 schedulers share the transition, and a late subscriber observes `started`
-without a lost-wakeup window. The table remains the sole resident backend until
-the selected store cut changes this method's implementation.
+without a lost-wakeup window.
 
-Each interpreter slot also binds one non-cloneable, thread-bound `ResidentOps`
-to the scheduler's current table and exact current pid/key. Process-aware BIFs
+Each interpreter slot binds one non-cloneable, thread-bound `ResidentOps`
+through its exact RunLease. Process-aware BIFs
 receive that semantic capability instead of `&mut ProcessTable`; they can
 request effects and owned observations but cannot recover raw storage or let a
-resident borrow escape. The table is still the sole storage implementation in
-this packet, so the later boxed-resident switch changes the owner behind the
-same operation surface rather than selecting between backends.
+resident borrow escape.
 
-Runtime assembly installs `dreamvm-ets`'s trace-match-spec validator on the
-primary process table and copies the same function capability into every
-sibling table. This is composition across the existing layer boundary, not a
-second compiler. A process-aware trace BIF can therefore validate before
+Runtime assembly installs `dreamvm-ets`'s trace-match-spec validator in each
+scheduler's ProcessState. This is composition across the existing layer
+boundary, not a second compiler. A process-aware trace BIF can therefore validate before
 publication without exposing scheduler or ETS ownership through `ResidentOps`.
 The BIF derives Call, Send, or Receive from the raw trace subject in OTP order
 and carries that target unchanged, then uses a typed MFA, event, or on-load
@@ -460,55 +436,51 @@ subject for publication. The compiler therefore applies OTP's target-specific
 form permissions without an internal string sentinel becoming publication
 authority.
 
-Assembly also installs the trace code barrier on the primary table and copies
-it to siblings: the VM's code-load epoch bump, which a successful
+Assembly also installs the trace code barrier in every sibling ProcessState:
+the VM's code-load epoch bump, which a successful
 `trace_pattern` publication invokes. OTP schedules a code barrier for every
 breakpoint mutation; DREAM's equivalent is failing the JIT's per-site epoch
 guards so native code compiled before the mutation deopts and the interpreter
 honors the updated registry.
 
-At that switch, `dreamvm-process` retains concrete `ResidentOps<'scope>` and
+`dreamvm-process` retains concrete `ResidentOps<'scope>` and
 its private operation table. This crate calls its safe, doc-hidden
 higher-ranked callback constructor with stack-borrowed semantic callbacks
 projected from the current `&mut RunLease`. The constructor passes
 `&mut ResidentOps` only into a fresh-scope continuation, so no facade, callback,
 or lease-derived reference escapes. It requires no public backend trait,
-selector, unsafe erased pointer, or per-call allocation. The table-backed
-population path and every production bind to it are deleted in the same direct
-cut.
+selector, unsafe erased pointer, or per-call allocation. No production
+table-backed population or binding remains.
 
 That context exists. Every semantic callback is derived against a
 `&mut ProcessState` beside the resident half, which are disjoint fields, so
 shared callbacks reach the read surface through `&Self` and mutating ones reach
 the withdrawal surface through `&mut Self`. There is no interior mutability and
-so no dynamic-borrow failure mode. Nothing in production constructs it yet; the
-switch does.
+so no dynamic-borrow failure mode. The BEAM slot constructs it for the exact
+lease scope.
 
-The lease now supplies the compile-critical execution projection for that
-switch. `RunLease::with_active_beam` destructures an active BEAM body into its
+The lease supplies the execution projection used by production.
+`RunLease::with_active_beam` destructures an active BEAM body into its
 boxed task and a resident-semantic half for one higher-ranked scope. Consuming
 `into_parts` lends those halves together, so the interpreter task stays live
 while callback-backed `ResidentOps` reaches the current process, resident-local
 state, and guarded peer store. A non-BEAM execution kind is a typed,
 mutation-free refusal. The task is never replaced with a placeholder, and no
-lease-derived borrow can escape the callback. The store-backed current
-`ResidentOps` differential uses this projection directly; production still
-uses the table-backed run slice until the complete field cut.
+lease-derived borrow can escape the callback. Production uses this projection;
+the standalone differential compares its scoped resident semantics with the
+process-layer reference implementation.
 
 Consumers do not bind that context themselves. Each owner exposes one scoped
 `with_resident_ops`, and every boundary consumer (drain, cross-scheduler
 routing, introspection replies, break and crashdump rendering, shutdown
 liveness, native receive semantics, the trace and profile emit points) enters
 through it. The storage is therefore named once per owner rather than at each
-of the forty-odd consumers, which is what makes the resident-store cutover one
-body per owner instead of a rewrite of every consumer. No count guard freezes
+of the consumers. No count guard freezes
 the internal distribution of those semantic calls. The external production
-boundary is closed today. At the field cut, rename both raw `Scheduler`
-process-table accessors and use the resulting compiler failures as the complete
-caller census rather than preserving a handwritten Rust source parser. The one
+boundary is closed. Raw Scheduler process-table accessors are deleted. The one
 binding with a current resident is the run slice's own, which belongs to the
 run loop because the run loop owns the lease; the boundary bindings live in
-`ProcessKernel` and change with the field.
+`ProcessKernel`.
 
 The kernel's own bodies enter through the same two seams. A signal, host-op, or
 fiber-effect body that monitors, links, sends, demonitors, or traces now calls
@@ -518,32 +490,30 @@ through an owner read (`resident_pid`, `resident_is_alive`,
 `resident_is_alive_observed`, `contains_resident`, `home_is_local`,
 `pending_work_limited_pids`, `resident_pids`, `resident_memory_stats`) rather
 than through a binding, because `with_resident_ops` takes `&mut` and a shared
-question cannot bind. Four helpers took `&mut ProcessTable` because they were
-written before the seam existed: the GC system-monitor emit, its monitor
-delivery, the net_kernel node-event forward, and the fiber call-target park.
-Each takes `&mut ProcessKernel` instead. What still names the storage inside the kernel is
-the reserve pair and its publication, the resident visitors, the two host-drive
-compositions, `spawn`, and the scheduler-owned accessor bodies; those are the
-points the storage switch redirects, so they are deliberately not converted.
+question cannot bind. GC monitor delivery, net_kernel node-event forwarding,
+and fiber call-target parking take semantic ProcessKernel operations instead
+of a raw resident backend. Storage stays encapsulated by the
+kernel's reservations, visitors, host-drive compositions, and spawn
+transactions.
 
 The resident half is an enum, because a scheduler reaches its residents in two
 structurally different situations and both have to answer the same callbacks.
 Inside a run slice one resident is leased out of the arena, so it is reached
 through the lease and every other resident by withdrawal beneath it. At a slot
 boundary (drain, routing, introspection, shutdown) no resident is leased,
-so each is reached directly through the store; that is the shape roughly forty
-production bind sites need, and it is why one enum is preferable to deriving
-the callbacks a second time. Peer visitors therefore hand the current resident
-to their closure as an `Option`, and a branch that reads it is one the caller
+so each is reached directly through the store. That is why one enum is
+preferable to deriving the callbacks a second time. Peer visitors therefore
+hand the current resident to their closure as an `Option`, and a branch that
+reads it is one the caller
 already established is current. Self-directed state (custom monitor tags and
 the three one-shot self requests) lives in the current resident's body and is
 produced only by a BIF running in that resident, so an unleased context
 reaching one panics rather than inventing an owner.
 
 The two owners encode a wake differently, and the difference is a design
-choice rather than an artefact. The table records a wake CANDIDATE and leaves
-the resident's own status alone until the pool's drain resolves eligibility;
-the store decides at the delivery that owes the wake, flipping the resident
+choice rather than an artefact. The standalone table records a wake candidate
+and leaves the resident's own status alone until its caller resolves
+eligibility; the Store decides at the delivery that owes the wake, flipping the resident
 and naming queued membership in the same visit, because under the store the
 run lanes are the membership. Neither the raw wake lists nor the raw status of
 a resident whose wake is in flight can therefore be compared directly. What
@@ -570,9 +540,8 @@ The scheduler-facing `DriveRustProcess::drive` signature receives concrete
 it completes drive gating, the deferred-builder barrier, and PID attribution,
 then binds once and hands the scope to the attachment store for one host. The
 store owns opaque payloads, their exact keys, and the insertion-order drive
-policy, and names no resident storage at all. At the store switch the kernel's
-closure binds from a lease instead of the table, and the host contract does not
-move.
+policy, and names no resident storage at all. The kernel's closure binds from
+an exact resident lease, so the host contract does not name the Store either.
 
 Opaque Rust hosts now have one concrete scheduler-local
 `HostAttachmentStore`. The store retains the VM domain and full PID, derives a
@@ -596,58 +565,50 @@ exact active owner and synchronously tears down the candidate before user init,
 task start, or PID escape. Failed starts use the same exact-host extraction and
 full scheduler teardown, with user state dropped only after resident,
 directory, limit, tracker, and attachment authority are gone. The former
-separate `install_rust_host` production path is deleted; the doc-hidden
-bare-table spawn adapter remains only for low-level composition and tests.
+separate `install_rust_host` and bare-table production paths are deleted.
 
 Boot-time native registration validation also obtains its one owned protected
 ETS caller through a scheduler semantic operation. Host runtime no longer
-binds resident storage for that cold snapshot. The current implementation
-preserves table iteration order; the resident-store switch replaces only the
-method body before atom and ETS observation begins.
+binds resident storage for that cold snapshot. The implementation preserves
+Store iteration order and ends Store authority before atom and ETS observation.
 
 File-device delivery and both native-only and BEAM fiber receive-any use the
 same doc-hidden native-message semantic operation. Each production caller
-binds the current table-backed `ResidentOps` for exactly one owned message and
-token transition, then ends that borrow before deadline inspection or wake and
-park mutation. No scheduler production path calls the retained bare-table
-adapter; that adapter remains low-level composition until the resident-store
-switch deletes the table backend.
+binds Store-backed `ResidentOps` for exactly one owned message and token
+transition, then ends that borrow before deadline inspection or wake and park
+mutation. Production exposes no bare-table adapter.
 
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that
-capability into the current table's sole slot; host runtime cannot acquire the
-table merely to configure it. Reinstalling replaces the prior value exactly as
-before, and no per-slot lookup, allocation, or resident state is added. The
-boxed-resident switch moves the backing slot without changing this layer-7
-installation boundary.
+capability into ProcessState; host runtime cannot acquire state or Store
+authority merely to configure it. Reinstalling replaces the prior value
+exactly as before, and no per-slot lookup, allocation, or resident state is
+added.
 
-The unsafe-JIT fast-resume cut still moves membership and
-attachment-quiet facts into lease-owned `ProcessBifCtx` state, deletes raw
-`Pool::in_queue` and native-host registry reads, and narrows any retained probe
-to disjoint I/O and immutable environment facts.
+Unsafe-JIT execution uses the same lease-owned `ProcessBifCtx`. Inline
+fast-resume is conservatively disabled until exact Store selection can prove
+the continuation identity without raw scheduler reads.
 
 The cooperative live crashdump path uses the same transition shape at a cold
 scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and
 process snapshots, drops resident authority, and then resolves current
-interpreter functions from the scheduler-local task pool. The explicitly named
+interpreter functions from Store-owned Tasks. The explicitly named
 `fill_quiescent_crashdump` convenience remains a stopped-scheduler snapshot,
-not a live request path. Neither path adds resident state or steady-state work;
-the later inspection cut replaces the live call-scoped implementation with
-`RunLease` without letting diagnostic rendering recover raw resident storage.
+not a live request path. Neither path adds resident state or steady-state work,
+and diagnostic rendering cannot recover raw resident storage.
 
 The terminal boot-wedge diagnostic now follows that owned boundary too. Every
 current caller holds `&mut Scheduler` after a scheduler step has returned. The
 renderer binds `ResidentOps` once, captures owned PID, registered-name, status,
-queue, and message facts, ends resident authority, and only then reads the task
-pool for current functions and callers. Its broad `ResidentInfoSnapshot` clone
+queue, and message facts, ends resident authority, and only then reads
+Store-owned Tasks for current functions and callers. Its broad
+`ResidentInfoSnapshot` clone
 is accepted as bounded terminal-diagnostic work; it adds no cache, process
-field, or steady-state probe. The later inspection lease replaces the
-call-scoped implementation without changing the output format or recovering
-raw storage.
+field, or steady-state probe.
 
-That diagnostic reports the execution OWNER rather than only whether the task
-pool holds a task. A Rust host and a native fiber never own an interpreter task,
-so answering the task-pool question alone described every such process as a BEAM
+That diagnostic reports the execution owner rather than only whether a BEAM
+Task exists. A Rust host and a native fiber never own an interpreter Task, so
+answering that question alone described every such process as a BEAM
 process whose module had gone missing, which is a defect report for the
 normal shape.
 `kind` is one of `task`, `native`, `fiber`, or `placeholder`, and a process
@@ -681,7 +642,7 @@ reordering is queued with that measurement.
 The live break-menu process-list contribution also requires exclusive
 `&mut Scheduler` ownership. It binds `ResidentOps` once, preserves the existing
 two-pass PID and `ProcessSnapshot` capture, ends resident authority, and then
-uses only owned facts plus the task pool to render current functions. Proc-info,
+uses only owned facts plus Store-owned Tasks to render current functions. Proc-info,
 process-killer, and multipart fanout keep their field formatting and ordering.
 This cold diagnostic capture adds no state or scheduler-loop work and is not a
 stopped snapshot or a completed inspection `RunLease`.
@@ -690,19 +651,15 @@ The off-VM `ProcessSummary` query follows the same cold boundary in both the
 BEAM scheduler and the native-only process kernel. Static home routing selects
 the owner first. That owner binds `ResidentOps` once and returns
 only the owned typed summary, so neither query consumer can call the raw table
-summary operation. The later exact-generation inspection request can replace
-this call-scoped implementation without changing the public query or adding
-resident state.
+summary operation.
 
 The paired off-VM `IsProcessAlive` terminals now use the existing semantic
 liveness operation after the same static home routing. A local
 query constructs one call-scoped `ResidentOps` and performs the same single
-resident-map probe as the former raw call. The BEAM path still treats a
+resident lookup as the former raw call. The BEAM path still treats a
 nonlocal PID as conservatively alive, while the native-only path still rejects
-it; neither branch enters resident storage. This is a table-backed owner-local
-precursor, not the selected exact directory lifecycle request. Query
-generation, reply ownership, and the final `ArrivalCell` observation remain
-open, and no `RunLease` is minted by this read.
+it; neither branch enters mutable resident storage. No `RunLease` is minted by
+this shared read.
 
 The bounded graceful-shutdown poll also requires exclusive `&mut Scheduler`
 ownership. It preserves application-controller precedence and completes the
@@ -714,16 +671,15 @@ stale, absent, and foreign PIDs do not. The shared-handle clone and membership
 probes occur only while a runtime is shutting down and add no retained state or
 steady scheduler work.
 
-The broader service boundary still has to absorb narrow timer, resource,
-distribution, host, code, and topology operations before the resident storage
-flip. Whole-table access remains current only for operations that still require
-resident or lifecycle authority and cannot survive as an alternate lease mint.
+The broader service boundary exposes narrow timer, resource, distribution,
+host, code, and topology operations. Whole-table or raw Store access is not a
+production capability.
 
 The host child boundary also no longer grants whole-scheduler authority. A
 queued request is accepted exactly once and validates any requester PID and
 directory generation before PID reservation or builder execution. The builder
 receives one `ChildAdmission` and an inert body-side runtime receiver, never
-`ProcessServices`, a process table, a scheduler, a raw sender, or a usable
+`ProcessServices`, ProcessState, a resident Store, a scheduler, a raw sender, or a usable
 runtime capability. Seating installs the exact execution owner as
 `PendingSpawn`, commits any declared registered name, then installs the owner
 behind a closed drive gate and returns only an inert seat token. Atom or name
@@ -765,13 +721,11 @@ buffered ready claim remains armed until its receiver consumes it.
 Child runtime effects retain the subject PID and directory generation through
 the owner queue and are rejected before lowering if that generation is stale.
 The typed transaction is the sole host child path for native services, process
-homes, fibers, and Rust supervisors. The boxed resident, joined queue
-membership, and `RunLease` cutovers remain later C3 work.
-
-Aggregate counters for pending admission, activation, claim delivery and
-consumption, pending duration, gated drive skips, and exact close are not yet
-implemented. They belong with the boxed-resident and `RunLease` cutover so the
-cold transaction can be measured without adding a steady-state resident probe.
+homes, fibers, and Rust supervisors. It publishes the boxed resident, joined
+queue membership, and exact startup cleanup under the same Store authority.
+Admission, activation, gated-drive, and exact-close behavior is exercised by
+the transaction tests and the compiled test-observability projections without
+adding a steady-state resident probe.
 
 The substrate-query boundary is exhaustive. `RustlerNifSend` and
 `KillProcess` are exact ordered effects; `IsProcessAlive` and
@@ -781,7 +735,7 @@ and `Nodes` are VM-service reads; `ProcessSummary` and
 `BreakInfo`, `ProcessKillerList`, `ProcessListPart`, `SystemInfoPart`,
 `BreakInfoPart`, `Memory`, and `MemoryPart` are declared fanout snapshots. Each
 accepted query has one generation-bound reply terminal across target death,
-cancellation, scheduler close, teardown, and any later resident movement. Raw
+cancellation, scheduler close, and teardown. Raw
 `SubstrateQuery::process_target`, home routing, and duplicate BEAM and native
 table-apply authority do not survive C3.
 
@@ -849,7 +803,7 @@ the final lease terminalizes the term domain before final identity ownership
 retires. A retained `Arc<Environment>` owns no scheduler lease.
 
 At multi-scheduler wiring, the scheduler set constructs `InboxDirectory` from
-the primary process table's already-shared `LiveSet` handle. Both facades then
+the primary ProcessState's already-shared `LiveSet` handle. Both facades then
 use one sixteen-shard publication backing. Existing helper processes receive
 routes before the completed scheduler set is exposed to traffic; later fresh
 spawns publish liveness and route together. A one-scheduler set does not
@@ -861,7 +815,7 @@ assembly and fresh admission write only non-base physical homes, and exit
 removes the matching entry.
 
 Primary and sibling construction injects one term-owned `VmIdentityDomain`
-into every process table, port table, reply scope, live-node view, eval handle,
+into every ProcessState, ResidentStore, port table, reply scope, live-node view, eval handle,
 and host-facing VM scope. This lets a retained Rustler `LocalPid` address any
 scheduler shard in the same VM while independent VMs remain distinct even when
 their visible pid bits collide. Siblings receive the domain before spawning
@@ -960,7 +914,7 @@ also blocking filesystem work. The worker returns a tagged decision plus the
 normalized original version argument; the interpreter retries the call and
 either rejects a cross-ERTS target or continues into OTP release handling.
 
-Off-scheduler tasks never borrow a `ProcessTable`. They send typed effects or
+Off-scheduler tasks never borrow ProcessState or ResidentStore. They send typed effects or
 queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering
 explicit.
@@ -999,10 +953,10 @@ monitors. Kill and contained-panic paths remain immediate.
 The BEAM runtime is composed from three ownership layers:
 
 - `Environment` is shared by all schedulers in one VM.
-- Each `Scheduler` owns one process table, run queue, I/O surface, and scheduler
-  identity.
-- Each live BEAM process has one lifecycle `Process` in the table and one
-  execution `Task` in the pool.
+- Each `Scheduler` owns one ProcessState, ResidentStore, I/O surface, and
+  scheduler identity.
+- Each live BEAM resident has one lifecycle `Process`, and an active BEAM
+  resident owns its execution `Task` in the same Store body.
 
 `SchedulerSet` builds `N` sibling schedulers over the same environment, with
 an optional initial online count `M` for `+S N:M`, and
@@ -1020,7 +974,7 @@ scheduler pair, isolates them between VMs, and shares mutations across sibling
 schedulers. These cells provide OTP `system_info` / `system_flag` behavior;
 they do not represent or control a separate dirty worker pool.
 
-Sibling process tables also share one process-admission counter and limit.
+Sibling ProcessStates share one process-admission counter and limit.
 Spawning on any worker consumes the VM's `+P` budget. Later resident movement
 must retain that exact admission rather than release or duplicate a slot.
 `erlang:system_info(process_limit)` therefore reports the same configured
@@ -1035,10 +989,10 @@ still use the process-wide canonical registry described by ADR 0004.
 Sibling schedulers attach to one `NativeResourceDomain` owned by the shared
 code server. The domain queues Rustler custom destructors and non-trivial
 ordinary `Drop` work; each scheduler drains a bounded auxiliary batch. Pending
-finalizers block inline fast resume and drained/park decisions, and enqueue
-wakes one attached scheduler.
+finalizers block drained and parked decisions, and enqueue wakes one attached
+scheduler.
 
-Sibling process tables share the configured distributed-spawn cleanup
+Sibling schedulers share the configured distributed-spawn cleanup
 registry too. A requester may exit before its peer replies. The primary
 distribution driver drains its quarantine notifications and tears down the
 responsible connection before continuing the peer cycle. The shared fence
@@ -1047,20 +1001,20 @@ admit a new peer incarnation while siblings still own old request state. A
 requester's pending reply ownership remains on its admission scheduler until
 the reply or exact exit cleanup terminalizes it.
 
-The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
-fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
+The native-only `ProcessKernel` owns one ProcessState and ResidentStore, native
+hosts, fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
 to provide BEAM code, distribution, ports, or OTP services.
 
 Its construction boundary accepts the checked process ceiling and compact
-pending-work defaults together with the atom table. The current table backend
-is born with both policies before the kernel can enter `SchedulerRuntime` or
-publish a `Node`; host runtime neither borrows raw storage nor performs a later
-setter call. `ProcessKernel` exposes no shared or mutable process-table borrow;
+pending-work defaults together with the atom table. ProcessState is born with
+both policies before the kernel can enter `SchedulerRuntime` or publish a
+`Node`; host runtime neither borrows raw storage nor performs a later setter
+call. `ProcessKernel` exposes no shared or mutable state or Store borrow;
 native composition uses its typed scheduler operations and application-facing
 `Node` surface. Default construction uses OTP's process ceiling and unbounded
 pending work through the same path. The boundary adds no field or scheduler
-loop work and survives when `ResidentStore` replaces the table backend.
+loop work.
 
 The BEAM scheduler receives the same process and pending-work policies plus the
 checked distributed-spawn cleanup budget as one construction value. It creates
@@ -1092,24 +1046,21 @@ shape:
 - Drain wakeups again. This second drain is load-bearing: an inbound event may
   make a process runnable after the first drain, and returning `Drained` before
   enqueueing it would strand the process.
-- Observe local queue state and check the runnable-to-queue invariant in debug
+- Observe Store lane state and check the runnable-to-queue invariant in debug
   builds.
-- Dequeue one process, mark it `Running`, reset its interpreter budget, and
+- Lease one active BEAM resident, mark it `Running`, reset its interpreter budget, and
   dispatch synchronously.
 - Account reductions, apply the process result, run boundary GC when needed,
   drain slot-produced wakeups and spawn intents, enforce configured resource
   caps, and perform exit cleanup.
 
-After dequeue, the scheduler derives the resident process's packed local key
-once. Scheduler entry, arena setup, reduction accounting, common result paths,
-and the interpreter's `CurrentProcessSlot` reuse that identity for short table
-borrows. No `Process` borrow crosses dispatch, so table growth and slot-boundary
-bookkeeping remain safe.
+After selection, the scheduler derives the resident process's packed local key
+once. The RunLease keeps the exact Task and Process withdrawn for the whole
+interpreter, GC, trap, yield, and terminal slot. Lease-bounded HRTB projections
+prevent either borrow from escaping.
 
-The production loop may continue directly into another slot when the local
-worker has no competing runnable work, due timer, inbound event, or
-observability obligation. This is only a shortcut across a boundary that has
-already proved quiet; it does not weaken the checks above.
+Inline same-process continuation is conservatively disabled until exact Store
+selection can prove the expected continuation identity.
 
 The run queue has the four BEAM priorities. `max` and `high` are strict FIFO
 lanes. `normal` and `low` share one FIFO; low-priority entries use an eight-pass
@@ -1117,20 +1068,18 @@ reschedule count so normal work gets roughly eight turns per low turn while a
 lone low process still runs. This follows `RESCHEDULE_LOW` and
 `check_requeue_process` in `erts/emulator/beam/erl_process.{h,c}`.
 
-The lanes use `crossbeam_deque::Worker::new_fifo`. The owning scheduler alone
-can remove entries. Siblings receive only an opaque combined-depth observer for
-VM statistics. `Pool` maintains a separate queue-membership set so two wakes
-cannot enqueue the same pid twice. A queue token without a corresponding task
-is skipped defensively, but creating one is an invariant failure.
+The owning scheduler alone can unlink lane entries. Membership lives in the
+same resident slot, so two wakes cannot queue the same resident twice. Only
+`Active(Beam)` execution may enter a lane; Rust hosts and native fibers remain
+parked and are driven through their exact attachment registries. Siblings
+receive only a synchronized combined-depth observer for statistics and
+crashdump reporting.
 
-Direct admission retains exact task-map and membership-set capacity before
-`+P` or PID allocation. Its private candidate seats task storage, publishes any
+Direct admission retains exact Store capacity before `+P` or PID allocation.
+Its private candidate seats Task storage, publishes any
 non-base-home override, publishes the process plus joined live/route state, and
-pushes the owner-only queue token last. No `Result` branch exists after this
-tail starts. Crossbeam's `Worker::push` exposes no reserve operation, so the last
-push is not claimed allocation-free; it is operationally infallible under the
-current allocator-abort policy. A queue layout and resident transaction with a
-formally allocation-free final flip remain later C3 work.
+links owner-only lane membership last. No `Result` branch exists after this
+tail starts.
 
 Reduction accounting includes the boundary operation that crosses zero. The
 calculation is `SLOT_BUDGET - fcalls`, without clamping a negative `fcalls`,
@@ -1165,33 +1114,33 @@ The process layer defines these internal states:
 - `Exited`
 
 Every `Runnable` BEAM process must have exactly one run-queue entry and a
-matching `Task`. Every running or parked BEAM process retains its task in the
-pool. Exit removes both records and all stale queue membership.
+matching `Task` in its Store body. Every running or parked BEAM process retains
+that Task in the Store. Exit removes execution and all stale lane membership
+with the resident.
 
-The one allowed pre-task BEAM ownership state is `PendingSpawn`. The process
-table already owns its detached spawn intent, but the pool has no task. Its run
+The one allowed pre-task BEAM ownership state is `PendingSpawn`. The Store
+owns its detached spawn intent but no Task. Its run
 status begins `Created` and remains observable before seating: a suspend can
 change it to `Suspended`, and a matching pre-seat resume can change it to
 `Runnable`. Wakeup classification recognizes pending execution before the
 taskless-process branch, so accepted introspection and signals wait for the
 spawn-intent drain. The exact predicate is a present spawn intent with status
 `Created`, `Runnable`, or `Suspended`; terminal and lifecycle-only residents do
-not enter it. This classification applies at table signal drains, ordinary
+not enter it. This classification applies at Store signal drains, ordinary
 slot-local message wakes, slot-local signal wakes, `wake_for_signal`, and the
 defensive dequeue edge. A pending `current_function` request therefore waits
 for a real task and never receives the taskless `undefined` fallback.
 
 The spawn-intent drain preserves the status it finds. `Created` and `Runnable`
-install the task, publish `Runnable`, and publish the front run-queue seat in
-that order. `Suspended` installs the task but publishes no run-queue seat; the
-resume transition pre-flips the status to `Runnable`, and its wake obligation
-finds that task and publishes the missing queue seat only after the hold
-clears. Both the table-level and slot-local signal drains serve that
-pre-flipped obligation. An abandoned private seat restores its exact prior
-status. The direct
-`ResidentStore` switch must carry the same choice through the
-`ResidentExecution::PendingSpawn` activation so execution and queue membership
-remain one authority instead of being re-derived in a separate pool seam.
+install the task and the front run-queue seat in one Store transaction.
+`Suspended` installs the task but publishes no run-queue seat. A pre-seat final
+resume may change the pending resident to `Runnable`, but its wake remains
+fail-closed and parked because no Task exists yet. Activation later observes
+that status and atomically installs both the Task and its lane membership. No
+signal drain fabricates a queue seat for the pre-task resident. An abandoned
+private seat restores its exact prior status.
+`ResidentExecution::PendingSpawn` activation keeps execution and queue
+membership in one authority.
 Unresolved MFA intents and terminal badarity or badfun intents close through
 the canonical exit path.
 
@@ -1214,7 +1163,7 @@ it re-read `whereis(user)` for each io_request it relays. Without the fallback
 every application master instead recorded the transient driver's pid and relayed
 into a dead process once boot finished. Only afterward does the existing
 no-error tail publish joined liveness and the owner-only run-queue token.
-`BootExecutor` cannot borrow the process table or construct `ResidentOps` for
+`BootExecutor` cannot borrow ProcessState or ResidentStore or construct `ResidentOps` for
 this setup, and ordinary direct spawn carries no
 boot selector.
 
@@ -1238,8 +1187,9 @@ nested resume leaves it parked until the final hold clears, when one wake
 returns it to `Runnable`. `TrapWaiting` and `Hibernated` remain separate
 because their continuation protocols cannot use this ordinary resume edge.
 
-The direct `ResidentStore` switch must preserve that rule in
-`LeaseResidentBackend::suspend_target`. Its first-hold match includes
+ResidentStore preserves that rule in the callback-backed
+`ResidentCallbackContext` implementation of `ResidentOwner::suspend_target`.
+Its first-hold match includes
 `Waiting` beside `Created`, `Runnable`, and `Running`, changes the status to
 `Suspended`, and returns `PeerDisposition::Parked`. Message admission under
 the hold retains the payload but cannot restore queue membership. The last
@@ -1276,7 +1226,7 @@ is:
   parked process. Like the existing taskless off-slot collection, a parked
   serve records GC accounting but emits no `gc_minor_start`/`gc_major_start`
   trace pair; only the in-slot boundary collection emits those events.
-- `accept_system_task` arms the table-global self-system-task one-shot so an
+- `accept_system_task` arms the resident-local self-system-task one-shot so an
   in-slot target yields to its serve boundary. The parked serve consumes that
   one-shot itself; leaking it would force a spurious yield on the next
   resident to run.
@@ -1292,8 +1242,7 @@ OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
 as overriding `ERTS_PSFLG_SUSPENDED`, so a suspended process is still picked
 for `RUNNING_SYS`, runs `erts_proc_sig_handle_incoming` and
 `execute_sys_tasks`, and schedules back out without executing Erlang code.
-The resident-store reconstruction must preserve this service law unchanged:
-whichever backend owns parked residents, a suspended task-backed resident's
+ResidentStore preserves this service law: a suspended Task-backed resident's
 signal stream is folded owner-locally with these exact conversion, death,
 system-task, one-shot, and no-publication semantics.
 
@@ -1302,10 +1251,10 @@ Every receive, hibernate, and mailbox-park schedule-out path must therefore
 recheck pending signals and re-enqueue the process when needed. Removing this
 tail check recreates the lost-signal wedge.
 
-`ProcessTable::pending_wakeups` stages lifecycle changes that also require a
-run-queue operation. A producer may append to that list, or it may perform a
-classified local wake and hand the scheduler the process priority. It must not
-change a process to `Runnable` without arranging one of those enqueue paths.
+ProcessState wake nominations stage lifecycle changes that also require a
+Store lane operation. A producer may append to that list, or it may perform a
+classified local wake. It must not change a process to `Runnable` without
+arranging exact Store membership.
 
 `Scheduler::run_one` exposes process-local outcomes as `Yielded`, `Exited`,
 `Exception`, or `Waiting`, and VM-level outcomes as `Drained`,
@@ -1400,121 +1349,40 @@ policy selection, and production prerequisites are retained in the
 
 ### PID-directory and resident-layout shadow packet
 
-The `pid-layout-tournament` feature compares the current independent maps with
-three generation-stamped resident layouts over fixed same-owner send, remote
-send, receive/run, migration, close, PID reuse, stale-route, and sparse
-high-ID work. It reports exact declared directory, shard, resident,
-generation, atomic, lock, cache-line, pointer, movement, stable-owner, queue,
-wake, allocation, reclamation, and post-migration warmup operations.
-
-The proof leader uses a VM-local lazily segmented stable ingress directory and
-one scheduler-local `Box<ResidentBody { Process, Task }>`. Same-owner send and
-run paths use the local entry without touching the stable directory or wake
-line. Migration transfers the owning box pointer and exact route ticket rather
-than carrying the 1,352-byte resident extent by value. It still charges the
-first destination body, queue, and heap touches because pointer stability does
-not imply warm caches or NUMA placement.
-
-The stable leased-cell control has the lowest declared candidate payload, but
-it adds shared lease and stable-owner accesses to local send and run. The
-selection is therefore based on common-path and migration authority work, not
-on byte minimum alone. Current-map bytes remain a strict lower bound because
-map buckets are opaque. Candidate byte-budget populations exclude allocator,
-`Arc`, and local-map control bytes and are not safe-capacity claims.
-
-The shadow state covers `Vacant`, `Active`, `Moving`, `Closing`, and `Dead`,
-with terminal generation exhaustion. Reuse waits for pinned lookup handles and
-admission reservations carried with queued arrivals. The resources-side Loom
-model proves close and reuse lifetime, stale-route rejection, moving-close
-authority, and refusal to wrap directory, route, or PID serial generations.
-Production still uses its current maps and wrapping PID serial generator. The
-complete packet, layout arithmetic, result, and adoption prerequisites are in
-the
-[PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
-Run it with:
-
-```console
-cargo test -p dreamvm-sched --features pid-layout-tournament \
-  pid_layout_tournament
-cargo run -q -p dreamvm-sched --features pid-layout-tournament \
-  --example pid_layout_tournament_packet
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
-  --test loom_pid_directory_reclamation
-```
+The completed packet compared independent maps with generation-stamped
+resident layouts over fixed send, receive/run, movement, close, PID reuse,
+stale-route, and sparse high-ID work. It selected stable ingress plus one
+scheduler-local boxed resident. Production now uses `PidDirectory` for exact
+arrival and route generations and `ResidentStore` for the fixed-home boxed
+body, execution kind, and intrusive run lanes. Production movement was
+deleted. The compiled candidate feature and example were deleted after
+selection; the method, historical measurements, and layout arithmetic remain
+in the [PID-directory and resident-layout
+tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
+The retained resources-side Loom model continues to cover ingress close and
+reuse lifetime without reviving a scheduler shadow kernel.
 
 ### Owner/run-transfer lease shadow packet
 
-The `run-transfer-tournament` feature joins the selected RA-3 reserved owner
-grant to the selected RA-4 scheduler-local boxed resident. Grant-cell phase,
-resident execution state, and exact box location remain independent. A plain
-local owner lends a non-cloneable, scheduler-thread-bound `RunLease<'a>`; the
-borrow prevents extraction or a second local lease. Minting it consumes or
-withdraws the resident's one queue-membership token. Release parks, closes,
-transfers, or republishes exactly one token. Same-owner delivery to an already
-runnable target must perform that withdrawal before mutation or stage locally
-until ordinary dequeue. Shared work begins only at the grant and channel
-frontier.
+The completed packet joined an owner grant to an exclusive boxed-resident
+transfer model and selected the non-cloneable, scheduler-thread-bound
+`RunLease<'a>` for local execution. Production uses that local lease shape:
+minting withdraws one exact lane membership, and release parks, closes, or
+republishes at most one token. Production does not implement the packet's
+resident flight or recovery owner. A claimed live Store remains fixed to its
+home thread, and host or fiber payloads are closed there.
 
-An exact accepted capability binds VM domain, PID, directory, route, demand,
-and grant generations. A source-owned guard extracts the one resident box,
-then publishes `Accepted -> InFlight` and the advanced route while cleanup is
-still armed. The move-only envelope may enter the real cross-scheduler channel
-or a bounded failure-side recovery owner. Destination installation and every
-rollback reconcile stable ingress and the exact route before publishing one
-runnable token. Notification remains only a poll hint.
-
-Scheduler endpoint close reroutes an open movable process: source loss still
-permits a valid destination install, destination loss rolls back to a live
-source, and simultaneous loss rehomes to a VM recovery scheduler. A resident
-with a thread-affine host or fiber attachment never enters flight. Its final
-thread must close admission, terminalize the resident, and poll or destroy the
-attachment before exiting; generic recovery may receive only movable cleanup
-after that terminal and cannot resurrect the attachment. Only process close and
-VM teardown dispose the resident. Grant `Failed` and `Exhausted` disable
-transfer but leave local execution available. The Loom proof covers close races,
-accepted cancellation, post-flight unwind, channel-vector teardown, install
-failure, VM-domain rejection, and generation exhaustion without resurrection
-or double drop.
-
-The packet is a shadow ownership proof, not a production movement change. ADR
-0043 selects its logical consuming lease and transfer contract, but the real
-resident is not automatically `Send`, the current general `CrossSchedSignal`
-surface cannot remain the exact authority for a combined resident, and the
-single ingress frontier is only a bounded control. The full
-counter packet, phase-to-location matrix, RA-2 and RA-6 mapping, unsafe review,
-and deletion prerequisites are in the
+The compiled transfer feature and example were deleted after that choice. The
+full historical counter packet, phase-to-location matrix, safety review, and
+rejection of production movement remain in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
-The production entry points which must consume that authority are frozen in the
-[process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
-
-The first production consumer remains post-term work. It begins only after
-ADR 0041's term and storage authorities exist in production. That slice
-promotes one scheduler-thread-bound `RunLease`, lends one scheduler-local
-execution-word X bank and one exact activation spill, and routes one collecting
-helper through a borrowed execution capability. Its dynamic native segment
-enters ADR 0041's root authority under that same lease. A forced moving
-collection must rewrite and reload every published root. External words and
-later typed exits retain their exact selected storage owners rather than
-forming a parallel native owner or root authority. The
-representation-global and per-definition native gates stay closed, and the
-fixture harness does not enter generated text. Typed exits, suspension,
-re-entry, and migration of descriptor-bound native state remain later slices.
-The
-[native statepoint kernel](../design/native/native-statepoint-kernel.md) owns
-the cross-crate ordering and statepoint bridge ledger. The
+The [process ingress and control frontier
+inventory](../design/process/process-ingress-control-frontier-inventory.md)
+records the current production authority. The
+[native statepoint kernel](../design/native/native-statepoint-kernel.md) and
 [native execution contract](../design/native/native-execution-contract.md)
-owns exact product selection and generation binding.
-
-Run it with:
-
-```console
-cargo test -p dreamvm-sched --features run-transfer-tournament \
-  run_transfer_tournament --lib
-cargo run -q -p dreamvm-sched --features run-transfer-tournament \
-  --example run_transfer_tournament_packet
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
-  --test loom_run_transfer_lease
-```
+own later descriptor-backed native-root and code-product questions; they do
+not reopen resident movement.
 
 ## Traps, fibers, timers, and I/O
 
@@ -1523,7 +1391,7 @@ An asynchronous BIF returns a trap future instead of calling
 `TrapWaiting`, polls published completions at boundaries, writes the result or
 exception into the saved interpreter state, and re-enqueues the process. Exit
 cleanup cancels and reaps a pending trap. Trap candidates are indexed; do not
-replace that with a full process-table scan.
+replace that with a full resident scan.
 
 A queued exit that the parked process would observe interrupts its trap. Fatal
 exits and direct `exit/2` requests interrupt; a trapped linked exit stays
@@ -1533,7 +1401,7 @@ rather than consuming them in search of an exit. The arrival-ordered prefix
 ahead of the fatal signal applies normally, so a link or monitor request that
 reached the process becomes a real relationship whose peer is told the
 process's own exit reason; whatever remains behind the fatal signal is answered
-by the table's exit cleanup with `noproc` and the correlated unlink
+by the Store-backed exit cleanup with `noproc` and the correlated unlink
 acknowledgement. A port exit takes the same receiver-owned `trap_exit` decision
 as a process exit, so an abnormal one is fatal to a parked non-trapping owner
 and never leaves it alive with its operation quietly abandoned. Nothing queued
@@ -1574,16 +1442,16 @@ receive-any, and receive-by-ref. Fiber traps are event-driven rather than
 polled every slot. Mailbox arrival or timer expiry republishes the candidate.
 
 `FiberFuture` has one audited `unsafe impl Send`, justified by the invariant
-that every poll and drop occurs on its final scheduler thread. A host that
-drives a scheduler before moving it to another OS thread must call
-`set_defer_fiber_polls(true)` before the first slot and
-`claim_fiber_home_thread()` on the final thread. An unstarted fiber may move;
-an already-polled fiber may not. Before the final thread exits, an unwind,
-join, or finalizer guard closes admission for each pinned resident,
-terminalizes it, and drops its fiber there. Loss of a route or movable control
-endpoint is recoverable while that thread remains alive. Abrupt disappearance
-of the final OS thread cannot be repaired by polling or dropping the fiber on a
-generic scheduler; the VM or host process is terminal in that case.
+that every poll and drop occurs on its final scheduler thread. Runtime assembly
+may move the complete unclaimed `Scheduler` before its first run, but the first
+run claims `ResidentStore` home and forbids any later live move. Boot, fiber
+initialization acknowledgement, every later poll, terminal close, and drop all
+occur on that owner thread. Before it exits, an unwind, join, or finalizer guard
+closes admission for each pinned resident, terminalizes it, and drops its fiber
+there. Loss of a route or movable control endpoint is recoverable while that
+thread remains alive. Abrupt disappearance of the final OS thread cannot be
+repaired by polling or dropping the fiber on a generic scheduler; the VM or
+host process is terminal in that case.
 
 The process timer wheel handles receive timeouts, `send_after`, `start_timer`,
 native mailbox-await deadlines, and fiber sleeps. The nearest deadline is part
@@ -1705,17 +1573,18 @@ complete twice. The scheduler performs the application under the target
 process's ownership; the caller waits off-thread. Authoritative process queries
 use the same request/reply shape and retain the VM-domain pid through routing.
 The owner validates that identity against its domain before projecting the
-table key used for the lookup. Node names use the shared registry, and memory
+resident key used for the lookup. Node names use the shared registry, and memory
 queries gather one contribution from every scheduler. Break-menu process info
 and the process-killer list use the same fan-out and merge records in OTP
-process-table order. System info gathers only the process-owned totals while
+PID order. System info gathers only the process-owned totals while
 snapshotting shared atom, code, module, and ETS state once. ETS and port break
 views still need an ownership-aware node-wide strategy. A host must not take a
-lock around the process table or invent a second name, pid, or mailbox registry.
+lock around ProcessState or ResidentStore or invent a second name, pid, or mailbox registry.
 
 Crashdump capture follows the same ownership rule through a dedicated
 diagnostic lane. A thread-safe handle asks each scheduler to snapshot its own
-process table, run queue, and ports at a slot boundary, then merges the replies
+ProcessState, resident Store, run-lane depth, and ports at a slot boundary,
+then merges the replies
 that arrive before the dump deadline. Shared modules and ETS are sampled once
 with non-blocking lock attempts. A faulted or stalled scheduler is absent from
 the result rather than represented by guessed data, and an uncapped dump still
@@ -1744,26 +1613,25 @@ GC runs at a scheduler boundary through one `RootInventory` schema with the
 interpreter registers, stack, dictionary, caught stacktrace, inbox, and
 outstanding boundary terms rooted. Running, `hibernate/0`, `hibernate/3`, and
 taskless paths select typed lifecycle scopes rather than assembling parallel
-root lists. The process, interpreter, scheduler task and resident pool,
-process table, inbox, and timer wheel mint sealed authorities only after an
+root lists. ProcessState, exact Process and Task, resident Store containers,
+inbox, timer wheel, and startup cleanup mint sealed authorities only after an
 exhaustive owner-shape classification, so a new field cannot bypass the
 inventory through a bare nested borrow.
 
-The table-side bundle retains distinct detached proofs for `ProcessTable` and
-its nested resident-independent `ProcessState`. The state bundle also carries
-the outbound-distribution and timer authorities. `RootInventory` retains the
-process, table, and state proofs together, then emits the single
-`DetachedProcessBoundary` typed-zero category exactly once; the split adds no
-second schema category or resident-store proof.
+The ProcessState bundle carries resident-independent process, outbound
+distribution, and timer authorities. Store collection joins that bundle with
+the exact leased Process and, for BEAM execution, the same Task. It emits the
+single `DetachedProcessBoundary` typed-zero category exactly once and retains
+the established root schema without duplicating state authority.
 
 The outer `ProcessKernel` also proves execution-owner exclusivity for every
-scope. A running or hibernating scope combines its resident task authority
+scope. A running or hibernating scope combines its resident Task authority
 with a kernel-minted proof that neither the native-fiber registry nor the
 opaque Rust-host registry owns the pid. The schema can therefore classify
 both native-owner categories as absent explicitly; their absence is not
-inferred merely because the task came from the scheduler pool. That proof
-retains shared borrows of both registries until the typed scope consumes it,
-while the process table is returned as a disjoint mutable borrow. A native
+inferred merely because the resident carries a Task. That proof retains shared
+borrows of both registries until the typed scope consumes it, while ProcessState
+and the exact leased body remain disjoint mutable borrows. A native
 owner therefore cannot appear between the absence check and root traversal.
 
 The arena collector decides from physical young occupancy before splitting
@@ -1981,11 +1849,9 @@ oracles described by ADR 0016.
 
 The nondefault `dreamvm-sched/test-observability` feature adds
 scheduler-local counter sets and forwards the process, collection, and socket
-builder observers needed by the stopped runtime packet. Fast-resume counters
-record each inline
-same-process or switch-to-receiver gate, followed by one acceptance or its exact
-first decline reason. Reasons distinguish an idle registered socket from
-native-message, port-message, and other I/O work.
+builder observers needed by the stopped runtime packet. Inline continuation
+observations are absent while exact Store selection remains conservatively
+disabled.
 
 The same feature creates one VM-local explicit code-service aggregate and
 shares it with every scheduler service end. Its closed rows distinguish the
@@ -2017,10 +1883,10 @@ reconciles as
 after stopped-scheduler merges. The `other` category includes the process
 dictionary, caught stacktrace, mailbox, active sequence-trace labels,
 exception and continuation state, and deferred process state that is present
-for a given collection. Process-table outbound distribution owns detached
-copies and contributes zero process-heap roots. The category is a measured
-remainder of the completed rootset rather than a separately inferred
-inventory.
+for a given collection. `ProcessStateRootAuthorities::outbound_distribution`
+owns detached copies and contributes zero process-heap roots. The category is
+a measured remainder of the completed rootset rather than a separately
+inferred inventory.
 
 This observation domain intentionally reports only ordinary running-process
 collections. Taskless system-task collection and hibernate compaction select
@@ -2051,8 +1917,8 @@ runtime-authority evidence lane:
   superseded, not live, stale generation, stale producer, future epoch,
   corrupt transition, or unexpected moving state;
 - current and superseded observations conserve into applied, reposted,
-  buffered, or fail-closed actions, while `Pool` separately reports membership
-  probes that enqueue, coalesce, or find no resident `Task`;
+  buffered, or fail-closed actions, while the Store reports lane membership
+  operations that enqueue, coalesce, or find no active BEAM resident;
 - every dispatcher return records the resident X-register storage extent and
   logically live Y-register extent exposed at that schedule boundary.
 
@@ -2070,7 +1936,6 @@ schedule boundary exposes that resident state. The counters make those current
 facts measurable without inventing the remaining protocol state.
 
 A runtime owner stops or joins every scheduler, takes each
-`Scheduler::take_fast_resume_observation` and
 `Scheduler::take_scheduler_work_observation` snapshot, takes the
 `Scheduler::take_running_process_gc_root_observation`,
 `Scheduler::take_process_authority_observation`, and
@@ -2089,10 +1954,10 @@ copy operations, and the young-region words allocated by those copies. They
 make a removed ownership pass visible without inferring it from later GC
 movement.
 
-This contract covers the inline same-process and switch-to-receiver gates. It
-does not observe the type-erased `unsafe-jit` in-region probe. That raw-pointer
-reader needs a separate ownership design before it can expose counters without
-adding shared atomic work to the native hot path.
+This contract covers Store-backed scheduler slots and typed ownership
+boundaries. It adds no raw-pointer probe to `unsafe-jit`; generated map updates
+and code-service work enter the same typed observer domains as interpreter
+work.
 
 The feature perturbs the observed path with integer increments and finer-grained
 guard branches. Use it to attribute a matched diagnostic run, not in the
@@ -2173,8 +2038,9 @@ Known design constraints that should guide changes:
   interpreter runners.
 - Later resident movement cannot be approximated by fresh-child placement
   because an inherited resource can already be attached before first execution.
-- A scheduler may only move OS threads before any fiber is polled, using the
-  explicit deferral protocol.
+- A complete scheduler may move only before its Store claims a home thread.
+  Boot, process drive, fiber polls, close, shutdown, and drop then remain on
+  that fixed owner.
 - Per-scheduler tables stay unshared. New off-thread features must enter through
   effects, queries, or another explicitly owned boundary.
 

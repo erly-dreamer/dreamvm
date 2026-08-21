@@ -11,11 +11,10 @@
 //!   keep the old view while a `register_module` swaps the registry to a
 //!   new `Arc`.
 //!
-//! - `export_registry`: `Arc<ExportRegistry>` -- the per-Scheduler
+//! - `export_registry`: `Arc<ExportRegistry>` - the per-Scheduler
 //!   export set that `erlang:function_exported/3` answers against.
-//!   Threaded into `ProcessTable::export_lookup` at construction so the
-//!   BIF reads through `&mut ProcessTable` without having to reach the
-//!   dispatch table directly.
+//!   Threaded into the process kernel's resident-independent export lookup at
+//!   construction so a BIF need not reach the dispatch table directly.
 //!
 //! Ordinary loads populate both tables together (`register_module` registers
 //! both; `preload_embedded_modules` registers both). ERTS preloaded modules are
@@ -42,7 +41,7 @@ pub struct ModuleRegistry {
     /// `ProcessBifCtx` clones keep the snapshot they were built with.
     dispatch_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
     /// `erlang:function_exported/3` answer-set. Shared with the
-    /// `ProcessTable::export_lookup` slot.
+    /// resident-independent export-lookup slot.
     export_registry: Arc<ExportRegistry>,
 }
 
@@ -99,8 +98,8 @@ impl ModuleRegistry {
         &self.dispatch_table
     }
 
-    /// Shared clone of the export registry (for the
-    /// `ProcessTable::export_lookup` install path).
+    /// Shared clone of the export registry for the process kernel's export
+    /// lookup.
     pub fn export_registry(&self) -> Arc<ExportRegistry> {
         Arc::clone(&self.export_registry)
     }

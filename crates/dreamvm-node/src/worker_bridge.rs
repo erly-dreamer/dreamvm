@@ -1099,12 +1099,7 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .node()
-                .as_str(),
+            worker.vm_identity_domain().wire_identity().node().as_str(),
             "dynamic@host"
         );
 
@@ -1119,12 +1114,7 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))
         ));
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .node()
-                .as_str(),
+            worker.vm_identity_domain().wire_identity().node().as_str(),
             "dynamic@host",
             "the endpoint reset drains scheduler state but cannot consume the runtime's identity authority"
         );
@@ -1159,14 +1149,13 @@ mod tests {
                 "the first 64 batches fill the bounded FIFO exactly"
             );
         }
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        worker.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
                 ref_: expected[64].clone(),
             });
+        });
 
         let transition = bridge.activate(&runtime, &primary).unwrap();
         let mut backpressured = false;
@@ -1228,11 +1217,7 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .atom(),
+            worker.vm_identity_domain().wire_identity().atom(),
             &Atom::known("dynamic@host")
         );
     }
@@ -1254,11 +1239,7 @@ mod tests {
             Ok(DistributionWorkerTransitionOutcome::Activated(_))
         ));
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .atom(),
+            worker.vm_identity_domain().wire_identity().atom(),
             &Atom::known("dynamic@host")
         );
         let expected_node = NodeName::parse("dynamic@host").unwrap();
@@ -1271,14 +1252,13 @@ mod tests {
             .map(|value| test_ref(&worker, "peer@host", 1, value))
             .collect::<Vec<_>>();
         for ref_ in &expected[..65] {
-            worker
-                .process_table_mut()
-                .pending_dist_relationship_noprocs
-                .push(PendingDistRelationshipNoproc::Monitor {
+            worker.test_with_resident_ops(|residents| {
+                residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                     local: local.clone(),
                     watcher: watcher.clone(),
                     ref_: ref_.clone(),
                 });
+            });
             let outcome = endpoint.drive(&mut worker).unwrap();
             assert_eq!(
                 outcome,
@@ -1311,14 +1291,13 @@ mod tests {
             "draining capacity must admit the one retained batch"
         );
         for ref_ in &expected[65..] {
-            worker
-                .process_table_mut()
-                .pending_dist_relationship_noprocs
-                .push(PendingDistRelationshipNoproc::Monitor {
+            worker.test_with_resident_ops(|residents| {
+                residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                     local: local.clone(),
                     watcher: watcher.clone(),
                     ref_: ref_.clone(),
                 });
+            });
             let _ = endpoint.drive(&mut worker).unwrap();
         }
         drain_for_test(&runtime);
@@ -1359,14 +1338,13 @@ mod tests {
         let local = test_pid(&worker, "dynamic@host", 20, 0);
         let watcher = test_pid(&worker, "peer@host", 8, 1);
         let ref_ = test_ref(&worker, "peer@host", 1, 73);
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        worker.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
                 ref_,
             });
+        });
         endpoint.apply(command, &mut worker).unwrap();
         assert!(matches!(
             quiesce.wait(),
@@ -1390,14 +1368,13 @@ mod tests {
         let watcher = test_pid(&worker, "peer@host", 8, 1);
         for value in 0..64 {
             let ref_ = test_ref(&worker, "peer@host", 1, value);
-            worker
-                .process_table_mut()
-                .pending_dist_relationship_noprocs
-                .push(PendingDistRelationshipNoproc::Monitor {
+            worker.test_with_resident_ops(|residents| {
+                residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                     local: local.clone(),
                     watcher: watcher.clone(),
                     ref_,
                 });
+            });
             assert_eq!(
                 endpoint.drive(&mut worker).unwrap(),
                 DistributionWorkerEndpointDrive::Ready
@@ -1406,14 +1383,13 @@ mod tests {
         assert_eq!(runtime.dynamic_worker_queue_high_water_for_test(), 64);
 
         let ref_ = test_ref(&worker, "peer@host", 1, 64);
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        worker.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
                 ref_,
             });
+        });
 
         let quiesce = bridge.quiesce().unwrap();
         let mut applied = false;
@@ -1531,12 +1507,7 @@ mod tests {
         assert!(endpoint.active.is_none());
         assert_eq!(endpoint.last_generation, 0);
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .node()
-                .as_str(),
+            worker.vm_identity_domain().wire_identity().node().as_str(),
             "nonode@nohost"
         );
         assert!(
@@ -1593,12 +1564,7 @@ mod tests {
         assert_eq!(endpoint.last_generation, 0);
         assert!(endpoint.active.is_none());
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .node()
-                .as_str(),
+            worker.vm_identity_domain().wire_identity().node().as_str(),
             "dynamic@host",
             "constructing the unbound runtime already activated this VM's exact identity"
         );
@@ -1630,14 +1596,13 @@ mod tests {
         let local = test_pid(&worker, "dynamic@host", 31, 0);
         let watcher = test_pid(&worker, "peer@host", 11, 1);
         let ref_ = test_ref(&worker, "peer@host", 1, 75);
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        worker.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
                 ref_,
             });
+        });
         endpoint.drive(&mut worker).unwrap();
 
         assert_eq!(
@@ -1665,14 +1630,13 @@ mod tests {
         let local = test_pid(&worker, "dynamic@host", 21, 0);
         let watcher = test_pid(&worker, "peer@host", 9, 1);
         let ref_ = test_ref(&worker, "peer@host", 1, 74);
-        worker
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        worker.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local,
                 watcher,
                 ref_,
             });
+        });
         let (ack, result) = mpsc::sync_channel(1);
         assert_eq!(
             endpoint.apply(
@@ -1690,10 +1654,7 @@ mod tests {
             "a dead receiver cannot be acknowledged as applied"
         );
         assert_eq!(
-            worker
-                .process_table()
-                .pending_dist_relationship_noprocs
-                .len(),
+            worker.dist_outbox().take_relationship_noprocs().len(),
             1,
             "a dead coordinator must not destructively consume worker state"
         );
@@ -1717,8 +1678,7 @@ mod tests {
         ));
         assert_eq!(
             foreign_worker
-                .process_table()
-                .identity_domain()
+                .vm_identity_domain()
                 .wire_identity()
                 .node()
                 .as_str(),
@@ -1836,12 +1796,7 @@ mod tests {
         endpoint.drive(&mut worker).unwrap();
         assert!(endpoint.active.is_none());
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .node()
-                .as_str(),
+            worker.vm_identity_domain().wire_identity().node().as_str(),
             "dynamic@host",
             "generation rejection cannot consume the runtime's identity authority"
         );
@@ -1896,11 +1851,7 @@ mod tests {
             "the newer rollback generation removes the live capability"
         );
         assert_eq!(
-            worker
-                .process_table()
-                .identity_domain()
-                .wire_identity()
-                .atom(),
+            worker.vm_identity_domain().wire_identity().atom(),
             &Atom::known("dynamic@host"),
             "rollback cannot retract a shared identity already published to a process table"
         );

@@ -318,7 +318,7 @@ fn bif_node_0(
     // both on the daemon boot path and through on-demand `net_kernel:start`.
     // Existing VM-domain pids retain their local authority while their wire
     // projection begins reporting the activated node. Prefer the published
-    // live node; fall back to the process table's non-distributed identity when
+    // live node; fall back to resident state's non-distributed identity when
     // distribution has not started.
     let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| table.local_node().clone());
     Ok(Term::atom(node))
@@ -838,8 +838,8 @@ fn bif_list_to_pid_proc(
 /// `erlang:send/2` -- enqueue `msg` into `to`'s mailbox.
 ///
 /// Returns `msg` whether the destination is live or a dead pid. Local pids,
-/// registered names, aliases, and distributed destinations all use the shared
-/// process-table routing path. Port destinations are completed by the
+/// registered names, aliases, and distributed destinations all use scoped
+/// resident-operation routing. Port destinations are completed by the
 /// interpreter, which has access to the VM's port table. An unregistered local
 /// atom or a value that is not a valid destination raises `error:badarg`.
 ///
@@ -901,8 +901,8 @@ fn bif_bang(
 /// fast path. Non-`Pid` targets (registered names, `{Name, Node}`, aliases) are
 /// resolved inside `deliver_send` and are unaffected by the routing seam.
 ///
-/// At N=1 every route resolves to "self": `ProcessTable` is per-scheduler and
-/// the VM constructs exactly one scheduler (no cross-scheduler outbox is
+/// At N=1 every route resolves to "self": resident ownership is per-scheduler
+/// and the VM constructs exactly one scheduler (no cross-scheduler outbox is
 /// installed), so every local-node pid is self-owned and `home_is_local` is true
 /// for it. A remote-*node* pid is not a cross-scheduler case at all -- it routes
 /// via the dist queue inside `deliver_send` -- so it also takes the
@@ -1978,10 +1978,9 @@ fn bif_erts_internal_is_system_process(
 /// entries raise `badarg` before a child is created.
 ///
 /// Current limitation: `{scheduler, N}` is validated for syntax and range, but
-/// the validated `N` is discarded and the child uses the ordinary static
-/// admission home. Selecting the requested scheduler requires the deferred
-/// target-owner admission transaction; it is not implemented by the current
-/// process-table spawn path.
+/// the validated `N` is discarded and the child uses its ordinary static
+/// admission home. Direct selection of the requested scheduler is not
+/// implemented by resident child admission.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `spawn_opt_4`. Returns
 /// `{Pid, MonitorRef}` when `SPO_MONITOR` is set, `Pid` otherwise.
@@ -2483,17 +2482,17 @@ fn bif_is_process_alive(
 ///
 /// Dead target: OTP delivers an immediate `noproc` exit signal to the caller
 /// (`erts_proc_sig_send_exit` in `erl_proc_sig_queue.c`; the BIF itself
-/// always returns `true`). DREAM mirrors this: if the target is not in the
-/// process table, we push `Signal::Exit { from: target, reason: noproc,
+/// always returns `true`). DREAM mirrors this: if the target is not live in the
+/// resident directory, we push `Signal::Exit { from: target, reason: noproc,
 /// link_exit: true }` into the *caller's* signal queue. The caller's signal
 /// drain at the next `LoopRec` boundary will then deliver `{'EXIT', Target,
 /// noproc}` (if `trap_exit = true`) or kill the caller (if `trap_exit = false`).
 ///
 /// Self-link: no-op, returns `true`.
 ///
-/// Live table-local target: records both link halves atomically while the BIF
-/// owns mutable access to both process records. A sibling-owned target instead
-/// receives the ordered `Signal::Link` through its scheduler boundary.
+/// Live owner-local target: records both link halves atomically through scoped
+/// resident operations. A sibling-owned target instead receives the ordered
+/// `Signal::Link` through its scheduler boundary.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:424` `link_1`.
 /// `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK (5)`.
@@ -2548,7 +2547,7 @@ fn bif_link(
     }
 
     // Cross-scheduler link (multi-scheduler K-A 5b): a same-node target owned by
-    // a *sibling* scheduler is absent from this scheduler's `ProcessTable`, so
+    // a *sibling* scheduler is absent from this scheduler's resident store, so
     // the `is_alive(target)` check below would report it DEAD and fire a SPURIOUS
     // `noproc` link-exit (or raise `noproc`) against a LIVE process on another
     // scheduler thread -- breaking every cross-scheduler `link`/`spawn_link`
@@ -3049,9 +3048,9 @@ pub fn do_exit_2(
     }
 
     // Cross-scheduler exit/2 (multi-scheduler K-A 5b): a target owned by a
-    // *sibling* scheduler is absent from this scheduler's `ProcessTable`, so the
-    // bare `is_alive(target)` below would report it DEAD (it is not in this
-    // table) and the exit signal would be silently dropped -- the live target on
+    // *sibling* scheduler is absent from this scheduler's resident store, so the
+    // bare `is_alive(target)` below would report it DEAD (it is not resident
+    // here) and the exit signal would be silently dropped - the live target on
     // another scheduler thread never dies. Route through the same
     // `try_route_cross_sched` seam `op_send` uses (the reason term must be
     // heap-independent off-heap, since it crosses to a sibling thread that GCs
@@ -3493,9 +3492,9 @@ pub(crate) fn monitor_setup(
             let is_remote = target.local_parts(table.identity_domain()).is_none();
             let target_erl = target.clone();
             // Remote-pid path: if target is on a different node, do not
-            // check the local process table -- the target is not registered
+            // check the local resident Store: the target is not registered
             // there. Firing an immediate `noproc` DOWN for a live remote
-            // pid (because it is absent from the LOCAL table) breaks pg.erl's
+            // pid because it is absent from local residency breaks pg.erl's
             // monitor-based remote-peer tracking: pg monitors the remote
             // scope-process pid, and an immediate noproc DOWN causes pg to
             // tear down the remote entry immediately after setting it up,
@@ -4448,10 +4447,9 @@ fn bif_erts_internal_flush_monitor_messages(
 /// contract). Supported flags:
 /// - `trap_exit` -- boolean; routes exit signals to mailbox.
 /// - `priority` -- `normal | high | low | max`; stored (returns old) AND
-///   honored -- it drives the four-level priority run queue
-///   (`dreamvm-sched::queue::PriorityQueue`) via `Task.priority`, synced from
-///   `flags.priority` at each re-enqueue, so a `high` process is picked before
-///   a `normal` one under contention.
+///   honored -- it drives the resident Store's priority run lanes. Membership
+///   is republished from `flags.priority` whenever the resident is queued, so a
+///   `high` process is picked before a `normal` one under contention.
 /// - `min_heap_size` / `min_bin_vheap_size` / `max_heap_size` /
 ///   `fullsweep_after` -- GC heap policy; stored and wired to the heap.
 ///   Updating `min_bin_vheap_size` changes the rounded floor but leaves both
@@ -5851,14 +5849,14 @@ fn bif_process_info(
     }
 }
 
-/// Serve a SINGLE `process_info/2` key from the layer-6 process table.
+/// Serve one `process_info/2` key through scoped resident operations.
 ///
 /// Deliberate, narrow seam for the interpreter's `process_info(self(), [...])`
 /// list-form intercept: the interp serves the keys whose values live at layer 7
 /// (`dictionary` + the exec-state keys, read from `ProcessImpl`) and delegates
 /// the remaining keys (registered_name, links, status, heap_size, ...) here.
-/// This exposes the per-key body WITHOUT routing through `BifTable::dispatch`
-/// (no reduction accounting -- the caller already charges the list as one BIF),
+/// This exposes the per-key body without routing through `BifTable::dispatch`
+/// (no reduction accounting; the caller already charges the list as one BIF),
 /// while keeping the macro-generated `bif_process_info_inner` module-private per
 /// the `_inner` convention.
 ///
@@ -7578,8 +7576,8 @@ fn bif_erts_internal_group_leader_2(
 ///   establishes the link/monitor and the reverse `DOP_EXIT` /
 ///   `DOP_MONITOR_P_EXIT` are never sent, so the initiator's `[link, monitor]`
 ///   `{'EXIT', ...}` / `{'DOWN', ...}` never arrive.
-/// - Queues a `PendingDistSpawnRequest` on the process table for the daemon's
-///   `flush_pending_dist_spawn_requests` to drain and emit as
+/// - Queues a `PendingDistSpawnRequest` in ProcessState's outbound distribution
+///   authority for the daemon to drain and emit as
 ///   `DOP_SPAWN_REQUEST`.
 /// - Returns the tag-dependent result that OTP's `erlang.erl` wrappers expect:
 ///   a **bare `Ref`** for `Tag == spawn_request` (the `spawn_request/4,5` body

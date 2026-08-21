@@ -176,13 +176,15 @@ fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> DreamRef {
     // fire-time delivery. The dest/msg content is irrelevant to the access path.
     let dest = OffHeapTerm::detach(&Term::from(0i64));
     let payload = OffHeapTerm::detach(&Term::from(0i64));
-    scheds[SCHED_B].process_table_mut().timers_mut().start(
-        now,
-        delay_ms,
-        dest,
-        payload,
-        dreamvm_timer::DeliveryKind::Wrapped,
-    )
+    scheds[SCHED_B].test_with_resident_ops(|residents| {
+        residents.start_timer(
+            now,
+            delay_ms,
+            dest,
+            payload,
+            dreamvm_timer::DeliveryKind::Wrapped,
+        )
+    })
 }
 
 /// Spawn `do_op/1` on scheduler A with the ref arg; drive both schedulers until A
@@ -240,11 +242,11 @@ fn read_timer_finds_sibling_armed_timer() {
 
     // Non-destructive: the timer is still live in B's wheel.
     assert!(
-        scheds[SCHED_B]
-            .process_table()
-            .timers()
-            .read(&timer_ref, dreamvm_timer::now_ms())
-            .is_some(),
+        scheds[SCHED_B].test_with_resident_ops(|residents| {
+            residents
+                .access_local_timer(&timer_ref, dreamvm_timer::now_ms(), false)
+                .is_some()
+        }),
         "read_timer must not remove the sibling-armed timer"
     );
 }
@@ -257,9 +259,12 @@ fn cancel_timer_removes_sibling_armed_timer() {
     let delay = 60_000;
     let timer_ref = arm_on_b(&mut scheds, delay);
 
-    assert_eq!(
-        scheds[SCHED_B].process_table().timers().len(),
-        1,
+    assert!(
+        scheds[SCHED_B].test_with_resident_ops(|residents| {
+            residents
+                .access_local_timer(&timer_ref, dreamvm_timer::now_ms(), false)
+                .is_some()
+        }),
         "the timer is armed in B's wheel before the cancel"
     );
 
@@ -278,12 +283,14 @@ fn cancel_timer_removes_sibling_armed_timer() {
     // The timer was removed from B's wheel -> it will NOT fire. Firing the wheel
     // past the (now-cancelled) deadline yields zero deliveries.
     assert!(
-        scheds[SCHED_B].process_table().timers().is_empty(),
+        scheds[SCHED_B].test_with_resident_ops(|residents| {
+            residents
+                .access_local_timer(&timer_ref, dreamvm_timer::now_ms(), false)
+                .is_none()
+        }),
         "cancel_timer must remove the sibling-armed timer from its wheel"
     );
-    let fired = scheds[SCHED_B]
-        .process_table_mut()
-        .expire_timers(dreamvm_timer::now_ms() + delay + 1);
+    let fired = scheds[SCHED_B].test_expire_timers(dreamvm_timer::now_ms() + delay + 1);
     assert_eq!(
         fired, 0,
         "a cancelled sibling-armed timer must NOT fire (it was removed cross-scheduler)"
@@ -300,13 +307,15 @@ fn read_timer_local_same_scheduler_fast_path() {
     // Arm on scheduler A (the caller's own scheduler).
     let dest = OffHeapTerm::detach(&Term::from(0i64));
     let payload = OffHeapTerm::detach(&Term::from(0i64));
-    let timer_ref = scheds[SCHED_A].process_table_mut().timers_mut().start(
-        now,
-        delay,
-        dest,
-        payload,
-        dreamvm_timer::DeliveryKind::Wrapped,
-    );
+    let timer_ref = scheds[SCHED_A].test_with_resident_ops(|residents| {
+        residents.start_timer(
+            now,
+            delay,
+            dest,
+            payload,
+            dreamvm_timer::DeliveryKind::Wrapped,
+        )
+    });
     // The ref encodes arming-home A (scheduler 0) == the caller's home -> local.
     assert_eq!(dreamvm_timer::arming_home_of_ref(&timer_ref), Some(SCHED_A));
 
@@ -355,24 +364,28 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
 
     // The timer was cancelled on B's wheel.
     assert!(
-        scheds[SCHED_B].process_table().timers().is_empty(),
+        scheds[SCHED_B].test_with_resident_ops(|residents| {
+            residents
+                .access_local_timer(&timer_ref, dreamvm_timer::now_ms(), false)
+                .is_none()
+        }),
         "async cancel_timer must remove the sibling-armed timer"
     );
 
     // A received `{cancel_timer, Ref, RemainingMs}` (RemainingMs a positive int).
-    let a_proc = scheds[SCHED_A]
-        .process_table()
-        .get(&a)
+    let got = scheds[SCHED_A]
+        .test_with_resident(&a, |a_proc| {
+            a_proc.inbox.message_iter().any(|m| {
+                let ReprView::Tuple(t) = m.view() else {
+                    return false;
+                };
+                t.len() == 3
+                    && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(x)) if x.atom().as_str() == "cancel_timer")
+                    && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(rr)) if rr == &timer_ref)
+                    && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(ms)) if ms > 0)
+            })
+        })
         .expect("caller A still alive (parked in receive)");
-    let got = a_proc.inbox.message_iter().any(|m| {
-        let ReprView::Tuple(t) = m.view() else {
-            return false;
-        };
-        t.len() == 3
-            && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(x)) if x.atom().as_str() == "cancel_timer")
-            && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(rr)) if rr == &timer_ref)
-            && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(ms)) if ms > 0)
-    });
     assert!(
         got,
         "async cancel_timer/2 must deliver {{cancel_timer, Ref, RemainingMs}} to the \

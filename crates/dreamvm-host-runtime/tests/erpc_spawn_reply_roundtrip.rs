@@ -7,8 +7,8 @@
 //!
 //! The full seam against the REAL pieces, no mocks:
 //!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so C2's
-//!   `drain_host_ops` runs end-to-end, applying the widened
+//! - a real `dreamvm_sched::Scheduler` owning its resident Store and process
+//!   services (so host-operation delivery runs end to end, applying the
 //!   `HostOp::SpawnReply { requester }` onto `pending_dist_spawn_req_replies`);
 //! - the real erly `erly_erpc_host_tokio::ErpcHost` decoding the erpc MFA,
 //!   allocating the work pid, dispatching the handler, and replying via the
@@ -34,8 +34,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedErpcHost};
 use dreamvm_process::SpawnOpts;
-use dreamvm_rust_process::spawn_rust_process;
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{SpawnMfa, SpawnOpts as ErpcSpawnOpts, SpawnRequest};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -107,9 +106,12 @@ fn erpc_spawn_reply_retains_requester_and_independent_carrying_peer() {
     // handler). spawn_rust_process gives us the supervisor pid + the handle the
     // drive task's lifecycle hangs off of.
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
-    let (supervisor_pid, _host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .expect("test process capacity");
+    let supervisor_pid = sched
+        .admit_root_rust_host(
+            supervised,
+            RootRustHostConfig::new(SpawnOpts::default(), "erpc-spawn-reply"),
+        )
+        .expect("test process capacity");
 
     // The handler: return a fixed atom result. (The result is delivered as an
     // exit signal to the monitored work pid; this test asserts the SPAWN_REPLY
@@ -192,9 +194,7 @@ fn poll_for_spawn_reply(
 ) -> dreamvm_process::PendingDistSpawnReply {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let mut replies = sched
-            .process_table_mut()
-            .take_pending_dist_spawn_req_replies();
+        let mut replies = sched.dist_outbox().take_spawn_replies();
         if let Some(reply) = replies.pop() {
             assert!(
                 replies.is_empty(),

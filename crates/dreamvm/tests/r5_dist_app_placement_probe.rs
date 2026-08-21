@@ -191,58 +191,47 @@ fn decode_placement(value: &Term) -> (bool, bool) {
 /// Boot the real AC + kernel, preload the R5 app + driver, and run the driver
 /// in `mode` (`primary` or `standby`). Returns `(running, sup_registered)`.
 fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-    let script = make_kernel_boot_script(packed_kernel);
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .expect("kernel boot must succeed before the placement probe");
-
-    // Preload the driver + the R5 app modules. dreamvm_dist_ac is auto-preloaded
-    // by Scheduler::new (a dreamvm-sched embedded fixture).
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "r5_dist_app_driver",
-        dreamvm_test_fixtures::fixture_bytes("r5_dist_app_driver"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r5_dist_app",
-        dreamvm_test_fixtures::fixture_bytes("r5_dist_app"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r5_dist_app_sup",
-        dreamvm_test_fixtures::fixture_bytes("r5_dist_app_sup"),
-    );
-    preload_bytes(
-        &mut sched,
-        "r5_dist_app_server",
-        dreamvm_test_fixtures::fixture_bytes("r5_dist_app_server"),
-    );
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let mode_atom = Term::atom_indexed(sched.atom_table().intern(mode).expect("intern mode"));
-
-    let mode_atom = dreamvm_term::OffHeapTerm::detach(&mode_atom);
     let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name(format!("r5-placement-{mode}"))
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let script = make_kernel_boot_script(packed_kernel);
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .expect("kernel boot must succeed before the placement probe");
+
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "r5_dist_app_driver",
+                    dreamvm_test_fixtures::fixture_bytes("r5_dist_app_driver"),
+                );
+                for fixture in ["r5_dist_app", "r5_dist_app_sup", "r5_dist_app_server"] {
+                    preload_bytes(
+                        &mut sched,
+                        fixture,
+                        dreamvm_test_fixtures::fixture_bytes(fixture),
+                    );
+                }
+
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
+                let mode_atom =
+                    Term::atom_indexed(sched.atom_table().intern(mode).expect("intern mode"));
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![mode_atom.into_term()],
+                        args: vec![mode_atom],
                     },
                     SpawnOpts::default(),
                 );

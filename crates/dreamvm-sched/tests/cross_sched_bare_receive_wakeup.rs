@@ -9,8 +9,8 @@
 //! 1. **Sender side (the "poke").** A `!` / `erlang:send` to a sibling-owned pid
 //!    resolves the target's home (`home_is_local` -> false) and routes a
 //!    `CrossSchedSignal::Send` onto that scheduler's inbox via
-//!    `ProcessTable::try_route_cross_sched` (`deliver_send`'s cross-scheduler
-//!    arm), which pokes the destination's `sched_inbox_notify`.
+//!    callback-backed resident delivery (`deliver_send`'s cross-scheduler arm),
+//!    which pokes the destination's `sched_inbox_notify`.
 //! 2. **Receiver side (the "park-honor").** The owning scheduler drains the
 //!    inbox at its slot boundary (`drain_scheduler_inbox`), delivers the message
 //!    into the parked target's mailbox, pushes it onto `pending_wakeups`, and the
@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term, VmIdentityDomain};
 use erly_symbols::Atom;
@@ -184,36 +184,35 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     );
 
     // Each process lives on its own scheduler only.
-    assert!(scheds[SCHED_P].process_table().get(&p_erly).is_some());
-    assert!(scheds[SCHED_P].process_table().get(&q_erly).is_none());
-    assert!(scheds[SCHED_Q].process_table().get(&q_erly).is_some());
-    assert!(scheds[SCHED_Q].process_table().get(&p_erly).is_none());
+    assert!(scheds[SCHED_P].test_contains_resident(&p_erly));
+    assert!(!scheds[SCHED_P].test_contains_resident(&q_erly));
+    assert!(scheds[SCHED_Q].test_contains_resident(&q_erly));
+    assert!(!scheds[SCHED_Q].test_contains_resident(&p_erly));
 
     // Pre-send: P is parked on its bare receive with an empty mailbox.
-    {
-        let p_proc = scheds[SCHED_P]
-            .process_table()
-            .get(&p_erly)
-            .expect("P on sched 0");
-        assert_eq!(
-            p_proc.status,
-            ProcessStatus::Waiting,
-            "P must be parked on its bare receive before the send"
-        );
-        assert!(
-            p_proc.inbox.message_is_empty(),
-            "P's mailbox must be empty before the send"
-        );
-    }
+    scheds[SCHED_P]
+        .test_with_resident(&p_erly, |p_proc| {
+            assert_eq!(
+                p_proc.status,
+                ProcessStatus::Waiting,
+                "P must be parked on its bare receive before the send"
+            );
+            assert!(
+                p_proc.inbox.message_is_empty(),
+                "P's mailbox must be empty before the send"
+            );
+        })
+        .expect("P on sched 0");
 
     // Q (scheduler 1) sends P (scheduler 0) a plain message. `deliver_send` is the
     // single source of truth for `!` / `erlang:send`; the cross-scheduler arm
-    // routes onto scheduler 0's inbox (it does NOT touch scheduler 0's table here)
+    // routes onto scheduler 0's inbox (it does not touch scheduler 0's Store here)
     // and returns the resolved target.
     let payload = Term::atom_indexed(atom_idx("cross_sched_wake"));
     let routed = scheds[SCHED_Q]
-        .process_table_mut()
-        .deliver_send(&q_erly, &Term::pid(p_erly.clone()), &payload, true)
+        .test_with_resident_ops(|residents| {
+            residents.deliver_send(&q_erly, &Term::pid(p_erly.clone()), &payload, true)
+        })
         .expect("deliver_send resolves the target");
     assert_eq!(
         routed.as_ref(),
@@ -223,23 +222,21 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 
     // The message went through the cross-scheduler inbox: scheduler 0 has not run,
     // so P is still parked with an empty mailbox (no bare local-table delivery).
-    {
-        let p_proc = scheds[SCHED_P]
-            .process_table()
-            .get(&p_erly)
-            .expect("P on sched 0");
-        assert_eq!(
-            p_proc.status,
-            ProcessStatus::Waiting,
-            "the cross-scheduler send must not deliver into P's table directly; \
+    scheds[SCHED_P]
+        .test_with_resident(&p_erly, |p_proc| {
+            assert_eq!(
+                p_proc.status,
+                ProcessStatus::Waiting,
+                "the cross-scheduler send must not deliver into P's Store directly; \
              P stays parked until its owning scheduler drains the inbox"
-        );
-        assert!(
-            p_proc.inbox.message_is_empty(),
-            "the message must sit in scheduler 0's cross-scheduler inbox, not yet \
+            );
+            assert!(
+                p_proc.inbox.message_is_empty(),
+                "the message must sit in scheduler 0's cross-scheduler inbox, not yet \
              in P's mailbox, until scheduler 0 runs"
-        );
-    }
+            );
+        })
+        .expect("P on sched 0");
 
     // Scheduler 0 runs: drains its inbox, delivers + wakes P, P runs and consumes
     // the message, returning it as its normal-exit value.
@@ -264,8 +261,8 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 /// cap. The real routed send must poke `sched_inbox_notify` and return well
 /// before that cap. OTP's corresponding route wakes `scheduler_wait` through
 /// `smp_notify_inc_runq` and `erts_sched_finish_poke`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_owner_park_wakes_on_actual_sibling_route() {
+#[test]
+fn idle_owner_park_wakes_on_actual_sibling_route() {
     use std::time::{Duration, Instant};
 
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -284,51 +281,102 @@ async fn idle_owner_park_wakes_on_actual_sibling_route() {
         }),
     );
     let mut scheds = set.into_schedulers();
+    let owner = scheds.remove(SCHED_P);
+    let sibling = scheds.remove(0);
 
-    let victim = spawn_parked_receiver(&mut scheds[SCHED_P], "parked_event_victim");
-    placement.lock().unwrap().insert(
-        local_pid_key(&victim, scheds[SCHED_P].vm_identity_domain()),
-        SCHED_P,
-    );
-    let sender = spawn_parked_receiver(&mut scheds[SCHED_Q], "parked_event_sender");
-    placement.lock().unwrap().insert(
-        local_pid_key(&sender, scheds[SCHED_Q].vm_identity_domain()),
-        SCHED_Q,
-    );
-
-    let mut owner = scheds.remove(SCHED_P);
-    let mut sibling = scheds.remove(0);
-    let runtime = tokio::runtime::Handle::current();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let parked = tokio::task::spawn_blocking(move || {
+    let (victim_tx, victim_rx) = std::sync::mpsc::channel();
+    let (owner_go_tx, owner_go_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let owner_placement = Arc::clone(&placement);
+    let parked = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("owner runtime");
         let _runtime = runtime.enter();
+        let mut owner = owner;
+        let victim = spawn_parked_receiver(&mut owner, "parked_event_victim");
+        let victim_key = local_pid_key(&victim, owner.vm_identity_domain());
+        owner_placement.lock().unwrap().insert(victim_key, SCHED_P);
+        victim_tx
+            .send(victim.clone())
+            .expect("coordinator receives victim pid");
+        owner_go_rx.recv().expect("coordinator releases owner park");
         let started = Instant::now();
-        started_tx.send(()).expect("test observes park start");
+        started_tx
+            .send(())
+            .expect("coordinator observes park start");
         owner.park_for_io_public(2_000);
-        (owner, started.elapsed())
+        let elapsed = started.elapsed();
+        let value = run_until_exit_value(&mut owner, &victim);
+        let consumed_exact_message = matches!(
+            value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "park_event_wake"
+        );
+        assert!(!owner.test_contains_resident(&victim));
+        assert_eq!(owner.migration_override().get(&victim), None);
+        owner_placement.lock().unwrap().remove(&victim_key);
+        drop(owner);
+        (elapsed, consumed_exact_message)
     });
 
-    started_rx.await.expect("owner entered its park task");
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let payload = Term::atom_indexed(atom_idx("park_event_wake"));
-    let routed = sibling
-        .process_table_mut()
-        .deliver_send(&sender, &Term::pid(victim.clone()), &payload, true)
-        .expect("sibling send has a valid target");
-    assert_eq!(routed, Some(victim.clone()));
+    let victim = victim_rx.recv().expect("owner publishes victim pid");
+    let (sibling_ready_tx, sibling_ready_rx) = std::sync::mpsc::channel();
+    let (send_go_tx, send_go_rx) = std::sync::mpsc::channel();
+    let sibling_placement = Arc::clone(&placement);
+    let routed_victim = victim.clone();
+    let sender_worker = std::thread::spawn(move || {
+        let mut sibling = sibling;
+        let sender = spawn_parked_receiver(&mut sibling, "parked_event_sender");
+        let sender_key = local_pid_key(&sender, sibling.vm_identity_domain());
+        sibling_placement
+            .lock()
+            .unwrap()
+            .insert(sender_key, SCHED_Q);
+        sibling_ready_tx
+            .send(())
+            .expect("coordinator observes sibling readiness");
+        send_go_rx
+            .recv()
+            .expect("coordinator releases sibling send");
+        let payload = Term::atom_indexed(atom_idx("park_event_wake"));
+        let routed = sibling
+            .test_with_resident_ops(|residents| {
+                residents.deliver_send(&sender, &Term::pid(routed_victim.clone()), &payload, true)
+            })
+            .expect("sibling send has a valid target");
+        sibling.terminate_process(&sender, ExitReason::Kill);
+        assert!(!sibling.test_contains_resident(&sender));
+        assert_eq!(sibling.migration_override().get(&sender), None);
+        sibling_placement.lock().unwrap().remove(&sender_key);
+        drop(sibling);
+        routed
+    });
 
-    let (mut owner, elapsed) = tokio::time::timeout(Duration::from_millis(1_000), parked)
-        .await
-        .expect("the inbox notify must beat the two-second park cap")
-        .expect("owner park task must not panic");
+    sibling_ready_rx
+        .recv()
+        .expect("sibling has parked its sender");
+    owner_go_tx.send(()).expect("owner begins its idle park");
+    started_rx.recv().expect("owner entered its park");
+    std::thread::sleep(Duration::from_millis(20));
+    send_go_tx
+        .send(())
+        .expect("sibling sends after owner parks");
+    assert_eq!(
+        sender_worker.join().expect("sibling owner thread joins"),
+        Some(victim.clone())
+    );
+
+    let (elapsed, consumed_exact_message) =
+        parked.join().expect("owner park thread must not panic");
     assert!(
         elapsed < Duration::from_millis(1_000),
         "the routed sibling event took {elapsed:?} to wake its owner"
     );
-
-    let value = run_until_exit_value(&mut owner, &victim);
     assert!(
-        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "park_event_wake"),
+        consumed_exact_message,
         "the woken owner must apply the exact routed event"
     );
+    assert!(placement.lock().unwrap().is_empty());
 }

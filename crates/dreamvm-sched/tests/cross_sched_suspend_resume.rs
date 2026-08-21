@@ -6,10 +6,10 @@
 //! At the N=CPU default a debugger / `dbg` / `int` process homed on scheduler A
 //! suspends a process homed on a SIBLING scheduler B. The per-suspender suspend
 //! COUNT lives on the target's `Process` record (`Process::suspenders`), which is
-//! only mutable under B's owning-scheduler `&mut`. Pre-fix, `suspend_process/1`
-//! looked the target up in A's own per-scheduler table, MISSED the sibling-owned
-//! record, and raised `badarg` (`is_alive` is false for a non-resident pid) --
-//! C BEAM returns `true` and actually suspends the process. A latent correctness
+//! only mutable under B's owning-scheduler callback. Before the fix,
+//! `suspend_process/1` looked the target up in A's Store, missed the
+//! sibling-owned record, and raised `badarg` because `is_alive` was false for a
+//! non-resident pid. C BEAM returns `true` and actually suspends the process. A latent correctness
 //! bug in the N=CPU default.
 //!
 //! # The primitive
@@ -18,8 +18,8 @@
 //! the suspender registers a per-`req_ref` reply slot (`introspect_reply_waiters`)
 //! and routes a `CrossSchedSignal::SuspendProcess` / `ResumeProcess` to the
 //! target's home, then TRAPS; the owner applies the suspend / resume against its
-//! own table under its `&mut` (the SAME `ProcessTable::suspend_target` /
-//! `resume_target` the local path uses) and routes a `CrossSchedSignal::
+//! exact Store resident through the same callback operations the local path
+//! uses, then routes a `CrossSchedSignal::
 //! IntrospectReply` back; A's drain fills the slot and the trapped suspender
 //! resumes with the boolean. A dequeue-time skip of `Suspended` targets holds a
 //! suspended sibling off the CPU so it stops progressing until resumed.
@@ -309,8 +309,9 @@ fn drive_step(scheds: &mut [Scheduler], a: &DreamPid) -> Step {
             let _ = sched.run_one();
         }
         // Parked at a receive checkpoint: Waiting and no pending trap.
-        if let Some(p) = scheds[SCHED_A].process_table().get(a)
-            && p.status == ProcessStatus::Waiting
+        if scheds[SCHED_A]
+            .test_with_resident(a, |p| p.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
         {
             return Step::Parked;
         }
@@ -322,7 +323,7 @@ fn drive_step(scheds: &mut [Scheduler], a: &DreamPid) -> Step {
 /// `receive` checkpoint.
 fn send_go(scheds: &mut [Scheduler], a: &DreamPid) {
     let go = Term::atom(Atom::from_utf8(b"go").expect("ascii atom"));
-    scheds[SCHED_A].process_table_mut().deliver_external(a, go);
+    scheds[SCHED_A].test_with_resident_ops(|residents| residents.deliver_external(a, go));
 }
 
 fn is_atom_named(t: &Term, name: &str) -> bool {
@@ -331,19 +332,14 @@ fn is_atom_named(t: &Term, name: &str) -> bool {
 
 fn status_of(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
     sched
-        .process_table()
-        .get(pid)
+        .test_with_resident(pid, |process| process.status.clone())
         .expect("target still resident")
-        .status
-        .clone()
 }
 
 fn reductions_of(sched: &Scheduler, pid: &DreamPid) -> u64 {
     sched
-        .process_table()
-        .get(pid)
+        .test_with_resident(pid, |process| process.reductions)
         .expect("target still resident")
-        .reductions
 }
 
 /// Headline: A on scheduler 0 suspends B (a spinner) homed on scheduler 1; B
@@ -373,12 +369,12 @@ fn suspend_then_resume_of_sibling_halts_and_releases() {
     send_go(&mut scheds, &a);
     assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
 
-    // B is now Suspended in its owner's table -- the authoritative "halted"
-    // observable (pre-fix this raised badarg on A instead).
+    // B is now Suspended in its owner's Store, the authoritative "halted"
+    // observable. Before the fix this raised badarg on A instead.
     assert_eq!(
         status_of(&scheds[SCHED_B], &b),
         ProcessStatus::Suspended,
-        "sibling B must be Suspended in its owner's table after a cross-sched suspend"
+        "sibling B must be Suspended in its owner's Store after a cross-sched suspend"
     );
 
     // B does not progress: drive scheduler 1 hard; reductions stay frozen (a
@@ -538,9 +534,7 @@ fn sibling_suspend_released_when_suspender_exits() {
         let _ = scheds[SCHED_A].run_one();
         let _ = scheds[SCHED_B].run_one();
         if scheds[SCHED_B]
-            .process_table()
-            .get(&b)
-            .map(|p| p.status != ProcessStatus::Suspended)
+            .test_with_resident(&b, |p| p.status != ProcessStatus::Suspended)
             .unwrap_or(false)
         {
             break;

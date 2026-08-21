@@ -145,14 +145,12 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
 
     // Install [procs | extra_flag] + tracer on the parent/linker before it runs.
     let flags = trace_flags::TRACE_PROCS | extra_flag;
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&root_pid)
-            .expect("root exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&root_pid, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("root exists");
     // NOTE: procs events (spawn / register / unregister / exit) gate purely on
     // the PCB `trace_flags` + tracer (`process_trace_pair`), NOT on the global
     // session `tracees` map -- so this oracle does NOT touch `vm.trace`. That
@@ -171,11 +169,8 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
     }
 
     sched
-        .process_table_mut()
-        .get(&tracer_pid)
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
 }
 
 /// Extract `(tracee_pid, name_atom)` for every `register` event in the tracer

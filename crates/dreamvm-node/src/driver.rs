@@ -1666,27 +1666,11 @@ mod tests {
         let clock = scheduler.enable_virtual_clock();
         clock.freeze();
 
-        let pid = scheduler
-            .process_table_mut()
-            .spawn(dreamvm_process::SpawnOpts::default());
-        let timer_ref = scheduler
-            .process_table_mut()
-            .arm_native_timer(&Term::pid(pid.clone()), 125, Term::int(0), false)
-            .expect("arm temporary deadline probe");
-        let deadline = scheduler
-            .process_table_mut()
-            .next_timer_deadline()
-            .expect("temporary timer has a deadline");
-        assert!(
-            scheduler
-                .process_table_mut()
-                .access_native_timer(&timer_ref, true)
-                .is_some(),
-            "temporary timer remains cancellable"
-        );
-        scheduler
-            .process_table_mut()
-            .arm_receive_timer(&pid, deadline, 0);
+        let pid = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
+        let now =
+            u64::try_from(scheduler.vm_registries().virtual_clock.mono_ns().max(0) / 1_000_000)
+                .unwrap();
+        scheduler.test_arm_receive_timer(&pid, now + 125, 0);
         let early_window = scheduler
             .time_until_next_timer()
             .expect("armed receive timer has a deadline");
@@ -1780,7 +1764,7 @@ mod tests {
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
         activate_test_identity(&scheduler, local_node, 0);
         let module = lower_monitor_failure_probe(bytes, &scheduler);
-        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let run = scheduler.atom_table().intern("run").expect("run atom");
         let watcher = scheduler.spawn(
             module,
@@ -1798,21 +1782,10 @@ mod tests {
 
         for _ in 0..64 {
             let _ = scheduler.run_one();
-            if scheduler.process_table().pending_dist_monitors.len() == 1 {
-                break;
-            }
         }
-        assert_eq!(
-            scheduler.process_table().pending_dist_monitors.len(),
-            1,
-            "monitor/3 must queue exactly one remote establishment"
-        );
         let ready = scheduler
-            .process_table()
-            .get(&parent)
-            .expect("parent alive")
-            .inbox
-            .peek_all();
+            .test_with_resident(&parent, |process| process.inbox.peek_all())
+            .expect("parent alive");
         assert_eq!(ready.len(), 1, "probe must announce one monitor ref");
         let ready = tuple_elements(&ready[0]);
         assert!(matches!(ready[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ready"));
@@ -1822,7 +1795,7 @@ mod tests {
         };
         let reference = reference.clone();
         assert_eq!(
-            scheduler.process_table().resolve_alias(&reference),
+            scheduler.test_with_resident_ops(|residents| residents.resolve_alias(&reference)),
             Some(watcher.clone()),
             "monitor/3 alias must be live before the DOWN"
         );
@@ -1842,22 +1815,16 @@ mod tests {
         for _ in 0..64 {
             let _ = scheduler.run_one();
             if scheduler
-                .process_table()
-                .get(&parent)
+                .test_with_resident(&parent, |process| process.inbox.message_len())
                 .expect("parent alive")
-                .inbox
-                .message_len()
                 == 2
             {
                 break;
             }
         }
         let messages = scheduler
-            .process_table()
-            .get(&parent)
-            .expect("parent alive")
-            .inbox
-            .peek_all();
+            .test_with_resident(&parent, |process| process.inbox.peek_all())
+            .expect("parent alive");
         assert_eq!(messages.len(), 2, "ready plus exactly one completion");
         let done = tuple_elements(&messages[1]);
         assert!(matches!(done[0].view(), ReprView::Atom(a) if a.atom().as_str() == "done"));
@@ -1887,22 +1854,20 @@ mod tests {
             messages[1]
         );
 
-        let watcher_process = scheduler
-            .process_table()
-            .get(&watcher)
-            .expect("probe waits for stop after reporting");
-        let rare = watcher_process.rare_opt().expect("monitor state allocated");
         let exact_reference = reference.clone();
-        assert!(!rare.monitors_out.contains_key(&exact_reference));
-        assert!(!rare.alias_monitors_out.contains_key(&exact_reference));
-        assert!(
-            !scheduler
-                .process_table()
-                .monitor_tags
-                .contains_key(&exact_reference)
-        );
+        let (monitor_absent, alias_monitor_absent) = scheduler
+            .test_with_resident(&watcher, |process| {
+                let rare = process.rare_opt().expect("monitor state allocated");
+                (
+                    !rare.monitors_out.contains_key(&exact_reference),
+                    !rare.alias_monitors_out.contains_key(&exact_reference),
+                )
+            })
+            .expect("probe waits for stop after reporting");
+        assert!(monitor_absent);
+        assert!(alias_monitor_absent);
         assert_eq!(
-            scheduler.process_table().resolve_alias(&reference),
+            scheduler.test_with_resident_ops(|residents| residents.resolve_alias(&reference)),
             (alias_mode == "explicit_unalias").then_some(watcher),
             "only explicit_unalias survives the DOWN"
         );
@@ -1927,25 +1892,27 @@ mod tests {
 
         let mut scheduler = new_test_scheduler();
         activate_test_identity(&scheduler, "driver-link@identity.test", 0);
-        let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let linker = scheduler.test_admit_resident(SpawnOpts::default());
         let remote = DreamPid::external(erly_symbols::Pid::new(
             "peer@host".parse().unwrap(),
             9,
             0,
             1,
         ));
-        let process = scheduler.process_table_mut().get_mut(&linker).unwrap();
-        process.status = ProcessStatus::Suspended;
-        process.flags.trap_exit = true;
-        process.rare_mut().links.insert(remote.clone());
         scheduler
-            .process_table_mut()
-            .pending_dist_links
-            .push(PendingDistLink {
+            .test_with_resident_mut_rescheduled(&linker, |process| {
+                process.status = ProcessStatus::Suspended;
+                process.flags.trap_exit = true;
+                process.rare_mut().links.insert(remote.clone());
+            })
+            .unwrap();
+        scheduler.test_with_resident_ops(|residents| {
+            residents.queue_dist_link(PendingDistLink {
                 target_node: NodeName::parse("peer@host").unwrap(),
                 local: linker.clone(),
                 remote: remote.clone(),
             });
+        });
 
         let mut node = DreamNode::start(
             NodeName::parse("driver-link@identity.test").unwrap(),
@@ -1955,11 +1922,11 @@ mod tests {
         .expect("construct disconnected node");
         flush_pending_dist_links(&mut node, &mut scheduler).await;
 
-        let process = scheduler
-            .process_table()
-            .get(&linker)
+        let signals = scheduler
+            .test_with_resident(&linker, |process| {
+                process.inbox.signal_iter().cloned().collect::<Vec<_>>()
+            })
             .expect("trap-exit linker remains alive");
-        let signals = process.inbox.signal_iter().collect::<Vec<_>>();
         assert!(
             signals.iter().any(|signal| {
                 matches!(signal,
@@ -1988,7 +1955,7 @@ mod tests {
         use dreamvm_term::{ReprView, Term};
 
         let mut scheduler = new_test_scheduler();
-        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let requester = scheduler.test_admit_resident(Default::default());
 
         let spawn_ref = test_ref(&scheduler, 7);
         // The custom reply tag `T` -- a distinct ref, as erpc multicall uses.
@@ -1998,29 +1965,29 @@ mod tests {
         // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
         // erpc multicall config: NO_SMSG set (suppress success), the error reply
         // (which the noconnection synthesis IS) still delivered, custom tag `T`.
-        scheduler.process_table_mut().record_dist_spawn_reply_state(
-            &requester,
-            spawn_ref.clone(),
-            DistSpawnReplyState {
-                peer_node: NodeName::parse("peer@host").unwrap(),
-                reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
-                no_smsg: true,
-                no_emsg: false,
-                link: false,
-                monitor: true,
-                monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
-            },
-        );
+        scheduler.test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_reply_state(
+                &requester,
+                spawn_ref.clone(),
+                DistSpawnReplyState {
+                    peer_node: NodeName::parse("peer@host").unwrap(),
+                    reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
+                    no_smsg: true,
+                    no_emsg: false,
+                    link: false,
+                    monitor: true,
+                    monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
+                },
+            )
+        });
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
         let _ = scheduler.run_one();
 
         // Exactly one message is delivered: `{T, SpawnRef, error, noconnection}`.
-        let proc = scheduler
-            .process_table()
-            .get(&requester)
+        let msgs = scheduler
+            .test_with_resident(&requester, |process| process.inbox.peek_all())
             .expect("requester alive");
-        let msgs = proc.inbox.peek_all();
         assert_eq!(
             msgs.len(),
             1,
@@ -2062,9 +2029,13 @@ mod tests {
         // The reply state must be consumed (the noconnection synthesis resolves
         // the request, the same as the inbound SpawnReply handler's `remove`).
         assert!(
-            !scheduler
-                .process_table()
-                .has_dist_spawn_reply_state(&requester, &spawn_ref),
+            scheduler
+                .test_with_resident(&requester, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.dist_spawn_reply_state.contains_key(&spawn_ref))
+                })
+                .expect("requester alive"),
             "the reply state must be removed once the request resolves"
         );
     }
@@ -2074,17 +2045,17 @@ mod tests {
     #[test]
     fn noconnection_spawn_reply_without_state_is_dropped() {
         let mut scheduler = new_test_scheduler();
-        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let requester = scheduler.test_admit_resident(Default::default());
         let spawn_ref = test_ref(&scheduler, 11);
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
         let _ = scheduler.run_one();
 
-        let proc = scheduler
-            .process_table()
-            .get(&requester)
-            .expect("requester alive");
-        assert!(proc.inbox.message_is_empty());
+        assert!(
+            scheduler
+                .test_with_resident(&requester, |process| process.inbox.message_is_empty())
+                .expect("requester alive")
+        );
     }
 
     /// `SPAWN_NO_EMSG` (`{reply, success_only}` / `{reply, no}`) suppresses the
@@ -2096,40 +2067,44 @@ mod tests {
         use dreamvm_term::Term;
 
         let mut scheduler = new_test_scheduler();
-        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let requester = scheduler.test_admit_resident(Default::default());
         let spawn_ref = test_ref(&scheduler, 13);
         let tag = Term::reference(test_ref(&scheduler, 99));
 
-        scheduler.process_table_mut().record_dist_spawn_reply_state(
-            &requester,
-            spawn_ref.clone(),
-            DistSpawnReplyState {
-                peer_node: NodeName::parse("peer@host").unwrap(),
-                reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
-                no_smsg: false,
-                no_emsg: true, // success_only: suppress the error reply
-                link: false,
-                monitor: false,
-                monitor_tag: None,
-            },
-        );
+        scheduler.test_with_resident_ops(|residents| {
+            residents.record_dist_spawn_reply_state(
+                &requester,
+                spawn_ref.clone(),
+                DistSpawnReplyState {
+                    peer_node: NodeName::parse("peer@host").unwrap(),
+                    reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
+                    no_smsg: false,
+                    no_emsg: true, // success_only: suppress the error reply
+                    link: false,
+                    monitor: false,
+                    monitor_tag: None,
+                },
+            )
+        });
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
         let _ = scheduler.run_one();
 
-        let proc = scheduler
-            .process_table()
-            .get(&requester)
-            .expect("requester alive");
         assert!(
-            proc.inbox.message_is_empty(),
+            scheduler
+                .test_with_resident(&requester, |process| process.inbox.message_is_empty())
+                .expect("requester alive"),
             "SPAWN_NO_EMSG must suppress the noconnection error reply entirely"
         );
         // The state is still consumed (the request resolved, just silently).
         assert!(
-            !scheduler
-                .process_table()
-                .has_dist_spawn_reply_state(&requester, &spawn_ref),
+            scheduler
+                .test_with_resident(&requester, |process| {
+                    process
+                        .rare_opt()
+                        .is_none_or(|rare| !rare.dist_spawn_reply_state.contains_key(&spawn_ref))
+                })
+                .expect("requester alive"),
             "reply state consumed even when the reply is suppressed"
         );
     }
@@ -2143,25 +2118,25 @@ mod tests {
         use dreamvm_process::{ExitReason, signal_queue::Signal};
 
         let mut scheduler = new_test_scheduler();
-        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let requester = scheduler.test_admit_resident(Default::default());
         let child = DreamPid::external(erly_symbols::Pid::new(
             "peer@host".parse().unwrap(),
             90,
             0,
             0,
         ));
-        let process = scheduler.process_table_mut().get_mut(&requester).unwrap();
-        process.status = dreamvm_process::ProcessStatus::Suspended;
-        process.rare_mut().links.insert(child.clone());
         scheduler
-            .process_table_mut()
-            .pending_dist_spawn_links
-            .push(PendingDistSpawnLink {
-                peer_node: NodeName::parse("peer@host").unwrap(),
-                requester: requester.clone(),
-                child: child.clone(),
-                outcome: DistSpawnLinkOutcome::Bind,
-            });
+            .test_with_resident_mut_rescheduled(&requester, |process| {
+                process.status = dreamvm_process::ProcessStatus::Suspended;
+                process.rare_mut().links.insert(child.clone());
+            })
+            .unwrap();
+        scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
+            peer_node: NodeName::parse("peer@host").unwrap(),
+            requester: requester.clone(),
+            child: child.clone(),
+            outcome: DistSpawnLinkOutcome::Bind,
+        });
         let mut node = DreamNode::start(
             NodeName::parse("dream@host").unwrap(),
             "cookie",
@@ -2172,10 +2147,10 @@ mod tests {
         flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
 
         let signal = scheduler
-            .process_table_mut()
-            .get_mut(&requester)
-            .unwrap()
-            .next_signal()
+            .test_with_resident_mut_preserving_membership(&requester, |process| {
+                process.next_signal()
+            })
+            .flatten()
             .expect("bind failure must resolve the local link");
         assert!(matches!(
             signal,

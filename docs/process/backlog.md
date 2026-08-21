@@ -361,17 +361,17 @@ alone.
   scaffolding, not a shipped knob: `SchedulingPolicy` carries `SLOT_BUDGET`,
   `ALLOW_PREEMPTION`, cost multipliers, `CostModel`, and `YieldStrategy` as
   compile-time associated items, but `LatencyPolicy` is the only production
-  policy and is hardcoded at the three `Pool<LatencyPolicy>` sites
-  (`dreamvm-sched` beam/run_loop and the `dreamvm` facade); the
-  `ThroughputPolicy`/`CooperativePolicy` names exist only in doc comments,
+  policy and is fixed in the Store-owned `Task<LatencyPolicy>`, scheduler
+  run-loop construction, and the standalone `dreamvm` facade call path. The
+  `ThroughputPolicy` and `CooperativePolicy` names exist only in doc comments,
   and the public SDK exposes no budget or preemption control. An honest
-  counting-off A/B therefore needs a second `SchedulingPolicy`
-  (zero `CostModel`, `NoYield`, `ALLOW_PREEMPTION = false`, zero BIF
-  multiplier) and an off-build that swaps the pool type at those sites;
-  the runtime `Dispatcher::preemptible` seam gates only the yield check and
-  cannot serve as the counting-off arm. If the tax is material, an
-  embedder-facing policy selection is API-contract-review work — per-VM at
-  the Rust boundary, with pure-BEAM code on a default VM keeping BEAM
+  counting-off A/B therefore needs a second `SchedulingPolicy` (zero
+  `CostModel`, `NoYield`, `ALLOW_PREEMPTION = false`, and zero BIF multiplier)
+  and an off-build that substitutes it at those task and interpreter
+  construction sites. The runtime `Dispatcher::preemptible` seam gates only
+  the yield check and cannot serve as the counting-off arm. If the tax is
+  material, an embedder-facing policy selection is API-contract-review work at
+  the per-VM Rust boundary. Pure-BEAM code on a default VM keeps BEAM
   preemption semantics unchanged.
 - Extend [`subsystem-measurements.md`](../perf/subsystem-measurements.md) with
   distribution round trips, process-exit fanout, active tracing, cold
@@ -929,14 +929,6 @@ flake means the isolation is incomplete.
   produced five failures that read as a VM boot-ordering defect and cost two
   lanes an investigation each. The recipe could clean or re-drive on a stale
   lock.
-- **`dreamvm::application_deep_conformance application_crash_matrix_matches_otp`
-  is red under crate-level nextest concurrency**: `start_type=permanent
-  reason={boom, abnormal} expected node_down=true, got false`, 2 of 2 red under
-  `nextest -p dreamvm`, 3 of 3 green run alone. Proven pre-existing by running
-  the identical sweep on main's sources. **A permanent application's crash
-  failing to bring the node down is a real parity assertion**, and this is
-  concurrency-sensitive rather than a pure flake, so it wants a lane rather than
-  an ignore.
 - **`binary_to_term/1` rejects a well-formed `BINARY_EXT` somewhere between 16
   and 32 MiB.** 16 MiB round-trips; 32, 48 and 64 MiB answer `badarg` on a term
   whose header is correct (`<<131,109,4,0,0,0,...>>`, a valid 0x04000000
@@ -1234,7 +1226,8 @@ trigger.
   aggregate usage. Process-wide canonical indices cannot be recycled safely.
 - **TLS resumption.** Add it for a high-connection-rate deployment.
 - **Scheduler scaling.** Revisit the acceptor-pool mutex after load
-  characterization and per-pool GC after scheduler policies genuinely differ.
+  characterization and per-scheduler GC after scheduler policies genuinely
+  differ.
 - **Unsafe performance features.** ADR 0009 requires each unsafe path to be
   default-off, feature-gated, and backed by a realistic Criterion benchmark
   showing at least 20% improvement.
@@ -1264,110 +1257,6 @@ trigger.
   large host-gated work; it is not deferred until a product consumer appears.
 
 ## North star: erly NodeSubstrate convergence
-
-- **Move the pg host onto `DreamSubstrateTx`.** The one host still driven by a
-  Mode-A `erly_node_tokio::Node`, and the reason its pg tests fail today. The
-  failures span `dreamvm-bif-pg::host_bif_dispatch`,
-  `dreamvm-host-runtime`, `dreamvm-node::pg_cross_node_convergence`, and
-  `dreamvm-acceptance::dynamic_member`. (Deliberately described by scope
-  rather than counted: an earlier revision named twelve tests, seven of them
-  in `dreamvm-host-runtime`, and the quarantine had to be widened to that
-  crate's whole `tests::` module because several fail intermittently. A list
-  built from one sweep's failures is incomplete by construction, and a count
-  goes stale the moment the set moves.) `PgHost::join` monitors each member
-  through its substrate, which the crate assumes is authoritative for member
-  liveness. That Node is not: the members are DREAM *scheduler* pids it has
-  never heard of. It was invisible while erly recorded monitors for unknown
-  local pids and never fired them; once erly began answering `noproc`
-  immediately, the DOWN routes into `on_member_monitor_down` and every member
-  is reaped the instant it joins.
-
-  Every risky assumption is checked, so the shape below is buildable rather
-  than a sketch:
-
-  - `PgHost<M>` is generic over `S: NodeSubstrate<Mailbox = M>` already;
-    `erly_pg_host_tokio::PgHost` is only the alias
-    `PgHost<erly_node_tokio::AsyncMailbox>`. DREAM wants
-    `erly_pg_host_core::PgHost<HostMailbox>`.
-
-    **The type parameter is not sufficient, and this is the correction that
-    matters most (found 2026-08-01, before any code was written).** `PgHost`'s
-    only constructor is `with_substrate`, which takes its identity from
-    `substrate.spawn_local`. On `DreamSubstrateTx` that call mints an identity
-    and *nothing else* -- no `ProcessTable` slot, no mailbox. Every job this
-    change gives that pid then silently no-ops: `ProcessTable::register_name`
-    returns `ProcessNotAlive` for a non-resident pid and both drain sites
-    discard the error, so the scope-name binding never lands;
-    `apply_host_monitor` bails on `!is_alive(from)`, so `PgHost::join`'s member
-    monitor is dropped on the floor and the `MonitorDown` this whole item is
-    built around never fires; a peer replying to our `self_pid` with
-    `SendTarget::RemotePid` addresses a pid with no table entry; and the
-    `RustHost` inbound seam has no mailbox to bind to.
-
-    `global_host.rs` already states the rule in its drive-loop doc: a
-    substrate-created host "would monitor from an identity with no mailbox and
-    never see a `DOWN`". pg is in the same class as global and supervisor --
-    it monitors, it registers a name, and peers address it at its own
-    `self_pid` -- and those are precisely the two erly host cores that carry a
-    `with_pid` constructor. `erly-pg-host-core` needs the third.
-
-    So this item is **not dreamvm-only**. It needs `PgHost::with_pid(self_pid,
-    mailbox)` in erly first, then a real resident process per scope
-    (`SpawnChildRequest` round-trip, which makes scope creation async), then
-    `DreamSubstrateTx::with_self_pid` per scope so `send_from` is
-    per-scope-correct. One substrate per scope either way: `record_self_pid` is
-    first-wins and feeds `send_from` on every outbound `HostOp::Send`, so a
-    shared substrate would stamp every scope's protocol traffic with the first
-    scope's pid and collapse two scopes into one peer identity on the far side.
-
-    Sequencing consequence: **convert the test harnesses first, as their own
-    chunk.** `mk_dispatch` and `mk_host` build no `ProcessTable` and no
-    `Scheduler`, so nothing drains `HostOp`s. That is survivable while scope
-    creation is synchronous -- the ops pile up unread -- but once it awaits a
-    `SpawnChildRequest` reply those ~20 currently-green tests hang rather than
-    fail.
-  - `HostMailbox` is a phantom unit struct, so inbound arrives through
-    `handle_event`, whose surface is exactly `SubstrateEvent::{Message, Cast,
-    MonitorDown, NodeUp, NodeDown}`.
-  - `HostOp::Send` routes `SendDest::RemotePid` / `RemoteName` into the same
-    distribution queue as local traffic, so the cross-node discover /
-    local_data / update protocol needs no separate path.
-  - The `RustHost` seam (`inbound_tx` + `PendingMessageTracker`, as
-    `gen_supervisor_host` uses it) delivers a resident pid's mail to the task,
-    and `HostOp::Register` registers each scope name to its resident pid so a
-    peer's `REG_SEND` to `{Scope, Node}` lands.
-
-  What retires with it: the dedicated notification sink mailbox and the
-  `Ref -> (subscriber, scope)` map (notifications become direct sends to the
-  real DREAM subscriber pid), `enable_outbound_capture` /
-  `drain_captured_outbound`, `PgOutbound` and its coordinator re-emission, and
-  `recv_any_mailbox`. That is a per-turn drain and a hash lookup per
-  notification gone, so the convergence should pay for itself rather than cost.
-
-  It also closes a limitation `task.rs` documents today: a captured `ToPid`
-  send carries no originating scope, so multi-scope cross-node convergence
-  falls back to the default scope name. Sends originating from each scope's own
-  registered resident pid do not need the guess.
-
-  Until this lands, the affected tests are held out of the default nextest run
-  by the quarantine block in `.config/nextest.toml`, so parallel work on
-  unrelated subsystems has a green baseline. That filter is deleted in the same
-  commit as this work; if any still fail afterwards they are new
-  bugs, not candidates for re-quarantining. Nothing ships before this lands, so
-  the exposure is to DREAM's own development rather than to any caller -- but
-  anyone touching pg, process groups, or the host runtime in the meantime
-  should treat the subsystem as broken, not merely untested.
-
-  Rejected, with reasons, so they are not re-proposed: widening erly's
-  `knows_local_pid` (reverts the original fix and reinstates the stranded-row
-  hang); a speculative filter inside `PgHost`; and splitting `PgHost`'s
-  substrate parameter into separate protocol and liveness substrates -- that
-  reads as the right diagnosis, but once DREAM is on `DreamSubstrateTx` one
-  substrate is authoritative for both, so the split would mean passing the same
-  value twice forever. The documentation half is done: erly's
-  `docs/crates/erly-pg-host-core.md` now carries a "What the substrate must be
-  authoritative for" section stating the requirement, citing this incident, and
-  recording the rejected split.
 
 - Converge DREAM's VM substrate with erly's OTP service hosts on the
   `NodeSubstrate` seam after 1.0. ADR 0011,

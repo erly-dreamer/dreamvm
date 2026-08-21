@@ -249,9 +249,10 @@ pub enum Desire {
         deadline_ms: u64,
     },
     /// `send`: hand a fire-and-forget message out. The poller routes `dest` (a
-    /// pid, process alias, local registered-name atom, or `{Name, Node}` term) through the
-    /// process table and delivers `msg` under its `&mut Scheduler`, then resumes
-    /// with [`Resume::EffectDone`]. Both terms are already encoded by the verb.
+    /// pid, process alias, local registered-name atom, or `{Name, Node}` term)
+    /// through the resident owner's normal routing and delivers `msg` under its
+    /// `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both terms
+    /// are already encoded by the verb.
     Send {
         /// The destination: a pid, process alias, registered-name atom, or
         /// `{Name, Node}` term.

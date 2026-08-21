@@ -13,7 +13,7 @@ from the sequencing section at the end.
 
 ## The bar
 
-DREAM owns its scheduler, timer wheel, process table, mailboxes, code loading,
+DREAM owns its scheduler, ProcessState, resident Store, timer wheel, mailboxes, code loading,
 term codec, and distribution transport in safe Rust, and can run many VMs in
 one OS process. Those are exactly the levers a test harness wants and exactly
 what OTP's C internals never expose. The bar for everything below: it must be

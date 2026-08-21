@@ -251,14 +251,29 @@ impl RuntimeHostEffects {
         }
     }
 
-    pub(crate) fn exit_route(&self, pid: &dreamvm_term::Pid) -> supervise::HostExitRoute {
+    fn effects_for(&self, pid: &dreamvm_term::Pid) -> dreamvm_node_substrate::ResidentHostEffects {
         match self {
-            Self::Trusted(sender) => supervise::HostExitRoute::new(pid.clone(), sender.clone()),
+            Self::Trusted(sender) => dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                sender.clone(),
+                pid.clone(),
+            )
+            .expect("a host task route starts after exact resident publication"),
             Self::Resident(effects) => {
                 debug_assert_eq!(effects.pid(), pid);
-                supervise::HostExitRoute::for_resident(effects.clone())
+                effects.clone()
             }
         }
+    }
+
+    pub(crate) fn terminal_producer_exit_route(
+        &self,
+        pid: &dreamvm_term::Pid,
+    ) -> supervise::HostExitRoute {
+        supervise::HostExitRoute::terminal_producer_for_resident(self.effects_for(pid))
+    }
+
+    pub(crate) fn auxiliary_exit_route(&self, pid: &dreamvm_term::Pid) -> supervise::HostExitRoute {
+        supervise::HostExitRoute::auxiliary(self.effects_for(pid))
     }
 
     pub(crate) fn into_substrate(
@@ -310,6 +325,9 @@ impl RuntimeHostEffects {
             }
             HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExit { reason }
+            }
+            HostOp::SupervisedHostTaskStopped { pid, role, outcome } if &pid == resident => {
+                ResidentHostOp::SupervisedHostTaskStopped { role, outcome }
             }
             HostOp::Monitor {
                 from,
@@ -503,10 +521,8 @@ mod root_host_start_tests {
     #[test]
     fn start_unwind_drops_unstarted_host_without_exit_callback() {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let baseline = scheduler.process_table().len();
-        scheduler
-            .process_table()
-            .set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
+        let baseline = scheduler.test_resident_count();
+        scheduler.set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let pid = scheduler
@@ -527,8 +543,8 @@ mod root_host_start_tests {
         }));
 
         assert!(result.is_err());
-        assert!(!scheduler.process_table().is_alive(&pid));
-        assert_eq!(scheduler.process_table().len(), baseline);
+        assert!(!scheduler.is_alive(&pid));
+        assert_eq!(scheduler.test_resident_count(), baseline);
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(
@@ -549,10 +565,8 @@ mod root_host_start_tests {
     #[test]
     fn start_unwind_cleans_authority_before_panicking_drop() {
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let baseline = scheduler.process_table().len();
-        scheduler
-            .process_table()
-            .set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
+        let baseline = scheduler.test_resident_count();
+        scheduler.set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
         let exits = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let pid = scheduler
@@ -573,8 +587,8 @@ mod root_host_start_tests {
         }));
 
         assert!(result.is_err());
-        assert!(!scheduler.process_table().is_alive(&pid));
-        assert_eq!(scheduler.process_table().len(), baseline);
+        assert!(!scheduler.is_alive(&pid));
+        assert_eq!(scheduler.test_resident_count(), baseline);
         assert_eq!(exits.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(

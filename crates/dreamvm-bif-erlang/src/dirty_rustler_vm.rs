@@ -60,7 +60,7 @@ impl RustlerDirtyProcessQueryError {
 ///
 /// This is a runtime assembly seam, not an application capability. The
 /// scheduler implements it with its authoritative query channel, so a dirty
-/// worker never borrows a `ProcessTable` or a process `Env`.
+/// worker never borrows ProcessState, the resident Store, or a process `Env`.
 #[doc(hidden)]
 pub trait RustlerDirtyProcessQueries: Send + Sync {
     /// Convert a pid naming this VM to its canonical local identity.
@@ -94,7 +94,7 @@ impl RustlerDirtyProcessEffectError {
 /// This capability is deliberately distinct from
 /// [`RustlerDirtyProcessQueries`]. It submits only Rustler's synchronous local
 /// NIF-send operation; a dirty worker never receives a process environment,
-/// process table, or general host-operation sender.
+/// resident authority, or general host-operation sender.
 #[doc(hidden)]
 pub trait RustlerDirtyProcessEffects: Send + Sync {
     /// Send one detached message through the caller's authoritative scheduler.
@@ -222,7 +222,7 @@ impl<'call> RustlerDirtyVm<'call> {
             .expect("dirty Rustler local-pid query route stopped")
     }
 
-    /// Read local-process liveness from the scheduler-owned process table.
+    /// Read local-process liveness from the scheduler-owned resident authority.
     #[doc(hidden)]
     pub fn is_process_alive(self, pid: &Pid) -> bool {
         self.process()

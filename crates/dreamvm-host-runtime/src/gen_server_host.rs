@@ -64,7 +64,7 @@ pub(crate) fn callback_can_route_pid(
 
 /// The `RustProcess` that supervises a hosted gen_server's drive task.
 ///
-/// Its `ProcessTable` pid is the identity the gen_server's registered name
+/// Its resident pid is the identity the gen_server's registered name
 /// resolves to, so an inbound `gen_server:call(Name, Req)` (which sends
 /// `{'$gen_call', {From, Tag}, Req}` to the name), a `gen_server:cast`, a
 /// `{system, ...}` sys message, a plain `!` message, and a fired receive-timeout
@@ -499,14 +499,15 @@ impl GenServerWiring {
         }
     }
 
-    fn exit_route(&self, pid: &DreamPid) -> crate::supervise::HostExitRoute {
+    fn terminal_producer_exit_route(&self, pid: &DreamPid) -> crate::supervise::HostExitRoute {
         match self {
-            Self::Trusted(wiring) => {
-                crate::supervise::HostExitRoute::new(pid.clone(), wiring.host_op_tx.clone())
-            }
+            Self::Trusted(wiring) => crate::supervise::HostExitRoute::terminal_producer(
+                pid.clone(),
+                wiring.host_op_tx.clone(),
+            ),
             Self::Resident { effects, .. } => {
                 debug_assert_eq!(effects.pid(), pid);
-                crate::supervise::HostExitRoute::for_resident(effects.clone())
+                crate::supervise::HostExitRoute::terminal_producer_for_resident(effects.clone())
             }
         }
     }
@@ -1034,7 +1035,7 @@ where
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
-    let exit_route = Some(boot.wiring.exit_route(&boot.pid));
+    let exit_route = Some(boot.wiring.terminal_producer_exit_route(&boot.pid));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
@@ -1098,7 +1099,7 @@ where
             }
         };
         D::bind_pid(&mut state, &pid);
-        let exit_route = Some(wiring.exit_route(&pid));
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive::<D>(inbound.rx, wiring, pid, state, init_timeout, init_continue);
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
@@ -1159,7 +1160,7 @@ where
         if init_cancelled(&inbound.cancel_rx) {
             return;
         }
-        let exit_route = Some(wiring.exit_route(&pid));
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive::<D>(inbound.rx, wiring, pid, state, Timeout::Infinity, None);
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
@@ -1362,7 +1363,7 @@ where
     let mut boot = boot_gen_server::<G, _, R>(sched, registration, pending_work_limits, init)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
-    let exit_route = Some(boot.wiring.exit_route(&boot.pid));
+    let exit_route = Some(boot.wiring.terminal_producer_exit_route(&boot.pid));
     crate::supervise::spawn_supervised(
         runtime,
         "gen_server",
@@ -1428,7 +1429,7 @@ where
             }
         };
         D::bind_pid(&mut state, &pid);
-        let exit_route = Some(wiring.exit_route(&pid));
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
             inbound.rx,
             wiring,
@@ -1498,7 +1499,7 @@ where
         if init_cancelled(&inbound.cancel_rx) {
             return;
         }
-        let exit_route = Some(wiring.exit_route(&pid));
+        let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
             inbound.rx,
             wiring,

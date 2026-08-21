@@ -93,7 +93,9 @@ use dreamvm_term::{ReprView, Term};
 // ---------------------------------------------------------------------------
 
 fn otp_app_ebin(app: &str) -> PathBuf {
-    dreamvm_test::otp_app_ebin(app).expect("required OTP application must be installed")
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .and_then(|otp| otp.app_ebin(app))
+        .expect("required OTP application must be installed")
 }
 
 /// OTP kernel ebin directory.
@@ -106,9 +108,12 @@ fn stdlib_ebin() -> PathBuf {
     otp_app_ebin("stdlib")
 }
 
-/// `erlc` from the OTP installation selected by `dreamvm-test`.
+/// `erlc` from the pinned OTP installation.
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 

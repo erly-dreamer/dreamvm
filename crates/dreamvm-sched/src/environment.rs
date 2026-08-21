@@ -235,9 +235,9 @@ pub struct BifDispatch {
 
     /// Process-aware BIF dispatch table.
     ///
-    /// Holds BIFs that need access to the `ProcessTable` at call time:
+    /// Holds BIFs that need process semantic operations at call time:
     /// `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`. Separate from
-    /// `bif_table` because their function signature carries `&mut ProcessTable`
+    /// `bif_table` because their function signature carries `ProcessBifCtx`,
     /// which the pure `BifFn` type cannot accommodate.
     pub process_bif_table: ProcessBifTable,
 
@@ -420,7 +420,7 @@ pub struct Environment {
     // -----------------------------------------------------------------------
     // Atom table
     // -----------------------------------------------------------------------
-    /// Atom table shared between the scheduler and the `ProcessTable`.
+    /// Atom table shared between the scheduler and its process kernel.
     ///
     /// Wrapped in `Arc` so both parties intern atoms into the same underlying
     /// table, keeping atom indices comparable across the two subsystems. The
@@ -720,7 +720,7 @@ impl Environment {
         self.native_code_service.plan()
     }
 
-    /// Borrow the atom table shared between the Scheduler and ProcessTable.
+    /// Borrow the atom table shared between the scheduler and process kernel.
     ///
     /// Same accessor shape as `Scheduler::atom_table`; tests and helpers
     /// that hold an `&Environment` (e.g. via `sched.env`) use this without
@@ -809,7 +809,7 @@ impl Environment {
         // Process-aware BIFs: `ProcessBifTable` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
         // `dreamvm-bif-erlang`'s `erlang:*` surface and `dreamvm-bif-ssl`'s
-        // `ssl:controlling_process/2` (which needs `&mut ProcessTable` for the
+        // `ssl:controlling_process/2` (which needs resident operations for the
         // mailbox-flush owner-handover). No manual per-crate aggregation: the
         // old `extend_from(dreamvm_bif_ssl::PROCESS_BIF_REGISTRY)` step is gone
         // now that both crates submit against the shared inventory. `-inet` and

@@ -42,13 +42,10 @@ fn booted_vm() -> SchedulerRuntime {
 fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
     let sched = {
-        let mut sched =
-            common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
         let baseline =
-            u32::try_from(sched.process_table().len()).expect("test process count fits u32");
-        sched
-            .process_table_mut()
-            .set_max_processes(baseline + limit);
+            u32::try_from(sched.test_resident_count()).expect("test process count fits u32");
+        sched.set_max_processes(baseline + limit);
         sched
     };
     #[cfg(not(feature = "beam"))]

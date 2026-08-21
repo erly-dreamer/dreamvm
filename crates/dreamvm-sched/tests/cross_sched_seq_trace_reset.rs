@@ -22,8 +22,8 @@
 //!
 //! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of`
 //! with explicit fixed placement: P is pinned to scheduler zero and Q to
-//! scheduler one. The send runs on scheduler zero's `&mut ProcessTable` (P's
-//! home); Q is sibling-owned, so the message is staged into Q's producer via
+//! scheduler one. The send runs under P's exact scheduler-zero lease; Q is
+//! sibling-owned, so the message is staged into Q's producer via
 //! the ADR-0022 decoupled-delivery path; `ingest` folds it into Q's inbox, and we
 //! read the seq_trace token ATTACHED to the delivered message (the state the
 //! interpreter's `remove_message` reads to reset / install on receive). The OTP
@@ -136,8 +136,8 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
         SCHED_Q,
     );
 
-    assert!(scheds[SCHED_P].process_table().get(&q).is_none());
-    assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
+    assert!(!scheds[SCHED_P].test_contains_resident(&q));
+    assert!(scheds[SCHED_Q].test_contains_resident(&q));
     (scheds, p, q)
 }
 
@@ -146,13 +146,12 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 /// slot) so the assertion is on the delivered token, independent of Q's own
 /// receive progress.
 fn delivered_token_on_q(sched: &mut Scheduler, q: &DreamPid) -> Option<MsgToken> {
-    let table = sched.process_table_mut();
-    table.ingest(q);
-    table
-        .get_mut(q)
+    sched.test_with_resident_ops(|residents| residents.ingest(q));
+    sched
+        .test_with_resident_mut_preserving_membership(q, |process| {
+            process.inbox.consume_current_message()
+        })
         .expect("Q resident")
-        .inbox
-        .consume_current_message()
 }
 
 fn set_token(sched: &mut Scheduler, pid: &DreamPid, label: i64) {
@@ -161,11 +160,10 @@ fn set_token(sched: &mut Scheduler, pid: &DreamPid, label: i64) {
         ..Default::default()
     };
     sched
-        .process_table_mut()
-        .get_mut(pid)
-        .expect("pid resident")
-        .flags
-        .seq_trace_token = Some(tok);
+        .test_with_resident_mut_preserving_membership(pid, |process| {
+            process.flags.seq_trace_token = Some(tok);
+        })
+        .expect("pid resident");
 }
 
 // ---------------------------------------------------------------------------
@@ -183,9 +181,9 @@ fn tokenless_cross_sched_send_resets_the_sibling_receiver() {
     set_token(&mut scheds[SCHED_Q], &q, 55);
 
     let to_q = Term::pid(q.clone());
-    let routed = scheds[SCHED_P]
-        .process_table_mut()
-        .deliver_send(&p, &to_q, &Term::int(1), false);
+    let routed = scheds[SCHED_P].test_with_resident_ops(|residents| {
+        residents.deliver_send(&p, &to_q, &Term::int(1), false)
+    });
     assert!(
         matches!(routed, Ok(Some(_))),
         "a send to a sibling-owned pid must route (Ok(Some)); got {routed:?}"
@@ -212,9 +210,9 @@ fn active_token_cross_sched_send_installs_on_the_sibling_receiver() {
     set_token(&mut scheds[SCHED_P], &p, 88);
 
     let to_q = Term::pid(q.clone());
-    let routed = scheds[SCHED_P]
-        .process_table_mut()
-        .deliver_send(&p, &to_q, &Term::int(2), false);
+    let routed = scheds[SCHED_P].test_with_resident_ops(|residents| {
+        residents.deliver_send(&p, &to_q, &Term::int(2), false)
+    });
     assert!(
         matches!(routed, Ok(Some(_))),
         "send must route; got {routed:?}"

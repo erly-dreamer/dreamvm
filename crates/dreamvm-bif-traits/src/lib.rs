@@ -136,12 +136,12 @@ impl LocalPidDomain {
 /// A per-Scheduler view of the loaded-module export table that
 /// `erlang:function_exported/3` queries.
 ///
-/// The concrete implementation is `dreamvm-bif-erlang`'s `ExportRegistry`,
-/// threaded through the process table as `Arc<dyn ExportLookup>` so a BIF
-/// body can answer cross-module export queries without consulting a
-/// process-wide static. The trait lives in this crate so a process table can
-/// hold the trait object without depending on the BIF crate that implements
-/// it.
+/// The concrete implementation is `dreamvm-bif-erlang`'s `ExportRegistry`.
+/// Runtime `ProcessState` owns the shared lookup and exposes it to BIF bodies
+/// through scoped resident operations, so cross-module queries need no
+/// process-wide static. The standalone reference `ProcessTable` composes the
+/// same state. The trait lives here so process state need not depend on the BIF
+/// crate that implements it.
 pub trait ExportLookup: Send + Sync {
     /// Return `true` when `(module, function, arity)` is exported by some
     /// currently-loaded module on this Scheduler. The keys are `Atom` (already
@@ -488,13 +488,13 @@ pub trait BifProcess {
     // The cross-process effects a native BIF reaches through [`Env`]. They are
     // trait methods (not [`Env`] methods) because at layer 5 `Self::Ctx<'_>` is
     // OPAQUE -- only the interpreter, which sets `Ctx = ProcessBifCtx`, can name
-    // its `ProcessTable` and drive the verb. `Env` is a thin generic forwarder
+    // its scoped resident callbacks and drive the verb. `Env` is a thin generic forwarder
     // over `(&mut Proc, &mut Proc::Ctx, caller_pid)`; each verb here takes the
     // `ctx` (the cross-process tier) and uses the implementor's own identity as
     // the caller. Every verb has a default so the ~10 non-interpreter
     // `BifProcess` stubs (test mocks, macro compile-pass fixtures) keep
     // compiling untouched; `ProcessImpl<P>` overrides them with the real
-    // `ProcessTable` routing. All are dormant until NIF-2+ consumers arrive.
+    // resident-operation routing.
 
     /// The executing process's own pid. `Env::self_pid` reads the caller pid it
     /// was constructed with rather than this method, so the default here is
@@ -877,9 +877,9 @@ pub trait BifProcess {
     //
     // Direct reads of the BEAM side from an on-scheduler `Env` -- no eval hop,
     // no round-trip (the executing process IS on the scheduler thread, so it
-    // reads the authoritative `ProcessTable`). The off-VM twin of each rides the
+    // reads authoritative resident state). The off-VM twin of each rides the
     // ADR-0015 `SubstrateQuery` channel instead (a stated round-trip). Defaults
-    // are empty (no scheduler context); `ProcessImpl<P>` reads `ProcessTable`.
+    // are empty (no scheduler context); `ProcessImpl<P>` reads `ResidentOps`.
 
     /// The node-global registered names (`erlang:registered/0`). Backs
     /// [`Env::registered`]. Default empty.

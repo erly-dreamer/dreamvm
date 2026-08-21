@@ -136,7 +136,9 @@ fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
         }
     }
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().status,
+        sched
+            .test_with_resident(&pid, |process| process.status.clone())
+            .unwrap(),
         ProcessStatus::Waiting,
         "process must be Waiting after spawn_parked"
     );
@@ -145,7 +147,7 @@ fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
 
 /// Mint a fresh reference in the scheduler's VM identity domain.
 fn make_ref(sched: &Scheduler) -> Ref {
-    sched.process_table().mint_ref()
+    sched.process_services().mint_ref()
 }
 
 /// Drive the scheduler, returning when `pid` exits. Panics if no exit in
@@ -186,14 +188,12 @@ fn linked_normal_exit_is_noop_for_non_trapping() {
 
     // Establish the bidirectional link.
     assert!(
-        sched.process_table_mut().link(&pid_a, &pid_b),
+        sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b)),
         "link must succeed for two live processes"
     );
 
     // B exits normally (simulates a natural normal return after link).
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Normal);
+    sched.terminate_process(&pid_b, ExitReason::Normal);
 
     // Drain any pending wakeups and process A through a full slot.
     // A is woken by exit_process (it's in B's link set and was Waiting),
@@ -219,16 +219,13 @@ fn linked_normal_exit_is_noop_for_non_trapping() {
         "non-trapping partner must NOT die on a linked normal exit (OTP erl_proc_sig_queue.c:4758)"
     );
     assert!(
-        sched.process_table().contains(&pid_a),
+        sched.test_contains_resident(&pid_a),
         "partner A must remain alive after a linked normal exit"
     );
     assert_eq!(
         sched
-            .process_table()
-            .get(&pid_a)
-            .unwrap()
-            .inbox
-            .message_len(),
+            .test_with_resident(&pid_a, |process| process.inbox.message_len())
+            .unwrap(),
         0,
         "partner A's mailbox must be empty: normal exit to non-trapping is a no-op"
     );
@@ -260,18 +257,15 @@ fn linked_normal_exit_delivers_message_when_trapping() {
     // Enable trap_exit on A BEFORE the link/exit (but the test also works
     // after since trap_exit is read at drain time, not send time).
     sched
-        .process_table_mut()
-        .get_mut(&pid_a)
-        .unwrap()
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid_a, |process| {
+            process.flags.trap_exit = true;
+        })
+        .unwrap();
 
-    sched.process_table_mut().link(&pid_a, &pid_b);
+    sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b));
 
     // B exits normally.
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Normal);
+    sched.terminate_process(&pid_b, ExitReason::Normal);
 
     // A is woken, drains the EXIT signal (converted to {'EXIT', B, normal}
     // since A traps), then finds the message at LoopRec -> exits normally.
@@ -303,10 +297,10 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
     let pid_a = spawn_parked(&mut sched, "a3");
     let pid_b = spawn_parked(&mut sched, "b3");
 
-    sched.process_table_mut().link(&pid_a, &pid_b);
+    sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b));
 
     let boom_idx = sched.atom_table().intern("boom").expect("intern");
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &pid_b,
         ExitReason::Abnormal(Term::atom_indexed(boom_idx.clone())),
     );
@@ -328,8 +322,8 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
     }
 
     assert!(
-        !sched.process_table().contains(&pid_a),
-        "dead process must be removed from the process table"
+        !sched.test_contains_resident(&pid_a),
+        "dead process must be removed from resident storage"
     );
 }
 
@@ -353,18 +347,15 @@ fn linked_abnormal_exit_delivers_message_when_trapping() {
     let pid_b = spawn_parked(&mut sched, "b4");
 
     sched
-        .process_table_mut()
-        .get_mut(&pid_a)
-        .unwrap()
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid_a, |process| {
+            process.flags.trap_exit = true;
+        })
+        .unwrap();
 
-    sched.process_table_mut().link(&pid_a, &pid_b);
+    sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b));
 
     let crash_idx = sched.atom_table().intern("crash").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(crash_idx)));
+    sched.terminate_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(crash_idx)));
 
     // A is woken, drains EXIT -> {'EXIT', B, crash} in mailbox, then LoopRec
     // finds the message, RemoveMessage consumes it, process exits normally.
@@ -400,12 +391,11 @@ fn monitor_down_delivered_when_target_exits() {
 
     let mref = make_ref(&sched);
     sched
-        .process_table_mut()
-        .monitor(&pid_a, &pid_b, mref)
+        .test_with_resident_ops(|residents| residents.monitor(&pid_a, &pid_b, mref))
         .expect("monitor must succeed for two live processes");
 
     let oops_idx = sched.atom_table().intern("oops").expect("intern");
-    sched.process_table_mut().exit_process(
+    sched.terminate_process(
         &pid_b,
         ExitReason::Abnormal(Term::atom_indexed(oops_idx.clone())),
     );
@@ -446,21 +436,17 @@ fn demonitor_before_exit_suppresses_down() {
 
     let mref_val = make_ref(&sched);
     let mon = sched
-        .process_table_mut()
-        .monitor(&pid_a, &pid_b, mref_val.clone())
+        .test_with_resident_ops(|residents| residents.monitor(&pid_a, &pid_b, mref_val.clone()))
         .expect("monitor must succeed");
 
     // Demonitor while target is still alive: clears both sides.
-    let ok = sched
-        .process_table_mut()
-        .demonitor(&pid_a, &pid_b, &mon, false);
+    let ok =
+        sched.test_with_resident_ops(|residents| residents.demonitor(&pid_a, &pid_b, &mon, false));
     assert!(ok, "demonitor must return true for a live observer");
 
     // B exits. exit_process walks monitors_in -- empty now -- so no DOWN
     // is enqueued anywhere.
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Normal);
+    sched.terminate_process(&pid_b, ExitReason::Normal);
 
     // A must not have been woken (no DOWN); if it was, it would re-park.
     // Run a few slots and confirm A stays alive with empty mailbox.
@@ -478,16 +464,13 @@ fn demonitor_before_exit_suppresses_down() {
 
     // A is still alive.
     assert!(
-        sched.process_table().contains(&pid_a),
+        sched.test_contains_resident(&pid_a),
         "observer A must remain alive after demonitor + target exit"
     );
     assert_eq!(
         sched
-            .process_table()
-            .get(&pid_a)
-            .unwrap()
-            .inbox
-            .message_len(),
+            .test_with_resident(&pid_a, |process| process.inbox.message_len())
+            .unwrap(),
         0,
         "observer A's mailbox must be empty: demonitor before exit suppresses DOWN"
     );
@@ -520,42 +503,32 @@ fn demonitor_flush_scrubs_inflight_down() {
 
     let mref_val = make_ref(&sched);
     let mon = sched
-        .process_table_mut()
-        .monitor(&pid_a, &pid_b, mref_val.clone())
+        .test_with_resident_ops(|residents| residents.monitor(&pid_a, &pid_b, mref_val.clone()))
         .expect("monitor must succeed");
 
     // B exits: enqueues Signal::Down in A's signal queue and wakes A.
     let gone_idx = sched.atom_table().intern("gone").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(gone_idx)));
+    sched.terminate_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(gone_idx)));
 
     // Verify Signal::Down is now buffered in A's signal queue.
     assert!(
         !sched
-            .process_table()
-            .get(&pid_a)
-            .unwrap()
-            .inbox
-            .signal_is_empty(),
+            .test_with_resident(&pid_a, |process| process.inbox.signal_is_empty())
+            .unwrap(),
         "Signal::Down must be buffered in A's signal queue before flush"
     );
 
     // Demonitor with flush=true: scrubs the buffered Signal::Down.
     // Target is dead, so the dead-target path fires (see table.rs demonitor).
-    let ok = sched
-        .process_table_mut()
-        .demonitor(&pid_a, &pid_b, &mon, true);
+    let ok =
+        sched.test_with_resident_ops(|residents| residents.demonitor(&pid_a, &pid_b, &mon, true));
     assert!(ok, "demonitor must return true for a live observer");
 
     // Signal queue must now be empty.
     assert!(
         sched
-            .process_table()
-            .get(&pid_a)
-            .unwrap()
-            .inbox
-            .signal_is_empty(),
+            .test_with_resident(&pid_a, |process| process.inbox.signal_is_empty())
+            .unwrap(),
         "flush must scrub the Signal::Down from the signal queue"
     );
 
@@ -574,11 +547,8 @@ fn demonitor_flush_scrubs_inflight_down() {
 
     assert_eq!(
         sched
-            .process_table()
-            .get(&pid_a)
-            .unwrap()
-            .inbox
-            .message_len(),
+            .test_with_resident(&pid_a, |process| process.inbox.message_len())
+            .unwrap(),
         0,
         "observer A's mailbox must be empty after demonitor flush"
     );
@@ -612,33 +582,32 @@ fn trap_exit_flip_after_link_before_drain() {
     let pid_a = spawn_parked(&mut sched, "a8");
     let pid_b = spawn_parked(&mut sched, "b8");
 
-    sched.process_table_mut().link(&pid_a, &pid_b);
+    sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b));
 
     // Confirm A is NOT trapping at B's exit instant.
     assert!(
-        !sched.process_table().get(&pid_a).unwrap().flags.trap_exit,
+        !sched
+            .test_with_resident(&pid_a, |process| process.flags.trap_exit)
+            .unwrap(),
         "A must not be trapping at the exit instant (race setup)"
     );
 
     let bang_idx = sched.atom_table().intern("bang").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(bang_idx)));
+    sched.terminate_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(bang_idx)));
 
     // A is alive: exit was queued, not applied synchronously.
     assert!(
-        sched.process_table().contains(&pid_a),
+        sched.test_contains_resident(&pid_a),
         "A must be alive immediately after exit_process: signal is queued, not applied"
     );
 
     // A wins the race: flip trap_exit AFTER the signal was enqueued but
     // BEFORE A's next LoopRec drain.
     sched
-        .process_table_mut()
-        .get_mut(&pid_a)
-        .unwrap()
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid_a, |process| {
+            process.flags.trap_exit = true;
+        })
+        .unwrap();
 
     // A is now woken (it's Runnable). Drive it: drain reads trap_exit=true
     // -> {'EXIT', B, bang} in mailbox -> LoopRec delivers it -> A exits normally.
@@ -676,19 +645,16 @@ fn link_propagated_kill_is_trappable() {
     let pid_b = spawn_parked(&mut sched, "b9");
 
     sched
-        .process_table_mut()
-        .get_mut(&pid_a)
-        .unwrap()
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid_a, |process| {
+            process.flags.trap_exit = true;
+        })
+        .unwrap();
 
-    sched.process_table_mut().link(&pid_a, &pid_b);
+    sched.test_with_resident_ops(|residents| residents.link(&pid_a, &pid_b));
 
     // Exit B with Kill reason. exit_process propagates Signal::Exit {
     // link_exit: true, reason: Kill } to A (not the direct kill path).
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Kill);
+    sched.terminate_process(&pid_b, ExitReason::Kill);
 
     // A is woken, drains the link-propagated Kill: since link_exit=true,
     // the kill bypass does NOT fire. With trap_exit=true it becomes a message.
@@ -727,18 +693,14 @@ fn multiple_monitors_all_receive_down() {
     let mref_c = make_ref(&sched);
 
     sched
-        .process_table_mut()
-        .monitor(&pid_a, &pid_b, mref_a)
+        .test_with_resident_ops(|residents| residents.monitor(&pid_a, &pid_b, mref_a))
         .expect("monitor A->B must succeed");
     sched
-        .process_table_mut()
-        .monitor(&pid_c, &pid_b, mref_c)
+        .test_with_resident_ops(|residents| residents.monitor(&pid_c, &pid_b, mref_c))
         .expect("monitor C->B must succeed");
 
     let done_idx = sched.atom_table().intern("done").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(done_idx)));
+    sched.terminate_process(&pid_b, ExitReason::Abnormal(Term::atom_indexed(done_idx)));
 
     // Both A and C are woken. Drive until both exit (each matches their DOWN).
     let mut a_exited = false;
@@ -846,17 +808,17 @@ fn self_exit_kill_at_tail_dies_killed_not_normal() {
     // flag set. The process will run `run/0`, hit Return with an empty call
     // stack, and `return_terminal` must drain this signal -> die `killed`.
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("spawned process exists")
-        .push_signal(Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: true,
-            trace_token: None,
-            priority: false,
-        });
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                from: pid.clone(),
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: true,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("spawned process exists");
 
     let result = drive_to_exit(&mut sched, &pid, 20);
     match result {

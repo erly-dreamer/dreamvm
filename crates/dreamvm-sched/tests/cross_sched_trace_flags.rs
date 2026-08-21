@@ -3,16 +3,15 @@
 //! # The bug this guards
 //!
 //! `erlang:trace(Pid, true, Flags)` returns the number of processes it matched
-//! -- 1 for a live pid. `apply_trace_spec` resolved the target with
-//! `ProcessTable::get_mut`, which reads ONLY the calling scheduler's
-//! `processes` map. At N=1 there is one table, so every live pid is present. At
-//! N>1 each scheduler owns a distinct table, so a process homed on (or stolen
-//! onto) a sibling is absent from the caller's map, the write found nothing,
-//! and the BIF answered `0` -- "no process matched" -- for a process that
+//! as 1 for a live pid. `apply_trace_spec` once resolved the target with a bare
+//! lookup in the calling scheduler's Store. At N=1 every live pid is present.
+//! At N>1 each scheduler owns a distinct Store, so a process homed on a sibling
+//! is absent from the caller's arena, the write found nothing, and the BIF
+//! answered `0`, meaning "no process matched", for a process that
 //! plainly exists. No flags were applied either, so the caller saw neither a
 //! count nor any trace events.
 //!
-//! This is the same per-scheduler-table split that
+//! This is the same per-scheduler Store split that
 //! `cross_sched_is_process_alive.rs` documents for `is_process_alive/1`, and
 //! the two BIFs disagreed about the same pid: `is_alive_observed` consults the
 //! node-global live set on a local miss, while the tracer gave up.
@@ -61,7 +60,7 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
 }
 
 /// A module whose single 0-arity function parks forever in `receive`, giving a
-/// live table entry to trace without it running to completion.
+/// live resident to trace without it running to completion.
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let mod_name = atoms
         .intern(&format!("trace_recv_{suffix}"))
@@ -147,22 +146,20 @@ fn tracing_a_sibling_owned_process_reports_one_match() {
         SCHED_1,
     );
 
-    // The premise of the test: P is live but absent from scheduler 0's table.
+    // The premise of the test: P is live but absent from scheduler 0's Store.
     assert!(
-        scheds[SCHED_0].process_table().get(&p).is_none(),
+        !scheds[SCHED_0].test_contains_resident(&p),
         "the fixture must home P away from the scheduler issuing the trace, \
          otherwise the resident path is what gets exercised"
     );
     assert!(
-        scheds[SCHED_0].process_table().is_alive_observed(&p),
+        scheds[SCHED_0].test_with_resident_ops(|residents| residents.is_alive_observed(&p)),
         "P must read alive from scheduler 0 -- that is what makes answering 0 \
          from the tracer a contradiction rather than a legitimate miss"
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "caller");
-    let matched = {
-        let mut resident_ops =
-            dreamvm_process::ResidentOps::bind(scheds[SCHED_0].process_table_mut(), None);
+    let matched = scheds[SCHED_0].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
             &caller,
             dreamvm_term::Term::pid(p.clone()),
@@ -171,10 +168,10 @@ fn tracing_a_sibling_owned_process_reports_one_match() {
                 dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
                 dreamvm_term::Term::nil(),
             ),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("trace/3 must not raise for a live local pid")
-    };
+    });
 
     assert_eq!(
         matched,
@@ -192,14 +189,12 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
 
     let p = spawn_parked_receiver(&mut scheds[SCHED_0], "self");
     assert!(
-        scheds[SCHED_0].process_table().get(&p).is_some(),
+        scheds[SCHED_0].test_contains_resident(&p),
         "at N=1 every pid is self-owned and resident"
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "self_caller");
-    let matched = {
-        let mut resident_ops =
-            dreamvm_process::ResidentOps::bind(scheds[SCHED_0].process_table_mut(), None);
+    let matched = scheds[SCHED_0].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
             &caller,
             dreamvm_term::Term::pid(p.clone()),
@@ -208,10 +203,10 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
                 dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
                 dreamvm_term::Term::nil(),
             ),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("trace/3 must not raise for a live local pid")
-    };
+    });
 
     assert_eq!(
         matched,
@@ -221,11 +216,8 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
 
     // The resident path applies the flags in-hand rather than routing them.
     let flags = scheds[SCHED_0]
-        .process_table()
-        .get(&p)
-        .expect("P is resident")
-        .flags
-        .trace_flags;
+        .test_with_resident(&p, |process| process.flags.trace_flags)
+        .expect("P is resident");
     assert_ne!(
         flags, 0,
         "the resident write must set the target's PCB trace flags immediately"

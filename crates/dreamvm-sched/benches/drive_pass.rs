@@ -102,7 +102,9 @@ fn bench_drive_pass(c: &mut Criterion) {
             || {
                 let (mut sched, pids) = scheduler_with_hosts();
                 for pid in &pids {
-                    sched.process_table_mut().send(pid, Term::int(1));
+                    sched.test_with_resident_ops(|residents| {
+                        residents.send(pid, Term::int(1));
+                    });
                 }
                 sched
             },

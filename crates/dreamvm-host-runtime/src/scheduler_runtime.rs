@@ -659,8 +659,6 @@ impl SchedulerRuntime {
                 .stack_size(scheduler_stack_size())
                 .spawn(move || {
                     let _guard = sibling_handle.enter();
-                    #[cfg(feature = "beam")]
-                    sibling.claim_fiber_home_thread();
                     let _ = sibling_ready_tx.send(());
                     let Ok(mut service) = sibling_start_rx.recv() else {
                         return;
@@ -760,8 +758,6 @@ impl SchedulerRuntime {
                 // Enter the runtime so `Handle::current()` resolves on this
                 // thread (async-BIF offload; gen_server drive-task spawn).
                 let _guard = drive_handle.enter();
-                #[cfg(feature = "beam")]
-                scheduler.claim_fiber_home_thread();
                 let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     boot(&mut scheduler, &drive_handle)
                 }));
@@ -825,14 +821,7 @@ impl SchedulerRuntime {
                     }
                     if let Ok(request) = quiescence_rx.try_recv() {
                         drain_to_quiescence(&mut scheduler);
-                        #[cfg(all(test, feature = "beam"))]
-                        let channel_aliases = scheduler
-                            .process_table()
-                            .alias_registry_handle()
-                            .read()
-                            .expect("alias registry poisoned")
-                            .len();
-                        #[cfg(all(test, not(feature = "beam")))]
+                        #[cfg(test)]
                         let channel_aliases =
                             scheduler.channel_alias_count_for_runtime_observation();
                         #[cfg(test)]
@@ -1356,7 +1345,7 @@ fn scheduler_on_node(
         "{prefix}-{}@127.0.0.1",
         NEXT_TEST_NODE.fetch_add(1, Ordering::Relaxed)
     );
-    let domain = scheduler.process_table().identity_domain();
+    let domain = scheduler.vm_identity_domain();
     let incarnation = domain
         .begin_distribution_incarnation()
         .expect("test scheduler reserves its distribution incarnation");

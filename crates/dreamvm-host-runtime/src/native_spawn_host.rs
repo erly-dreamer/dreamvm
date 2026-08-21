@@ -332,10 +332,6 @@ pub trait NativeFiber: 'static {
 /// the BIF's trap with `{ok, Pid}`. A pre-ack body error resolves `{error,
 /// Reason}` without ever linking the failed child to its caller.
 ///
-/// A host which defers fiber polling while moving the scheduler to its final OS
-/// thread acknowledges pid, name, and link creation before the body starts.
-/// Ordinary spawns wait for the body acknowledgement.
-///
 /// # Errors
 ///
 /// Returns `Err(NativeChildStartError)` -- an opaque term surfaced to BEAM as
@@ -343,7 +339,7 @@ pub trait NativeFiber: 'static {
 /// cannot be converted from a DREAM term to `erly_etf::Term`; the coroutine
 /// factory fails to build (`crate::process_tier::sync_spawn_factory`); or the
 /// scheduler has no room to install the fiber's coroutine when the factory
-/// runs (e.g. the process table is full).
+/// runs (for example, the resident store is full).
 ///
 /// # Panics
 ///
@@ -499,10 +495,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
                 .activate()
                 .await
                 .map_err(native_ready_error_reason)?;
-            let deferred_fiber_init = active.deferred_fiber_initialization();
-            if let Some(init_ack) = init_ack
-                && !deferred_fiber_init
-            {
+            if let Some(init_ack) = init_ack {
                 match init_ack.await {
                     Ok(crate::process_tier::InitAck::Ready) => {}
                     Ok(crate::process_tier::InitAck::Failed { reason, cleanup }) => {
@@ -617,7 +610,7 @@ pub fn install_native_spawner(sched: &mut Scheduler, runtime: &Handle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_process::{CurrentResident, ProcessStatus, ResidentOps};
+    use dreamvm_process::ProcessStatus;
     use dreamvm_term::AtomIndex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -697,20 +690,14 @@ mod tests {
         caller: &dreamvm_term::Pid,
         name: Atom,
     ) -> NativeSpawnFuture {
-        let key = scheduler
-            .process_table()
-            .local_pid_key(caller)
-            .expect("the test caller is an exact local resident");
-        let ops = ResidentOps::bind(
-            scheduler.process_table_mut(),
-            Some(CurrentResident::new(caller, &key)),
-        );
-        ops.request_native_spawn(
-            "stalled_native_child",
-            OffHeapTerm::detach(&DreamTerm::nil()),
-            Some(name),
-        )
-        .expect("the registered stalled child issues a request")
+        scheduler
+            .test_request_native_spawn(
+                caller,
+                "stalled_native_child",
+                OffHeapTerm::detach(&DreamTerm::nil()),
+                Some(name),
+            )
+            .expect("the registered stalled child issues a request")
     }
 
     fn poll_spawn(future: &mut NativeSpawnFuture) -> Option<dreamvm_bif_traits::NativeSpawnReply> {
@@ -724,7 +711,7 @@ mod tests {
 
     fn registered_pid(scheduler: &Scheduler, name: &Atom) -> Option<dreamvm_term::Pid> {
         match scheduler
-            .process_table()
+            .process_services()
             .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
         {
             Some(RegName::Pid(pid)) => Some(pid),
@@ -741,13 +728,11 @@ mod tests {
             assert!(poll_spawn(future).is_none());
             let _ = scheduler.run_one();
             if let Some(pid) = registered_pid(scheduler, name)
-                && matches!(
-                    scheduler
-                        .process_table()
-                        .get(&pid)
-                        .map(|process| &process.status),
-                    Some(ProcessStatus::Runnable)
-                )
+                && scheduler
+                    .test_with_resident(&pid, |process| {
+                        matches!(&process.status, ProcessStatus::Runnable)
+                    })
+                    .unwrap_or(false)
                 && STALLED
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -794,8 +779,8 @@ mod tests {
             .build()
             .expect("test runtime builds");
         let mut scheduler = scheduler(runtime.handle());
-        let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        let baseline = scheduler.process_table().len();
+        let caller = scheduler.test_admit_resident(SpawnOpts::default());
+        let baseline = scheduler.test_resident_count();
         let drops = Arc::new(AtomicUsize::new(0));
         *STALLED
             .lock()
@@ -811,13 +796,13 @@ mod tests {
         drop(future);
         for _ in 0..1_000 {
             let _ = scheduler.run_one();
-            if !scheduler.process_table().is_alive(&pid) {
+            if !scheduler.is_alive(&pid) {
                 break;
             }
         }
-        assert!(!scheduler.process_table().is_alive(&pid));
+        assert!(!scheduler.is_alive(&pid));
         assert_eq!(registered_pid(&scheduler, &name), None);
-        assert_eq!(scheduler.process_table().len(), baseline);
+        assert_eq!(scheduler.test_resident_count(), baseline);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         let mut stalled = STALLED
@@ -838,16 +823,14 @@ mod tests {
         for _ in 0..4 {
             let _ = scheduler.run_one();
         }
-        assert!(!scheduler.process_table().is_alive(&pid));
+        assert!(!scheduler.is_alive(&pid));
         assert_eq!(registered_pid(&scheduler, &name), None);
 
         let replacement = scheduler
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("cancellation returns the exact +P slot");
         scheduler
-            .process_table_mut()
-            .register_child_name(AtomIndex::pack(name.clone(), 0, 0), replacement.clone())
+            .register_name(AtomIndex::pack(name.clone(), 0, 0), replacement.clone())
             .expect("cancellation returns the registered name");
         scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
     }
@@ -863,7 +846,7 @@ mod tests {
             .build()
             .expect("test runtime builds");
         let mut scheduler = scheduler(runtime.handle());
-        let caller = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let caller = scheduler.test_admit_resident(SpawnOpts::default());
         let drops = Arc::new(AtomicUsize::new(0));
         *STALLED
             .lock()
@@ -901,7 +884,7 @@ mod tests {
             &DreamTerm::atom(Atom::known("noproc"))
         );
         assert!(
-            !scheduler.process_table().is_alive(&pid),
+            !scheduler.is_alive(&pid),
             "the failed ready link is fully reaped before noproc is published"
         );
         let mut stalled = STALLED
@@ -910,7 +893,7 @@ mod tests {
             .take()
             .expect("the test retains its stalled control state");
         drop(stalled.receiver.take());
-        assert!(!scheduler.process_table().is_alive(&pid));
+        assert!(!scheduler.is_alive(&pid));
         assert_eq!(registered_pid(&scheduler, &name), None);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }

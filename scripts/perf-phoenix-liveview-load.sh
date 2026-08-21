@@ -86,9 +86,9 @@
 #                single-threaded). The header below records the value used.
 #   DREAM_BIN    assembled Tokenboard executable path (default: auto-built).
 #   DREAMVM_PERF_RUNTIME_JSON
-#                absolute output path for a stopped-run scheduler, migration,
-#                and message-path report. Requires saturation-only fixed work
-#                and matched +S;
+#                absolute output path for a stopped-run scheduler, message,
+#                GC, and code-service report. Requires saturation-only fixed
+#                work and matched +S;
 #                the script builds the observer feature when DREAM_BIN is not
 #                supplied and validates the completed JSON before accepting it.
 #   KEEP_TMP     if set, leave the temp dir for inspection.
@@ -438,73 +438,17 @@ if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
   fi
   python3 - "$RUNTIME_OBSERVATION_JSON" "$SCHEDULERS" <<'PY' \
     || fail "DREAM runtime observation is missing or invalid"
+import copy
 import json
 import pathlib
 import sys
 
-path = pathlib.Path(sys.argv[1])
 expected_schedulers = int(sys.argv[2])
-payload = json.loads(path.read_text(encoding="utf-8"))
-fast_resume = payload.get("fast_resume")
-scheduler_work = payload.get("scheduler_work")
-message_path = payload.get("message_path")
-garbage_collection = payload.get("garbage_collection")
-socket_list_construction = payload.get("socket_list_construction")
-trap_result_ownership = payload.get("trap_result_ownership")
-running_process_gc_roots = payload.get("running_process_gc_roots")
-schedulers = payload.get("schedulers")
-reasons = fast_resume.get("decline_reasons") if isinstance(fast_resume, dict) else None
-expected_reasons = {
-    "runnable_process",
-    "continuation_burst_limit",
-    "halt_drain",
-    "pending_halt",
-    "vm_halt",
-    "native_finalizer",
-    "due_timer",
-    "staged_wakeup",
-    "pending_trap",
-    "pending_signal_arm",
-    "registered_socket",
-    "native_message_delivery",
-    "pending_port_message",
-    "ip_tracer",
-    "open_port",
-    "rust_host",
-    "apply_result_route",
-    "distribution_inbox",
-    "scheduler_inbox",
-    "autoload_completion",
-    "code_operation_inbox",
-    "os_signal",
-    "module_trace",
-    "code_operation",
-    "microstate_accounting",
-    "scheduler_wall_time",
-    "system_profile",
-    "system_monitor",
-}
 expected_work = {
     "useful_process_slots",
     "normal_process_slots",
-    "inline_process_slots",
-    "run_queue_dequeues",
-    "empty_run_queue_polls",
     "park_attempts",
     "cross_home_process_signals",
-    "idle_steal_probes",
-    "idle_steal_candidates",
-    "push_rebalance_probes",
-    "push_rebalance_candidates",
-    "migration_requests",
-    "migration_grants",
-    "migration_declines",
-    "pull_migrations_routed",
-    "push_migrations_routed",
-    "offline_migrations_routed",
-    "spawn_placement_migrations_routed",
-    "migrations_installed",
-    "migration_token_restores",
 }
 expected_message = {
     "local_delivery_attempts",
@@ -587,30 +531,208 @@ expected_running_process_gc_roots = {
     "max_x_register_extent",
     "max_y_stack_extent",
 }
-states = (
-    message_path.get("mailbox_target_states")
-    if isinstance(message_path, dict)
-    else None
+expected_map_site = {
+    "backend",
+    "operation",
+    "source",
+    "attempts",
+    "outcomes",
+    "source_entries",
+    "max_source_entries",
+    "update_pairs",
+    "max_update_pairs",
+    "source_size_buckets",
+    "scratch_allocations",
+    "scratch_requested_payload_bytes",
+    "output_builder_buffers",
+    "output_builder_requested_payload_bytes",
+    "logical_source_entry_clones",
+}
+expected_code_service = {
+    "saturated",
+    "terminals_conserve",
+    "synchronous_fallbacks",
+    "operations",
+}
+expected_code_operation = {
+    "operation",
+    "submissions",
+    "serialized_claims",
+    "concurrent_query_claims",
+    "terminals",
+    "requested_modules",
+    "max_requested_module_batch",
+    "prepared_modules",
+    "max_prepared_module_batch",
+    "preparation_failures",
+    "worker_starts",
+    "worker_completions",
+    "worker_panics",
+    "queue_wait_ns",
+    "max_queue_wait_ns",
+    "preparation_ns",
+    "max_preparation_ns",
+    "apply_ns",
+    "max_apply_ns",
+    "whole_operation_ns",
+    "max_whole_operation_ns",
+    "code_server_lock_acquisitions",
+    "code_server_lock_wait_ns",
+    "max_code_server_lock_wait_ns",
+}
+expected_map_backends = ("interpreter", "native")
+expected_map_operations = ("assoc", "exact")
+expected_map_sources = ("flat", "hamt", "non_map")
+expected_map_rows = tuple(
+    (backend, operation, source)
+    for backend in expected_map_backends
+    for operation in expected_map_operations
+    for source in expected_map_sources
 )
-fast_totals = (
-    [fast_resume.get(name) for name in ("attempts", "accepts", "declines")]
-    if isinstance(fast_resume, dict)
-    else []
+expected_map_outcomes = {
+    "completed",
+    "deoptimized",
+    "failed",
+    "aborted",
+}
+expected_map_size_buckets = {
+    "0",
+    "1",
+    "2_4",
+    "5_8",
+    "9_16",
+    "17_31",
+    "32",
+    "33_64",
+    "65_256",
+    "257_1024",
+    "1025_plus",
+}
+expected_code_fallbacks = {
+    "invalid_code_arguments",
+    "code_service_unavailable",
+    "caller_unavailable",
+    "finish_loading_compatibility",
+}
+expected_code_operations = (
+    "ensure_loaded",
+    "ensure_modules_loaded",
+    "load_file",
+    "load_abs",
+    "load_binary",
+    "atomic_load",
+    "finish_loading",
+    "all_available",
+    "module_status_all",
+    "module_status_one",
+    "module_status_many",
+    "modified_modules",
+    "stick_dir",
+    "add_path",
+    "replace_path",
+    "which",
+    "where_is_file",
+    "release_install_check",
 )
+expected_code_terminals = {
+    "reply",
+    "reply_dropped",
+    "cancelled_queued",
+    "cancelled_active",
+    "query_worker_spawn_failed",
+}
+
+
 def nonnegative_ints(values):
     return all(type(value) is int and value >= 0 for value in values)
 
-def valid_observation(fast, work, message, gc, socket, trap_result, gc_roots):
-    local_reasons = fast.get("decline_reasons") if isinstance(fast, dict) else None
+
+def valid_map_updates(report):
+    if not isinstance(report, dict) or set(report) != {"sites"}:
+        return False
+    sites = report.get("sites")
+    if not isinstance(sites, list) or len(sites) != len(expected_map_rows):
+        return False
+    for expected_row, site in zip(expected_map_rows, sites):
+        if not isinstance(site, dict) or set(site) != expected_map_site:
+            return False
+        row = tuple(site.get(name) for name in ("backend", "operation", "source"))
+        if row != expected_row:
+            return False
+        outcomes = site.get("outcomes")
+        buckets = site.get("source_size_buckets")
+        scalar_names = expected_map_site - {
+            "backend", "operation", "source", "outcomes", "source_size_buckets"
+        }
+        if (
+            not isinstance(outcomes, dict)
+            or set(outcomes) != expected_map_outcomes
+            or not isinstance(buckets, dict)
+            or set(buckets) != expected_map_size_buckets
+            or not nonnegative_ints(outcomes.values())
+            or not nonnegative_ints(buckets.values())
+            or not nonnegative_ints(site.get(name) for name in scalar_names)
+            or site.get("attempts") != sum(outcomes.values())
+            or site.get("attempts") != sum(buckets.values())
+            or site.get("logical_source_entry_clones", -1)
+            > site.get("source_entries", -1)
+        ):
+            return False
+        if row[2] == "non_map" and (
+            site.get("source_entries") != 0
+            or site.get("max_source_entries") != 0
+        ):
+            return False
+    return True
+
+
+def valid_code_service(report):
+    if not isinstance(report, dict) or set(report) != expected_code_service:
+        return False
+    if (
+        report.get("saturated") is not False
+        or report.get("terminals_conserve") is not True
+    ):
+        return False
+    fallbacks = report.get("synchronous_fallbacks")
+    operations = report.get("operations")
+    if (
+        not isinstance(fallbacks, dict)
+        or set(fallbacks) != expected_code_fallbacks
+        or not nonnegative_ints(fallbacks.values())
+        or not isinstance(operations, list)
+        or len(operations) != len(expected_code_operations)
+    ):
+        return False
+    for expected_operation, operation in zip(expected_code_operations, operations):
+        if (
+            not isinstance(operation, dict)
+            or set(operation) != expected_code_operation
+        ):
+            return False
+        if operation.get("operation") != expected_operation:
+            return False
+        terminals = operation.get("terminals")
+        scalar_names = expected_code_operation - {"operation", "terminals"}
+        if (
+            not isinstance(terminals, dict)
+            or set(terminals) != expected_code_terminals
+            or not nonnegative_ints(terminals.values())
+            or not nonnegative_ints(operation.get(name) for name in scalar_names)
+            or operation.get("submissions") != sum(terminals.values())
+        ):
+            return False
+    return True
+
+
+def valid_observation(work, message, gc, socket, trap_result, gc_roots, maps):
     local_states = (
         message.get("mailbox_target_states")
         if isinstance(message, dict)
         else None
     )
     return (
-        isinstance(local_reasons, dict)
-        and set(local_reasons) == expected_reasons
-        and isinstance(work, dict)
+        isinstance(work, dict)
         and set(work) == expected_work
         and isinstance(message, dict)
         and set(message) == expected_message
@@ -624,10 +746,6 @@ def valid_observation(fast, work, message, gc, socket, trap_result, gc_roots):
         and set(trap_result) == expected_trap_result
         and isinstance(gc_roots, dict)
         and set(gc_roots) == expected_running_process_gc_roots
-        and nonnegative_ints(
-            fast.get(name) for name in ("attempts", "accepts", "declines")
-        )
-        and nonnegative_ints(local_reasons.values())
         and nonnegative_ints(work.values())
         and nonnegative_ints(
             value for name, value in message.items()
@@ -638,14 +756,8 @@ def valid_observation(fast, work, message, gc, socket, trap_result, gc_roots):
         and nonnegative_ints(socket.values())
         and nonnegative_ints(trap_result.values())
         and nonnegative_ints(gc_roots.values())
-        and fast.get("declines") == sum(local_reasons.values())
-        and fast.get("attempts")
-        == fast.get("accepts", -1) + fast.get("declines", -1)
         and work.get("useful_process_slots")
         == work.get("normal_process_slots", -1)
-           + work.get("inline_process_slots", -1)
-        and work.get("migration_requests")
-        == work.get("migration_grants", -1) + work.get("migration_declines", -1)
         and message.get("local_delivery_attempts")
         == message.get("resident_admissions", -1)
            + message.get("transfer_handoffs", -1)
@@ -683,52 +795,216 @@ def valid_observation(fast, work, message, gc, socket, trap_result, gc_roots):
            + gc_roots.get("other_root_slots", -1)
         and gc_roots.get("running_process_root_slots", -1)
         <= gc.get("root_slots_presented", -1)
+        and valid_map_updates(maps)
     )
 
-if (
-    payload.get("schema") != "dreamvm-runtime-observation-v1"
-    or payload.get("scheduler_count") != expected_schedulers
-    or not valid_observation(
-        fast_resume,
-        scheduler_work,
-        message_path,
-        garbage_collection,
-        socket_list_construction,
-        trap_result_ownership,
-        running_process_gc_roots,
-    )
-    or not isinstance(schedulers, list)
-    or len(schedulers) != expected_schedulers
-    or any(
-        not isinstance(item, dict)
-        or set(item) != {
-            "scheduler_index",
-            "fast_resume",
-            "scheduler_work",
-            "message_path",
-            "garbage_collection",
-            "socket_list_construction",
-            "trap_result_ownership",
-            "running_process_gc_roots",
-        }
-        or item.get("scheduler_index") != index
-        or not valid_observation(
-            item.get("fast_resume"),
-            item.get("scheduler_work"),
-            item.get("message_path"),
-            item.get("garbage_collection"),
-            item.get("socket_list_construction"),
-            item.get("trap_result_ownership"),
-            item.get("running_process_gc_roots"),
+
+def valid_payload(payload, expected_scheduler_count):
+    if not isinstance(payload, dict) or set(payload) != {
+        "schema",
+        "scheduler_count",
+        "scheduler_work",
+        "message_path",
+        "garbage_collection",
+        "socket_list_construction",
+        "trap_result_ownership",
+        "running_process_gc_roots",
+        "map_updates",
+        "code_service",
+        "schedulers",
+    }:
+        return False
+    scheduler_work = payload.get("scheduler_work")
+    message_path = payload.get("message_path")
+    garbage_collection = payload.get("garbage_collection")
+    socket_list_construction = payload.get("socket_list_construction")
+    trap_result_ownership = payload.get("trap_result_ownership")
+    running_process_gc_roots = payload.get("running_process_gc_roots")
+    map_updates = payload.get("map_updates")
+    schedulers = payload.get("schedulers")
+    return (
+        valid_code_service(payload.get("code_service"))
+        and payload.get("schema") == "dreamvm-runtime-observation-v1"
+        and payload.get("scheduler_count") == expected_scheduler_count
+        and valid_observation(
+            scheduler_work,
+            message_path,
+            garbage_collection,
+            socket_list_construction,
+            trap_result_ownership,
+            running_process_gc_roots,
+            map_updates,
         )
-        for index, item in enumerate(schedulers)
+        and isinstance(schedulers, list)
+        and len(schedulers) == expected_scheduler_count
+        and all(
+            isinstance(item, dict)
+            and set(item) == {
+                "scheduler_index",
+                "scheduler_work",
+                "message_path",
+                "garbage_collection",
+                "socket_list_construction",
+                "trap_result_ownership",
+                "running_process_gc_roots",
+                "map_updates",
+            }
+            and item.get("scheduler_index") == index
+            and valid_observation(
+                item.get("scheduler_work"),
+                item.get("message_path"),
+                item.get("garbage_collection"),
+                item.get("socket_list_construction"),
+                item.get("trap_result_ownership"),
+                item.get("running_process_gc_roots"),
+                item.get("map_updates"),
+            )
+            for index, item in enumerate(schedulers)
+        )
     )
-):
+
+
+def zero_record(keys):
+    return {key: 0 for key in sorted(keys)}
+
+
+def empty_map_updates():
+    sites = []
+    scalar_names = expected_map_site - {
+        "backend", "operation", "source", "outcomes", "source_size_buckets"
+    }
+    for backend, operation, source in expected_map_rows:
+        site = zero_record(scalar_names)
+        site.update(
+            {
+                "backend": backend,
+                "operation": operation,
+                "source": source,
+                "outcomes": zero_record(expected_map_outcomes),
+                "source_size_buckets": zero_record(expected_map_size_buckets),
+            }
+        )
+        sites.append(site)
+    return {"sites": sites}
+
+
+def empty_code_service():
+    scalar_names = expected_code_operation - {"operation", "terminals"}
+    operations = []
+    for name in expected_code_operations:
+        operation = zero_record(scalar_names)
+        operation.update(
+            {
+                "operation": name,
+                "terminals": zero_record(expected_code_terminals),
+            }
+        )
+        operations.append(operation)
+    return {
+        "saturated": False,
+        "terminals_conserve": True,
+        "synchronous_fallbacks": zero_record(expected_code_fallbacks),
+        "operations": operations,
+    }
+
+
+def empty_observation():
+    message = zero_record(expected_message - {"mailbox_target_states"})
+    message["mailbox_target_states"] = zero_record(expected_states)
+    return {
+        "scheduler_work": zero_record(expected_work),
+        "message_path": message,
+        "garbage_collection": zero_record(expected_gc),
+        "socket_list_construction": zero_record(expected_socket),
+        "trap_result_ownership": zero_record(expected_trap_result),
+        "running_process_gc_roots": zero_record(expected_running_process_gc_roots),
+        "map_updates": empty_map_updates(),
+    }
+
+
+def empty_payload(scheduler_count):
+    payload = {
+        "schema": "dreamvm-runtime-observation-v1",
+        "scheduler_count": scheduler_count,
+        "code_service": empty_code_service(),
+        "schedulers": [],
+    }
+    payload.update(empty_observation())
+    for index in range(scheduler_count):
+        scheduler = {"scheduler_index": index}
+        scheduler.update(empty_observation())
+        payload["schedulers"].append(scheduler)
+    return payload
+
+
+def run_validator_self_test():
+    base = empty_payload(expected_schedulers)
+    if not valid_payload(base, expected_schedulers):
+        raise SystemExit("current complete runtime-observation shape was rejected")
+
+    invalid = []
+    candidate = copy.deepcopy(base)
+    candidate["map_updates"]["sites"] = []
+    invalid.append(("empty map sites", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["map_updates"]["sites"][-1] = copy.deepcopy(
+        candidate["map_updates"]["sites"][0]
+    )
+    invalid.append(("duplicate map site", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["map_updates"]["sites"][0]["outcomes"].pop("completed")
+    invalid.append(("partial map outcomes", candidate))
+    candidate = copy.deepcopy(base)
+    buckets = candidate["map_updates"]["sites"][0]["source_size_buckets"]
+    buckets["wrong_bucket"] = buckets.pop("0")
+    invalid.append(("wrong map bucket", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["code_service"]["synchronous_fallbacks"] = {}
+    invalid.append(("empty code fallbacks", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["code_service"]["operations"].pop()
+    invalid.append(("partial code operations", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["code_service"]["operations"][-1] = copy.deepcopy(
+        candidate["code_service"]["operations"][0]
+    )
+    invalid.append(("duplicate code operation", candidate))
+    candidate = copy.deepcopy(base)
+    terminals = candidate["code_service"]["operations"][0]["terminals"]
+    terminals["wrong_terminal"] = terminals.pop("reply")
+    invalid.append(("wrong code terminal", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["code_service"]["saturated"] = True
+    invalid.append(("saturated code observation", candidate))
+    candidate = copy.deepcopy(base)
+    candidate["code_service"]["terminals_conserve"] = False
+    invalid.append(("nonconserving code observation", candidate))
+
+    for name, candidate in invalid:
+        if valid_payload(candidate, expected_schedulers):
+            raise SystemExit(f"invalid shape accepted: {name}")
+    print("perf-liveview-load: runtime-observation validator self-test ok")
+
+
+if sys.argv[1] == "--self-test":
+    run_validator_self_test()
+    raise SystemExit(0)
+
+path = pathlib.Path(sys.argv[1])
+payload = json.loads(path.read_text(encoding="utf-8"))
+if not valid_payload(payload, expected_schedulers):
     raise SystemExit(1)
+scheduler_work = payload["scheduler_work"]
+message_path = payload["message_path"]
+garbage_collection = payload["garbage_collection"]
+socket_list_construction = payload["socket_list_construction"]
+trap_result_ownership = payload["trap_result_ownership"]
+running_process_gc_roots = payload["running_process_gc_roots"]
+map_updates = payload["map_updates"]
+code_service = payload["code_service"]
 print(
     "perf-liveview-load: runtime-observation "
     f"slots={scheduler_work['useful_process_slots']} "
-    f"migrations={scheduler_work['migrations_installed']} "
     f"transfers={message_path['transfer_handoffs']} "
     f"copies={message_path['payload_copy_operations']} "
     f"detaches={message_path['off_heap_detach_operations']} "
@@ -743,8 +1019,8 @@ print(
     f"running_gc_x_roots={running_process_gc_roots['x_register_root_slots']} "
     f"running_gc_y_roots={running_process_gc_roots['y_stack_root_slots']} "
     f"running_gc_other_roots={running_process_gc_roots['other_root_slots']} "
-    f"fast_resume_attempts={fast_resume['attempts']} "
-    f"registered_socket={reasons.get('registered_socket', 0)}",
+    f"map_update_sites={len(map_updates['sites'])} "
+    f"code_service_saturated={code_service['saturated']}",
     file=sys.stderr,
 )
 PY

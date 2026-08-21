@@ -274,9 +274,10 @@ pub(crate) async fn poll_peer(
     if peer.quarantine_cleanup_overflow(proc_table, atom_table) {
         return Ok(None);
     }
-    // Gather (socket I/O) then route (ProcessTable) -- the same two phases the
-    // node coordinator drives concurrently across the pool. Here they run
-    // back-to-back for the single-peer client/server callers.
+    // Gather socket I/O, then route through the standalone ProcessTable
+    // reference path. These are the same two phases the node coordinator
+    // drives concurrently across its peers. Here they run back-to-back for the
+    // single-peer client/server callers.
     let events = peer.conn.poll().await?;
     let outcome = peer.route_events(events, proc_table, atom_table).await?;
     Ok(match outcome.closed {
@@ -579,7 +580,7 @@ impl PeerConnection {
     /// The suspend-side companion of [`Self::take_busy_dist_suspends`] (which is
     /// the `system_monitor`-only hook): the daemon loop routes each as a
     /// [`dreamvm_resources::DistEvent::SuspendDistSender`] the scheduler applies
-    /// via `ProcessTable::suspend_on_dist_port`.
+    /// through its resident owner.
     pub fn take_busy_dist_parks(&mut self) -> Vec<(DreamPid, dreamvm_term::Port)> {
         self.out_queue.take_parks()
     }
@@ -591,7 +592,7 @@ impl PeerConnection {
     ///
     /// The down-crossing companion of [`Self::take_busy_dist_parks`]: the daemon
     /// loop routes each as a [`dreamvm_resources::DistEvent::ResumeDistSenders`]
-    /// the scheduler applies via `ProcessTable::resume_dist_port`.
+    /// the scheduler applies through its resident owner.
     pub fn take_busy_dist_resumes(&mut self) -> Vec<dreamvm_term::Port> {
         self.out_queue.take_resumes()
     }
@@ -672,13 +673,13 @@ impl PeerConnection {
     /// awaits `DistConnection::poll_with_timeout` (which returns promptly with
     /// bytes when the peer is active, or `vec![]` after at most `read_timeout`
     /// of silence) and hands back the raw decoded events. It touches only the
-    /// socket, never the `ProcessTable`, so the node coordinator can drive this
+    /// socket, never resident state, so the node coordinator can drive this
     /// phase across *all* pool peers concurrently with a short `read_timeout`
     /// (`futures::future::join_all`): a quiet peer returns its empty slice
     /// quickly rather than blocking the join for a full tick interval, so an
     /// active peer's traffic is observed promptly. The routing phase
     /// ([`route_events`](Self::route_events)) then runs sequentially against the
-    /// single `&mut ProcessTable` the single-scheduler model owns.
+    /// standalone reference backend supplied by this API.
     ///
     /// `read_timeout` is the inbound-read window only; ticks and the dead-peer
     /// deadline are serviced on every call regardless (erly clamps the window to
@@ -763,12 +764,13 @@ impl PeerConnection {
             .then_some(classified))
     }
 
-    /// Route a batch of gathered events (the `ProcessTable` phase).
+    /// Route a batch through the standalone `ProcessTable` reference phase.
     ///
     /// The *second* phase: records connection-level link/monitor state, routes
     /// each `DistEvent::Message` by first collecting into a [`DreamDistEvent`]
-    /// via [`collect_dist_events_for_recipient`] (no `ProcessTable` touch), then applying via
-    /// [`apply_events_to_table`], flushing any reply (e.g. `UNLINK_ID_ACK`)
+    /// via [`collect_dist_events_for_recipient`] without touching the reference
+    /// backend, then applying via [`apply_events_to_table`] and flushing any reply
+    /// (e.g. `UNLINK_ID_ACK`)
     /// back over this connection, and reporting a close
     /// ([`DistEvent::Closed`]/[`DistEvent::BadFrame`]) as a [`NodeDownCause`] in
     /// [`PollOutcome::closed`]. Splitting gather from route lets the node drive
@@ -778,14 +780,15 @@ impl PeerConnection {
     /// `collect_dist_events` pushes a `DreamDistEvent` into a per-message
     /// temporary inbox (no `ProcessTable` side effects); `apply_events_to_table`
     /// drains that inbox and performs the `ProcessTable` mutations. The
-    /// production node path uses a persistent inbox drained by the scheduler.
+    /// production node path instead uses a persistent inbox drained into
+    /// ProcessState and ResidentStore by the scheduler.
     ///
     /// # Connection-level recording
     ///
     /// Connection-level `dist_links` / `dist_monitors` recording on
-    /// `PeerConnection` still happens here (before the collect call): only
-    /// `ProcessTable` writes move to the scheduler; connection-level bookkeeping
-    /// stays dist-side.
+    /// `PeerConnection` still happens here (before the collect call). The
+    /// production path moves resident writes to the scheduler, while
+    /// connection-level bookkeeping stays dist-side.
     ///
     /// # Errors
     ///
@@ -824,8 +827,8 @@ impl PeerConnection {
                     // Record link/monitor state on `PeerConnection` so the node
                     // coordinator can drive the reverse DOP_EXIT / DOP_MONITOR_P_EXIT
                     // when a local target exits, and the nodedown fan-out when the
-                    // peer drops. Only `ProcessTable` writes move to the scheduler;
-                    // connection state stays with the connection.
+                    // peer drops. The production path moves resident writes to
+                    // the scheduler; connection state stays with the connection.
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
                             let domain = proc_table.identity_domain();
@@ -883,7 +886,7 @@ impl PeerConnection {
                         _ => {}
                     }
 
-                    // --- Phase 1: collect (no ProcessTable touch) ---
+                    // Phase 1: collect without resident authority.
                     // Push onto the batch's staging inbox. A single wire message
                     // produces at most one DreamDistEvent; using the inbox here is
                     // the same event boundary used by the persistent inbox.
@@ -920,7 +923,8 @@ impl PeerConnection {
                         if let Some((ref_, _)) = monitor_exit {
                             self.local_monitors.remove_entry(&ref_);
                         }
-                        // --- Phase 2: apply (ProcessTable mutations + wire replies) ---
+                        // Phase 2: apply through the standalone ProcessTable
+                        // reference backend and emit wire replies.
                         let dream_events: Vec<DreamDistEvent> = rx.drain();
                         let outcome = apply_events_to_table(dream_events, proc_table, atom_table);
                         // S1 audit fix: count only events that produced an
@@ -964,7 +968,8 @@ impl PeerConnection {
                         // Apply initiator-side relationships confirmed by a
                         // spawn reply. The compatibility router cannot touch
                         // connection-owned state, so the action travels in its
-                        // outcome rather than lingering in a ProcessTable queue
+                        // outcome rather than lingering in a standalone
+                        // ProcessTable queue
                         // that this direct path never drains.
                         for action in outcome.spawn_reply_actions {
                             match action {
@@ -1084,9 +1089,9 @@ impl PeerConnection {
 
     /// Route a batch of gathered events through a persistent [`DistInboxSender`].
     ///
-    /// Unlike [`Self::route_events`], this method does not mutate a
-    /// `ProcessTable` inline. It pushes each decoded [`DreamDistEvent`] onto the
-    /// inbox, and the scheduler applies it at slot entry.
+    /// Unlike [`Self::route_events`], this method does not mutate resident state
+    /// inline. It pushes each decoded [`DreamDistEvent`] onto the inbox, and the
+    /// scheduler applies it at slot entry.
     ///
     /// # Wire-level replies
     ///
@@ -1099,7 +1104,7 @@ impl PeerConnection {
     ///   remote already tore down the link state on the UNLINK_ID send).
     /// - **`MONITOR_P_EXIT noproc`**: when a remote process monitors a local
     ///   pid that is absent, OTP replies immediately with `noproc`. In the
-    ///   inbox path we cannot check pid liveness without `ProcessTable`.
+    ///   inbox path has no resident authority with which to check pid liveness.
     ///   The `DistEvent::MonitorP` is pushed to the scheduler as normal;
     ///   `apply_dist_events` checks pid liveness and, when the target is absent,
     ///   parks a reply on `pending_dist_replies`. The daemon drains this queue
@@ -1111,7 +1116,7 @@ impl PeerConnection {
     ///
     /// As in [`Self::route_events`], `dist_links` and `dist_monitors` are
     /// recorded on `PeerConnection` before the event enters the inbox. Only
-    /// `ProcessTable` writes move to the scheduler.
+    /// resident writes move to the scheduler.
     ///
     /// # Return value
     ///
@@ -1236,7 +1241,7 @@ impl PeerConnection {
                         }
                         routed += 1;
 
-                        // --- Wire replies: emit without touching ProcessTable. ---
+                        // Emit wire replies without resident authority.
                         // Only UNLINK_ID_ACK is emitted optimistically here.
                         // MONITOR_P noproc reply is handled scheduler-side (Q1).
                         if let DistMessage::UnlinkId { id, from, to } = msg.as_ref()
@@ -2551,8 +2556,8 @@ impl DistClient {
     /// Construct a new `DistClient`.
     ///
     /// `local_node` is the full node name (`name@host`); `cookie` is the shared
-    /// secret for dist authentication.  The `atom_table` is shared with the
-    /// process table and scheduler.
+    /// secret for dist authentication. The `atom_table` is shared with the
+    /// resident runtime and any standalone ProcessTable reference backend.
     ///
     /// # Errors
     ///
@@ -3136,7 +3141,7 @@ impl DistClient {
     ///
     /// Calls `DistConnection::poll()` on each active connection, collects
     /// decoded messages into retained DREAM events, and applies them to the
-    /// supplied process table.
+    /// supplied standalone ProcessTable reference backend.
     ///
     /// Returns the number of messages routed (useful for testing).
     ///

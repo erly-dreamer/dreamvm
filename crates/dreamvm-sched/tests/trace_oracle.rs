@@ -265,14 +265,12 @@ fn drive_until_exit(sched: &mut Scheduler, target: &DreamPid) {
 /// Register a tracee in the default session's tracees map + set its PCB flags,
 /// mirroring `erlang:trace/3`.
 fn install_tracee(sched: &mut Scheduler, tracee: &DreamPid, flags: u32, tracer: &DreamPid) {
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(tracee)
-            .expect("tracee exists");
-        proc.flags.trace_flags |= flags;
-        proc.flags.tracer = Some(tracer.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(tracee, |proc| {
+            proc.flags.trace_flags |= flags;
+            proc.flags.tracer = Some(tracer.clone());
+        })
+        .expect("tracee exists");
     let vm = sched.vm_registries();
     let mut map = vm.trace.write().unwrap();
     let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
@@ -282,11 +280,8 @@ fn install_tracee(sched: &mut Scheduler, tracee: &DreamPid, flags: u32, tracer: 
 /// Read the tracer mailbox in arrival order and render each message.
 fn render_mailbox(sched: &mut Scheduler, tracer: &DreamPid) -> Vec<String> {
     sched
-        .process_table_mut()
-        .get(tracer)
+        .test_with_resident(tracer, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
         .iter()
         .map(render)
         .collect()
@@ -365,11 +360,8 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
 
     // Keep only the procs sub-events + exit, in order (drop scheduler in/out).
     let raw = sched
-        .process_table_mut()
-        .get(&tracer)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     raw.iter()
         .filter(|t| {
             let ReprView::Tuple(elems) = t.view() else {

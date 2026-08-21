@@ -4,7 +4,7 @@ use dreamvm_process::PendingMessageTracker;
 use dreamvm_term::Term;
 
 /// Whether a native host has finished its VM-side exit callback.
-#[must_use = "a deferred exit must keep the process table entry until its completion effect"]
+#[must_use = "a deferred exit must keep the resident until its completion effect"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitDisposition {
     /// The scheduler may remove the process immediately.
@@ -21,7 +21,7 @@ pub enum ExitDisposition {
 ///
 /// Implementors receive messages from their mailbox via `handle_message` and
 /// return zero or more reply terms. The host (`RustProcessHost`) drives the
-/// trait and integrates with the process table.
+/// trait and integrates with scheduler-owned resident lifecycle.
 ///
 /// # BEAM analogy
 ///
@@ -78,7 +78,7 @@ pub trait RustProcess: Send + Sync + 'static {
     /// Called immediately before a VM-side exit tears this native process
     /// down.
     ///
-    /// `reason` is the exact BEAM exit-reason term the process table uses for
+    /// `reason` is the exact BEAM exit-reason term resident teardown uses for
     /// link and monitor propagation. Most native processes need no lifecycle
     /// callback, so the default is a no-op. Hosted behaviours use this hook to
     /// deliver the reason to their asynchronous drive task before the resource

@@ -157,7 +157,7 @@ internal runtime plumbing rather than an application-facing suspension API.
 ## Fibers resume the Rust body
 
 A fiber owns a coroutine stack. Its methods record a request, yield the
-coroutine, and let the scheduler perform the mailbox or process-table effect.
+coroutine, and let the scheduler perform the mailbox or resident effect.
 The scheduler later supplies a result and execution continues after the method
 call:
 
@@ -186,9 +186,10 @@ also evaluate a BEAM MFA with `eval` or `eval_terms`, parking the coroutine
 while a crash-isolated runner executes the call. It does not dereference to
 `Env`; scheduler-owned effects stay explicit methods on the fiber handle.
 
-Fiber methods that need process-table access may park for a scheduler slot even
-when the corresponding BEAM operation is normally immediate. For example, the
-first `self_pid` query and `send` use the scheduler-side request protocol.
+Fiber methods that need scheduler-owned resident state may park for a scheduler
+slot even when the corresponding BEAM operation is normally immediate. For
+example, the first `self_pid` query and `send` use the scheduler-side request
+protocol.
 Treat the methods as cooperative scheduling points rather than relying on
 their current poll count.
 

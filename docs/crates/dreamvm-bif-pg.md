@@ -165,9 +165,9 @@ state.
 
 ### Cross-node wiring
 
-Each pg scope is a real process in the scheduler's `ProcessTable`, and
-cross-node sync rides over DREAM's distribution as a REG_SEND to the scope name
-on the peer:
+Each pg scope is a real process in the scheduler's `ResidentStore`, and
+cross-node sync rides over DREAM's distribution as a REG_SEND to the scope
+name on the peer:
 
 - **Scope registration + `enable_peer_broadcast`:** creating a scope spawns its
   resident process through the scheduler's child-spawn lane and binds the scope

@@ -43,14 +43,15 @@ process teardown as BEAM code.
 Fiber-facing pids and references are provenance-preserving `dreamvm-term`
 identities. `self_pid`, send/call destinations, monitor references, and
 scatter/gather results keep that identity through a suspension; canonical
-`erly-symbols` values are projections used only at process-table and
+`erly-symbols` values are projections used only at resident and
 distribution boundaries.
 
 The scheduler installs a small per-poll channel before polling a fiber. A
 suspending method records what it needs, yields the coroutine, and lets the
-scheduler apply that request while it owns the process table. On the next poll,
-the scheduler supplies the result and the method continues. The coroutine never
-holds a borrowed `Process` or scheduler reference across a suspension.
+scheduler apply that request while it owns `ProcessState` and the resident
+Store. On the next poll, the scheduler supplies the result and the method
+continues. The coroutine never holds a borrowed `Process` or scheduler
+reference across a suspension.
 
 Mailbox waits use two paths:
 
@@ -112,7 +113,7 @@ fiber, so each one carries the arming scheduler in the field OTP uses for it.
 A reference the fiber hands to BEAM code can then be cancelled or read from any
 scheduler and still find the wheel that holds the timer.
 
-`send` uses the process table's normal routing. Remote pids become distributed
+`send` uses the resident owner's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 `call` uses the same distributed monitor, send, reply-correlation, and
 demonitor paths as BEAM code. A remote registered name stays a name target on
@@ -196,8 +197,8 @@ This crate contains one deliberate unsafe assertion: `FiberFuture` implements
 assertion is sound only while all of these invariants hold:
 
 - A fiber is permanently pinned to its scheduler after its first poll.
-- A scheduler that moves to its final drive thread defers fiber polling until
-  after that move.
+- Runtime assembly moves the complete unclaimed scheduler to its final drive
+  thread before its first slot and Store home claim.
 - Every later poll occurs on the thread recorded by the first poll. Normal
   runtime teardown drops the fiber there as well.
 - Values held across suspension are owned; no process-heap borrow escapes a
@@ -207,13 +208,13 @@ Poll enforces thread identity in release builds. Because `FiberFuture: Send` is
 a safe public capability, a wrong-thread drop cannot assume the runtime kept
 its lifecycle promise: it deliberately leaks the suspended coroutine rather
 than run thread-affine destructors there. Normal same-thread teardown still
-force-unwinds the stack and runs destructors. The scheduler's migration exits
-also reject fiber processes. Keep this containment and the unsafe
-implementation in their current narrow module.
+force-unwinds the stack and runs destructors. A claimed live Store has no
+relocation path, and wrong-home execution is an invariant failure. Keep this
+containment and the unsafe implementation in their current narrow module.
 
 The tier deliberately permits ordinary `!Send` locals inside a body. That is
-why a suspended fiber may never migrate even when a particular body happens to
-contain only `Send` values.
+why a suspended fiber remains fixed to its claimed home even when a particular
+body happens to contain only `Send` values.
 
 ## Scheduling
 
@@ -228,7 +229,7 @@ cannot unwind the scheduler.
 ## Boundaries
 
 This crate owns the coroutine, the `Fiber` handle, the per-poll request channel,
-and the one-shot bootstrap registry. `dreamvm-sched` owns process-table effects,
+and the one-shot bootstrap registry. `dreamvm-sched` owns resident effects,
 mailbox wakeups, timers, distribution queues, and the synthetic module.
 `dreamvm-host-runtime` owns public process construction through
 `ProcessSpec::fiber`.

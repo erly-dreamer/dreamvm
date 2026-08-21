@@ -12,7 +12,7 @@
 //!    `trace:session_create(dbg, TracerPid, [])` ->
 //!    `erts_internal:trace_session_create/3` to allocate a trace session.
 //! 2. After `dbg:tracer/0` returns `{ok, DbgPid}`, the `dbg` atom is
-//!    registered in the process table.
+//!    registered in the scheduler's resident registry.
 //! 3. `dbg:p(all, [call])` routes through
 //!    `trace:process(Session, all, true, [call])` ->
 //!    `erts_internal:trace/4`, setting `TRACE_CALLS` on all existing processes.
@@ -168,17 +168,17 @@ fn dbg_tracer_and_p_work() {
     // Assertion: `dbg` is registered after dbg:tracer/0.
     // OTP: dbg:start/1 -> spawn + register(dbg, self()).
     let dbg_atom = atoms.intern("dbg").expect("atom");
-    match sched.process_table().whereis_name(&dbg_atom) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&dbg_atom)) {
         Some(RegName::Pid(pid)) => {
             assert!(
-                sched.process_table().get(&pid).is_some(),
+                sched.test_contains_resident(&pid),
                 "dbg server must remain alive after dbg:tracer/0 completes"
             );
         }
         Some(other) => panic!("dbg must be registered as a Pid; got {other:?}"),
         None => panic!(
             "dbg:tracer/0 must register the dbg server under the atom 'dbg';\n\
-             process table does not contain 'dbg' after boot. This indicates\n\
+             resident registry does not contain 'dbg' after boot. This indicates\n\
              dbg:start/1 -> register(dbg, self()) did not execute."
         ),
     }
@@ -304,10 +304,10 @@ fn dbg_tracer_tpl_and_traced_call() {
 
     // Assertion: dbg is registered.
     let dbg_atom = atoms.intern("dbg").expect("atom");
-    match sched.process_table().whereis_name(&dbg_atom) {
+    match sched.test_with_resident_ops(|residents| residents.whereis_name(&dbg_atom)) {
         Some(RegName::Pid(pid)) => {
             assert!(
-                sched.process_table().get(&pid).is_some(),
+                sched.test_contains_resident(&pid),
                 "dbg server must remain alive"
             );
         }

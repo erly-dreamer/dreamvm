@@ -8,20 +8,19 @@
 //! a `whereis` from any other process, regardless of which scheduler thread
 //! either runs on.
 //!
-//! DREAM runs N scheduler threads, each owning its own [`crate::ProcessTable`]
-//! (the lifecycle record for the pids homed on that scheduler). The name
-//! registry must NOT be split that way: a name registered by a process homed on
-//! scheduler A must be visible to a `whereis` running on scheduler B. Pids
-//! resolve cross-scheduler because the home scheduler is encoded in the pid;
-//! names have no such encoding, so the table itself must be shared.
+//! DREAM runs N scheduler threads, each owning its own ResidentStore for the
+//! pids homed there. The name registry must not be split that way: a name
+//! registered by a process homed on scheduler A must be visible to a `whereis`
+//! running on scheduler B. Pids resolve through their resident directory;
+//! names have no home encoding, so the registry itself must be shared.
 //!
 //! This type holds the two maps (`name_to_id` forward + `id_to_name` reverse)
-//! and the BEAM invariants over them. The sibling `ProcessTable`s share ONE
-//! instance behind an `Arc<RwLock<_>>` ([`SharedNameRegistry`]) installed at
-//! sibling construction, exactly as they already share the `Arc<PidGenerator>`
-//! and `Arc<AtomTable>`. The whole check-then-insert of `register` runs under a
+//! and the BEAM invariants over them. Sibling ProcessState service handles share
+//! one instance behind an `Arc<RwLock<_>>` ([`SharedNameRegistry`]) installed at
+//! sibling construction. The whole check-then-insert of `register` runs under a
 //! single write lock, so the read-modify-write is atomic across scheduler
-//! threads, the consistency the kernel/mnesia startup burst needs.
+//! threads, the consistency the kernel/mnesia startup burst needs. Standalone
+//! `ProcessTable` reference backends use the same shared handle type.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -30,8 +29,9 @@ use dreamvm_term::{AtomIndex, Pid, Port};
 
 use crate::table::NameRegError;
 
-/// Proven-local registry identity admitted only after the owning process table
-/// validates the wrapper against its VM identity domain.
+/// Proven-local registry identity admitted only after the resident owner, or a
+/// standalone ProcessTable reference backend, validates the wrapper against
+/// its VM identity domain.
 ///
 /// Retaining the wrapper is deliberate: a registration can outlive a node
 /// naming transition, and reclassifying source-erased visible fields later
@@ -56,15 +56,15 @@ impl RegisteredId {
     }
 }
 
-/// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
-/// `Arc::clone`; all clones observe one another's writes under the lock.
+/// The shared handle every sibling ProcessState service owns. Cloning it is a
+/// cheap `Arc::clone`; all clones observe one another's writes under the lock.
 pub type SharedNameRegistry = Arc<RwLock<NameRegistry>>;
 
 /// Create a fresh, empty shared registry.
 ///
-/// `ProcessTable::new` / `with_arc_pid_gen` each call this for a standalone
-/// table; `Scheduler::new_sibling` instead clones the primary's handle so all
-/// N tables share one node-global registry.
+/// Standalone `ProcessTable` constructors call this for their reference
+/// backend. Scheduler assembly creates one for the primary ProcessState and
+/// clones that handle into every sibling.
 pub fn new_shared() -> SharedNameRegistry {
     Arc::new(RwLock::new(NameRegistry::default()))
 }

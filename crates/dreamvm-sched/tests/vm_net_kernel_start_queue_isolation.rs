@@ -71,10 +71,7 @@ fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
 
 fn drive_until_trapped(scheduler: &mut Scheduler, pid: &DreamPid) {
     for _ in 0..10 {
-        if scheduler
-            .process_table()
-            .get(pid)
-            .map(|process| process.status.clone())
+        if scheduler.test_with_resident(pid, |process| process.status.clone())
             == Some(ProcessStatus::TrapWaiting)
         {
             return;
@@ -154,7 +151,7 @@ fn trapped_starts_and_replies_stay_with_their_exact_vm() {
     request_a.reply.send(Ok(reply_a.clone())).expect("A reply");
     assert_ok_pid(&drive_until_exit(&mut a, &pid_a), &reply_a);
     assert_eq!(
-        b.process_table().get(&pid_b).map(|p| p.status.clone()),
+        b.test_with_resident(&pid_b, |process| process.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "A reply must not wake B's colliding pid"
     );
@@ -200,8 +197,8 @@ fn sibling_resident_start_traps_and_resumes_through_the_shared_queue() {
     let mut schedulers = set.into_schedulers();
     let caller = spawn_start_caller(&mut schedulers[1], "sibling_owner");
 
-    assert!(schedulers[1].process_table().contains(&caller));
-    assert!(!schedulers[0].process_table().contains(&caller));
+    assert!(schedulers[1].test_contains_resident(&caller));
+    assert!(!schedulers[0].test_contains_resident(&caller));
     drive_until_trapped(&mut schedulers[1], &caller);
 
     let primary_queue = schedulers[0].net_kernel_start_queue();

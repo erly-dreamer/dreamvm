@@ -507,7 +507,7 @@ impl TypedReplyRouter {
 
     fn spawn<R: Encode + 'static>(&self, reply_to: ReplyTo, reply: TypedDeferredReply<R>) {
         let sink = self.sink(reply_to);
-        let exit_route = sink.host_op_tx.exit_route(&sink.service_pid);
+        let exit_route = sink.host_op_tx.auxiliary_exit_route(&sink.service_pid);
         let mut lifetime = self.lifetime.subscribe();
         crate::supervise::spawn_supervised(
             &self.runtime,

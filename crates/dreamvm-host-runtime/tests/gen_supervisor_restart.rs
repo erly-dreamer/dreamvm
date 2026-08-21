@@ -4,9 +4,9 @@
 //!
 //! The full seam against the REAL pieces:
 //!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
-//!   `drain_host_ops`, the per-slot `drive_rust_hosts`, the monitor/DOWN signal
-//!   machinery, and the C1 `drain_spawn_child_requests` seam all run end to end);
+//! - a real `dreamvm_sched::Scheduler` owning its resident Store and process
+//!   services (so `drain_host_ops`, per-slot Rust-host drive, monitor/DOWN
+//!   signals, and child-spawn admission all run end to end);
 //! - the real `dreamvm_host_runtime::spawn_supervisor` + `spawn_gen_server`
 //!   install paths on a real tokio runtime;
 //! - the real `erly-supervisor-host-core` `SupervisorHost` restart logic driven
@@ -131,7 +131,7 @@ fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(Pid, String)> {
 /// Resolve `name` to its pid, or `None`.
 fn whereis(sched: &Scheduler, name: &str) -> Option<Pid> {
     match sched
-        .process_table()
+        .process_services()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
     {
         Some(RegName::Pid(p)) => Some(p),
@@ -224,10 +224,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
 
     // And it is genuinely a live, callable gen_server (not a stale registration):
     // its mailbox exists and drives.
-    assert!(
-        sched.process_table().is_alive(&pid2),
-        "the restarted child must be alive"
-    );
+    assert!(sched.is_alive(&pid2), "the restarted child must be alive");
 
     drop(rt);
 }
@@ -344,7 +341,7 @@ fn dropping_a_spawn_reply_before_owner_acceptance_runs_no_builder() {
     );
 
     let tx = sched.spawn_child_sender();
-    let resident_count = sched.process_table().len();
+    let resident_count = sched.test_resident_count();
     let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let built_by_factory = Arc::clone(&built);
     let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
@@ -364,7 +361,7 @@ fn dropping_a_spawn_reply_before_owner_acceptance_runs_no_builder() {
     drop(reply_rx);
     let _ = sched.run_one();
     assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(sched.process_table().len(), resident_count);
+    assert_eq!(sched.test_resident_count(), resident_count);
 }
 
 #[test]
@@ -408,7 +405,7 @@ fn losing_an_accepted_spawn_reply_closes_in_the_same_drain() {
     let _ = sched.run_one();
     let pid = dropper.join().expect("reply dropper does not panic");
     assert!(
-        !sched.process_table().is_alive(&pid),
+        !sched.is_alive(&pid),
         "failed accepted-result delivery closes before any child drive"
     );
 }
@@ -499,7 +496,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
     for _ in 0..400 {
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(5));
-        if whereis(&sched, "flaky_sup").is_none() && !sched.process_table().is_alive(&sup_pid) {
+        if whereis(&sched, "flaky_sup").is_none() && !sched.is_alive(&sup_pid) {
             stopped = true;
             break;
         }
@@ -514,7 +511,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         "the flaky child must not be left running after the supervisor gave up"
     );
     assert!(
-        whereis(&sched, "stable").is_none() && !sched.process_table().is_alive(&stable_pid),
+        whereis(&sched, "stable").is_none() && !sched.is_alive(&stable_pid),
         "restart-intensity shutdown must terminate the supervisor's surviving children"
     );
     // The factory was called more than once (the initial start + >=1 restart
@@ -625,8 +622,9 @@ fn auto_shutdown_terminates_surviving_children() {
         let mref = common::local_ref(&sched, mref);
         assert!(
             sched
-                .process_table_mut()
-                .monitor(&observer_pid, child, mref)
+                .test_with_resident_ops(|residents| {
+                    residents.monitor(&observer_pid, child, mref)
+                })
                 .is_some(),
             "test observer must monitor every child"
         );
@@ -642,18 +640,18 @@ fn auto_shutdown_terminates_surviving_children() {
     for _ in 0..400 {
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(5));
-        if !sched.process_table().is_alive(&sup_pid) {
+        if !sched.is_alive(&sup_pid) {
             stopped = true;
             break;
         }
     }
     assert!(stopped, "auto_shutdown must stop the supervisor");
     assert!(
-        whereis(&sched, "auto_stable").is_none() && !sched.process_table().is_alive(&stable_pid),
+        whereis(&sched, "auto_stable").is_none() && !sched.is_alive(&stable_pid),
         "auto_shutdown must terminate the supervisor's surviving children"
     );
     assert!(
-        whereis(&sched, "auto_second").is_none() && !sched.process_table().is_alive(&second_pid),
+        whereis(&sched, "auto_second").is_none() && !sched.is_alive(&second_pid),
         "auto_shutdown must terminate every surviving child"
     );
 
@@ -750,7 +748,7 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
     for _ in 0..400 {
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(5));
-        if !sched.process_table().is_alive(&sup_pid) {
+        if !sched.is_alive(&sup_pid) {
             stopped = true;
             break;
         }

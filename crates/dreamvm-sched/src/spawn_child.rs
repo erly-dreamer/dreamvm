@@ -1,6 +1,6 @@
 //! Scheduler-owned child spawning for Rust hosts.
 //!
-//! Rust tasks cannot mutate a scheduler's process table directly. They submit a
+//! Rust tasks cannot mutate scheduler-owned ProcessState or resident Store directly. They submit a
 //! factory through [`SpawnChildRequest`] and await its result instead. A
 //! successful request returns a [`ChildReceipt`], not a bare pid. The receipt
 //! keeps cleanup ownership until the caller consumes the predeclared ready
@@ -91,9 +91,9 @@ impl ExactRequesterObservation {
         }
     }
 
-    fn is_current_in_table(
+    fn is_current_in_kernel(
         &self,
-        table: &dreamvm_process::ProcessTable,
+        kernel: &crate::ProcessKernel,
         directory: &dreamvm_process::PidDirectory,
     ) -> bool {
         if !self.is_current_in_directory(directory) {
@@ -101,9 +101,11 @@ impl ExactRequesterObservation {
         }
         match self {
             Self::Routed(_) => true,
-            Self::Local { pid, key, .. } => table
-                .get_by_local_key(key)
-                .is_some_and(|process| process.pid == *pid),
+            Self::Local {
+                pid,
+                key,
+                generation,
+            } => kernel.matches_local_resident_observation(pid, key, *generation),
         }
     }
 }
@@ -804,17 +806,17 @@ pub(crate) struct ChildRequester {
 }
 
 pub(crate) fn resolve_child_request_link(
-    table: &dreamvm_process::ProcessTable,
+    kernel: &crate::ProcessKernel,
     requester: Option<&ChildRequester>,
     ready_link: Option<ReadyLinkAuthority>,
     witness: Option<ProcessLinkWitness>,
 ) -> Result<Option<ReadyLinkAuthority>, ChildAdmissionError> {
-    let directory = table.pid_directory_handle();
+    let directory = kernel.state().pid_directory_handle();
     if requester.is_some_and(|requester| {
         !Arc::ptr_eq(&requester.directory, &directory)
             || !requester
                 .observed
-                .is_current_in_table(table, &requester.directory)
+                .is_current_in_kernel(kernel, &requester.directory)
     }) {
         return Err(ChildAdmissionError::RequesterGone);
     }
@@ -830,9 +832,16 @@ pub(crate) fn resolve_child_request_link(
                     ExactRequesterObservation::Routed(route)
                 }
                 Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {
-                    let key = table
-                        .local_pid_key(&witness.pid)
-                        .ok_or(ChildAdmissionError::RequesterGone)?;
+                    let key =
+                        LocalPidKey::validated(kernel.state().identity_domain(), &witness.pid)
+                            .filter(|key| {
+                                kernel.matches_local_resident_observation(
+                                    &witness.pid,
+                                    key,
+                                    witness.generation,
+                                )
+                            })
+                            .ok_or(ChildAdmissionError::RequesterGone)?;
                     ExactRequesterObservation::Local {
                         pid: witness.pid,
                         key,
@@ -1145,7 +1154,7 @@ pub struct ResidentChildSpawner {
 }
 
 impl ResidentChildSpawner {
-    fn new(
+    pub(crate) fn new(
         sender: std::sync::mpsc::Sender<SpawnChildRequest>,
         parent: Pid,
         parent_key: LocalPidKey,
@@ -1225,21 +1234,46 @@ impl ResidentChildSpawner {
 }
 
 fn establish_link(
-    table: &mut dreamvm_process::ProcessTable,
+    kernel: &mut crate::ProcessKernel,
     child: &Pid,
     parent: ReadyLinkAuthority,
 ) -> Result<(), ChildAdmissionError> {
-    if !Arc::ptr_eq(&parent.directory, &table.pid_directory_handle())
-        || !parent.directory.belongs_to_vm(table.identity_domain())
-        || parent.pid().local_parts(table.identity_domain()).is_none()
+    if !Arc::ptr_eq(&parent.directory, &kernel.state().pid_directory_handle())
+        || !parent
+            .directory
+            .belongs_to_vm(kernel.state().identity_domain())
+        || parent
+            .pid()
+            .local_parts(kernel.state().identity_domain())
+            .is_none()
     {
         return Err(ChildAdmissionError::LinkFailed);
     }
     match parent.observed {
-        ExactRequesterObservation::Routed(route) => table
-            .establish_exact_ready_link(child, route)
-            .then_some(())
-            .ok_or(ChildAdmissionError::LinkFailed),
+        ExactRequesterObservation::Routed(route) => {
+            let parent_pid = route.key().pid().clone();
+            if kernel.contains_resident(&parent_pid) {
+                return kernel
+                    .with_resident_ops(|residents| residents.link(child, &parent_pid))
+                    .then_some(())
+                    .ok_or(ChildAdmissionError::LinkFailed);
+            }
+            let reserved = kernel
+                .with_resident_mut(child, |process| process.try_reserve_ready_link().is_ok())
+                .unwrap_or(false);
+            if !reserved {
+                return Err(ChildAdmissionError::LinkFailed);
+            }
+            let parent_pid = kernel
+                .state()
+                .stage_exact_ready_link(child, route)
+                .ok_or(ChildAdmissionError::LinkFailed)?;
+            kernel
+                .with_resident_mut(child, |process| {
+                    process.rare_mut().links.insert(parent_pid);
+                })
+                .ok_or(ChildAdmissionError::LinkFailed)
+        }
         ExactRequesterObservation::Local {
             pid,
             key,
@@ -1249,10 +1283,8 @@ fn establish_link(
                 parent.directory.resolve_route(&pid),
                 Err(dreamvm_process::PidMigrationError::RoutesDisabled)
             ) || parent.directory.directory_generation(&pid) != Some(generation)
-                || table
-                    .get_by_local_key(&key)
-                    .is_none_or(|process| process.pid != pid)
-                || !table.link(child, &pid)
+                || !kernel.matches_local_resident_observation(&pid, &key, generation)
+                || !kernel.with_resident_ops(|residents| residents.link(child, &pid))
             {
                 return Err(ChildAdmissionError::LinkFailed);
             }
@@ -1290,7 +1322,7 @@ pub(crate) fn finish_child_ready(
             return Err(ChildReadyError::StaleGeneration);
         }
         if let Some(parent) = link_to
-            && establish_link(&mut kernel.table, &pid, parent).is_err()
+            && establish_link(kernel, &pid, parent).is_err()
         {
             return Err(ChildReadyError::LinkFailed);
         }
@@ -1317,28 +1349,13 @@ pub(crate) fn activate_child(
             .ok_or(ChildAdmissionError::ActivationFailed),
         #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
-            if !scheduler_kernel_mut(scheduler)
-                .fiber_drive_gate_matches(pid, generation, drive_gate)
-            {
-                return Err(ChildAdmissionError::ActivationFailed);
-            }
-            scheduler.activate_pending_child_fiber(pid, generation)
+            scheduler.activate_pending_child_fiber(pid, generation, drive_gate)
         }
         #[cfg(not(feature = "beam"))]
-        ChildExecutionKind::NativeFiber => {
-            if !scheduler_kernel_mut(scheduler)
-                .fiber_drive_gate_matches(pid, generation, drive_gate)
-            {
-                return Err(ChildAdmissionError::ActivationFailed);
-            }
-            scheduler_kernel_mut(scheduler)
-                .activate_child_process(
-                    pid,
-                    generation,
-                    dreamvm_process::ProcessStatus::TrapWaiting,
-                )
-                .map_err(|_| ChildAdmissionError::ActivationFailed)
-        }
+        ChildExecutionKind::NativeFiber => scheduler_kernel_mut(scheduler)
+            .activate_pending_native_fiber(pid, generation, drive_gate)
+            .then_some(())
+            .ok_or(ChildAdmissionError::ActivationFailed),
     }
 }
 
@@ -1365,14 +1382,14 @@ pub(crate) fn release_child_drive(
 }
 
 pub(crate) fn child_drive_gate_matches(
-    scheduler: &Scheduler,
+    scheduler: &mut Scheduler,
     pid: &Pid,
     generation: DirectoryGeneration,
     kind: ChildExecutionKind,
     drive_gate: &ChildDriveGate,
 ) -> bool {
     #[cfg(feature = "beam")]
-    let kernel = &scheduler.kernel;
+    let kernel = &mut scheduler.kernel;
     #[cfg(not(feature = "beam"))]
     let kernel = scheduler;
     match kind {
@@ -1387,33 +1404,6 @@ pub(crate) fn child_drive_gate_matches(
         ChildExecutionKind::NativeFiber => {
             kernel.fiber_drive_gate_matches(pid, generation, drive_gate)
         }
-    }
-}
-
-pub(crate) fn child_close_matches(
-    scheduler: &Scheduler,
-    pid: &Pid,
-    generation: DirectoryGeneration,
-    kind: ChildExecutionKind,
-) -> bool {
-    #[cfg(feature = "beam")]
-    let kernel = &scheduler.kernel;
-    #[cfg(not(feature = "beam"))]
-    let kernel = scheduler;
-    if kernel
-        .state()
-        .pid_directory_handle()
-        .directory_generation(pid)
-        != Some(generation)
-    {
-        return false;
-    }
-    match kind {
-        ChildExecutionKind::RustHost(key) => kernel.rust_host_key_matches(pid, generation, key),
-        #[cfg(feature = "beam")]
-        ChildExecutionKind::BeamFiber => true,
-        #[cfg(not(feature = "beam"))]
-        ChildExecutionKind::NativeFiber => true,
     }
 }
 
@@ -1461,6 +1451,12 @@ impl ChildExecutionKind {
 pub(crate) struct ChildDriveGate(Arc<std::sync::atomic::AtomicBool>);
 
 impl ChildDriveGate {
+    #[cfg(feature = "beam")]
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self(released) = self;
+        let _: &Arc<std::sync::atomic::AtomicBool> = released;
+    }
+
     pub(crate) fn closed() -> Self {
         Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
     }
@@ -1546,6 +1542,8 @@ impl<'a> ChildAdmission<'a> {
     fn publish_pending(
         &mut self,
         tracker: Option<dreamvm_process::PendingMessageTracker>,
+        execution: crate::resident_store::ResidentExecution,
+        prepared_attachment: crate::process_kernel::PreparedResidentAttachment,
         config: &ChildConfig,
         kind: ChildExecutionKind,
         drive_gate: ChildDriveGate,
@@ -1558,6 +1556,10 @@ impl<'a> ChildAdmission<'a> {
             .take()
             .ok_or(ChildAdmissionError::AlreadySeated)?;
         reserved.prepare_native_child(tracker, config.trap_exit, config.native_type);
+        #[cfg(not(feature = "beam"))]
+        if kind == ChildExecutionKind::NativeFiber {
+            reserved.prepare_pending_native_fiber();
+        }
         let pid = reserved.pid().clone();
         let generation = reserved.directory_generation();
         #[cfg(feature = "beam")]
@@ -1568,7 +1570,13 @@ impl<'a> ChildAdmission<'a> {
         > = None;
         let (published, _) = self
             .kernel_mut()
-            .publish_reserved_native_process(reserved, placement_directory.as_deref(), || {})
+            .publish_reserved_native_process(
+                reserved,
+                execution,
+                prepared_attachment,
+                placement_directory.as_deref(),
+                || {},
+            )
             .map_err(|_| ChildAdmissionError::ProcessLimit)?;
         debug_assert_eq!(published, pid);
         self.seated = Some(StagedChild {
@@ -1613,17 +1621,36 @@ impl<'a> ChildAdmission<'a> {
         staged: StagedChild,
         cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
     ) -> ChildReceipt {
+        let exact_cleanup =
+            ExactChildCleanup::new(staged.pid.clone(), staged.generation, staged.kind);
+        let cleanup_request = exact_cleanup.request(cleanup);
+        let installed = Self::kernel_mut_of(self.scheduler).install_pending_child_cleanup(
+            &staged.pid,
+            staged.generation,
+            staged.kind,
+            exact_cleanup,
+        );
+        assert!(
+            installed.is_ok(),
+            "an accepted child joins its exact resident startup terminal"
+        );
         let resource_owner = staged
             .kind
             .is_rust_host()
             .then(|| self.scheduler.capture_resource_owner(&staged.pid))
             .flatten();
         let (directory, parent_key) = {
-            let table = &Self::kernel_mut_of(self.scheduler).table;
+            let kernel = &Self::kernel_mut_of(self.scheduler);
             (
-                table.pid_directory_handle(),
-                table
-                    .local_pid_key(&staged.pid)
+                kernel.state().pid_directory_handle(),
+                LocalPidKey::validated(kernel.state().identity_domain(), &staged.pid)
+                    .filter(|key| {
+                        kernel.matches_local_resident_observation(
+                            &staged.pid,
+                            key,
+                            staged.generation,
+                        )
+                    })
                     .expect("an accepted child retains its exact local key"),
             )
         };
@@ -1659,32 +1686,13 @@ impl<'a> ChildAdmission<'a> {
                 .eval_handle
                 .take()
                 .expect("one accepted child consumes prepared eval authority"),
-            #[cfg(feature = "beam")]
-            fiber_polls_deferred: self.scheduler.fiber_polls_deferred(),
         });
         ChildReceipt {
             core: Some(ChildReceiptCore {
                 pid: Some(staged.pid.clone()),
                 generation: staged.generation,
-                unbound_cleanup: Some(ChildCleanupRequest {
-                    pid: staged.pid,
-                    generation: staged.generation,
-                    kind: staged.kind,
-                    sender: cleanup,
-                    ticket: Arc::new(StartupCloseTicket::new()),
-                }),
+                unbound_cleanup: Some(cleanup_request),
                 ready_link: self.ready_link.take(),
-                deferred_fiber_init: {
-                    #[cfg(feature = "beam")]
-                    {
-                        staged.kind == ChildExecutionKind::BeamFiber
-                            && self.scheduler.fiber_polls_deferred()
-                    }
-                    #[cfg(not(feature = "beam"))]
-                    {
-                        false
-                    }
-                },
                 runtime: Some(runtime),
                 runtime_slot: None,
             }),
@@ -1718,8 +1726,21 @@ impl<'a> ChildAdmission<'a> {
             self.kernel_mut()
                 .prepare_pending_rust_host(Box::new(host), generation, gate.clone());
         let kind = ChildExecutionKind::RustHost(prepared.key());
-        let (pid, published_generation) = self.publish_pending(tracker, &config, kind, gate)?;
-        self.kernel_mut().install_pending_rust_host(prepared);
+        let execution = crate::resident_store::ResidentExecution::PendingSpawn(
+            crate::resident_store::PendingPlan::RustHost {
+                attachment: prepared.key(),
+                drive_gate: Some(gate.clone()),
+                cleanup: None,
+            },
+        );
+        let (pid, published_generation) = self.publish_pending(
+            tracker,
+            execution,
+            crate::process_kernel::PreparedResidentAttachment::PendingRustHost(prepared),
+            &config,
+            kind,
+            gate,
+        )?;
         Ok(ChildSeat {
             pid,
             generation: published_generation,
@@ -1738,27 +1759,67 @@ impl<'a> ChildAdmission<'a> {
         fiber: dreamvm_fiber::FiberFuture,
         config: ChildConfig,
     ) -> Result<ChildSeat, ChildSpawnError> {
+        let install_identity_domain = fiber.identity_domain_setter();
+        install_identity_domain(
+            Self::kernel_mut_of(self.scheduler)
+                .state()
+                .identity_domain()
+                .clone(),
+        );
         let install_resource_owner = fiber.resource_owner_setter();
         let gate = ChildDriveGate::closed();
         #[cfg(feature = "beam")]
         let kind = ChildExecutionKind::BeamFiber;
         #[cfg(not(feature = "beam"))]
         let kind = ChildExecutionKind::NativeFiber;
-        let (pid, generation) = self.publish_pending(None, &config, kind, gate.clone())?;
+        #[cfg(feature = "beam")]
+        let (execution, prepared_attachment) = (
+            crate::resident_store::ResidentExecution::PendingSpawn(
+                crate::resident_store::PendingPlan::BeamFiber {
+                    fiber: Some(fiber),
+                    drive_gate: Some(gate.clone()),
+                    cleanup: None,
+                },
+            ),
+            crate::process_kernel::PreparedResidentAttachment::None,
+        );
+        #[cfg(not(feature = "beam"))]
+        let (execution, prepared_attachment) = {
+            let reserved = self
+                .reserved
+                .as_ref()
+                .ok_or(ChildAdmissionError::AlreadySeated)?;
+            let pid = reserved.pid().clone();
+            let generation = reserved.directory_generation();
+            let prepared = self
+                .kernel_mut()
+                .prepare_pending_native_fiber(pid, generation, fiber)
+                .map_err(|_| ChildAdmissionError::ProcessLimit)?;
+            let attachment = prepared.key();
+            (
+                crate::resident_store::ResidentExecution::PendingSpawn(
+                    crate::resident_store::PendingPlan::Fiber {
+                        attachment,
+                        drive_gate: Some(gate.clone()),
+                        cleanup: None,
+                    },
+                ),
+                crate::process_kernel::PreparedResidentAttachment::NativeFiber(Box::new(prepared)),
+            )
+        };
+        let (pid, generation) = self.publish_pending(
+            None,
+            execution,
+            prepared_attachment,
+            &config,
+            kind,
+            gate.clone(),
+        )?;
         let resource_owner = self
             .scheduler
             .capture_resource_owner(&pid)
             .ok_or(ChildAdmissionError::ActivationFailed)?;
         install_resource_owner(resource_owner);
-        #[cfg(feature = "beam")]
-        self.scheduler
-            .stage_pending_child_fiber(pid.clone(), generation, fiber, gate);
-        #[cfg(not(feature = "beam"))]
-        {
-            self.kernel_mut()
-                .install_fiber_drive_gate(pid.clone(), generation, gate);
-            self.kernel_mut().install_reserved_fiber(pid.clone(), fiber);
-        }
         Ok(ChildSeat {
             pid,
             generation,
@@ -1802,8 +1863,12 @@ impl<'a> ChildAdmission<'a> {
             if staged.kind == ChildExecutionKind::BeamFiber {
                 self.scheduler.reap_pending_fiber_bootstrap(&staged.pid);
             }
-            self.scheduler
-                .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
+            if staged.kind.is_rust_host() {
+                self.scheduler.reap_failed_hosted_service_start(&staged.pid);
+            } else {
+                self.scheduler
+                    .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
+            }
         }
     }
 }
@@ -1834,8 +1899,6 @@ pub struct ResidentRuntime {
     os_monitor_state: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     #[cfg(feature = "beam")]
     eval_handle: dreamvm_node_substrate::EvalHandle,
-    #[cfg(feature = "beam")]
-    fiber_polls_deferred: bool,
 }
 
 impl ResidentRuntime {
@@ -1978,13 +2041,6 @@ impl ResidentRuntime {
     pub fn eval_handle(&self) -> dreamvm_node_substrate::EvalHandle {
         self.eval_handle.clone()
     }
-
-    /// Whether this child waits for the scheduler's final drive thread.
-    #[cfg(feature = "beam")]
-    #[must_use]
-    pub fn fiber_polls_deferred(&self) -> bool {
-        self.fiber_polls_deferred
-    }
 }
 
 /// Consuming half of a sealed child-runtime wiring slot.
@@ -2034,6 +2090,25 @@ pub(crate) struct StartupCloseTicket {
     changed: tokio::sync::Notify,
     blocked: std::sync::Condvar,
     runtime_binding: std::sync::Mutex<StartupRuntimeBinding>,
+}
+
+/// Read-only observation of one exact child startup terminal.
+///
+/// Integration tests retain this after consuming a receipt to prove the
+/// resident composite close settles the same startup ticket. It carries no
+/// claim, completion, or resident authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TestStartupCompletionObservation {
+    ticket: Arc<StartupCloseTicket>,
+}
+
+impl TestStartupCompletionObservation {
+    /// Whether the exact startup terminal finished its contained close.
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.ticket.is_completed()
+    }
 }
 
 /// The one runtime slot this ticket's startup terminal answers to.
@@ -2235,9 +2310,10 @@ impl ResidentRuntimeSlotState {
 /// body-side receipt retains only the corresponding [`ChildCleanupRequest`],
 /// so a receipt can ask for cleanup but can never become a second owner.
 ///
-/// The resident that owns it is the scheduler-local resident store, which is
-/// not yet the production owner; only tests construct this half today.
-#[allow(dead_code)]
+/// Admission installs this half in the exact pending resident before the
+/// corresponding receipt can escape. Activation consumes it through the
+/// resident lease, while failed or abandoned startup leaves the same ticket
+/// available to the composite terminal path.
 pub(crate) struct ExactChildCleanup {
     pid: Pid,
     generation: DirectoryGeneration,
@@ -2267,6 +2343,21 @@ enum RuntimeTerminalSelection {
 
 #[allow(dead_code)]
 impl ExactChildCleanup {
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            pid,
+            generation,
+            kind,
+            ticket,
+            runtime,
+        } = self;
+        let _: &Pid = pid;
+        let _: &DirectoryGeneration = generation;
+        let _: &ChildExecutionKind = kind;
+        let _: &Arc<StartupCloseTicket> = ticket;
+        let _: &Option<Arc<ResidentRuntime>> = runtime;
+    }
+
     pub(crate) fn new(pid: Pid, generation: DirectoryGeneration, kind: ChildExecutionKind) -> Self {
         Self {
             pid,
@@ -2305,6 +2396,16 @@ impl ExactChildCleanup {
         kind: ChildExecutionKind,
     ) -> bool {
         self.pid == *pid && self.generation == generation && self.kind == kind
+    }
+
+    pub(crate) fn matches_close(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
+        ticket: &Arc<StartupCloseTicket>,
+    ) -> bool {
+        self.matches(pid, generation, kind) && Arc::ptr_eq(&self.ticket, ticket)
     }
 
     pub(crate) fn complete(self) {
@@ -2397,7 +2498,7 @@ impl ChildCleanupRequest {
             ))
             .is_err()
         {
-            // ProcessKernel drops its resident table before its request
+            // ProcessKernel drops its resident Store before its request
             // receiver. A disconnected receiver therefore means teardown has
             // already completed the resident cleanup this ticket observes.
             ticket.complete();
@@ -3126,7 +3227,6 @@ struct ChildReceiptCore {
     generation: DirectoryGeneration,
     unbound_cleanup: Option<ChildCleanupRequest>,
     ready_link: Option<ReadyLinkAuthority>,
-    deferred_fiber_init: bool,
     runtime: Option<Arc<ResidentRuntime>>,
     runtime_slot: Option<Arc<ResidentRuntimeSlot>>,
 }
@@ -3209,6 +3309,36 @@ impl ChildReceipt {
             .as_ref()
             .expect("a pending receipt can be consumed only once")
             .pid()
+    }
+
+    /// Retain a read-only completion observation for an integration test.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_startup_completion_observation(&self) -> TestStartupCompletionObservation {
+        let core = self
+            .core
+            .as_ref()
+            .expect("a pending receipt can be consumed only once");
+        let ticket = if let Some(cleanup) = core.unbound_cleanup.as_ref() {
+            Arc::clone(&cleanup.ticket)
+        } else {
+            let slot = core
+                .runtime_slot
+                .as_ref()
+                .expect("an accepted receipt binds one runtime slot");
+            let state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                &state
+                    .cleanup
+                    .as_ref()
+                    .expect("an armed receipt retains one exact cleanup request")
+                    .ticket,
+            )
+        };
+        TestStartupCompletionObservation { ticket }
     }
 
     pub(crate) fn disarm_for_immediate_close(
@@ -3389,18 +3519,6 @@ impl ActiveChildReceipt {
             .pid()
     }
 
-    /// Whether boot policy deliberately defers this fiber's first init poll.
-    ///
-    /// This is the narrow early-ready exception used while the VM pins fiber
-    /// polling to its final scheduler thread. It exposes no runtime authority.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn deferred_fiber_initialization(&self) -> bool {
-        self.core
-            .as_ref()
-            .is_some_and(|core| core.deferred_fiber_init)
-    }
-
     /// Commit the predeclared ready terminal without blocking a Tokio worker.
     ///
     /// # Errors
@@ -3498,21 +3616,6 @@ mod tests {
     use erly_symbols::Atom;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    trait ProcessKernelTestTable {
-        fn process_table(&self) -> &dreamvm_process::ProcessTable;
-        fn process_table_mut(&mut self) -> &mut dreamvm_process::ProcessTable;
-    }
-
-    impl ProcessKernelTestTable for crate::ProcessKernel {
-        fn process_table(&self) -> &dreamvm_process::ProcessTable {
-            &self.table
-        }
-
-        fn process_table_mut(&mut self) -> &mut dreamvm_process::ProcessTable {
-            &mut self.table
-        }
-    }
-
     struct IdleProcess;
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {
@@ -3535,18 +3638,29 @@ mod tests {
         }
     }
 
+    struct PanicDropProcess(Arc<AtomicBool>);
+
+    impl Drop for PanicDropProcess {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            panic!("post-seat host payload drop");
+        }
+    }
+
+    impl dreamvm_rust_process::RustProcess for PanicDropProcess {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+    }
+
     fn armed_slot() -> (
         Arc<ResidentRuntimeSlot>,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
     ) {
-        armed_slot_with(|kernel, pid, generation| {
+        armed_slot_with(|scheduler, pid, generation| {
             ChildExecutionKind::RustHost(
-                HostAttachmentKey::validated(
-                    kernel.process_table().identity_domain(),
-                    pid,
-                    generation,
-                )
-                .expect("the test PID belongs to its kernel"),
+                HostAttachmentKey::validated(scheduler.vm_identity_domain(), pid, generation)
+                    .expect("the test PID belongs to its kernel"),
             )
         })
     }
@@ -3561,7 +3675,7 @@ mod tests {
     }
 
     fn armed_slot_with(
-        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
+        make_kind: impl FnOnce(&crate::Scheduler, &Pid, DirectoryGeneration) -> ChildExecutionKind,
     ) -> (
         Arc<ResidentRuntimeSlot>,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -3571,7 +3685,7 @@ mod tests {
     }
 
     fn armed_slot_and_cleanup(
-        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
+        make_kind: impl FnOnce(&crate::Scheduler, &Pid, DirectoryGeneration) -> ChildExecutionKind,
     ) -> (
         Arc<ResidentRuntimeSlot>,
         ExactChildCleanup,
@@ -3583,21 +3697,22 @@ mod tests {
     }
 
     fn unbound_startup_terminal(
-        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
+        make_kind: impl FnOnce(&crate::Scheduler, &Pid, DirectoryGeneration) -> ChildExecutionKind,
     ) -> (
         Arc<ResidentRuntimeSlot>,
         ExactChildCleanup,
         ChildCleanupRequest,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
     ) {
-        let mut kernel = crate::ProcessKernel::new();
-        let pid = kernel.process_table_mut().spawn(SpawnOpts::default());
-        let generation = kernel
-            .process_table()
-            .pid_directory_handle()
-            .directory_generation(&pid)
-            .expect("a resident test PID has one directory generation");
-        let kind = make_kind(&kernel, &pid, generation);
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let pid = scheduler.test_admit_resident(SpawnOpts::default());
+        let generation = scheduler
+            .test_resident_generation(&pid)
+            .expect("a resident test PID has one current generation");
+        let kind = make_kind(&scheduler, &pid, generation);
         let (sender, receiver) = std::sync::mpsc::channel();
         let cleanup = ExactChildCleanup::new(pid, generation, kind);
         let request = cleanup.request(sender);
@@ -3615,16 +3730,13 @@ mod tests {
 
     #[test]
     fn a_ready_startup_wins_the_terminal_over_a_later_resident_close() {
-        let (slot, mut cleanup, _requests) = armed_slot_and_cleanup(|kernel, pid, generation| {
-            ChildExecutionKind::RustHost(
-                HostAttachmentKey::validated(
-                    kernel.process_table().identity_domain(),
-                    pid,
-                    generation,
+        let (slot, mut cleanup, _requests) =
+            armed_slot_and_cleanup(|scheduler, pid, generation| {
+                ChildExecutionKind::RustHost(
+                    HostAttachmentKey::validated(scheduler.vm_identity_domain(), pid, generation)
+                        .expect("the test PID belongs to its kernel"),
                 )
-                .expect("the test PID belongs to its kernel"),
-            )
-        });
+            });
         assert!(slot.accept_ready());
         assert!(matches!(
             cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
@@ -3645,16 +3757,13 @@ mod tests {
 
     #[test]
     fn a_resident_close_selection_takes_the_terminal_before_ready() {
-        let (slot, mut cleanup, _requests) = armed_slot_and_cleanup(|kernel, pid, generation| {
-            ChildExecutionKind::RustHost(
-                HostAttachmentKey::validated(
-                    kernel.process_table().identity_domain(),
-                    pid,
-                    generation,
+        let (slot, mut cleanup, _requests) =
+            armed_slot_and_cleanup(|scheduler, pid, generation| {
+                ChildExecutionKind::RustHost(
+                    HostAttachmentKey::validated(scheduler.vm_identity_domain(), pid, generation)
+                        .expect("the test PID belongs to its kernel"),
                 )
-                .expect("the test PID belongs to its kernel"),
-            )
-        });
+            });
         assert!(matches!(
             cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
             Ok(StartupTerminalSelection::CloseSelected)
@@ -3670,14 +3779,10 @@ mod tests {
     #[test]
     fn an_unbound_close_selection_refuses_the_later_runtime_binding() {
         let (slot, mut cleanup, request, _requests) =
-            unbound_startup_terminal(|kernel, pid, generation| {
+            unbound_startup_terminal(|scheduler, pid, generation| {
                 ChildExecutionKind::RustHost(
-                    HostAttachmentKey::validated(
-                        kernel.process_table().identity_domain(),
-                        pid,
-                        generation,
-                    )
-                    .expect("the test PID belongs to its kernel"),
+                    HostAttachmentKey::validated(scheduler.vm_identity_domain(), pid, generation)
+                        .expect("the test PID belongs to its kernel"),
                 )
             });
         assert!(matches!(
@@ -3747,6 +3852,10 @@ mod tests {
         let mut schedulers = crate::SchedulerSet::build(primary, N).into_schedulers();
         let mut owner = schedulers.remove(1);
         let sibling = schedulers.remove(0);
+        owner
+            .kernel
+            .claim_resident_home()
+            .expect("native-child admission runs on its selected Store home");
         let placement = owner.migration_override();
 
         let mut attempts = 0usize;
@@ -3761,13 +3870,8 @@ mod tests {
             attempts += 1;
             if crate::home_index(&pid, &domain, N) != Some(1) {
                 assert_eq!(placement.get(&pid), Some(1));
-                assert_eq!(
-                    admission.scheduler.process_table().resolve_home(&pid),
-                    Some(1)
-                );
-                assert_eq!(sibling.process_table().resolve_home(&pid), Some(1));
-                assert!(admission.scheduler.process_table().contains(&pid));
-                assert!(!sibling.process_table().contains(&pid));
+                assert!(admission.scheduler.test_contains_resident(&pid));
+                assert!(!sibling.test_contains_resident(&pid));
                 drop(admission);
                 break pid;
             }
@@ -3784,50 +3888,9 @@ mod tests {
         };
 
         assert_eq!(placement.get(&pid), None);
-        assert!(!owner.process_table().contains(&pid));
+        assert!(!owner.test_contains_resident(&pid));
         drop(admitted);
         let _ = owner.run_one();
-    }
-
-    #[test]
-    fn exact_child_cleanup_rejects_a_different_host_attachment_key() {
-        let (mut scheduler, receipt, runtime_receiver) = pending_receipt();
-        let core = receipt
-            .core
-            .as_ref()
-            .expect("a pending receipt retains its exact child");
-        let pid = core.pid().clone();
-        let generation = core.generation;
-        assert!(child_close_matches(
-            &scheduler,
-            &pid,
-            generation,
-            receipt.execution_kind,
-        ));
-
-        let other = scheduler.process_table_mut().spawn(SpawnOpts::default());
-        let other_generation = scheduler
-            .process_table()
-            .pid_directory_handle()
-            .directory_generation(&other)
-            .expect("the other resident has one directory generation");
-        let wrong_key = HostAttachmentKey::validated(
-            scheduler.process_table().identity_domain(),
-            &other,
-            other_generation,
-        )
-        .expect("the other PID belongs to this VM");
-        assert!(!child_close_matches(
-            &scheduler,
-            &pid,
-            generation,
-            ChildExecutionKind::RustHost(wrong_key),
-        ));
-
-        drop(receipt);
-        drop(runtime_receiver);
-        let _ = scheduler.run_one();
-        scheduler.terminate_process(&other, dreamvm_process::ExitReason::Kill);
     }
 
     fn install_pending_runtime(
@@ -3895,21 +3958,9 @@ mod tests {
         scheduler: &mut crate::Scheduler,
         parent: &Pid,
     ) -> ResidentChildSpawner {
-        let table = scheduler.process_table();
-        let generation = table
-            .pid_directory_handle()
-            .directory_generation(parent)
-            .expect("the parent has one current directory generation");
-        let key = table
-            .local_pid_key(parent)
-            .expect("the parent has one VM-local resident key");
-        ResidentChildSpawner::new(
-            scheduler.spawn_child_sender(),
-            parent.clone(),
-            key,
-            generation,
-            table.pid_directory_handle(),
-        )
+        scheduler
+            .test_child_spawner_for(parent)
+            .expect("the parent has one current resident child lane")
     }
 
     fn finish_linked_child(
@@ -3929,6 +3980,8 @@ mod tests {
         let mut runtime_receiver = runtime_receiver
             .recv()
             .expect("the body retains its inert runtime receiver");
+        // This owner drive processes activation before the caller consumes its
+        // claim. It must return without polling the still-sealed Rust host.
         let active = drive_blocking(scheduler, move || receipt.activate_blocking())
             .expect("the exact PendingSpawn child activates");
         let _ = scheduler.run_one();
@@ -3962,9 +4015,9 @@ mod tests {
                 .expect("the test fills the atom table to its cap");
             suffix += 1;
         }
-        let baseline = u32::try_from(scheduler.process_table().len())
+        let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
-        scheduler.process_table().set_max_processes(baseline + 1);
+        scheduler.set_max_processes(baseline + 1);
         let drops = Arc::new(AtomicUsize::new(0));
         let process_drops = Arc::clone(&drops);
         let registration = Atom::from_utf8(b"unadmitted_child_name").expect("test atom");
@@ -3993,12 +4046,68 @@ mod tests {
             Some(ChildAdmissionError::AtomLimit)
         ));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(scheduler.process_table().len(), baseline as usize);
+        assert_eq!(scheduler.test_resident_count(), baseline as usize);
 
         let replacement = scheduler
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("failed named admission returns its sole +P slot");
+        scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    }
+
+    #[test]
+    fn post_seat_registration_failure_contains_host_drop_and_releases_process_slot() {
+        const CAP: u32 = 5_000;
+        let mut scheduler = crate::Scheduler::new(
+            dreamvm_atom_table::AtomTable::new(CAP),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        scheduler
+            .atom_table()
+            .intern("killed")
+            .expect("cleanup's fixed exit atom fits before saturation");
+        let mut suffix = 0u32;
+        while scheduler.atom_table().len() < CAP {
+            scheduler
+                .atom_table()
+                .intern(&format!("panicking_child_admission_cap_filler_{suffix}"))
+                .expect("the test fills the atom table to its cap");
+            suffix += 1;
+        }
+        let baseline = u32::try_from(scheduler.test_resident_count())
+            .expect("the test resident count fits +P");
+        scheduler.set_max_processes(baseline + 1);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_probe = Arc::clone(&dropped);
+        let registration = Atom::from_utf8(b"panicking_unadmitted_child").expect("test atom");
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(move |admission, _receiver| {
+                admission.seat_rust_process(
+                    PanicDropProcess(drop_probe),
+                    ChildConfig::new("panicking-post-seat-child").registered(registration),
+                )
+            }),
+        );
+        let (request, reply) = SpawnChildRequest::new_blocking(plan);
+        scheduler
+            .spawn_child_sender()
+            .send(request)
+            .expect("the scheduler retains admission ingress");
+        let _ = scheduler.run_one();
+        let error = reply
+            .recv()
+            .expect("post-seat rollback reports one typed result")
+            .expect_err("the full atom table rejects the requested name");
+        assert!(matches!(
+            error.downcast_ref::<ChildAdmissionError>(),
+            Some(ChildAdmissionError::AtomLimit)
+        ));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(scheduler.test_resident_count(), baseline as usize);
+
+        let replacement = scheduler
+            .try_test_admit_resident(SpawnOpts::default())
+            .expect("post-seat rollback returns its sole +P slot");
         scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
     }
 
@@ -4008,9 +4117,9 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let baseline = u32::try_from(scheduler.process_table().len())
+        let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
-        scheduler.process_table().set_max_processes(baseline + 1);
+        scheduler.set_max_processes(baseline + 1);
         let registration = Atom::from_utf8(b"failed_registered_child").expect("test atom");
         let name = scheduler
             .atom_table()
@@ -4046,12 +4155,14 @@ mod tests {
             "injected post-registration builder failure"
         );
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(scheduler.process_table().whereis_name(&name), None);
-        assert_eq!(scheduler.process_table().len(), baseline as usize);
+        assert_eq!(
+            scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
+        assert_eq!(scheduler.test_resident_count(), baseline as usize);
 
         let replacement = scheduler
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("post-registration rollback returns its sole +P slot");
         scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
     }
@@ -4063,9 +4174,9 @@ mod tests {
                 dreamvm_atom_table::AtomTable::default(),
                 dreamvm_bif_erlang::BifTable::new(),
             );
-            let baseline = u32::try_from(scheduler.process_table().len())
+            let baseline = u32::try_from(scheduler.test_resident_count())
                 .expect("the test resident count fits +P");
-            scheduler.process_table().set_max_processes(baseline + 1);
+            scheduler.set_max_processes(baseline + 1);
             let registration = Atom::from_utf8(if receiver_lost_after_seat {
                 b"receiver_lost_after_pending"
             } else {
@@ -4111,7 +4222,7 @@ mod tests {
                 .expect("the builder seats its exact child");
             let pid = receipt.pid().clone();
             assert_eq!(
-                scheduler.process_table().whereis_name(&name),
+                scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
                 Some(RegName::Pid(pid.clone()))
             );
             let runtime = Arc::downgrade(
@@ -4148,19 +4259,25 @@ mod tests {
 
             let _ = scheduler.run_one();
             assert_eq!(drops.load(Ordering::SeqCst), 1);
-            assert_eq!(scheduler.process_table().whereis_name(&name), None);
-            assert_eq!(scheduler.process_table().len(), baseline as usize);
+            assert_eq!(
+                scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+                None
+            );
+            assert_eq!(scheduler.test_resident_count(), baseline as usize);
 
             let replacement = scheduler
-                .process_table_mut()
-                .try_spawn(SpawnOpts::default())
+                .try_test_admit_resident(SpawnOpts::default())
                 .expect("receiver loss returns the exact +P slot");
             scheduler
-                .process_table_mut()
-                .register_child_name(name.clone(), replacement.clone())
+                .test_with_resident_ops(|residents| {
+                    residents.register_name(name.clone(), replacement.clone())
+                })
                 .expect("receiver loss returns the exact registered name");
             scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
-            assert_eq!(scheduler.process_table().whereis_name(&name), None);
+            assert_eq!(
+                scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+                None
+            );
         }
     }
 
@@ -4170,9 +4287,9 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let baseline = u32::try_from(scheduler.process_table().len())
+        let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
-        scheduler.process_table().set_max_processes(baseline + 1);
+        scheduler.set_max_processes(baseline + 1);
         let registration = Atom::from_utf8(b"lost_prebind_result").expect("test atom");
         let name = scheduler
             .atom_table()
@@ -4215,13 +4332,15 @@ mod tests {
 
         let _ = scheduler.run_one();
         let pid = dropper.join().expect("the result dropper does not panic");
-        assert!(!scheduler.process_table().is_alive(&pid));
+        assert!(!scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(scheduler.process_table().whereis_name(&name), None);
-        assert_eq!(scheduler.process_table().len(), baseline as usize);
+        assert_eq!(
+            scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
+        assert_eq!(scheduler.test_resident_count(), baseline as usize);
         let replacement = scheduler
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("same-drain result loss returns the exact +P slot");
         scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
     }
@@ -4461,7 +4580,7 @@ mod tests {
             Err(ChildReadyError::ActivationFailed)
         ));
         let _ = kernel.run_one();
-        assert!(kernel.process_table().get(&pid).is_none());
+        assert!(!kernel.test_contains_resident(&pid));
     }
 
     #[test]
@@ -4474,7 +4593,55 @@ mod tests {
             Err(ChildReadyError::ActivationFailed)
         ));
         let _ = kernel.run_one();
-        assert!(kernel.process_table().get(&pid).is_none());
+        assert!(!kernel.test_contains_resident(&pid));
+    }
+
+    #[test]
+    fn activation_mismatch_releases_directory_guard_before_exact_cleanup() {
+        let (mut scheduler, receipt, receiver) = pending_receipt();
+        let pid = receipt.pid().clone();
+        let ticket = {
+            let slot = receipt
+                .core
+                .as_ref()
+                .and_then(|core| core.runtime_slot.as_ref())
+                .expect("an accepted receipt binds its exact runtime slot");
+            let state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                &state
+                    .cleanup
+                    .as_ref()
+                    .expect("the runtime slot retains the exact cleanup request")
+                    .ticket,
+            )
+        };
+        let mismatch = crate::process_kernel::force_pending_native_activation_mismatch();
+
+        assert!(matches!(
+            drive_blocking(&mut scheduler, move || receipt.activate_blocking()),
+            Err(ChildReadyError::ActivationFailed)
+        ));
+        drop(mismatch);
+
+        for _ in 0..3 {
+            if ticket.is_completed() {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert!(
+            ticket.is_completed(),
+            "the exact startup cleanup remains settleable after mismatch"
+        );
+        assert!(!scheduler.test_contains_resident(&pid));
+        assert_eq!(scheduler.test_resident_generation(&pid), None);
+        assert!(matches!(
+            receiver.wait_active_blocking(),
+            Err(ChildReadyError::ActivationFailed)
+        ));
     }
 
     #[test]
@@ -4489,7 +4656,7 @@ mod tests {
             .intern(registration.as_str())
             .expect("the admitted name remains interned");
         assert_eq!(
-            kernel.process_table().whereis_name(&name),
+            kernel.test_with_resident_ops(|residents| residents.whereis_name(&name)),
             Some(RegName::Pid(pid.clone()))
         );
         let mut activation = Box::pin(receipt.activate());
@@ -4503,7 +4670,7 @@ mod tests {
 
         let _ = kernel.run_one();
         assert!(
-            kernel.process_table().get(&pid).is_none(),
+            !kernel.test_contains_resident(&pid),
             "failed activation delivery closes in the same owner drain"
         );
         assert!(matches!(
@@ -4511,8 +4678,11 @@ mod tests {
             Err(ChildReadyError::ActivationFailed)
         ));
         let _ = kernel.run_one();
-        assert!(kernel.process_table().get(&pid).is_none());
-        assert_eq!(kernel.process_table().whereis_name(&name), None);
+        assert!(!kernel.test_contains_resident(&pid));
+        assert_eq!(
+            kernel.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
     }
 
     #[test]
@@ -4545,7 +4715,7 @@ mod tests {
         drop(claim);
         let _ = scheduler.run_one();
         assert!(
-            scheduler.process_table().get(&pid).is_none(),
+            !scheduler.test_contains_resident(&pid),
             "buffering success is not caller acceptance"
         );
     }
@@ -4556,9 +4726,9 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let baseline = u32::try_from(scheduler.process_table().len())
+        let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
-        scheduler.process_table().set_max_processes(baseline + 1);
+        scheduler.set_max_processes(baseline + 1);
         let registration = Atom::from_utf8(b"ready_receiver_lost").expect("test atom");
         let name = scheduler
             .atom_table()
@@ -4615,23 +4785,29 @@ mod tests {
             runtime.upgrade().is_none(),
             "post-ready receiver loss must break the sealed runtime cycle"
         );
-        assert!(scheduler.process_table().is_alive(&pid));
+        assert!(scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         let _ = scheduler.run_one();
-        assert!(!scheduler.process_table().is_alive(&pid));
+        assert!(!scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(scheduler.process_table().whereis_name(&name), None);
-        assert_eq!(scheduler.process_table().len(), baseline as usize);
+        assert_eq!(
+            scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
+        assert_eq!(scheduler.test_resident_count(), baseline as usize);
 
         let replacement = scheduler
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("body-owner loss returns the exact +P slot");
         scheduler
-            .process_table_mut()
-            .register_child_name(name.clone(), replacement.clone())
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name.clone(), replacement.clone())
+            })
             .expect("body-owner loss returns the exact registered name");
         scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
-        assert_eq!(scheduler.process_table().whereis_name(&name), None);
+        assert_eq!(
+            scheduler.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
     }
 
     #[test]
@@ -4647,7 +4823,7 @@ mod tests {
             .intern(registration.as_str())
             .expect("the admitted name remains interned");
         assert_eq!(
-            kernel.process_table().whereis_name(&name),
+            kernel.test_with_resident_ops(|residents| residents.whereis_name(&name)),
             Some(RegName::Pid(pid.clone()))
         );
         drop(receiver);
@@ -4658,12 +4834,15 @@ mod tests {
         drop(receipt);
         let _ = kernel.run_one();
         assert!(
-            kernel.process_table().get(&pid).is_none(),
+            !kernel.test_contains_resident(&pid),
             "the receiver's sole cleanup baton closes the pending generation"
         );
         let _ = kernel.run_one();
-        assert!(kernel.process_table().get(&pid).is_none());
-        assert_eq!(kernel.process_table().whereis_name(&name), None);
+        assert!(!kernel.test_contains_resident(&pid));
+        assert_eq!(
+            kernel.test_with_resident_ops(|residents| residents.whereis_name(&name)),
+            None
+        );
     }
 
     #[test]
@@ -4672,7 +4851,7 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let spawner = local_resident_spawner(&mut scheduler, &parent);
         assert!(matches!(
             spawner.parent,
@@ -4680,23 +4859,23 @@ mod tests {
         ));
 
         let (child, _) = finish_linked_child(&mut scheduler, &spawner);
-        let parent_process = scheduler
-            .process_table()
-            .get(&parent)
-            .expect("the parent remains live");
-        let child_process = scheduler
-            .process_table()
-            .get(&child)
-            .expect("the accepted child remains live");
         assert!(
-            parent_process
-                .rare_opt()
-                .is_some_and(|rare| rare.links.contains(&child))
+            scheduler
+                .test_with_resident(&parent, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&child))
+                })
+                .unwrap_or(false)
         );
         assert!(
-            child_process
-                .rare_opt()
-                .is_some_and(|rare| rare.links.contains(&parent)),
+            scheduler
+                .test_with_resident(&child, |process| {
+                    process
+                        .rare_opt()
+                        .is_some_and(|rare| rare.links.contains(&parent))
+                })
+                .unwrap_or(false),
             "both link halves exist before the ready claim is observable"
         );
     }
@@ -4707,18 +4886,16 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let generation = scheduler
-            .process_table()
-            .pid_directory_handle()
-            .directory_generation(&parent)
+            .test_resident_generation(&parent)
             .expect("the parent has one current generation");
         let witness = ProcessLinkWitness {
             pid: parent.clone(),
             generation,
         };
         scheduler.terminate_process(&parent, dreamvm_process::ExitReason::Kill);
-        let resident_count = scheduler.process_table().len();
+        let resident_count = scheduler.test_resident_count();
         let built = Arc::new(AtomicBool::new(false));
         let built_by_child = Arc::clone(&built);
         let plan = ChildPlan::new(
@@ -4744,7 +4921,7 @@ mod tests {
             Some(ChildAdmissionError::RequesterGone)
         ));
         assert!(!built.load(Ordering::SeqCst));
-        assert_eq!(scheduler.process_table().len(), resident_count);
+        assert_eq!(scheduler.test_resident_count(), resident_count);
     }
 
     #[test]
@@ -4753,13 +4930,11 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let parent = source.process_table_mut().spawn(SpawnOpts::default());
+        let parent = source.test_admit_resident(SpawnOpts::default());
         let witness = ProcessLinkWitness {
             pid: parent.clone(),
             generation: source
-                .process_table()
-                .pid_directory_handle()
-                .directory_generation(&parent)
+                .test_resident_generation(&parent)
                 .expect("the source parent has one current generation"),
         };
 
@@ -4767,7 +4942,7 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
-        let resident_count = destination.process_table().len();
+        let resident_count = destination.test_resident_count();
         let built = Arc::new(AtomicBool::new(false));
         let built_by_child = Arc::clone(&built);
         let plan = ChildPlan::new(
@@ -4793,6 +4968,6 @@ mod tests {
             Some(ChildAdmissionError::RequesterGone)
         ));
         assert!(!built.load(Ordering::SeqCst));
-        assert_eq!(destination.process_table().len(), resident_count);
+        assert_eq!(destination.test_resident_count(), resident_count);
     }
 }

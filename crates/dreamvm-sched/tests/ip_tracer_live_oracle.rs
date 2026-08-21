@@ -172,16 +172,14 @@ fn send_trace_streams_to_ip_tracer_client() {
     // --- (2) emit routing: install the PORT as the worker's tracer ---
     // The PCB `tracer` field holds an Option<Pid>; a port tracer is recorded in
     // the VM `port_tracers` side map (the real `{tracer, Port}` association).
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&worker)
-            .expect("worker exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_SEND;
-        // A non-None PCB tracer is still required as the process-tracer fallback
-        // resolution; the routing fork diverts to the port before it is used.
-        proc.flags.tracer = Some(worker.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&worker, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_SEND;
+            // A non-None PCB tracer is still required as the process-tracer fallback
+            // resolution; the routing fork diverts to the port before it is used.
+            proc.flags.tracer = Some(worker.clone());
+        })
+        .expect("worker exists");
     sched
         .vm_registries()
         .port_tracers

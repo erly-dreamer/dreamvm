@@ -35,16 +35,19 @@ struct Irrelevant {
 #[test]
 fn nodeup_fanout_classifies_as_a_typed_nodeup() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+    let sub = sched.test_admit_resident(SpawnOpts::default());
 
     // Arm the process exactly as `Env::monitor_nodes` does: the full-info
     // subscription the fan-out replays, plus the NODES classifier bit.
-    {
-        let p = sched.process_table_mut().get_mut(&sub).unwrap();
-        p.flags.monitor_nodes.push(MonitorNodesOpts::NATIVE_FULL);
-        p.flags.arm_kernel(KernelMask::NODES);
-    }
-    sched.process_table_mut().take_pending_wakeups();
+    sched
+        .test_with_resident_mut_preserving_membership(&sub, |p| {
+            p.flags.monitor_nodes.push(MonitorNodesOpts::NATIVE_FULL);
+            p.flags.arm_kernel(KernelMask::NODES);
+        })
+        .unwrap();
+    sched.test_with_resident_ops(|residents| {
+        residents.take_pending_wakeups();
+    });
 
     // A visible peer joins, carrying a connection id.
     sched.apply_dist_events(vec![DistEvent::NodeUp {
@@ -53,14 +56,16 @@ fn nodeup_fanout_classifies_as_a_typed_nodeup() {
         connection_id: Some(7),
     }]);
 
-    let proc = sched.process_table().get(&sub).unwrap();
-    assert_eq!(
-        proc.inbox.message_len(),
-        1,
-        "the armed subscriber must receive exactly one nodeup message"
-    );
-    let raw = proc.inbox.peek_all()[0].clone();
-    let mask = proc.flags.kernel_mask;
+    let (raw, mask) = sched
+        .test_with_resident(&sub, |proc| {
+            assert_eq!(
+                proc.inbox.message_len(),
+                1,
+                "the armed subscriber must receive exactly one nodeup message"
+            );
+            (proc.inbox.peek_all()[0].clone(), proc.flags.kernel_mask)
+        })
+        .unwrap();
 
     match classify::<Irrelevant>(OwnedTerm::from_raw(&raw), mask) {
         Delivery::NodeUp { node, info } => {

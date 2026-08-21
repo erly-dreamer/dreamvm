@@ -82,12 +82,11 @@ fn run_until_registered_process_parked(
         .intern(registered_name)
         .expect("intern registered process name");
     for _ in 0..2_000 {
-        if let Some(dreamvm_process::RegName::Pid(pid)) = sched.process_table().whereis_name(&name)
+        if let Some(dreamvm_process::RegName::Pid(pid)) =
+            sched.test_with_resident_ops(|residents| residents.whereis_name(&name))
         {
             let parked = sched
-                .process_table()
-                .get(&pid)
-                .map(|p| p.status == ProcessStatus::Waiting)
+                .test_with_resident(&pid, |process| process.status == ProcessStatus::Waiting)
                 .unwrap_or(false);
             if parked {
                 return pid;
@@ -265,15 +264,15 @@ fn stage_two_version_with_parked_old_worker() -> (
 
 /// Send `stop` to the parked worker and drive until it exits the old frames.
 fn release_and_drain_worker(sched: &mut Scheduler, worker: &dreamvm_term::Pid) {
-    {
-        let stop = sched.atom_table().intern("stop").expect("intern stop");
-        let stop_term = Term::atom_indexed(stop);
-        let pt = sched.process_table_mut();
-        assert!(pt.send(worker, stop_term), "worker must still be alive");
-    }
+    let stop = sched.atom_table().intern("stop").expect("intern stop");
+    let stop_term = Term::atom_indexed(stop);
+    assert!(
+        sched.test_with_resident_ops(|residents| residents.send(worker, stop_term)),
+        "worker must still be alive"
+    );
     sched.wake_for_signal(worker.clone());
     for _ in 0..2_000 {
-        if sched.process_table().get(worker).is_none() {
+        if !sched.test_contains_resident(worker) {
             break;
         }
         if let RunResult::NodeTerminated(r) = sched.run_one() {
@@ -281,7 +280,7 @@ fn release_and_drain_worker(sched: &mut Scheduler, worker: &dreamvm_term::Pid) {
         }
     }
     assert!(
-        sched.process_table().get(worker).is_none(),
+        !sched.test_contains_resident(worker),
         "worker must have exited after `stop`"
     );
 }
@@ -383,16 +382,16 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     );
 
     // --- Release the worker so it returns out of the old frames and exits. ---
-    {
-        let stop = sched.atom_table().intern("stop").expect("intern stop");
-        let stop_term = Term::atom_indexed(stop);
-        let pt = sched.process_table_mut();
-        assert!(pt.send(&worker, stop_term), "worker must still be alive");
-    }
+    let stop = sched.atom_table().intern("stop").expect("intern stop");
+    let stop_term = Term::atom_indexed(stop);
+    assert!(
+        sched.test_with_resident_ops(|residents| residents.send(&worker, stop_term)),
+        "worker must still be alive"
+    );
     sched.wake_for_signal(worker.clone());
     // Drive until the worker has exited (no longer in the table).
     for _ in 0..2_000 {
-        if sched.process_table().get(&worker).is_none() {
+        if !sched.test_contains_resident(&worker) {
             break;
         }
         if let RunResult::NodeTerminated(r) = sched.run_one() {
@@ -400,7 +399,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
         }
     }
     assert!(
-        sched.process_table().get(&worker).is_none(),
+        !sched.test_contains_resident(&worker),
         "worker must have exited after `stop`"
     );
 
@@ -437,10 +436,8 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
     let (mut sched, module_v1, mod_name, worker) = stage_two_version_with_parked_old_worker();
     let mod_atom = Term::atom_indexed(mod_name.clone());
     let before_scan = sched
-        .process_table()
-        .get(&worker)
-        .expect("parked worker remains live")
-        .reductions;
+        .test_with_resident(&worker, |process| process.reductions)
+        .expect("parked worker remains live");
 
     // THE PROOF: the parked worker holds a v1 (= entry.old) frame -> true.
     let verdict_old =
@@ -452,10 +449,8 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
          in the OLD instance (OTP 29.0.5; the relup pre-flight contract)"
     );
     let after_scan = sched
-        .process_table()
-        .get(&worker)
-        .expect("scan does not wake or terminate the parked worker")
-        .reductions;
+        .test_with_resident(&worker, |process| process.reductions)
+        .expect("scan does not wake or terminate the parked worker");
     assert!(
         after_scan > before_scan,
         "the target that walks its old-code frames must pay the CPC reductions: \
@@ -511,7 +506,7 @@ fn purge_kills_the_process_running_old_code_and_drops_the_old_generation() {
     // The killed worker must no longer be alive: drive a few slots to let the
     // queued kill signal deliver, then assert it is gone.
     for _ in 0..2_000 {
-        if sched.process_table().get(&worker).is_none() {
+        if !sched.test_contains_resident(&worker) {
             break;
         }
         if let RunResult::NodeTerminated(r) = sched.run_one() {
@@ -519,7 +514,7 @@ fn purge_kills_the_process_running_old_code_and_drops_the_old_generation() {
         }
     }
     assert!(
-        sched.process_table().get(&worker).is_none(),
+        !sched.test_contains_resident(&worker),
         "the worker running old code must have been killed by code:purge/1"
     );
 }
@@ -537,15 +532,15 @@ fn purge_kills_the_caller_when_the_caller_is_running_old_code() {
 
     let purge = sched.atom_table().intern("purge").expect("intern purge");
     assert!(
-        sched
-            .process_table_mut()
-            .send(&self_purger, Term::atom_indexed(purge)),
+        sched.test_with_resident_ops(|residents| {
+            residents.send(&self_purger, Term::atom_indexed(purge))
+        }),
         "the old-generation self-purger must still be alive"
     );
     sched.wake_for_signal(self_purger.clone());
 
     for _ in 0..5_000 {
-        if sched.process_table().get(&self_purger).is_none() {
+        if !sched.test_contains_resident(&self_purger) {
             break;
         }
         if let RunResult::NodeTerminated(reason) = sched.run_one() {
@@ -554,7 +549,7 @@ fn purge_kills_the_caller_when_the_caller_is_running_old_code() {
     }
 
     assert!(
-        sched.process_table().get(&self_purger).is_none(),
+        !sched.test_contains_resident(&self_purger),
         "a caller running the exact old generation must not survive hard purge"
     );
     assert!(

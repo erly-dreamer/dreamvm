@@ -1,56 +1,20 @@
 //! Application-exit policy: process exit cleanup and node teardown.
 
+use dreamvm_node_substrate::{SupervisedHostTaskOutcome, SupervisedHostTaskRole};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 use crate::{CrossSchedSignal, Scheduler};
 
 impl Scheduler {
-    /// Release the OS-level resources `pid` owns when it exits: ports, TCP/TLS
-    /// sockets and listeners, and any in-flight blocking-I/O trap.
-    ///
-    /// OTP analogue: `erts_do_exit_process` releases every port/driver/socket
-    /// the dying process owns. DREAM mirrors that:
-    ///
-    /// - **Ports:** `PortTable::close_ports_for_owner` closes each port where
-    ///   `port->connected == pid`.
-    /// - **Sockets/listeners:** `close_owned_sockets_for_owner` (inet + ssl)
-    ///   closes the fd, removes the resource-table entry, and deregisters
-    ///   active-mode delivery for every socket/listener whose recorded owner is
-    ///   `pid`. Without this a process that crashes holding a socket leaks the
-    ///   fd forever: the resource table holds a `Resource<T>` clone that keeps
-    ///   the GC's last-reference drop hook from ever collecting it. A socket
-    ///   handed off via `controlling_process/2` is attributed to the new owner,
-    ///   so this does not tear down a live connection.
-    /// - **Trap:** cancel any blocking-I/O BIF trap this process parked on. A
-    ///   process exits while parked on a trap only via a signal (an exit/kill
-    ///   arriving while it waited on `accept`/`recv`); dropping the trap entry
-    ///   means a late-completing driver task pushes its result onto a channel
-    ///   nobody reads (harmless) rather than the scheduler later trying to
-    ///   resume a dead (or pid-reused) process.
-    ///
-    /// Ports and sockets are backed by async tasks, so their release needs a
-    /// tokio `Handle`. `Handle::try_current()` picks up whatever runtime is
-    /// active (the VM always runs under one). If no runtime is active (e.g.
-    /// pure-Erlang unit tests with no ports/sockets), the process owns none, so
-    /// the no-op path is correct. Called from the same exit cleanup path for all
-    /// exit sub-branches.
-    pub(super) fn close_owned_ports(&mut self, pid: &DreamPid) {
-        let normal = Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern("normal")
-                .expect("atom table cap"),
-        );
-        self.close_owned_ports_with_reason(pid, &normal);
-    }
-
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
     pub(super) fn close_owned_ports_with_reason(&mut self, pid: &DreamPid, reason: &Term) {
-        let Some(term_pid) = self.kernel.resident_pid(pid) else {
-            return;
-        };
+        // Off-slot terminal selection already withdrew the exact resident body
+        // into its close transaction. The supplied PID is that selected
+        // resident's identity; resolving it through the Store again would fail
+        // after selection and strand its static placement metadata.
+        let term_pid = pid.clone();
         // Static placement metadata lives as long as its resident. Retire it at
         // the common exit cleanup boundary so a later PID incarnation cannot
         // inherit a dead process's non-default home. This is a no-op for a
@@ -129,7 +93,8 @@ impl Scheduler {
                 &local_node,
                 &self.env.atom_table,
             );
-            self.kernel.with_resident_ops(|residents| residents.send(&observer, msg));
+            self.kernel
+                .with_resident_ops(|residents| residents.send(&observer, msg));
             if self
                 .kernel
                 .with_resident(&observer, dreamvm_process::Process::wake_eligible)
@@ -137,10 +102,10 @@ impl Scheduler {
             {
                 // A status change publishes membership, so it stays on the
                 // scheduling path rather than the field-write path.
-                self.kernel.with_rescheduled_resident_mut(&observer, |proc| {
-                    proc.status = ProcessStatus::Runnable;
-                });
-                self.pool.wake(observer);
+                self.kernel
+                    .with_rescheduled_resident_mut(&observer, |proc| {
+                        proc.status = ProcessStatus::Runnable;
+                    });
             }
         }
     }
@@ -218,25 +183,107 @@ impl Scheduler {
     /// surface at the next dispatch boundary.
     pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
         let reason_term = reason.term_clone(&self.env.atom_table);
-        let Some(resident_pid) = self.kernel.resident_pid(pid) else {
+        // The parked signal fold may already have transitioned the exact
+        // resident to Exiting. Liveness lookup deliberately excludes that
+        // state, but physical Store presence is the authority needed here:
+        // the common exit walk still owes the signal-prefix/suffix cleanup and
+        // composite close. Missing and foreign residents remain a no-op, and
+        // terminal selection performs the exact generation revalidation.
+        if !self.kernel.contains_resident(pid) {
             return;
-        };
-        if let Some(key) = self.apply_result_route_key(pid) {
-            self.io.apply_result_routes.remove(&key);
         }
-        self.io.eval_runners.retain(|_, runner| runner != pid);
-        self.pool.remove_task(&resident_pid);
-        self.kernel.terminate_native_home(pid, reason_term.clone());
-        self.close_owned_ports_with_reason(pid, &reason_term);
-        self.cleanup_owned_ets_tables(pid);
-        self.cleanup_owned_resources(pid);
+        let selected = match self
+            .kernel
+            .select_resident_exit(pid, reason)
+            .expect("off-slot terminal prevalidation must match exact authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Missing
+            | crate::process_kernel::ResidentTerminalStart::Deferred => return,
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+        };
+        self.finish_selected_process_immediately(pid, reason_term, selected);
+    }
+
+    /// Finish a host FIFO completion through its already-selected tombstone.
+    pub(crate) fn complete_hosted_exit_immediately(
+        &mut self,
+        pid: &DreamPid,
+        event_reason: ExitReason,
+    ) {
+        let reason_term = event_reason.term_clone(&self.env.atom_table);
+        let selected = match self
+            .kernel
+            .select_hosted_exit_completion(pid, event_reason)
+            .expect("host completion retains exact terminal authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Missing => return,
+            crate::process_kernel::ResidentTerminalStart::Deferred => {
+                unreachable!("a host completion cannot defer again")
+            }
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+        };
+        self.finish_selected_process_immediately(pid, reason_term, selected);
+    }
+
+    /// Finish a supervised host task which stopped without its ordinary FIFO
+    /// completion fence.
+    ///
+    /// The exact terminal selector decides whether cancellation retains an
+    /// earlier begin reason or uses `normal`, and whether a watcher panic
+    /// overrides it. External cleanup and relationship publication must use
+    /// that selected reason rather than the raw watcher event.
+    pub(crate) fn fail_supervised_host_immediately(
+        &mut self,
+        pid: &DreamPid,
+        role: SupervisedHostTaskRole,
+        outcome: SupervisedHostTaskOutcome,
+    ) {
+        let selected = match self
+            .kernel
+            .select_supervised_host_task_stopped(pid, role, outcome)
+            .expect("a supervised host watcher retains exact terminal authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Missing => return,
+            crate::process_kernel::ResidentTerminalStart::Deferred => return,
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+        };
+        let reason_term = selected.reason().term_clone(&self.env.atom_table);
+        self.finish_selected_process_immediately(pid, reason_term, selected);
+    }
+
+    pub(super) fn finish_selected_process_immediately(
+        &mut self,
+        pid: &DreamPid,
+        reason_term: Term,
+        selected: crate::process_kernel::SelectedResidentTerminal,
+    ) {
+        let mut node_down = None;
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(key) = self.apply_result_route_key(pid) {
+                self.io.apply_result_routes.remove(&key);
+            }
+            self.io.eval_runners.retain(|_, runner| runner != pid);
+            self.close_owned_ports_with_reason(pid, &reason_term);
+            self.cleanup_owned_ets_tables(pid);
+            self.cleanup_owned_resources(pid);
+            if self.io.pending_node_termination.is_none() {
+                node_down = self.apply_application_controller_exit_policy(pid, &reason_term);
+            }
+            self.emit_exit_trace(pid, reason_term);
+        }));
+        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel.finish_selected_resident_terminal(selected);
+        }));
+        if let Err(first) = cleanup {
+            std::panic::resume_unwind(first);
+        }
+        if let Err(payload) = close {
+            std::panic::resume_unwind(payload);
+        }
         if self.io.pending_node_termination.is_none() {
-            let node_down = self.apply_application_controller_exit_policy(pid, &reason_term);
             self.io.pending_node_termination =
                 node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
         }
-        self.emit_exit_trace(pid, reason_term);
-        self.kernel.exit_process(pid, reason);
     }
 
     /// Surface an abnormal exit from OTP's application controller as node
@@ -323,8 +370,7 @@ impl Scheduler {
                     trace_token: None,
                     priority: false,
                 });
-            }) {
-            }
+            }) {}
             self.wake_for_signal(controller);
             return;
         }
@@ -388,24 +434,24 @@ impl Scheduler {
             }
             // Wake the (parked, in its main_loop receive) master so it
             // drains the shutdown signal and tears its tree down.
-            let woke = self.kernel.with_rescheduled_resident_mut(&master, |master_proc| {
-                master_proc.push_signal(dreamvm_process::Signal::Exit {
-                    from: from.clone(),
-                    reason: ExitReason::Abnormal(shutdown.clone()),
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
+            let woke = self
+                .kernel
+                .with_rescheduled_resident_mut(&master, |master_proc| {
+                    master_proc.push_signal(dreamvm_process::Signal::Exit {
+                        from: from.clone(),
+                        reason: ExitReason::Abnormal(shutdown.clone()),
+                        link_exit: false,
+                        normal_kills: false,
+                        trace_token: None,
+                        priority: false,
+                    });
+                    if master_proc.wake_eligible() {
+                        master_proc.status = ProcessStatus::Runnable;
+                        return true;
+                    }
+                    false
                 });
-                if master_proc.wake_eligible() {
-                    master_proc.status = ProcessStatus::Runnable;
-                    return true;
-                }
-                false
-            });
-            if woke == Some(true) {
-                self.pool.wake(master);
-            }
+            let _ = woke;
         }
     }
 }

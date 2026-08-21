@@ -274,10 +274,7 @@ fn sibling_reply_resumes_the_requester_in_the_same_slot() {
         "the requester must trap until the sibling owner answers"
     );
     assert_eq!(
-        scheds[SCHED_P]
-            .process_table()
-            .get(&p)
-            .map(|process| process.status.clone()),
+        scheds[SCHED_P].test_with_resident(&p, |process| process.status.clone()),
         Some(dreamvm_process::ProcessStatus::TrapWaiting)
     );
 
@@ -502,14 +499,12 @@ fn process_info_of_dead_sibling_returns_undefined() {
     let q = spawn_target_q(&mut scheds, &placement);
 
     // Kill Q and drain its scheduler so it is fully gone before P asks.
-    scheds[SCHED_Q]
-        .process_table_mut()
-        .exit_process(&q, ExitReason::Normal);
+    scheds[SCHED_Q].terminate_process(&q, ExitReason::Normal);
     for _ in 0..16 {
         let _ = scheds[SCHED_Q].run_one();
     }
     assert!(
-        scheds[SCHED_Q].process_table().get(&q).is_none(),
+        !scheds[SCHED_Q].test_contains_resident(&q),
         "Q must be reaped before the probe"
     );
 

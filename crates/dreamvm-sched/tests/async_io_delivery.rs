@@ -116,9 +116,7 @@ fn pump_until_owner_mail(sched: &mut Scheduler, owner: &Pid) {
     loop {
         sched.run_one();
         let got = sched
-            .process_table()
-            .get(owner)
-            .map(|p| !p.inbox.message_is_empty())
+            .test_with_resident(owner, |p| !p.inbox.message_is_empty())
             .unwrap_or(false);
         if got || std::time::Instant::now() >= deadline {
             return;
@@ -127,6 +125,17 @@ fn pump_until_owner_mail(sched: &mut Scheduler, owner: &Pid) {
         // spinner re-enters run_one on the next pass.
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+fn admit_waiting_owner(sched: &mut Scheduler, trap_exit: bool) -> Pid {
+    let owner = sched.test_admit_resident(SpawnOpts::default());
+    sched
+        .test_with_resident_mut_rescheduled(&owner, |process| {
+            process.flags.trap_exit = trap_exit;
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("owner live");
+    owner
 }
 
 fn byte_list_to_vec(term: &Term) -> Vec<u8> {
@@ -156,12 +165,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     let mut sched = scheduler();
 
     // Owner parked in Waiting (as if blocked in a receive).
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     // Register + arm an active:once socket owned by `owner`.
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_a").expect("atom"));
@@ -186,13 +190,18 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     );
     let _ = sched.run();
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let msg = proc
-        .inbox
-        .peek_all()
-        .into_iter()
-        .next()
-        .expect("owner must receive {tcp, Socket, Data}");
+    let (msg, status) = sched
+        .test_with_resident(&owner, |proc| {
+            (
+                proc.inbox
+                    .peek_all()
+                    .into_iter()
+                    .next()
+                    .expect("owner must receive {tcp, Socket, Data}"),
+                proc.status.clone(),
+            )
+        })
+        .expect("owner live");
     match msg.view() {
         ReprView::Tuple(elems) if elems.len() == 3 => {
             assert!(
@@ -207,7 +216,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
         other => panic!("expected {{tcp, Socket, <<\"ping\">>}}, got {other:?}"),
     }
     assert_ne!(
-        proc.status,
+        status,
         ProcessStatus::Waiting,
         "a delivered socket message must wake the parked owner"
     );
@@ -219,12 +228,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
 fn active_once_delivers_exactly_one_then_reverts_to_passive() {
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_b").expect("atom"));
     let (tx, rx) = channel();
@@ -248,9 +252,10 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
     );
     let _ = sched.run();
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
     assert_eq!(
-        proc.inbox.message_len(),
+        sched
+            .test_with_resident(&owner, |proc| proc.inbox.message_len())
+            .expect("owner live"),
         1,
         "active:once delivers exactly one; the second buffered message stays passive"
     );
@@ -262,12 +267,7 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
 fn active_multi_emits_passive_after_n_messages() {
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_c").expect("atom"));
     let (tx, rx) = channel();
@@ -292,8 +292,9 @@ fn active_multi_emits_passive_after_n_messages() {
     );
     let _ = sched.run();
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let msgs = proc.inbox.peek_all();
+    let msgs = sched
+        .test_with_resident(&owner, |proc| proc.inbox.peek_all())
+        .expect("owner live");
     // Two {tcp, S, Data} then one {tcp_passive, S}; the third data stays buffered.
     assert_eq!(
         msgs.len(),
@@ -314,12 +315,7 @@ fn active_multi_emits_passive_after_n_messages() {
 fn closed_delivered_as_tcp_closed_tuple() {
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_d").expect("atom"));
     let (tx, rx) = channel();
@@ -342,13 +338,15 @@ fn closed_delivered_as_tcp_closed_tuple() {
     );
     let _ = sched.run();
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let msg = proc
-        .inbox
-        .peek_all()
-        .into_iter()
-        .next()
-        .expect("owner must receive {tcp_closed, Socket}");
+    let msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox
+                .peek_all()
+                .into_iter()
+                .next()
+                .expect("owner must receive {tcp_closed, Socket}")
+        })
+        .expect("owner live");
     assert!(
         matches!(msg.view(), ReprView::Tuple(e) if e.len() == 2
             && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_closed")),
@@ -362,12 +360,7 @@ fn closed_delivered_as_tcp_closed_tuple() {
 fn ssl_socket_data_delivered_as_ssl_tuple() {
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_e").expect("atom"));
     let (tx, rx) = channel();
@@ -390,13 +383,15 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
     );
     let _ = sched.run();
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let msg = proc
-        .inbox
-        .peek_all()
-        .into_iter()
-        .next()
-        .expect("owner must receive {ssl, Socket, Data}");
+    let msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox
+                .peek_all()
+                .into_iter()
+                .next()
+                .expect("owner must receive {ssl, Socket, Data}")
+        })
+        .expect("owner live");
     assert!(
         matches!(msg.view(), ReprView::Tuple(e) if e.len() == 3
             && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ssl")
@@ -419,12 +414,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
 
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let cfg = PortConfig {
         program: "/bin/echo".to_string(),
@@ -452,12 +442,15 @@ fn port_stdout_delivered_to_owner_mailbox() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
-        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-    });
+    let data_msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox.peek_all().into_iter().find(|m| {
+                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
+            })
+        })
+        .expect("owner live");
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
     if let ReprView::Tuple(e) = data_msg.view() {
         assert!(
@@ -473,9 +466,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
     }
 
     // Stop the spinner so the process exits cleanly.
-    sched
-        .process_table_mut()
-        .exit_process(&spinner, ExitReason::Normal);
+    sched.terminate_process(&spinner, ExitReason::Normal);
 }
 
 /// A line-mode (`{line, L}`) port delivers `{Port, {data, {eol, Line}}}` into
@@ -493,12 +484,7 @@ fn port_line_mode_delivers_eol_wrapped_data() {
 
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&owner)
-        .expect("owner live")
-        .status = ProcessStatus::Waiting;
+    let owner = admit_waiting_owner(&mut sched, false);
 
     let cfg = PortConfig {
         program: "/bin/sh".to_string(),
@@ -527,12 +513,15 @@ fn port_line_mode_delivers_eol_wrapped_data() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
-        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-    });
+    let data_msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox.peek_all().into_iter().find(|m| {
+                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
+            })
+        })
+        .expect("owner live");
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
     // Full shape must be {Port, {data, {eol, <<"hi">>}}}.
     let ReprView::Tuple(e) = data_msg.view() else {
@@ -558,9 +547,7 @@ fn port_line_mode_delivers_eol_wrapped_data() {
         "line payload must be the newline-stripped bytes `hi`"
     );
 
-    sched
-        .process_table_mut()
-        .exit_process(&spinner, ExitReason::Normal);
+    sched.terminate_process(&spinner, ExitReason::Normal);
 }
 
 /// A real `/bin/echo` port in the default non-binary mode delivers a byte list.
@@ -573,15 +560,7 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
 
     let mut sched = scheduler();
 
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&owner)
-            .expect("owner live");
-        proc.flags.trap_exit = true;
-        proc.status = ProcessStatus::Waiting;
-    }
+    let owner = admit_waiting_owner(&mut sched, true);
 
     let cfg = PortConfig {
         program: "/bin/echo".to_string(),
@@ -608,12 +587,15 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
-        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
-            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
-                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
-    });
+    let data_msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox.peek_all().into_iter().find(|m| {
+                matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+                    && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
+            })
+        })
+        .expect("owner live");
     let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
     if let ReprView::Tuple(e) = data_msg.view() {
         assert!(
@@ -625,9 +607,7 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
         }
     }
 
-    sched
-        .process_table_mut()
-        .exit_process(&spinner, ExitReason::Normal);
+    sched.terminate_process(&spinner, ExitReason::Normal);
 }
 
 /// Natural child EOF on a plain port (no `exit_status`, no `eof` option) must
@@ -648,15 +628,7 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
     let mut sched = scheduler();
 
     // A trapping owner, parked in a receive.
-    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&owner)
-            .expect("owner live");
-        proc.flags.trap_exit = true;
-        proc.status = ProcessStatus::Waiting;
-    }
+    let owner = admit_waiting_owner(&mut sched, true);
 
     // `/bin/true` exits immediately: stdout hits EOF and the child reaps with
     // status 0. No `exit_status`, no `eof` -- the default exit-signal path.
@@ -671,13 +643,13 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
         .open_port(&cfg, owner.clone(), &handle)
         .expect("open /bin/true port");
     let port_name = sched
-        .process_table()
         .atom_table()
         .intern("natural_eof_port")
         .expect("intern port name");
     sched
-        .process_table_mut()
-        .register_port(port_name.clone(), port.clone())
+        .test_with_resident_ops(|residents| {
+            residents.register_port(port_name.clone(), port.clone())
+        })
         .expect("register live port");
 
     // A spinner keeps run_one slotting while the reader task observes EOF.
@@ -694,11 +666,14 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
 
     pump_until_owner_mail(&mut sched, &owner);
 
-    let proc = sched.process_table().get(&owner).expect("owner live");
-    let exit_msg = proc.inbox.peek_all().into_iter().find(|m| {
-        matches!(m.view(), ReprView::Tuple(e) if e.len() == 3
-            && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"))
-    });
+    let exit_msg = sched
+        .test_with_resident(&owner, |proc| {
+            proc.inbox.peek_all().into_iter().find(|m| {
+                matches!(m.view(), ReprView::Tuple(e) if e.len() == 3
+                    && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"))
+            })
+        })
+        .expect("owner live");
     let exit_msg = exit_msg.expect("trapping owner must receive {'EXIT', Port, normal}");
     if let ReprView::Tuple(e) = exit_msg.view() {
         assert!(
@@ -720,12 +695,10 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
         "the EOF'd port must be removed from the port table"
     );
     assert_eq!(
-        sched.process_table().whereis_name(&port_name),
+        sched.test_with_resident_ops(|residents| residents.whereis_name(&port_name)),
         None,
         "natural EOF must release the port's registered name"
     );
 
-    sched
-        .process_table_mut()
-        .exit_process(&spinner, ExitReason::Normal);
+    sched.terminate_process(&spinner, ExitReason::Normal);
 }

@@ -136,23 +136,20 @@ fn spawn_awaiting(
         SpawnOpts::default(),
     );
     for _ in 0..10 {
-        if sched.process_table().get(&pid).map(|p| p.status.clone())
-            == Some(ProcessStatus::TrapWaiting)
+        if sched.test_with_resident(&pid, |p| p.status.clone()) == Some(ProcessStatus::TrapWaiting)
         {
             break;
         }
         sched.run_one();
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "the awaiting process must be TrapWaiting-parked before the test proceeds"
     );
     assert!(
         sched
-            .process_table()
-            .get(&pid)
-            .map(|p| p.trap_wants_mailbox && p.mailbox_await.is_some())
+            .test_with_resident(&pid, |p| p.trap_wants_mailbox && p.mailbox_await.is_some())
             .unwrap_or(false),
         "a mailbox-await park must set trap_wants_mailbox + install mailbox_await"
     );
@@ -204,7 +201,7 @@ fn plain_send_of_watched_reply_resolves_the_await() {
     // `{Ref, Reply}` -- the gen_call reply shape (ref at element 0).
     let msg = Term::tuple(vec![ref_term(&reply_ref), atom(b"pong")]);
     assert!(
-        sched.process_table_mut().deliver_routed(&pid, msg),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, msg)),
         "send to a live parked process must succeed"
     );
     let (reason, val) =
@@ -228,7 +225,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         .expect("seq trace guard");
 
     let (mut sched, pid, watched, _) = spawn_awaiting(101, None, atom(b"infinity"));
-    let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer = sched.test_admit_resident(SpawnOpts::default());
     let vm = sched.vm_registries();
     let previous = vm
         .system_seq_tracer
@@ -250,12 +247,15 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         sender: Some(tracer.clone()),
         ..SeqTraceToken::default()
     };
-    assert!(sched.process_table_mut().send_msg_token_prio(
-        &pid,
-        &atom(b"not_the_watched_reply"),
-        MsgToken::Token(Box::new(leading_token)),
-        false,
-    ));
+    assert_eq!(
+        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_msg_token(
+                atom(b"not_the_watched_reply"),
+                MsgToken::Token(Box::new(leading_token)),
+            );
+        }),
+        Some(())
+    );
 
     let reply = Term::tuple(vec![ref_term(&watched), atom(b"pong")]);
     let token = SeqTraceToken {
@@ -266,19 +266,17 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
         sender: Some(tracer.clone()),
         ..SeqTraceToken::default()
     };
-    assert!(sched.process_table_mut().send_msg_token_prio(
-        &pid,
-        &reply,
-        MsgToken::Token(Box::new(token)),
-        false,
-    ));
+    assert_eq!(
+        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_msg_token(reply, MsgToken::Token(Box::new(token)));
+        }),
+        Some(())
+    );
     // The low-level token-aware enqueue deliberately does not own scheduler
     // wakeup policy. A trailing ordinary delivery flips the parked process
     // runnable; it is unmatched and remains behind the watched reply.
     assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&pid, atom(b"wake"))
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, atom(b"wake")))
     );
 
     let (_reason, result) = drive_until_exit(&mut sched, &pid, 100)
@@ -286,11 +284,8 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
     assert_ok_tuple_carrying(&result, &watched);
 
     let events = sched
-        .process_table()
-        .get(&tracer)
-        .expect("tracer exists")
-        .inbox
-        .peek_all();
+        .test_with_resident(&tracer, |process| process.inbox.peek_all())
+        .expect("tracer exists");
     assert!(
         events.iter().any(|event| {
             matches!(event.view(), ReprView::Tuple(top)
@@ -319,9 +314,9 @@ fn unwatched_message_does_not_resolve_reparks() {
     let other = mint_ref(&sched, 99);
     let unrelated = Term::tuple(vec![ref_term(&other), atom(b"nope")]);
     assert!(
-        sched
-            .process_table_mut()
-            .deliver_routed(&pid, unrelated.clone())
+        sched.test_with_resident_ops(|residents| {
+            residents.deliver_routed(&pid, unrelated.clone())
+        })
     );
 
     // Drive several slots: the process must STAY parked (spurious-wake re-park).
@@ -333,22 +328,20 @@ fn unwatched_message_does_not_resolve_reparks() {
         }
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "an unwatched message must re-park the await, not resolve it"
     );
     assert!(
         sched
-            .process_table()
-            .get(&pid)
-            .map(|p| p.inbox.peek_all().contains(&unrelated))
+            .test_with_resident(&pid, |p| p.inbox.peek_all().contains(&unrelated))
             .unwrap_or(false),
         "the unwatched message must be buffered, not consumed"
     );
 
     // Now the watched reply resolves it.
     let msg = Term::tuple(vec![ref_term(&reply_ref), atom(b"pong")]);
-    assert!(sched.process_table_mut().deliver_routed(&pid, msg));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, msg)));
     let (_, val) = drive_until_exit(&mut sched, &pid, 200).expect("watched send must resolve");
     assert_ok_tuple_carrying(&val, &reply_ref);
 }
@@ -361,15 +354,12 @@ fn monitor_down_of_watched_ref_resolves_the_await() {
     let (mut sched, pid, _, mref) = spawn_awaiting(7, Some(42), atom(b"infinity"));
     let mref = mref.expect("the second watched reference was requested");
 
-    let victim = sched.process_table_mut().spawn(SpawnOpts::default());
+    let victim = sched.test_admit_resident(SpawnOpts::default());
     sched
-        .process_table_mut()
-        .monitor(&pid, &victim, mref.clone())
+        .test_with_resident_ops(|residents| residents.monitor(&pid, &victim, mref.clone()))
         .expect("monitor must register");
     // Kill the victim: a DOWN signal lands in the awaiter's signal queue.
-    sched
-        .process_table_mut()
-        .exit_process(&victim, ExitReason::Abnormal(atom(b"boom")));
+    sched.terminate_process(&victim, ExitReason::Abnormal(atom(b"boom")));
 
     let (reason, val) =
         drive_until_exit(&mut sched, &pid, 200).expect("await must resolve on the monitor DOWN");
@@ -477,20 +467,19 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
     // An infinite deadline keeps this deterministic even on a loaded host.
     for _ in 0..10 {
         sched.run_one();
-        if sched.process_table().get(&pid).map(|p| p.status.clone())
-            == Some(ProcessStatus::TrapWaiting)
+        if sched.test_with_resident(&pid, |p| p.status.clone()) == Some(ProcessStatus::TrapWaiting)
         {
             break;
         }
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "the unresolved cross-module await must re-park before it is woken"
     );
 
     let reply = Term::tuple(vec![ref_term(&watched), atom(b"done")]);
-    assert!(sched.process_table_mut().deliver_routed(&pid, reply));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, reply)));
     let (reason, val) = drive_until_exit(&mut sched, &pid, 500)
         .expect("the cross-module await must resume and return");
     assert_eq!(reason, ExitReason::Normal);
@@ -504,7 +493,7 @@ fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
 fn message_before_deadline_wins_stale_timeout_is_inert() {
     let (mut sched, pid, reply_ref, _) = spawn_awaiting(5, None, Term::from(50i64));
     let msg = Term::tuple(vec![ref_term(&reply_ref), atom(b"early")]);
-    assert!(sched.process_table_mut().deliver_routed(&pid, msg));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, msg)));
     let (reason, val) =
         drive_until_exit(&mut sched, &pid, 100).expect("watched send must resolve before deadline");
     assert_eq!(reason, ExitReason::Normal);
@@ -516,7 +505,7 @@ fn message_before_deadline_wins_stale_timeout_is_inert() {
         sched.run_one();
     }
     assert!(
-        sched.process_table().get(&pid).is_none(),
+        !sched.test_contains_resident(&pid),
         "the process exited cleanly; a stale AwaitTimeout must not resurrect it"
     );
 }
@@ -531,14 +520,12 @@ fn link_exit_terminates_the_awaiting_process() {
     // (non-trapping) process. Link semantics reach the native await -- the
     // awaiting process TERMINATES with the peer's reason instead of wedging
     // parked on the mailbox await forever.
-    let peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched.process_table_mut().link(&pid, &peer),
+        sched.test_with_resident_ops(|residents| residents.link(&pid, &peer)),
         "link must register"
     );
-    sched
-        .process_table_mut()
-        .exit_process(&peer, ExitReason::Abnormal(atom(b"boom")));
+    sched.terminate_process(&peer, ExitReason::Abnormal(atom(b"boom")));
 
     // Drive to Drained: the scheduler finalizes the terminating awaiter.
     for _ in 0..100 {
@@ -547,10 +534,8 @@ fn link_exit_terminates_the_awaiting_process() {
         }
     }
     let terminated = sched
-        .process_table()
-        .get(&pid)
-        .map(|p| matches!(p.status, ProcessStatus::Exited))
-        .unwrap_or(true); // removed from the table => terminated
+        .test_with_resident(&pid, |p| matches!(p.status, ProcessStatus::Exited))
+        .unwrap_or(true); // removed from the store => terminated
     assert!(
         terminated,
         "a linked abnormal EXIT must terminate the awaiting process, not wedge it on the await"
@@ -571,20 +556,17 @@ fn trap_exit_link_exit_interrupts_the_await() {
 
     // The awaiter traps exits (a native supervisor-shaped process).
     sched
-        .process_table_mut()
-        .get_mut(&pid)
-        .expect("awaiter resident")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("awaiter resident");
 
-    let peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched.process_table_mut().link(&pid, &peer),
+        sched.test_with_resident_ops(|residents| residents.link(&pid, &peer)),
         "link must register"
     );
-    sched
-        .process_table_mut()
-        .exit_process(&peer, ExitReason::Abnormal(atom(b"boom")));
+    sched.terminate_process(&peer, ExitReason::Abnormal(atom(b"boom")));
 
     let (reason, val) = drive_until_exit(&mut sched, &pid, 200)
         .expect("a trap_exit awaiter's link EXIT must resolve the await, not wedge it");

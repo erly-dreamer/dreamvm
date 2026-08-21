@@ -4,7 +4,7 @@
 //! `NativeSpawner` hook, created on the scheduler, and returned as a registered,
 //! linked, callable pid.
 //!
-//! These tests use a real scheduler, process table, inventory registry, native
+//! These tests use a real Store-backed scheduler, inventory registry, native
 //! host, and `$gen_call` round trip.
 //!
 //! The shipped-binary assembly path is covered separately because the stock
@@ -29,7 +29,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, Resource, resource};
-use dreamvm_process::{CurrentResident, ProcessStatus, RegName, ResidentOps, SpawnOpts};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -144,7 +144,7 @@ fn load_fixture(sched: &mut Scheduler, name: &str) {
 
 fn whereis(sched: &Scheduler, name: &str) -> Option<DreamPid> {
     match sched
-        .process_table()
+        .process_services()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
     {
         Some(RegName::Pid(p)) => Some(p),
@@ -196,15 +196,7 @@ fn request_native_spawn(
     init_args: OffHeapTerm,
     name: Option<Atom>,
 ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
-    let key = sched
-        .process_table()
-        .local_pid_key(caller)
-        .expect("a native spawn caller is an exact local resident");
-    let ops = ResidentOps::bind(
-        sched.process_table_mut(),
-        Some(CurrentResident::new(caller, &key)),
-    );
-    ops.request_native_spawn(ty, init_args, name)
+    sched.test_request_native_spawn(caller, ty, init_args, name)
 }
 
 #[test]
@@ -212,7 +204,7 @@ fn typed_native_start_decodes_input_and_preserves_failure_terms() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
 
     let valid = request_native_spawn(
         &mut sched,
@@ -269,7 +261,7 @@ fn typed_native_start_preserves_a_public_non_etf_resource() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
 
     let resource = Resource::new(NativeInitProbe { value: 41 });
     let init = OwnedTerm::encode(&resource);
@@ -354,7 +346,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 
     // What the BIF does: reach the seam through call-scoped semantic process
     // operations, without recovering the scheduler's storage slot.
-    let types = ResidentOps::bind(sched.process_table_mut(), None).native_types();
+    let types = sched.test_with_resident_ops(|residents| residents.native_types());
 
     assert!(
         types.iter().any(|t| t == "planner"),
@@ -364,7 +356,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
 
     // An unknown type never reaches the scheduler -- it fails at the registry,
     // naming what IS registered (the diagnostic a typo'd child spec needs).
-    let unknown_caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let unknown_caller = sched.test_admit_resident(SpawnOpts::default());
     match request_native_spawn(&mut sched, &unknown_caller, "nope", empty_init(), None) {
         Err(dreamvm_bif_traits::NativeSpawnError::UnknownType { requested, known }) => {
             assert_eq!(requested, "nope");
@@ -375,7 +367,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     }
 
     // The caller a supervisor would be: the child links to it.
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
     let rx = request_native_spawn(
         &mut sched,
         &caller,
@@ -398,21 +390,22 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     // holds whether or not the caller ever sees the reply.
     assert!(
         sched
-            .process_table()
-            .get(&caller)
-            .expect("caller alive")
-            .rare_opt()
-            .is_some_and(|r| r.links.contains(&pid)),
+            .test_with_resident(&caller, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&pid))
+            })
+            .expect("caller alive"),
         "spawn_native is start_link-shaped: the child must be linked to its caller"
     );
 
     // And it is a real, live Rust gen_server: a `$gen_call` gets a real answer.
-    let client = sched.process_table_mut().spawn(SpawnOpts::default());
+    let client = sched.test_admit_resident(SpawnOpts::default());
     sched
-        .process_table_mut()
-        .get_mut(&client)
-        .expect("client alive")
-        .status = ProcessStatus::Waiting;
+        .test_with_resident_mut_rescheduled(&client, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("client alive");
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
 
     let call = DreamTerm::tuple(vec![
@@ -424,19 +417,20 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         DreamTerm::atom(atom("ping")),
     ]);
     assert!(
-        sched.process_table_mut().send(&pid, call),
+        sched.test_with_resident_ops(|residents| residents.send(&pid, call)),
         "the service takes a gen_call"
     );
 
     let reply = pump_until(&mut sched, 400, |s| {
-        let proc = s
-            .process_table_mut()
-            .get_mut(&client)
-            .expect("client alive");
-        match proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+        let received = s
+            .test_with_resident_mut_preserving_membership(&client, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
                 && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == mref))
-        }) {
+                })
+            })
+            .expect("client alive");
+        match received {
             RecvResult::Consumed(msg) => {
                 let ReprView::Tuple(pair) = msg.view() else {
                     unreachable!("matched a 2-tuple")
@@ -462,8 +456,8 @@ fn dropping_a_native_spawn_before_owner_acceptance_creates_no_child() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let resident_count = sched.process_table().len();
+    let caller = sched.test_admit_resident(SpawnOpts::default());
+    let resident_count = sched.test_resident_count();
     let reply = request_native_spawn(
         &mut sched,
         &caller,
@@ -480,7 +474,7 @@ fn dropping_a_native_spawn_before_owner_acceptance_creates_no_child() {
         let _ = sched.run_one();
     }
     assert!(whereis(&sched, "abandoned_planner").is_none());
-    assert_eq!(sched.process_table().len(), resident_count);
+    assert_eq!(sched.test_resident_count(), resident_count);
 
     drop(rt);
 }
@@ -551,7 +545,7 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
     let rx = request_native_spawn(
         &mut sched,
         &caller,
@@ -573,40 +567,8 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
         "the failed fiber must not remain registered"
     );
     assert!(
-        sched.process_table().is_alive(&caller),
+        sched.is_alive(&caller),
         "a pre-ack failure must not become a linked post-start crash"
-    );
-    drop(rt);
-}
-
-#[test]
-fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
-    let rt = runtime();
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    sched.set_defer_fiber_polls(true);
-    install_native_spawner(&mut sched, rt.handle());
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let rx = request_native_spawn(
-        &mut sched,
-        &caller,
-        "init_failing_fiber",
-        empty_init(),
-        Some(atom("boot_deferred_fiber")),
-    )
-    .expect("a registered fiber type issues a request");
-
-    let pid =
-        pump_spawn_reply(&mut sched, rx).expect("deferred boot acknowledges the installed child");
-
-    assert!(sched.process_table().is_alive(&pid));
-    assert!(
-        sched
-            .process_table()
-            .get(&caller)
-            .expect("caller alive")
-            .rare_opt()
-            .is_some_and(|rare| rare.links.contains(&pid)),
-        "the early boot acknowledgement is still start_link-shaped"
     );
     drop(rt);
 }
@@ -619,7 +581,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_native_spawner(&mut sched, rt.handle());
 
-    let types = ResidentOps::bind(sched.process_table_mut(), None).native_types();
+    let types = sched.test_with_resident_ops(|residents| residents.native_types());
     assert!(
         types.iter().any(|t| t == "pinger"),
         "register_native_fiber! must publish the fiber type into the SAME link-time \
@@ -628,7 +590,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         types
     );
 
-    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let caller = sched.test_admit_resident(SpawnOpts::default());
     let mut rx = request_native_spawn(
         &mut sched,
         &caller,
@@ -651,11 +613,8 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     // difference between this test and the gen_server one above.
     assert!(
         sched
-            .process_table()
-            .get(&pid)
-            .expect("fiber alive")
-            .flags
-            .is_fiber,
+            .test_with_resident(&pid, |process| process.flags.is_fiber)
+            .expect("fiber alive"),
         "the spawned process must be on the FIBER tier -- otherwise element 8 is just \
          a second gen_server wearing the word `fiber`"
     );
@@ -664,21 +623,22 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     // factory, the same for both tiers.
     assert!(
         sched
-            .process_table()
-            .get(&caller)
-            .expect("caller alive")
-            .rare_opt()
-            .is_some_and(|r| r.links.contains(&pid)),
+            .test_with_resident(&caller, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&pid))
+            })
+            .expect("caller alive"),
         "the fiber must be linked to its caller, exactly as the gen_server arm is"
     );
 
     // ...and it answers a real `$gen_call` from its straight-line receive loop.
-    let client = sched.process_table_mut().spawn(SpawnOpts::default());
+    let client = sched.test_admit_resident(SpawnOpts::default());
     sched
-        .process_table_mut()
-        .get_mut(&client)
-        .expect("client alive")
-        .status = ProcessStatus::Waiting;
+        .test_with_resident_mut_rescheduled(&client, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("client alive");
     let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
     let call = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
@@ -689,19 +649,20 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         DreamTerm::atom(atom("ping")),
     ]);
     assert!(
-        sched.process_table_mut().deliver_routed(&pid, call),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&pid, call)),
         "the fiber takes a gen_call"
     );
 
     let reply = pump_until(&mut sched, 400, |s| {
-        let proc = s
-            .process_table_mut()
-            .get_mut(&client)
-            .expect("client alive");
-        match proc.inbox.try_receive(|t| {
-            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+        let received = s
+            .test_with_resident_mut_preserving_membership(&client, |process| {
+                process.inbox.try_receive(|term| {
+                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
                 && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == mref))
-        }) {
+                })
+            })
+            .expect("client alive");
+        match received {
             RecvResult::Consumed(msg) => {
                 let ReprView::Tuple(pair) = msg.view() else {
                     unreachable!("matched a 2-tuple")

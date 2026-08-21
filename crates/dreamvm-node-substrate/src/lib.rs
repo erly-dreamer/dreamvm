@@ -2,16 +2,16 @@
 //!
 //! [`DreamSubstrateTx`] implements the synchronous [`NodeSubstrate`] trait for
 //! DREAM, so a Tokio task or OS thread can drive process effects, off-VM eval,
-//! and authoritative reads without borrowing the scheduler's process table. It
-//! is the seam between host behavior (the file, code, I/O, global, and
-//! distribution hosts, plus native process homes) and the scheduler that owns
-//! VM state.
+//! and authoritative reads without borrowing the scheduler's
+//! [`dreamvm_process::ProcessState`] or resident Store. It is the seam between
+//! host behavior (the file, code, I/O, global, and distribution hosts, plus
+//! native process homes) and the scheduler that owns VM state.
 //!
 //! Most application authors do not use this crate directly. Hosts obtain a
 //! [`DreamSubstrateTx`] and its sibling handles from the scheduler when they
 //! are installed; application code calls the public `Node` API in
 //! `dreamvm-native` instead. This crate is for runtime integrations that also
-//! own the scheduler drive loop and the process table.
+//! own the scheduler drive loop and process runtime.
 //!
 //! # Example
 //!
@@ -59,15 +59,16 @@
 //! # Background: the substrate seam
 //!
 //! OTP keeps every process, mailbox, timer wheel, and name registry behind the
-//! scheduler, which owns the process table. Code that runs off the scheduler
-//! thread (a native host task, a Rust process home, an off-VM caller) cannot
-//! borrow that table. The [`NodeSubstrate`] trait, defined in
+//! scheduler. DREAM splits that ownership between
+//! [`dreamvm_process::ProcessState`] and the resident Store. Code that runs off
+//! the scheduler thread (a native host task, a Rust process home, an off-VM
+//! caller) cannot borrow either. The [`NodeSubstrate`] trait, defined in
 //! `erly-node-substrate`, is the contract such code programs against: a small
 //! set of synchronous operations (spawn, send, monitor, link, exit, register,
 //! read liveness) that a concrete runtime implements. [`DreamSubstrateTx`] is
 //! that implementation for DREAM. It performs the work that is safe off-thread
 //! (pid and reference allocation, ETF conversion) and turns every state change
-//! into a [`HostOp`] the scheduler applies while it owns the table. This
+//! into a [`HostOp`] the scheduler applies while it owns both authorities. This
 //! decouples host behavior from a concrete scheduler, so the same host crates
 //! run over any runtime that implements the seam.
 //!
@@ -144,6 +145,7 @@ pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
     ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, ResidentHostEffects,
     ResidentHostOp, SendDest, SpawnReplyResponse, SubstrateTimerAck, SubstrateTimerOutcome,
+    SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -179,7 +181,7 @@ pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
 /// an ETF value has no corresponding DREAM term representation.
 #[derive(Debug, thiserror::Error)]
 pub enum SubstrateError {
-    /// The VM process table rejected creation of a native host process.
+    /// The VM resident authority rejected creation of a native host process.
     #[error("VM process limit reached")]
     ProcessLimitReached,
 
@@ -264,7 +266,7 @@ pub struct DreamSubstrateTx {
     /// `Some` for a host (global) that needs an authoritative
     /// `is_process_alive` / `whereis` for an arbitrary pid/name mid-turn: those
     /// ops round-trip a [`SubstrateQuery`] to the scheduler drain and block on
-    /// the reply, reading the real `ProcessTable` instead of the `own_names`
+    /// the reply, reading the live process authority instead of the `own_names`
     /// snapshot. With `None`, `whereis` uses `own_names`, arbitrary liveness is
     /// conservatively true, and typed introspection returns empty values. See
     /// [`SubstrateQuery`].
@@ -287,7 +289,7 @@ impl HostEffectLane {
 
 /// Opaque mailbox token returned for a native host process.
 ///
-/// The real mailbox lives in the scheduler-owned process table. The host
+/// The real mailbox lives in the scheduler-owned resident Store. The host
 /// runtime installs the matching native process driver and forwards messages;
 /// erly host code only needs an associated mailbox value to retain.
 #[derive(Debug)]
@@ -798,7 +800,7 @@ impl DreamSubstrateTx {
     // Direct, typed reads of the BEAM side from off-VM Rust with no eval hop.
     // Each is a stated `SubstrateQuery` round-trip to the scheduler drain (an
     // off-VM caller is not on the scheduler thread, so it cannot read the
-    // authoritative `ProcessTable` in place). They require the
+    // authoritative ProcessState or resident Store in place). They require the
     // authoritative-read channel
     // (`Self::with_query`); a push-only host (no channel) safe-degrades to an
     // empty / `None` result. The on-scheduler counterpart of each is a direct
@@ -1037,7 +1039,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     fn whereis(&self, name: &Atom) -> Option<Pid> {
         // A host wired with the query channel
         // (global) round-trips to the scheduler drain so `whereis` sees names
-        // outside this host's own snapshot. Sibling process tables share one
+        // outside this host's own snapshot. Sibling schedulers share one
         // node-global name registry, so the receiving scheduler does not affect
         // this answer. The snapshot-only path (file / code / io) answers from
         // `own_names`.
@@ -1054,8 +1056,8 @@ impl NodeSubstrate for DreamSubstrateTx {
     fn is_process_alive(&self, pid: &Pid) -> bool {
         // A host wired with the query channel
         // (global) round-trips a `SubstrateQuery::IsProcessAlive` to the
-        // scheduler drain and blocks on the reply, reading the real
-        // `ProcessTable`. This is `global:where/1`'s liveness gate
+        // scheduler drain and blocks on the reply, reading the live process
+        // authority. This is `global:where/1`'s liveness gate
         // (`global.erl:2070-2082`): a name registered to a since-dead pid must
         // read as free, which the snapshot cannot detect.
         if let Some(query_tx) = &self.query_tx {
@@ -1071,7 +1073,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         //
         // - A non-local pid: the owning node is authoritative for remote
         //   liveness, so the substrate does not claim it dead.
-        // - A local pid: an authoritative read needs the `&mut ProcessTable`
+        // - A local pid: an authoritative read needs the scheduler-owned state
         //   the tokio side cannot hold; the conservative `true` is correct for a
         //   host that never gates on liveness.
         //

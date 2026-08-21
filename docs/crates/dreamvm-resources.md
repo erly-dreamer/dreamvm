@@ -36,8 +36,8 @@ captures the complete generation vector; any changed source makes the fence run
 another settling round.
 
 The source index is a scheduler-set construction invariant. A tracker has one
-cell per scheduler, and a process table records only into the cell matching its
-installed home. The multi-scheduler runtime creates the shared tracker. A
+cell per scheduler, and a resident owner records only into the cell matching
+its installed home. The multi-scheduler runtime creates the shared tracker. A
 single-scheduler runtime does not install cross-scheduler routing or pay the
 recording cost.
 
@@ -289,7 +289,8 @@ callback. The Rustler shim invokes custom callbacks with a fresh
 process-independent environment. Callback-time allocation uses only the job's
 retained exact generation and is rejected after purge or while stopping. The
 environment exposes exact-VM atom/ref/ETF, local liveness/name lookup, and a
-no-sender NIF send; it does not expose `ProcessTable`, general `EnvOps`, caller
+no-sender NIF send; it does not expose ProcessState, the resident Store,
+general `EnvOps`, caller
 pid, or timeslice authority.
 
 `NativeResourceDomain` also owns per-allocation process monitors. One active
@@ -521,13 +522,13 @@ lower layer:
   narrow concurrency investigations.
 
 `DistInbox`, `SocketDeliveryRegistry`, and `OsSignalInbox` are constructed with
-the same `VmIdentityDomain` as their VM's process tables. Distribution events,
-socket controlling-process updates, and native signal subscriptions retain or
-validate that exact provenance before touching VM-owned state. A pid imported
-as external, or minted by another VM, cannot gain authority merely because its
-current BEAM projection looks equal. Retained local wrappers and stable numeric
-keys continue to identify the same process when distribution activation changes
-the VM's wire node and creation.
+the same `VmIdentityDomain` as their VM's `ProcessState` and resident Stores.
+Distribution events, socket controlling-process updates, and native signal
+subscriptions retain or validate that exact provenance before touching
+VM-owned state. A pid imported as external, or minted by another VM, cannot
+gain authority merely because its current BEAM projection looks equal. Retained
+local wrappers and stable numeric keys continue to identify the same process
+when distribution activation changes the VM's wire node and creation.
 
 Distribution monitor completions carry a `DistMonitorRecipient` selected by
 the owning connection. `Process(Pid)` follows the ordinary `DOWN` path;

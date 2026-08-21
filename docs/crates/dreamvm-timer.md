@@ -58,7 +58,7 @@ process behavior into this crate.
 
 ## Ownership and scheduler routing
 
-Each scheduler-owned `ProcessTable` owns one `TimerWheel`. Mutating operations
+Each scheduler-owned `ProcessState` owns one `TimerWheel`. Mutating operations
 require `&mut TimerWheel`, so the scheduler's normal exclusive ownership keeps
 the hot path lock-free. `TimerWheel` is `Send + Sync`: it can move to its owner
 and immutable inspection can be shared, but DREAM does not concurrently mutate
@@ -68,7 +68,7 @@ Fresh timer refs use the VM domain supplied at wheel construction and the
 process-wide reference counter from `dreamvm-term`, shared with other
 reference-producing runtime operations and VM instances. The wheel cannot mint
 an independent identity domain through `new` or `Default`; its scheduler-owned
-`ProcessTable` injects the same domain used by the rest of that VM. In a
+`ProcessState` injects the same domain used by the rest of that VM. In a
 multi-scheduler VM,
 `set_arming_home` stores the owning scheduler as a one-based value in the low
 16-bit thread-id field of the ref's second id word, matching OTP's

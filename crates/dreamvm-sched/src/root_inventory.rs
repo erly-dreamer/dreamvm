@@ -23,9 +23,8 @@ use dreamvm_interp::{
 };
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
-    OpaqueProcessRootAuthority, OutboundDistributionRootAuthority, Process,
-    ProcessRareState, ProcessStateDetachedRootAuthority, ProcessTableDetachedRootAuthority,
-    ProcessTableRootAuthorities, SeqTraceToken,
+    OpaqueProcessRootAuthority, OutboundDistributionRootAuthority, Process, ProcessRareState,
+    ProcessStateDetachedRootAuthority, SeqTraceToken,
 };
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -35,9 +34,11 @@ use dreamvm_term::{
 };
 use dreamvm_timer::TimerRootAuthority;
 
-#[cfg(test)]
-use crate::process_kernel::TaskGcOwnerParts;
-use crate::process_kernel::{TaskNativeOwnerAuthority, TasklessNativeOwnerAuthority};
+use crate::process_kernel::{
+    BeamResidentRootAuthorities, TaskNativeOwnerAuthority, TasklessNativeOwnerAuthority,
+    TasklessResidentRootAuthorities,
+};
+use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 use crate::task::{TaskDetachedRootAuthority, TaskGcRootParts};
 
 /// Lifecycle whose root policy produced a report.
@@ -383,24 +384,6 @@ impl<'roots> LegacyRootsetAdapter<'roots> {
     }
 }
 
-#[cfg(feature = "unsafe-arena")]
-struct DiagnosticSink<'callback> {
-    ordinals: [usize; RootCategory::COUNT],
-    callback: &'callback mut dyn FnMut(RootCategory, usize, &Term),
-}
-
-#[cfg(feature = "unsafe-arena")]
-impl<'roots> RootSink<'roots, Term> for DiagnosticSink<'_> {
-    fn root(&mut self, category: RootCategory, slot: &'roots mut Term) {
-        let ordinal = self.ordinals[category.index()];
-        self.ordinals[category.index()] = ordinal
-            .checked_add(1)
-            .expect("diagnostic root ordinal overflow");
-        (self.callback)(category, ordinal, slot);
-    }
-
-}
-
 struct ProcessRootScope<'roots> {
     inbox: &'roots mut Inbox,
     active_seq_trace_token: &'roots mut Option<SeqTraceToken>,
@@ -409,11 +392,25 @@ struct ProcessRootScope<'roots> {
     detached: DetachedProcessRootAuthority,
 }
 
-struct TableZeroRoots {
-    table_detached: ProcessTableDetachedRootAuthority,
+struct TableZeroRoots<'scope> {
+    store_detached: StoreZeroRoots<'scope>,
     state_detached: ProcessStateDetachedRootAuthority,
     outbound_distribution: OutboundDistributionRootAuthority,
     timer_payloads: TimerRootAuthority,
+}
+
+enum StoreZeroRoots<'scope> {
+    Beam(BeamResidentStoreRootAuthority<'scope>),
+    Taskless(TasklessResidentStoreRootAuthority<'scope>),
+}
+
+impl StoreZeroRoots<'_> {
+    fn retain(&self) {
+        match self {
+            Self::Beam(authority) => authority.retain(),
+            Self::Taskless(authority) => authority.retain(),
+        }
+    }
 }
 
 struct InterpreterZeroRoots<'roots> {
@@ -466,12 +463,12 @@ impl NativeStatepointZeroReservation {
     }
 }
 
-impl From<ProcessTableRootAuthorities> for TableZeroRoots {
-    fn from(authorities: ProcessTableRootAuthorities) -> Self {
-        let (table_detached, state) = authorities.into_parts();
+impl<'scope> From<BeamResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
+    fn from(authorities: BeamResidentRootAuthorities<'scope>) -> Self {
+        let BeamResidentRootAuthorities { state, store } = authorities;
         let (state_detached, outbound_distribution, timer_payloads) = state.into_parts();
         Self {
-            table_detached,
+            store_detached: StoreZeroRoots::Beam(store),
             state_detached,
             outbound_distribution,
             timer_payloads,
@@ -479,19 +476,32 @@ impl From<ProcessTableRootAuthorities> for TableZeroRoots {
     }
 }
 
-impl TableZeroRoots {
+impl<'scope> From<TasklessResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
+    fn from(authorities: TasklessResidentRootAuthorities<'scope>) -> Self {
+        let TasklessResidentRootAuthorities { state, store } = authorities;
+        let (state_detached, outbound_distribution, timer_payloads) = state.into_parts();
+        Self {
+            store_detached: StoreZeroRoots::Taskless(store),
+            state_detached,
+            outbound_distribution,
+            timer_payloads,
+        }
+    }
+}
+
+impl TableZeroRoots<'_> {
     fn classify(&self, categories: &mut RootZeroCategorySet) {
         let Self {
-            table_detached,
+            store_detached,
             state_detached,
             outbound_distribution,
             timer_payloads,
         } = self;
-        let _: &ProcessTableDetachedRootAuthority = table_detached;
+        let _: &StoreZeroRoots<'_> = store_detached;
         let _: &ProcessStateDetachedRootAuthority = state_detached;
         let _: &OutboundDistributionRootAuthority = outbound_distribution;
         let _: &TimerRootAuthority = timer_payloads;
-        table_detached.retain();
+        store_detached.retain();
         state_detached.retain();
         outbound_distribution.retain();
         timer_payloads.retain();
@@ -540,7 +550,7 @@ enum ExecutionZeroRoots<'roots> {
 struct RetainedZeroRoots<'roots> {
     process: ProcessZeroRoots<'roots>,
     execution: ExecutionZeroRoots<'roots>,
-    table: TableZeroRoots,
+    table: TableZeroRoots<'roots>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,7 +676,7 @@ enum ExecutionRoots<'roots> {
 pub(crate) struct RootScope<'roots> {
     process: ProcessRootScope<'roots>,
     execution: ExecutionRoots<'roots>,
-    table: TableZeroRoots,
+    table: TableZeroRoots<'roots>,
 }
 
 impl<'roots> RootScope<'roots> {
@@ -676,7 +686,7 @@ impl<'roots> RootScope<'roots> {
         native_owner: TaskNativeOwnerAuthority<'roots>,
         x_extent: usize,
         y_extent: usize,
-        table: ProcessTableRootAuthorities,
+        table: BeamResidentRootAuthorities<'roots>,
     ) -> (&'roots mut ProcessHeap, Self) {
         let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
@@ -705,7 +715,7 @@ impl<'roots> RootScope<'roots> {
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
         native_owner: TaskNativeOwnerAuthority<'roots>,
         continuation: HibernateContinuation,
-        table: ProcessTableRootAuthorities,
+        table: BeamResidentRootAuthorities<'roots>,
     ) -> (&'roots mut ProcessHeap, Self) {
         let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
@@ -739,7 +749,7 @@ impl<'roots> RootScope<'roots> {
 
     pub(crate) fn split_taskless(
         process: &'roots mut Process,
-        table: ProcessTableRootAuthorities,
+        table: TasklessResidentRootAuthorities<'roots>,
         native_owner: TasklessNativeOwnerAuthority<'roots>,
     ) -> (&'roots mut ProcessHeap, Self) {
         let (heap, process) = split_process(process);
@@ -756,16 +766,12 @@ impl<'roots> RootScope<'roots> {
     fn metadata(&self) -> (RootLifecycle, usize, usize) {
         match &self.execution {
             ExecutionRoots::Running {
-                x_extent,
-                y_extent,
-                ..
+                x_extent, y_extent, ..
             } => (RootLifecycle::Running, *x_extent, *y_extent),
             ExecutionRoots::Hibernate0 { interp, .. } => {
                 (RootLifecycle::Hibernate0, 1, interp.y_stack.len())
             }
-            ExecutionRoots::Hibernate3 { arity, .. } => {
-                (RootLifecycle::Hibernate3, *arity, 0)
-            }
+            ExecutionRoots::Hibernate3 { arity, .. } => (RootLifecycle::Hibernate3, *arity, 0),
             ExecutionRoots::Taskless { .. } => (RootLifecycle::Taskless, 0, 0),
         }
     }
@@ -853,10 +859,7 @@ impl RootCountPlan {
         let mut plan = Self::new(RootLifecycle::Running, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(
             interp,
-            ExecutionLifecycle::Running {
-                x_extent,
-                y_extent,
-            },
+            ExecutionLifecycle::Running { x_extent, y_extent },
         );
         plan.count_process(process);
         plan
@@ -937,10 +940,7 @@ impl RootCountPlan {
         lifecycle: ExecutionLifecycle,
     ) {
         let (x_extent, y_extent) = match lifecycle {
-            ExecutionLifecycle::Running {
-                x_extent,
-                y_extent,
-            } => (x_extent, y_extent),
+            ExecutionLifecycle::Running { x_extent, y_extent } => (x_extent, y_extent),
             ExecutionLifecycle::Hibernate0 => (1, interp.y_stack.len()),
             ExecutionLifecycle::Hibernate3 { arity } => (arity, 0),
         };
@@ -987,10 +987,8 @@ impl RootCountPlan {
                     interp.pending_exception_from.len(),
                 );
                 if let Some(continuation) = &interp.yielding_bif {
-                    self.counts.record_n(
-                        RootCategory::YieldingBif,
-                        continuation.term_root_count(),
-                    );
+                    self.counts
+                        .record_n(RootCategory::YieldingBif, continuation.term_root_count());
                 }
             }
             ExecutionLifecycle::Hibernate0 | ExecutionLifecycle::Hibernate3 { .. } => {
@@ -1285,11 +1283,12 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         }
         let seal = RootSealObservation {
             enumerations: 1,
-            placed_slots: self.observed.iter().copied().try_fold(
-                0usize,
-                |total, count| total.checked_add(count),
-            )
-            .expect("process GC total root count overflow"),
+            placed_slots: self
+                .observed
+                .iter()
+                .copied()
+                .try_fold(0usize, |total, count| total.checked_add(count))
+                .expect("process GC total root count overflow"),
             retained_zero_categories: zero_categories.len(),
             inbox_front_slots: self.observed[RootCategory::InboxMessage.index()],
             inbox_back_slots: self.observed[RootCategory::InboxSeqTraceLabel.index()],
@@ -1309,10 +1308,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             .inbox_start
             .checked_add(message_count)
             .expect("inbox label root range overflowed");
-        debug_assert_eq!(
-            label_start.checked_add(label_count),
-            Some(self.inbox_end)
-        );
+        debug_assert_eq!(label_start.checked_add(label_count), Some(self.inbox_end));
         self.slots[label_start..self.inbox_end].reverse();
 
         let mut ranges = [RootCategoryRange::default(); RootCategory::COUNT];
@@ -1364,6 +1360,8 @@ impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
 pub(crate) struct RootInventory<'roots> {
     adapter: LegacyRootsetAdapter<'roots>,
     _zero_roots: RetainedZeroRoots<'roots>,
+    #[cfg(feature = "unsafe-arena")]
+    ranges: RootCategoryRanges,
     #[cfg(any(test, feature = "test-observability"))]
     report: RootReport,
 }
@@ -1393,28 +1391,40 @@ impl<'roots> RootInventory<'roots> {
         let zero_roots = visit_scope::<HEAP_BEARING_ONLY>(scope, &mut seal);
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
-        let (adapter, _ranges, report) = LegacyRootsetAdapter::from_verified(verified);
+        let (adapter, ranges, report) = LegacyRootsetAdapter::from_verified(verified);
+        #[cfg(not(feature = "unsafe-arena"))]
+        let _ = ranges;
         #[cfg(not(any(test, feature = "test-observability")))]
         let _ = report;
         Ok(Self {
             adapter,
             _zero_roots: zero_roots,
+            #[cfg(feature = "unsafe-arena")]
+            ranges,
             #[cfg(any(test, feature = "test-observability"))]
             report,
         })
     }
 
-    /// Reuse the schema for an explicitly requested read-only diagnostic.
+    /// Inspect the already verified exact inventory after collection.
+    ///
+    /// This keeps the poison diagnostic inside the same withdrawn-resident
+    /// proof as the collection. It must not mint a second, unkeyed authority.
     #[cfg(feature = "unsafe-arena")]
-    pub(crate) fn diagnose(
-        scope: RootScope<'roots>,
-        mut callback: impl FnMut(RootCategory, usize, &Term),
-    ) {
-        let mut sink = DiagnosticSink {
-            ordinals: [0; RootCategory::COUNT],
-            callback: &mut callback,
-        };
-        let _zero_roots = visit_scope::<true>(scope, &mut sink);
+    pub(crate) fn diagnose_retained(&self, mut callback: impl FnMut(RootCategory, usize, &Term)) {
+        for category in RootCategory::ALL {
+            let range = self.ranges.ranges[category.index()];
+            for (ordinal, slot) in self
+                .adapter
+                .roots
+                .iter()
+                .skip(range.start)
+                .take(range.len)
+                .enumerate()
+            {
+                callback(category, ordinal, slot);
+            }
+        }
     }
 
     pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
@@ -1700,10 +1710,7 @@ impl<'roots, 'owner, 'scan> CompatibilityRootScanSession<'roots, 'owner, 'scan> 
         if let NativeStatepointRootDeclarationV1::Dynamic(dynamic) = native_statepoint {
             let (subkind, slots) = dynamic.into_rejection();
             return Err(
-                CompatibilityRootScanError::DynamicNativeStatepointRejected {
-                    subkind,
-                    slots,
-                },
+                CompatibilityRootScanError::DynamicNativeStatepointRejected { subkind, slots },
             );
         }
 
@@ -1803,10 +1810,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         } => {
             visit_execution::<HEAP_BEARING_ONLY>(
                 interp,
-                ExecutionLifecycle::Running {
-                    x_extent,
-                    y_extent,
-                },
+                ExecutionLifecycle::Running { x_extent, y_extent },
                 sink,
             );
             ExecutionZeroRoots::Interpreter(zero)
@@ -1817,11 +1821,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             zero,
         } => {
             interp.assert_hibernate_handoff(continuation);
-            visit_execution::<HEAP_BEARING_ONLY>(
-                interp,
-                ExecutionLifecycle::Hibernate0,
-                sink,
-            );
+            visit_execution::<HEAP_BEARING_ONLY>(interp, ExecutionLifecycle::Hibernate0, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate3 {
@@ -1855,10 +1855,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     sink: &mut impl RootSink<'roots, Term>,
 ) {
     let (x_extent, y_extent) = match lifecycle {
-        ExecutionLifecycle::Running {
-            x_extent,
-            y_extent,
-        } => (x_extent, y_extent),
+        ExecutionLifecycle::Running { x_extent, y_extent } => (x_extent, y_extent),
         ExecutionLifecycle::Hibernate0 => (1, interp.y_stack.len()),
         ExecutionLifecycle::Hibernate3 { arity } => (arity, 0),
     };
@@ -2000,16 +1997,16 @@ mod tests {
     };
     use dreamvm_interp::{LatencyPolicy, PendingExceptionFrom, Process as InterpreterProcess};
     use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
-    use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnOpts};
-    use dreamvm_term::{Pid, Term};
+    use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnIntent, SpawnOpts};
     #[cfg(feature = "term-heap-kernel-migration")]
     use dreamvm_term::{
         ExternalKind, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
     };
+    use dreamvm_term::{OffHeapTerm, Pid, Term};
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{Pool, Priority, ProcessKernel, Task};
+    use crate::{ProcessKernel, Task};
 
     struct OneRootYield(Term);
 
@@ -2093,14 +2090,23 @@ mod tests {
 
     struct Harness {
         kernel: ProcessKernel,
-        pool: Pool<LatencyPolicy>,
         pid: Pid,
     }
 
     impl Harness {
         fn new() -> Self {
             let mut kernel = ProcessKernel::new();
-            let pid = kernel.spawn_resident(SpawnOpts::default());
+            kernel
+                .claim_resident_home()
+                .expect("the root fixture starts on its final thread");
+            let pid = kernel
+                .test_admit_pending_beam(
+                    SpawnOpts::default(),
+                    SpawnIntent::BadFunTuple {
+                        tuple: OffHeapTerm::detach(&Term::nil()),
+                    },
+                )
+                .expect("root fixture pending admission");
             let module_name = kernel
                 .atom_table()
                 .intern("root_inventory_test")
@@ -2111,15 +2117,22 @@ mod tests {
                 vec![Instruction::Return],
                 LabelOffsets::from_iter([(Label(1), 0)]),
             ));
-            let task = Task::new(
-                pid.clone(),
-                InterpreterProcess::new(pid.clone()),
-                module,
-                Priority::Normal,
-            );
-            let mut pool = Pool::new();
-            pool.enqueue(pid.clone(), task, Priority::Normal);
-            Self { kernel, pool, pid }
+            let task = Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), module);
+            assert!(kernel.activate_pending_beam(&pid, task, |_| {}));
+            Self { kernel, pid }
+        }
+
+        #[cfg(feature = "unsafe-arena")]
+        fn with_task<R>(&self, read: impl FnOnce(&Task<LatencyPolicy>) -> R) -> R {
+            self.kernel
+                .with_beam_task(&self.pid, read)
+                .expect("resident task")
+        }
+
+        fn with_task_mut<R>(&mut self, write: impl FnOnce(&mut Task<LatencyPolicy>) -> R) -> R {
+            self.kernel
+                .with_beam_task_mut(&self.pid, write)
+                .expect("resident task")
         }
 
         fn running_report(&mut self, x_extent: usize, y_extent: usize) -> RootReport {
@@ -2135,52 +2148,72 @@ mod tests {
             x_extent: usize,
             y_extent: usize,
         ) -> RootReport {
-            let plan = self
-                .kernel
-                .with_resident(&self.pid, |process| {
-                    RootCountPlan::running_with_admission::<HEAP_BEARING_ONLY>(
-                        process,
-                        &self.pool.get_task(&self.pid).expect("resident task").interp,
-                        x_extent,
-                        y_extent,
-                    )
-                })
-                .expect("resident process");
-            let TaskGcOwnerParts {
-                table,
-                table_authorities,
-                native_owner,
-            } = self
-                .kernel
-                .split_task_gc_owner(&self.pid)
-                .expect("interpreter task is the exclusive execution owner");
-            let mut task = self
-                .pool
-                .split_task_gc_roots(&self.pid)
-                .expect("resident task");
-            let process = table.get_mut(&self.pid).expect("resident process");
-            let (_, scope) = RootScope::split_running(
-                process,
-                &mut task,
-                native_owner,
+            let plan =
+                self.running_prediction_with_admission::<HEAP_BEARING_ONLY>(x_extent, y_extent);
+            self.with_running_inventory::<HEAP_BEARING_ONLY, _>(
                 x_extent,
                 y_extent,
-                table_authorities,
-            );
-            RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
-                .expect("count contract matches enumeration")
-                .report()
+                plan,
+                |_, inventory| inventory.report(),
+            )
+        }
+
+        fn with_running_inventory<const HEAP_BEARING_ONLY: bool, R>(
+            &mut self,
+            x_extent: usize,
+            y_extent: usize,
+            plan: RootCountPlan,
+            run: impl for<'roots> FnOnce(
+                &'roots mut dreamvm_gc::ProcessHeap,
+                &mut RootInventory<'roots>,
+            ) -> R,
+        ) -> R {
+            self.with_running_root_scope_for_test(x_extent, y_extent, |heap, scope| {
+                let mut inventory =
+                    RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
+                        .expect("count contract matches enumeration");
+                run(heap, &mut inventory)
+            })
+        }
+
+        fn with_running_root_scope_for_test<R>(
+            &mut self,
+            x_extent: usize,
+            y_extent: usize,
+            run: impl for<'roots> FnOnce(&'roots mut dreamvm_gc::ProcessHeap, RootScope<'roots>) -> R,
+        ) -> R {
+            self.kernel
+                .drive_next_beam(|scope| {
+                    let (task, mut resident) = scope.into_parts();
+                    resident
+                        .with_running_root_scope_for_test(task, x_extent, y_extent, run)
+                        .expect("the root fixture has no native execution owner")
+                })
+                .expect("root fixture Store stays coherent")
+                .expect("root fixture is runnable")
         }
 
         fn running_prediction(&self, x_extent: usize, y_extent: usize) -> RootCountPlan {
+            self.running_prediction_with_admission::<false>(x_extent, y_extent)
+        }
+
+        fn running_prediction_with_admission<const HEAP_BEARING_ONLY: bool>(
+            &self,
+            x_extent: usize,
+            y_extent: usize,
+        ) -> RootCountPlan {
             self.kernel
                 .with_resident(&self.pid, |process| {
-                    RootCountPlan::running_with_admission::<false>(
-                        process,
-                        &self.pool.get_task(&self.pid).expect("resident task").interp,
-                        x_extent,
-                        y_extent,
-                    )
+                    self.kernel
+                        .with_beam_task(&self.pid, |task| {
+                            RootCountPlan::running_with_admission::<HEAP_BEARING_ONLY>(
+                                process,
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                            )
+                        })
+                        .expect("resident task")
                 })
                 .expect("resident process")
         }
@@ -2200,36 +2233,30 @@ mod tests {
             let plan = self
                 .kernel
                 .with_resident(&self.pid, |process| {
-                    RootCountPlan::hibernate_with_admission::<HEAP_BEARING_ONLY>(
-                        process,
-                        &self.pool.get_task(&self.pid).expect("resident task").interp,
-                        continuation,
-                    )
+                    self.kernel
+                        .with_beam_task(&self.pid, |task| {
+                            RootCountPlan::hibernate_with_admission::<HEAP_BEARING_ONLY>(
+                                process,
+                                &task.interp,
+                                continuation,
+                            )
+                        })
+                        .expect("resident task")
                 })
                 .expect("resident process");
-            let TaskGcOwnerParts {
-                table,
-                table_authorities,
-                native_owner,
-            } = self
-                .kernel
-                .split_task_gc_owner(&self.pid)
-                .expect("interpreter task is the exclusive execution owner");
-            let mut task = self
-                .pool
-                .split_task_gc_roots(&self.pid)
-                .expect("resident task");
-            let process = table.get_mut(&self.pid).expect("resident process");
-            let (_, scope) = RootScope::split_hibernate(
-                process,
-                &mut task,
-                native_owner,
-                continuation,
-                table_authorities,
-            );
-            RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
-                .expect("count contract matches enumeration")
-                .report()
+            self.kernel
+                .drive_next_beam(|scope| {
+                    let (task, mut resident) = scope.into_parts();
+                    resident
+                        .with_hibernate_root_scope_for_test(task, continuation, |_, scope| {
+                            RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
+                                .expect("count contract matches enumeration")
+                                .report()
+                        })
+                        .expect("the root fixture has no native execution owner")
+                })
+                .expect("root fixture Store stays coherent")
+                .expect("root fixture is runnable")
         }
     }
 
@@ -2237,28 +2264,7 @@ mod tests {
     macro_rules! with_running_root_scope {
         ($harness:expr, |$heap:ident, $scope:ident| $body:block) => {{
             let harness = &mut *$harness;
-            let TaskGcOwnerParts {
-                table,
-                table_authorities,
-                native_owner,
-            } = harness
-                .kernel
-                .split_task_gc_owner(&harness.pid)
-                .expect("interpreter task is the exclusive execution owner");
-            let mut task = harness
-                .pool
-                .split_task_gc_roots(&harness.pid)
-                .expect("resident task");
-            let process = table.get_mut(&harness.pid).expect("resident process");
-            let ($heap, $scope) = RootScope::split_running(
-                process,
-                &mut task,
-                native_owner,
-                0,
-                0,
-                table_authorities,
-            );
-            $body
+            harness.with_running_root_scope_for_test(0, 0, |$heap, $scope| $body)
         }};
     }
 
@@ -2276,14 +2282,18 @@ mod tests {
 
     #[cfg(feature = "unsafe-arena")]
     fn assert_singleton(term: &Term, expected: i64) {
-        let (head, tail) = term.as_cons().expect("root remains a cons after collection");
+        let (head, tail) = term
+            .as_cons()
+            .expect("root remains a cons after collection");
         assert_eq!(head.as_int(), Some(expected));
         assert!(tail.is_nil());
     }
 
     #[cfg(feature = "unsafe-arena")]
     fn singleton_value(term: &Term) -> i64 {
-        let (head, tail) = term.as_cons().expect("root remains a cons after collection");
+        let (head, tail) = term
+            .as_cons()
+            .expect("root remains a cons after collection");
         assert!(tail.is_nil());
         head.as_int().expect("singleton head remains an integer")
     }
@@ -2312,14 +2322,10 @@ mod tests {
         inbox_labels: usize,
     ) -> RootCountPlan {
         let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
-        plan.counts.set_slot_count(
-            RootCategory::ProcessDictionaryKey,
-            dictionary_entries,
-        );
-        plan.counts.set_slot_count(
-            RootCategory::ProcessDictionaryValue,
-            dictionary_entries,
-        );
+        plan.counts
+            .set_slot_count(RootCategory::ProcessDictionaryKey, dictionary_entries);
+        plan.counts
+            .set_slot_count(RootCategory::ProcessDictionaryValue, dictionary_entries);
         plan.inbox_roots = inbox_messages
             .checked_add(inbox_labels)
             .expect("synthetic inbox root count overflowed");
@@ -2375,15 +2381,11 @@ mod tests {
                             plan.counts.set_slot_count(RootCategory::XRegister, 2);
                             plan.counts.set_slot_count(RootCategory::YStack, 1);
                             let verified = session
-                                .verify(
-                                    plan,
-                                    NativeStatepointRootDeclarationV1::zero(),
-                                    |sink| {
-                                        sink.root(RootCategory::XRegister, &mut first_x);
-                                        sink.root(RootCategory::YStack, &mut only_y);
-                                        sink.root(RootCategory::XRegister, &mut second_x);
-                                    },
-                                )
+                                .verify(plan, NativeStatepointRootDeclarationV1::zero(), |sink| {
+                                    sink.root(RootCategory::XRegister, &mut first_x);
+                                    sink.root(RootCategory::YStack, &mut only_y);
+                                    sink.root(RootCategory::XRegister, &mut second_x);
+                                })
                                 .expect("exact owner and declarations admit every root");
                             let mut seen = Vec::new();
                             let report = verified.visit_roots_once(|category, ordinal, slot| {
@@ -2410,7 +2412,10 @@ mod tests {
         assert_eq!(report.seal().placed_slots(), 3);
         assert_eq!(report.counts().total(), 3);
         let after = lease.lifecycle_snapshot();
-        assert_eq!(after.term_scope_epochs_issued, before.term_scope_epochs_issued + 1);
+        assert_eq!(
+            after.term_scope_epochs_issued,
+            before.term_scope_epochs_issued + 1
+        );
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2482,11 +2487,9 @@ mod tests {
                             let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
                             plan.counts.set_slot_count(RootCategory::IoOption, 1);
                             session
-                                .verify(
-                                    plan,
-                                    NativeStatepointRootDeclarationV1::zero(),
-                                    |sink| sink.root(RootCategory::IoOption, &mut word),
-                                )
+                                .verify(plan, NativeStatepointRootDeclarationV1::zero(), |sink| {
+                                    sink.root(RootCategory::IoOption, &mut word)
+                                })
                                 .err()
                                 .expect("an empty owner has no external slot one")
                         })
@@ -2521,17 +2524,14 @@ mod tests {
     }
 
     #[test]
-    fn table_authorities_classify_both_detached_owners_once() {
-        let harness = Harness::new();
-        let table_roots = TableZeroRoots::from(harness.kernel.table.gc_root_authorities());
-        let mut categories = RootZeroCategorySet::empty();
+    fn resident_authorities_classify_state_and_store_once() {
+        let mut harness = Harness::new();
+        let report = harness.running_report(0, 0);
+        let counts = report.counts();
 
-        table_roots.classify(&mut categories);
-
-        assert_eq!(categories.len(), 3);
-        assert!(categories.contains(RootCategory::DetachedProcessBoundary));
-        assert!(categories.contains(RootCategory::OutboundDistribution));
-        assert!(categories.contains(RootCategory::TimerPayload));
+        assert!(counts.has_zero_contract(RootCategory::DetachedProcessBoundary));
+        assert!(counts.has_zero_contract(RootCategory::OutboundDistribution));
+        assert!(counts.has_zero_contract(RootCategory::TimerPayload));
     }
 
     #[test]
@@ -2739,9 +2739,7 @@ mod tests {
             RootCategoryRange { start: 0, len: 0 }
         );
         assert_eq!(
-            verified
-                .ranges
-                .get(RootCategory::InboxSeqTraceLabel),
+            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
             RootCategoryRange { start: 0, len: 0 }
         );
     }
@@ -2770,9 +2768,7 @@ mod tests {
             RootCategoryRange { start: 0, len: 3 }
         );
         assert_eq!(
-            verified
-                .ranges
-                .get(RootCategory::InboxSeqTraceLabel),
+            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
             RootCategoryRange { start: 3, len: 0 }
         );
     }
@@ -2801,9 +2797,7 @@ mod tests {
             RootCategoryRange { start: 0, len: 0 }
         );
         assert_eq!(
-            verified
-                .ranges
-                .get(RootCategory::InboxSeqTraceLabel),
+            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
             RootCategoryRange { start: 0, len: 3 }
         );
     }
@@ -2832,18 +2826,13 @@ mod tests {
             )
             .expect("front and back placement exactly fill an odd reservation");
 
-        assert_eq!(
-            synthetic_words(&verified),
-            [0x81, 0x82, 0x83, 0x91, 0x92]
-        );
+        assert_eq!(synthetic_words(&verified), [0x81, 0x82, 0x83, 0x91, 0x92]);
         assert_eq!(
             verified.ranges.get(RootCategory::InboxMessage),
             RootCategoryRange { start: 0, len: 3 }
         );
         assert_eq!(
-            verified
-                .ranges
-                .get(RootCategory::InboxSeqTraceLabel),
+            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
             RootCategoryRange { start: 3, len: 2 }
         );
         assert_eq!(verified.report.seal().inbox_front_slots(), 3);
@@ -2882,19 +2871,13 @@ mod tests {
             .collect();
 
         assert_eq!(words, [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 42]);
-        let dictionary_keys = verified
-            .ranges
-            .get(RootCategory::ProcessDictionaryKey);
+        let dictionary_keys = verified.ranges.get(RootCategory::ProcessDictionaryKey);
         assert_eq!((dictionary_keys.start(), dictionary_keys.len()), (0, 3));
-        let dictionary_values = verified
-            .ranges
-            .get(RootCategory::ProcessDictionaryValue);
+        let dictionary_values = verified.ranges.get(RootCategory::ProcessDictionaryValue);
         assert_eq!((dictionary_values.start(), dictionary_values.len()), (3, 3));
         let inbox_messages = verified.ranges.get(RootCategory::InboxMessage);
         assert_eq!((inbox_messages.start(), inbox_messages.len()), (6, 3));
-        let inbox_labels = verified
-            .ranges
-            .get(RootCategory::InboxSeqTraceLabel);
+        let inbox_labels = verified.ranges.get(RootCategory::InboxSeqTraceLabel);
         assert_eq!((inbox_labels.start(), inbox_labels.len()), (9, 2));
         assert_eq!(verified.report.seal().enumerations(), 1);
         assert_eq!(verified.report.seal().placed_slots(), 11);
@@ -2969,44 +2952,45 @@ mod tests {
     #[test]
     fn running_scope_reports_the_exact_category_matrix_once() {
         let mut harness = Harness::new();
+        let tracer = harness.pid.clone();
         let io_key = harness
             .kernel
             .atom_table()
             .intern("root_inventory_io")
             .expect("test atom");
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        harness.with_task_mut(|task| {
             task.interp.x_regs[0] = heap_term(1);
             task.interp.x_regs[1] = Term::int(2);
             task.interp.y_stack = vec![heap_term(3), Term::int(4)];
             task.interp.pdict.push((Term::int(5), heap_term(6)));
             task.interp.exception = Some(Exception::error(heap_term(7)));
-            task.interp.pending_exception_from.push(PendingExceptionFrom {
-                module: "m".to_owned(),
-                function: "f".to_owned(),
-                arity: 0,
-                tracer: harness.pid.clone(),
-                class: Term::int(8),
-                value: heap_term(9),
-            });
+            task.interp
+                .pending_exception_from
+                .push(PendingExceptionFrom {
+                    module: "m".to_owned(),
+                    function: "f".to_owned(),
+                    arity: 0,
+                    tracer,
+                    class: Term::int(8),
+                    value: heap_term(9),
+                });
             task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(10))));
-        }
+        });
         {
             let pid = harness.pid.clone();
             harness
                 .kernel
                 .with_resident_mut(&pid, |process| {
-            process.flags.seq_trace_token = Some(SeqTraceToken::default());
-            process.inbox.push_message(
-                heap_term(11),
-                MsgToken::Token(Box::default()),
-            );
-            let rare = process.rare_mut();
-            rare.pending_pdict_writes
-                .push((Term::int(12), heap_term(13)));
-            rare.io_opts.insert(io_key, heap_term(14));
-            rare.deferred_message_builders
-                .insert(1, Box::new(OneRootBuilder(heap_term(15))));
+                    process.flags.seq_trace_token = Some(SeqTraceToken::default());
+                    process
+                        .inbox
+                        .push_message(heap_term(11), MsgToken::Token(Box::default()));
+                    let rare = process.rare_mut();
+                    rare.pending_pdict_writes
+                        .push((Term::int(12), heap_term(13)));
+                    rare.io_opts.insert(io_key, heap_term(14));
+                    rare.deferred_message_builders
+                        .insert(1, Box::new(OneRootBuilder(heap_term(15))));
                 })
                 .expect("resident process");
         }
@@ -3047,10 +3031,7 @@ mod tests {
             assert_eq!(counts.get(category), 1, "{category:?}");
         }
         assert_eq!(counts.get(RootCategory::PendingApply), 0);
-        assert_eq!(
-            counts.total(),
-            expected_filtered_extent(2, 1) * 2 + 14
-        );
+        assert_eq!(counts.total(), expected_filtered_extent(2, 1) * 2 + 14);
         for category in [
             RootCategory::OpaqueTrapCapture,
             RootCategory::OpaqueMailboxAwaitCapture,
@@ -3075,37 +3056,36 @@ mod tests {
         let mut harness = Harness::new();
         let io_key = harness
             .kernel
-            .table
             .atom_table()
             .intern("moving_root_inventory_io")
             .expect("test atom");
-        let arena = {
-            let process = harness
-                .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
-            // SAFETY: the guard is dropped before `harness`, this test keeps
-            // the heap alive throughout, and every arena term is installed in
-            // a slot admitted by the inventory before collection.
-            unsafe { process.heap.install_arena() }
-        };
+        let pid = harness.pid.clone();
+        let arena = harness
+            .kernel
+            .with_resident_mut(&pid, |process| {
+                // SAFETY: the guard is dropped before `harness`, this test keeps
+                // the heap alive throughout, and every arena term is installed
+                // in a slot admitted by the inventory before collection.
+                unsafe { process.heap.install_arena() }
+            })
+            .expect("resident process");
 
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        harness.with_task_mut(|task| {
             task.interp.x_regs[0] = heap_term(61);
             task.interp.y_stack = vec![heap_term(62)];
             task.interp.pdict.push((heap_term(63), heap_term(64)));
             task.interp.caught_stacktrace = heap_term(65);
             task.interp.exception = Some(Exception::error(heap_term(66)));
-            task.interp.pending_exception_from.push(PendingExceptionFrom {
-                module: "m".to_owned(),
-                function: "f".to_owned(),
-                arity: 0,
-                tracer: harness.pid.clone(),
-                class: heap_term(67),
-                value: heap_term(68),
-            });
+            task.interp
+                .pending_exception_from
+                .push(PendingExceptionFrom {
+                    module: "m".to_owned(),
+                    function: "f".to_owned(),
+                    arity: 0,
+                    tracer: pid.clone(),
+                    class: heap_term(67),
+                    value: heap_term(68),
+                });
             task.interp.pending_apply_fun.push(PendingApplyFun {
                 continuation: ApplyFunContinuation::MapsUpdateWith3 {
                     pairs: vec![(heap_term(69), heap_term(70))],
@@ -3116,81 +3096,40 @@ mod tests {
                 resume_ip: 0,
             });
             task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(72))));
-        }
-        {
-            let process = harness
-                .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
-            process.flags.seq_trace_token = Some(SeqTraceToken {
-                label: heap_term(73),
-                ..SeqTraceToken::default()
-            });
-            process.inbox.push_message(
-                heap_term(74),
-                MsgToken::Token(Box::new(SeqTraceToken {
-                    label: heap_term(75),
-                    ..SeqTraceToken::default()
-                })),
-            );
-            let rare = process.rare_mut();
-            rare.deferred_message_builders
-                .insert(1, Box::new(OneRootBuilder(heap_term(76))));
-            rare.pending_pdict_writes
-                .push((heap_term(77), heap_term(78)));
-            rare.io_opts.insert(io_key.clone(), heap_term(79));
-        }
-
-        let root_plan = RootCountPlan::running(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            1,
-            1,
-        );
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
+        });
+        harness
             .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (heap, scope) = RootScope::split_running(
-            process,
-            &mut task,
-            native_owner,
-            1,
-            1,
-            table_authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, root_plan)
-            .expect("count contract matches enumeration");
-        assert!(
-            heap.young_len() >= 38,
-            "every seeded singleton root occupies two young words"
-        );
-        heap.gc_minor_roots(inventory.rootset_mut(), None);
-        drop(inventory);
+            .with_resident_mut(&pid, |process| {
+                process.flags.seq_trace_token = Some(SeqTraceToken {
+                    label: heap_term(73),
+                    ..SeqTraceToken::default()
+                });
+                process.inbox.push_message(
+                    heap_term(74),
+                    MsgToken::Token(Box::new(SeqTraceToken {
+                        label: heap_term(75),
+                        ..SeqTraceToken::default()
+                    })),
+                );
+                let rare = process.rare_mut();
+                rare.deferred_message_builders
+                    .insert(1, Box::new(OneRootBuilder(heap_term(76))));
+                rare.pending_pdict_writes
+                    .push((heap_term(77), heap_term(78)));
+                rare.io_opts.insert(io_key.clone(), heap_term(79));
+            })
+            .expect("resident process");
 
-        {
-            let task = harness
-                .pool
-                .get_task_mut(&harness.pid)
-                .expect("resident task");
+        let root_plan = harness.running_prediction_with_admission::<true>(1, 1);
+        harness.with_running_inventory::<true, _>(1, 1, root_plan, |heap, inventory| {
+            assert!(
+                heap.young_len() >= 38,
+                "every seeded singleton root occupies two young words"
+            );
+            heap.gc_minor_roots(inventory.rootset_mut(), None);
+        });
+
+        harness.with_task_mut(|task| {
             assert_singleton(&task.interp.x_regs[0], 61);
             assert_singleton(&task.interp.y_stack[0], 62);
             assert_singleton(&task.interp.pdict[0].0, 63);
@@ -3217,43 +3156,43 @@ mod tests {
             let mut yielding_roots = yielding.term_roots_mut();
             assert_singleton(yielding_roots.next().expect("yielding root"), 72);
             assert!(yielding_roots.next().is_none());
-        }
-        let process = harness
+        });
+        harness
             .kernel
-            .table
-            .get_mut(&harness.pid)
+            .with_resident_mut(&pid, |process| {
+                assert_singleton(
+                    &process
+                        .flags
+                        .seq_trace_token
+                        .as_ref()
+                        .expect("active token")
+                        .label,
+                    73,
+                );
+                assert_singleton(&process.inbox.peek_all()[0], 74);
+                assert_singleton(
+                    &process
+                        .inbox
+                        .message_token(0)
+                        .flatten()
+                        .expect("message token")
+                        .label,
+                    75,
+                );
+                let rare = process.rare_opt_mut().expect("seeded rare process state");
+                let builder = rare
+                    .deferred_message_builders
+                    .get_mut(&1)
+                    .expect("deferred builder");
+                let mut builder_roots = builder.term_roots_mut();
+                assert_singleton(builder_roots.next().expect("deferred root"), 76);
+                assert!(builder_roots.next().is_none());
+                drop(builder_roots);
+                assert_singleton(&rare.pending_pdict_writes[0].0, 77);
+                assert_singleton(&rare.pending_pdict_writes[0].1, 78);
+                assert_singleton(rare.io_opts.get(&io_key).expect("io option"), 79);
+            })
             .expect("resident process");
-        assert_singleton(
-            &process
-                .flags
-                .seq_trace_token
-                .as_ref()
-                .expect("active token")
-                .label,
-            73,
-        );
-        assert_singleton(&process.inbox.peek_all()[0], 74);
-        assert_singleton(
-            &process
-                .inbox
-                .message_token(0)
-                .flatten()
-                .expect("message token")
-                .label,
-            75,
-        );
-        let rare = process.rare_opt_mut().expect("seeded rare process state");
-        let builder = rare
-            .deferred_message_builders
-            .get_mut(&1)
-            .expect("deferred builder");
-        let mut builder_roots = builder.term_roots_mut();
-        assert_singleton(builder_roots.next().expect("deferred root"), 76);
-        assert!(builder_roots.next().is_none());
-        drop(builder_roots);
-        assert_singleton(&rare.pending_pdict_writes[0].0, 77);
-        assert_singleton(&rare.pending_pdict_writes[0].1, 78);
-        assert_singleton(rare.io_opts.get(&io_key).expect("io option"), 79);
         drop(arena);
     }
 
@@ -3263,133 +3202,98 @@ mod tests {
     fn category_major_seal_matches_legacy_append_collection_semantics() {
         fn collect(use_category_seal: bool) -> Vec<i64> {
             let mut harness = Harness::new();
-            let arena = {
-                let process = harness
-                    .kernel
-                    .table
-                    .get_mut(&harness.pid)
-                    .expect("resident process");
-                // SAFETY: the guard is dropped before `harness`, every seeded
-                // term belongs to this process heap, and both inventories
-                // retain every admitted mutable slot through collection.
-                unsafe { process.heap.install_arena() }
-            };
-            {
-                let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+            let pid = harness.pid.clone();
+            let arena = harness
+                .kernel
+                .with_resident_mut(&pid, |process| {
+                    // SAFETY: the guard is dropped before `harness`, every
+                    // seeded term belongs to this process heap, and both
+                    // inventories retain every admitted mutable slot through
+                    // collection.
+                    unsafe { process.heap.install_arena() }
+                })
+                .expect("resident process");
+            harness.with_task_mut(|task| {
                 task.interp.x_regs[0] = heap_term(101);
                 task.interp.pdict = vec![
                     (heap_term(102), heap_term(103)),
                     (heap_term(104), heap_term(105)),
                 ];
-            }
-            {
-                let process = harness
-                    .kernel
-                    .table
-                    .get_mut(&harness.pid)
-                    .expect("resident process");
-                process.flags.seq_trace_token = Some(SeqTraceToken {
-                    label: heap_term(106),
-                    ..SeqTraceToken::default()
-                });
-                process.inbox.push_message(
-                    heap_term(107),
-                    MsgToken::Token(Box::new(SeqTraceToken {
-                        label: heap_term(108),
+            });
+            harness
+                .kernel
+                .with_resident_mut(&pid, |process| {
+                    process.flags.seq_trace_token = Some(SeqTraceToken {
+                        label: heap_term(106),
                         ..SeqTraceToken::default()
-                    })),
-                );
-                process
-                    .inbox
-                    .push_message(heap_term(109), MsgToken::Undefined);
-            }
-
-            let plan = RootCountPlan::running(
-                harness
-                    .kernel
-                    .table
-                    .get(&harness.pid)
-                    .expect("resident process"),
-                &harness
-                    .pool
-                    .get_task(&harness.pid)
-                    .expect("resident task")
-                    .interp,
-                1,
-                0,
-            );
-            let capacity = plan.capacity();
-            let TaskGcOwnerParts {
-                table,
-                table_authorities,
-                native_owner,
-            } = harness
-                .kernel
-                .split_task_gc_owner(&harness.pid)
-                .expect("interpreter task is the exclusive execution owner");
-            let mut task = harness
-                .pool
-                .split_task_gc_roots(&harness.pid)
-                .expect("resident task");
-            let process = table.get_mut(&harness.pid).expect("resident process");
-            let (heap, scope) = RootScope::split_running(
-                process,
-                &mut task,
-                native_owner,
-                1,
-                0,
-                table_authorities,
-            );
-            if use_category_seal {
-                let mut inventory = RootInventory::collect(scope, plan)
-                    .expect("category seal matches exact declarations");
-                heap.gc_minor_roots(inventory.rootset_mut(), None);
-            } else {
-                let mut sink = LegacyAppendSink {
-                    roots: Rootset::with_capacity(capacity),
-                };
-                let zero_roots = visit_scope::<true>(scope, &mut sink);
-                let mut inventory = LegacyReferenceInventory {
-                    roots: sink.roots,
-                    _zero_roots: zero_roots,
-                };
-                heap.gc_minor_roots(&mut inventory.roots, None);
-            }
-
-            let task = harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task");
-            let process = harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process");
-            let values = vec![
-                singleton_value(&task.interp.x_regs[0]),
-                singleton_value(&task.interp.pdict[0].0),
-                singleton_value(&task.interp.pdict[0].1),
-                singleton_value(&task.interp.pdict[1].0),
-                singleton_value(&task.interp.pdict[1].1),
-                singleton_value(
-                    &process
-                        .flags
-                        .seq_trace_token
-                        .as_ref()
-                        .expect("active token")
-                        .label,
-                ),
-                singleton_value(&process.inbox.peek_all()[0]),
-                singleton_value(
-                    &process
+                    });
+                    process.inbox.push_message(
+                        heap_term(107),
+                        MsgToken::Token(Box::new(SeqTraceToken {
+                            label: heap_term(108),
+                            ..SeqTraceToken::default()
+                        })),
+                    );
+                    process
                         .inbox
-                        .message_token(0)
-                        .flatten()
-                        .expect("message token")
-                        .label,
-                ),
-                singleton_value(&process.inbox.peek_all()[1]),
-            ];
+                        .push_message(heap_term(109), MsgToken::Undefined);
+                })
+                .expect("resident process");
+
+            let plan = harness.running_prediction_with_admission::<true>(1, 0);
+            let capacity = plan.capacity();
+            if use_category_seal {
+                harness.with_running_inventory::<true, _>(1, 0, plan, |heap, inventory| {
+                    heap.gc_minor_roots(inventory.rootset_mut(), None);
+                });
+            } else {
+                harness.with_running_root_scope_for_test(1, 0, |heap, scope| {
+                    let mut sink = LegacyAppendSink {
+                        roots: Rootset::with_capacity(capacity),
+                    };
+                    let zero_roots = visit_scope::<true>(scope, &mut sink);
+                    let mut inventory = LegacyReferenceInventory {
+                        roots: sink.roots,
+                        _zero_roots: zero_roots,
+                    };
+                    heap.gc_minor_roots(&mut inventory.roots, None);
+                });
+            }
+
+            let mut values = harness.with_task(|task| {
+                vec![
+                    singleton_value(&task.interp.x_regs[0]),
+                    singleton_value(&task.interp.pdict[0].0),
+                    singleton_value(&task.interp.pdict[0].1),
+                    singleton_value(&task.interp.pdict[1].0),
+                    singleton_value(&task.interp.pdict[1].1),
+                ]
+            });
+            harness
+                .kernel
+                .with_resident(&pid, |process| {
+                    values.extend([
+                        singleton_value(
+                            &process
+                                .flags
+                                .seq_trace_token
+                                .as_ref()
+                                .expect("active token")
+                                .label,
+                        ),
+                        singleton_value(&process.inbox.peek_all()[0]),
+                        singleton_value(
+                            &process
+                                .inbox
+                                .message_token(0)
+                                .flatten()
+                                .expect("message token")
+                                .label,
+                        ),
+                        singleton_value(&process.inbox.peek_all()[1]),
+                    ]);
+                })
+                .expect("resident process");
             drop(arena);
             values
         }
@@ -3400,11 +3304,12 @@ mod tests {
     #[test]
     fn safe_prediction_and_collection_use_the_same_admitted_schema() {
         fn seed(harness: &mut Harness) {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
-            task.interp.x_regs[0] = heap_term(41);
-            task.interp.x_regs[1] = Term::int(42);
-            task.interp.y_stack = vec![heap_term(43)];
-            task.interp.pdict.push((Term::int(44), heap_term(45)));
+            harness.with_task_mut(|task| {
+                task.interp.x_regs[0] = heap_term(41);
+                task.interp.x_regs[1] = Term::int(42);
+                task.interp.y_stack = vec![heap_term(43)];
+                task.interp.pdict.push((Term::int(44), heap_term(45)));
+            });
         }
 
         let mut prediction = Harness::new();
@@ -3419,55 +3324,19 @@ mod tests {
     #[test]
     fn bad_dynamic_root_count_fails_closed_before_collection() {
         let mut harness = Harness::new();
-        harness
-            .pool
-            .get_task_mut(&harness.pid)
-            .expect("resident task")
-            .interp
-            .yielding_bif = Some(Box::new(BadRootCountYield(heap_term(50))));
-        let plan = harness
-            .kernel
-            .with_resident(&harness.pid, |process| {
-                RootCountPlan::running(
-                    process,
-                    &harness
-                        .pool
-                        .get_task(&harness.pid)
-                        .expect("resident task")
-                        .interp,
-                    0,
-                    0,
-                )
-            })
-            .expect("resident process");
+        harness.with_task_mut(|task| {
+            task.interp.yielding_bif = Some(Box::new(BadRootCountYield(heap_term(50))));
+        });
+        let plan = harness.running_prediction(0, 0);
         let young_before = harness
             .kernel
             .with_resident(&harness.pid, |process| process.heap.young_len())
             .expect("resident process");
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
-            .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (_, scope) = RootScope::split_running(
-            process,
-            &mut task,
-            native_owner,
-            0,
-            0,
-            table_authorities,
-        );
-
+        let error = harness.with_running_root_scope_for_test(0, 0, |_, scope| {
+            RootInventory::collect(scope, plan).err()
+        });
         assert_eq!(
-            RootInventory::collect(scope, plan).err(),
+            error,
             Some(RootInventoryError {
                 segment: RootCountSegment::Category(RootCategory::YieldingBif),
                 declared: 0,
@@ -3499,8 +3368,8 @@ mod tests {
                     .expect("test atom")
             })
             .collect();
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        let tracer = harness.pid.clone();
+        harness.with_task_mut(|task| {
             assert_eq!(task.interp.x_regs.len(), X_ROOTS);
             for (index, slot) in task.interp.x_regs[..X_ROOTS].iter_mut().enumerate() {
                 *slot = heap_term(index as i64);
@@ -3521,7 +3390,7 @@ mod tests {
                     module: "m".to_owned(),
                     function: "f".to_owned(),
                     arity: 0,
-                    tracer: harness.pid.clone(),
+                    tracer: tracer.clone(),
                     class: heap_term((4_000 + index) as i64),
                     value: heap_term((5_000 + index) as i64),
                 })
@@ -3547,88 +3416,54 @@ mod tests {
                     .map(|index| heap_term((9_000 + index) as i64))
                     .collect(),
             )));
-        }
+        });
         {
             let pid = harness.pid.clone();
             harness
                 .kernel
                 .with_resident_mut(&pid, |process| {
-            for index in 0..ROOTS {
-                process.inbox.push_message(
-                    heap_term((10_000 + index) as i64),
-                    MsgToken::Token(Box::new(SeqTraceToken {
-                        label: heap_term((11_000 + index) as i64),
-                        ..SeqTraceToken::default()
-                    })),
-                );
-            }
-            let rare = process.rare_mut();
-            rare.deferred_message_builders.insert(
-                1,
-                Box::new(ManyRootBuilder(
-                    (0..ROOTS)
-                        .map(|index| heap_term((12_000 + index) as i64))
-                        .collect(),
-                )),
-            );
-            rare.pending_pdict_writes = (0..ROOTS)
-                .map(|index| {
-                    (
-                        heap_term((13_000 + index) as i64),
-                        heap_term((14_000 + index) as i64),
-                    )
-                })
-                .collect();
-            for (index, key) in io_keys.into_iter().enumerate() {
-                rare.io_opts
-                    .insert(key, heap_term((15_000 + index) as i64));
-            }
+                    for index in 0..ROOTS {
+                        process.inbox.push_message(
+                            heap_term((10_000 + index) as i64),
+                            MsgToken::Token(Box::new(SeqTraceToken {
+                                label: heap_term((11_000 + index) as i64),
+                                ..SeqTraceToken::default()
+                            })),
+                        );
+                    }
+                    let rare = process.rare_mut();
+                    rare.deferred_message_builders.insert(
+                        1,
+                        Box::new(ManyRootBuilder(
+                            (0..ROOTS)
+                                .map(|index| heap_term((12_000 + index) as i64))
+                                .collect(),
+                        )),
+                    );
+                    rare.pending_pdict_writes = (0..ROOTS)
+                        .map(|index| {
+                            (
+                                heap_term((13_000 + index) as i64),
+                                heap_term((14_000 + index) as i64),
+                            )
+                        })
+                        .collect();
+                    for (index, key) in io_keys.into_iter().enumerate() {
+                        rare.io_opts.insert(key, heap_term((15_000 + index) as i64));
+                    }
                 })
                 .expect("resident process");
         }
 
-        let plan = harness
-            .kernel
-            .with_resident(&harness.pid, |process| {
-                RootCountPlan::running(
-                    process,
-                    &harness
-                        .pool
-                        .get_task(&harness.pid)
-                        .expect("resident task")
-                        .interp,
-                    X_ROOTS,
-                    ROOTS,
-                )
-            })
-            .expect("resident process");
+        let plan = harness.running_prediction(X_ROOTS, ROOTS);
         let capacity = plan.capacity();
         assert!(capacity > ROOTS * 10, "fixture must be root dense");
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
-            .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (_, scope) = RootScope::split_running(
-            process,
-            &mut task,
-            native_owner,
-            X_ROOTS,
-            ROOTS,
-            table_authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, plan)
-            .expect("every declared dense segment matches enumeration");
+        let rootset_len =
+            harness.with_running_inventory::<false, _>(X_ROOTS, ROOTS, plan, |_, inventory| {
+                inventory.rootset_mut().len()
+            });
 
-        assert_eq!(inventory.rootset_mut().len(), capacity);
+        assert_eq!(rootset_len, capacity);
     }
 
     #[cfg(feature = "unsafe-arena")]
@@ -3638,69 +3473,34 @@ mod tests {
         const OFF_HEAP: usize = 512;
 
         let mut harness = Harness::new();
-        {
-            let process = harness
-                .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
-            for value in 0..ON_HEAP {
-                process
-                    .inbox
-                    .push_message(Term::int(value as i64), MsgToken::Undefined);
-            }
-            for value in 0..OFF_HEAP {
-                process.inbox.push_message_with_residency(
-                    Term::int(value as i64),
-                    MsgToken::Undefined,
-                    true,
-                );
-            }
-            assert_eq!(process.inbox.message_len(), ON_HEAP + OFF_HEAP);
-            assert_eq!(process.inbox.gc_root_capacity_hint(), ON_HEAP);
-        }
-
-        let plan = RootCountPlan::running_with_admission::<true>(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            0,
-            0,
-        );
-        let capacity = plan.capacity();
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
+        let pid = harness.pid.clone();
+        harness
             .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (_, scope) = RootScope::split_running(
-            process,
-            &mut task,
-            native_owner,
-            0,
-            0,
-            table_authorities,
-        );
-        let mut inventory = RootInventory::collect_with_admission::<true>(scope, plan)
-            .expect("count contract matches enumeration");
-        let root_count = inventory.report().counts().total();
+            .with_resident_mut(&pid, |process| {
+                for value in 0..ON_HEAP {
+                    process
+                        .inbox
+                        .push_message(Term::int(value as i64), MsgToken::Undefined);
+                }
+                for value in 0..OFF_HEAP {
+                    process.inbox.push_message_with_residency(
+                        Term::int(value as i64),
+                        MsgToken::Undefined,
+                        true,
+                    );
+                }
+                assert_eq!(process.inbox.message_len(), ON_HEAP + OFF_HEAP);
+                assert_eq!(process.inbox.gc_root_capacity_hint(), ON_HEAP);
+            })
+            .expect("resident process");
 
-        assert_eq!(inventory.rootset_mut().len(), root_count);
+        let plan = harness.running_prediction_with_admission::<true>(0, 0);
+        let capacity = plan.capacity();
+        let root_count = harness.with_running_inventory::<true, _>(0, 0, plan, |_, inventory| {
+            let root_count = inventory.report().counts().total();
+            assert_eq!(inventory.rootset_mut().len(), root_count);
+            root_count
+        });
         assert!(
             root_count == capacity,
             "the exact O(1) plan must fill the root vector without growth"
@@ -3737,12 +3537,11 @@ mod tests {
     #[test]
     fn hibernate0_preserves_x0_full_y_and_shared_process_roots() {
         let mut harness = Harness::new();
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        harness.with_task_mut(|task| {
             task.interp.x_regs[0] = Term::atom(erly_symbols::Atom::known("ok"));
             task.interp.x_regs[1] = heap_term(21);
             task.interp.y_stack = vec![heap_term(22), Term::int(23)];
-        }
+        });
         let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
         let safe_report = harness.hibernate_report_with_admission::<false>(continuation);
         let arena_report = harness.hibernate_report_with_admission::<true>(continuation);
@@ -3783,18 +3582,16 @@ mod tests {
     #[allow(unsafe_code)]
     fn hibernate0_rewrites_caller_stack_and_pending_apply_roots() {
         let mut harness = Harness::new();
-        let arena = {
-            let process = harness
-                .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
-            // SAFETY: the guard and every arena term remain owned by this
-            // harness until after the hibernate collection and assertions.
-            unsafe { process.heap.install_arena() }
-        };
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        let pid = harness.pid.clone();
+        let arena = harness
+            .kernel
+            .with_resident_mut(&pid, |process| {
+                // SAFETY: the guard and every arena term remain owned by this
+                // harness until after the hibernate collection and assertions.
+                unsafe { process.heap.install_arena() }
+            })
+            .expect("resident process");
+        harness.with_task_mut(|task| {
             let caller_module = Arc::clone(&task.module);
             // H0's lifecycle contract requires the literal atom `ok` in X0;
             // that immediate cannot relocate. Mutable X-prefix relocation is
@@ -3814,74 +3611,67 @@ mod tests {
                 resume_ip: 1,
             });
             task.interp.ho_caller_modules.push(caller_module);
-        }
-        let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
-        let root_plan = RootCountPlan::hibernate(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            continuation,
-        );
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
-            .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (heap, scope) = RootScope::split_hibernate(
-            process,
-            &mut task,
-            native_owner,
-            continuation,
-            table_authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, root_plan)
-            .expect("count contract matches enumeration");
-        heap.hibernate_roots(inventory.rootset_mut(), None);
-        drop(inventory);
-
-        let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
-        assert!(matches!(task.interp.x_regs[0].view(), dreamvm_term::ReprView::Atom(_)));
-        assert_singleton(&task.interp.y_stack[0], 82);
-        assert_singleton(&task.interp.y_stack[1], 83);
-        assert_singleton(&task.interp.pdict[0].0, 84);
-        assert_singleton(&task.interp.pdict[0].1, 85);
-        assert_singleton(&task.interp.caught_stacktrace, 86);
-        let mut apply_index = 0usize;
-        task.interp.pending_apply_fun[0].visit_term_roots_mut(|slot| {
-            let expected = [87, 88, 89][apply_index];
-            apply_index += 1;
-            assert_singleton(slot, expected);
         });
-        assert_eq!(apply_index, 3);
+        let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
+        let root_plan = harness
+            .kernel
+            .with_resident(&pid, |process| {
+                harness.with_task(|task| {
+                    RootCountPlan::hibernate_with_admission::<true>(
+                        process,
+                        &task.interp,
+                        continuation,
+                    )
+                })
+            })
+            .expect("resident process");
+        harness
+            .kernel
+            .drive_next_beam(|scope| {
+                let (task, mut resident) = scope.into_parts();
+                resident
+                    .with_hibernate_root_inventory(
+                        task,
+                        continuation,
+                        root_plan,
+                        |heap, inventory| heap.hibernate_roots(inventory.rootset_mut(), None),
+                    )
+                    .expect("count contract matches enumeration")
+            })
+            .expect("root fixture Store stays coherent")
+            .expect("root fixture is runnable");
+
+        harness.with_task_mut(|task| {
+            assert!(matches!(
+                task.interp.x_regs[0].view(),
+                dreamvm_term::ReprView::Atom(_)
+            ));
+            assert_singleton(&task.interp.y_stack[0], 82);
+            assert_singleton(&task.interp.y_stack[1], 83);
+            assert_singleton(&task.interp.pdict[0].0, 84);
+            assert_singleton(&task.interp.pdict[0].1, 85);
+            assert_singleton(&task.interp.caught_stacktrace, 86);
+            let mut apply_index = 0usize;
+            task.interp.pending_apply_fun[0].visit_term_roots_mut(|slot| {
+                let expected = [87, 88, 89][apply_index];
+                apply_index += 1;
+                assert_singleton(slot, expected);
+            });
+            assert_eq!(apply_index, 3);
+        });
         drop(arena);
     }
 
     #[test]
     fn hibernate3_preserves_only_the_replacement_mfa_x_prefix() {
         let mut harness = Harness::new();
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        harness.with_task_mut(|task| {
             task.interp.x_regs[0] = heap_term(31);
             task.interp.x_regs[1] = Term::int(32);
             task.interp.x_regs[2] = heap_term(33);
             task.interp.y_stack.clear();
             task.interp.hibernating = true;
-        }
+        });
         let continuation = HibernateContinuation::ResumeMfa {
             resume_ip: 1,
             arity: 2,
@@ -3910,23 +3700,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn one_beam_lease_mints_sequential_running_and_hibernate_store_proofs() {
+        let mut harness = Harness::new();
+        let continuation = HibernateContinuation::ResumeMfa {
+            resume_ip: 1,
+            arity: 0,
+        };
+        harness.with_task_mut(|task| task.interp.hibernating = true);
+        let running_plan = harness.running_prediction(0, 0);
+        let hibernate_plan = harness
+            .kernel
+            .with_resident(&harness.pid, |process| {
+                harness
+                    .kernel
+                    .with_beam_task(&harness.pid, |task| {
+                        RootCountPlan::hibernate(process, &task.interp, continuation)
+                    })
+                    .expect("resident task")
+            })
+            .expect("resident process");
+
+        let (running, hibernate) = harness
+            .kernel
+            .drive_next_beam(|scope| {
+                let (task, mut resident) = scope.into_parts();
+                let running = resident
+                    .with_running_root_inventory(task, 0, 0, running_plan, |_, inventory| {
+                        inventory.report()
+                    })
+                    .expect("running inventory has exact Store authority");
+                let hibernate = resident
+                    .with_hibernate_root_inventory(
+                        task,
+                        continuation,
+                        hibernate_plan,
+                        |_, inventory| inventory.report(),
+                    )
+                    .expect("hibernate inventory remints exact Store authority");
+                (running, hibernate)
+            })
+            .expect("root fixture Store stays coherent")
+            .expect("root fixture is runnable");
+
+        assert_eq!(running.lifecycle(), RootLifecycle::Running);
+        assert_eq!(hibernate.lifecycle(), RootLifecycle::Hibernate3);
+        assert_eq!(running.seal().enumerations(), 1);
+        assert_eq!(hibernate.seal().enumerations(), 1);
+    }
+
     #[cfg(feature = "unsafe-arena")]
     #[test]
     #[allow(unsafe_code)]
     fn hibernate3_rewrites_the_replacement_mfa_prefix() {
         let mut harness = Harness::new();
-        let arena = {
-            let process = harness
-                .kernel
-                .table
-                .get_mut(&harness.pid)
-                .expect("resident process");
-            // SAFETY: the guard and every arena term remain owned by this
-            // harness until after the hibernate collection and assertions.
-            unsafe { process.heap.install_arena() }
-        };
-        {
-            let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+        let pid = harness.pid.clone();
+        let arena = harness
+            .kernel
+            .with_resident_mut(&pid, |process| {
+                // SAFETY: the guard and every arena term remain owned by this
+                // harness until after the hibernate collection and assertions.
+                unsafe { process.heap.install_arena() }
+            })
+            .expect("resident process");
+        harness.with_task_mut(|task| {
             task.interp.x_regs[0] = heap_term(91);
             task.interp.x_regs[1] = heap_term(92);
             task.interp.x_regs[2] = Term::int(93);
@@ -3934,56 +3771,47 @@ mod tests {
             task.interp.caught_stacktrace = heap_term(96);
             task.interp.y_stack.clear();
             task.interp.hibernating = true;
-        }
+        });
         let continuation = HibernateContinuation::ResumeMfa {
             resume_ip: 1,
             arity: 2,
         };
-        let root_plan = RootCountPlan::hibernate(
-            harness
-                .kernel
-                .table
-                .get(&harness.pid)
-                .expect("resident process"),
-            &harness
-                .pool
-                .get_task(&harness.pid)
-                .expect("resident task")
-                .interp,
-            continuation,
-        );
-        let TaskGcOwnerParts {
-            table,
-            table_authorities,
-            native_owner,
-        } = harness
+        let root_plan = harness
             .kernel
-            .split_task_gc_owner(&harness.pid)
-            .expect("interpreter task is the exclusive execution owner");
-        let mut task = harness
-            .pool
-            .split_task_gc_roots(&harness.pid)
-            .expect("resident task");
-        let process = table.get_mut(&harness.pid).expect("resident process");
-        let (heap, scope) = RootScope::split_hibernate(
-            process,
-            &mut task,
-            native_owner,
-            continuation,
-            table_authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, root_plan)
-            .expect("count contract matches enumeration");
-        heap.hibernate_roots(inventory.rootset_mut(), None);
-        drop(inventory);
+            .with_resident(&pid, |process| {
+                harness.with_task(|task| {
+                    RootCountPlan::hibernate_with_admission::<true>(
+                        process,
+                        &task.interp,
+                        continuation,
+                    )
+                })
+            })
+            .expect("resident process");
+        harness
+            .kernel
+            .drive_next_beam(|scope| {
+                let (task, mut resident) = scope.into_parts();
+                resident
+                    .with_hibernate_root_inventory(
+                        task,
+                        continuation,
+                        root_plan,
+                        |heap, inventory| heap.hibernate_roots(inventory.rootset_mut(), None),
+                    )
+                    .expect("count contract matches enumeration")
+            })
+            .expect("root fixture Store stays coherent")
+            .expect("root fixture is runnable");
 
-        let task = harness.pool.get_task(&harness.pid).expect("resident task");
-        assert_singleton(&task.interp.x_regs[0], 91);
-        assert_singleton(&task.interp.x_regs[1], 92);
-        assert_eq!(task.interp.x_regs[2].as_int(), Some(93));
-        assert_singleton(&task.interp.pdict[0].0, 94);
-        assert_singleton(&task.interp.pdict[0].1, 95);
-        assert_singleton(&task.interp.caught_stacktrace, 96);
+        harness.with_task(|task| {
+            assert_singleton(&task.interp.x_regs[0], 91);
+            assert_singleton(&task.interp.x_regs[1], 92);
+            assert_eq!(task.interp.x_regs[2].as_int(), Some(93));
+            assert_singleton(&task.interp.pdict[0].0, 94);
+            assert_singleton(&task.interp.pdict[0].1, 95);
+            assert_singleton(&task.interp.caught_stacktrace, 96);
+        });
         drop(arena);
     }
 }

@@ -2,9 +2,26 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::NodeIdentityReservation;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
+
+#[allow(dead_code)]
+pub(crate) struct NoopRuntimeService;
+
+impl SchedulerRuntimeService for NoopRuntimeService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+}
 
 #[allow(dead_code)]
 pub(crate) fn scheduler_on_node(
@@ -25,7 +42,7 @@ pub(crate) fn scheduler_on_node_creation(
     let Some((node, creation)) = node else {
         return scheduler;
     };
-    let domain = scheduler.process_table().identity_domain();
+    let domain = scheduler.vm_identity_domain();
     let incarnation = domain
         .begin_distribution_incarnation()
         .expect("test scheduler reserves its distribution incarnation");
@@ -43,8 +60,7 @@ pub(crate) fn scheduler_on_node_creation(
 #[allow(dead_code)]
 pub(crate) fn local_pid(scheduler: &Scheduler, pid: ErlPid) -> dreamvm_term::Pid {
     scheduler
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .classify_pid(pid, None)
         .expect("test pid belongs to its scheduler identity")
 }
@@ -52,8 +68,7 @@ pub(crate) fn local_pid(scheduler: &Scheduler, pid: ErlPid) -> dreamvm_term::Pid
 #[allow(dead_code)]
 pub(crate) fn local_ref(scheduler: &Scheduler, reference: ErlRef) -> dreamvm_term::Ref {
     scheduler
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .classify_ref(reference, None)
         .expect("test reference belongs to its scheduler identity")
 }

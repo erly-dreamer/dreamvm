@@ -55,7 +55,7 @@ fn install_erpc_host_is_a_live_inert_presence() {
 
     // The supervisor is a live process in the table (present + supervised).
     assert!(
-        sched.process_table().get(&supervisor_pid).is_some(),
+        sched.test_contains_resident(&supervisor_pid),
         "install_erpc_host must spawn a live supervisor process"
     );
 
@@ -67,7 +67,7 @@ fn install_erpc_host_is_a_live_inert_presence() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(
-        sched.process_table().get(&supervisor_pid).is_some(),
+        sched.test_contains_resident(&supervisor_pid),
         "the inert erpc host must stay alive across scheduler slots (no inbound \
          request should not end the drive loop's supervisor)"
     );

@@ -1,6 +1,6 @@
 //! Cooperative crashdump snapshots across a VM's scheduler set.
 //!
-//! Process tables, run queues, and port tables belong to their scheduler
+//! Resident stores and port tables belong to their scheduler
 //! threads. [`CrashDumpHandle`] asks each owner for a plain-data contribution
 //! and merges the replies it receives before a bounded deadline. A stalled or
 //! faulted scheduler is omitted; it cannot hold the caller indefinitely.
@@ -46,7 +46,7 @@ struct CrashDumpHandleInner {
 /// crashdump.
 ///
 /// Captures are cooperative rather than stop-the-world. Each scheduler replies
-/// from a slot boundary, where its process table, run queue, and ports can be
+/// from a slot boundary, where its resident store and ports can be
 /// read without crossing ownership boundaries. Missing replies remain missing.
 #[derive(Clone)]
 pub struct CrashDumpHandle {
@@ -391,12 +391,12 @@ impl Scheduler {
 
     /// Build one cooperative live contribution from owned resident facts.
     ///
-    /// The call-scoped capability is dropped before the task pool is read, so
-    /// current-function rendering cannot regain resident-table authority.
+    /// The call-scoped capability is dropped before the store's task view is
+    /// read, so current-function rendering cannot overlap resident mutation.
     fn local_crashdump_snapshot(&mut self) -> LocalSnapshot {
-        let (resident_pids, process_snapshots) = self
-            .kernel
-            .with_resident_ops(|residents| (residents.resident_pids(), residents.process_snapshots()));
+        let (resident_pids, process_snapshots) = self.kernel.with_resident_ops(|residents| {
+            (residents.resident_pids(), residents.process_snapshots())
+        });
         let current_functions = self.crashdump_current_functions(&resident_pids);
         let processes = process_snapshots
             .into_iter()
@@ -434,7 +434,7 @@ impl Scheduler {
             scheduler: SchedulerInfo {
                 id: self.id.get(),
                 current_process: None,
-                run_queue_len: Some(self.pool.runnable_count() as u64),
+                run_queue_len: Some(self.kernel.runnable_resident_count() as u64),
             },
             processes,
             ports,
@@ -444,7 +444,7 @@ impl Scheduler {
     /// Index live interpreter locations once for the process snapshot.
     ///
     /// `ProcessSnapshot` carries the rendered pid used by the dump schema,
-    /// while the task pool is keyed by VM-domain pid identity. Building this
+    /// while the resident store is keyed by VM-domain pid identity. Building this
     /// map formats each pid once and keeps the full snapshot linear in the
     /// process count.
     pub(super) fn crashdump_current_functions(
@@ -454,22 +454,25 @@ impl Scheduler {
         resident_pids
             .iter()
             .filter_map(|pid| {
-                let task = self.pool.get_task(pid)?;
-                let module = task
-                    .interp
-                    .dispatch_module
-                    .as_ref()
-                    .or(task.interp.module.as_ref())?;
-                let function = module.function_at_ip(task.interp.ip)?;
-                Some((
-                    pid.to_string(),
-                    format!(
-                        "{}:{}/{}",
-                        module.name.atom().as_str(),
-                        function.name.atom().as_str(),
-                        function.arity
-                    ),
-                ))
+                self.kernel
+                    .with_beam_task(pid, |task| {
+                        let module = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .or(task.interp.module.as_ref())?;
+                        let function = module.function_at_ip(task.interp.ip)?;
+                        Some((
+                            pid.to_string(),
+                            format!(
+                                "{}:{}/{}",
+                                module.name.atom().as_str(),
+                                function.name.atom().as_str(),
+                                function.arity
+                            ),
+                        ))
+                    })
+                    .flatten()
             })
             .collect()
     }

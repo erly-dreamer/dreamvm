@@ -50,21 +50,22 @@ mod harness;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
-use dreamvm_host_runtime::PgHostHandle;
+use dreamvm_distribution::DistTlsConfig;
+use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
 use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_node_substrate::{HostOp, QuiescenceAck, QuiescenceWaitOutcome};
 use dreamvm_process::SpawnOpts;
-use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::{Pid as DreamPid, ReprView};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
@@ -93,13 +94,13 @@ fn erl_atom(name: &str) -> ErlAtom {
 // MeshPgNode -- TLS DreamNode + pg scope
 // ---------------------------------------------------------------------------
 
-/// A real [`Scheduler`] -- and so the node's authoritative `ProcessTable` --
+/// A real [`Scheduler`] -- and so the node's authoritative resident owner --
 /// driven by a background thread for as long as this value lives.
 ///
 /// # Why the node needs one
 ///
 /// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-/// host ops and a bare `ProcessTable` with nothing draining it is survivable.
+/// host ops and a bare process owner with nothing draining it is survivable.
 /// That stops being true with the substrate move
 /// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
 /// each scope gets a real resident pid, which makes scope creation a
@@ -111,73 +112,282 @@ fn erl_atom(name: &str) -> ErlAtom {
 ///
 /// The test waits on the host by blocking the test thread
 /// (`runtime.block_on(pg.get_members(..))`), so the test thread cannot also be
-/// the thing calling `run_one`. The table stays reachable from the test thread
-/// through [`Self::lock`], which is what every mesh service cycle uses.
+/// the thing calling `run_one`. Typed commands carry only detached requests and
+/// replies across that boundary; the scheduler remains on its owner thread.
 struct PumpedScheduler {
-    scheduler: Arc<Mutex<Scheduler>>,
-    stop: Arc<AtomicBool>,
+    commands: Sender<SchedulerCommand>,
+    atom_table: Arc<AtomTable>,
+    identity_domain: VmIdentityDomain,
+    wiring: PgSchedulerWiring,
     thread: Option<JoinHandle<()>>,
+}
+
+struct SchedulerStartup {
+    atom_table: Arc<AtomTable>,
+    identity_domain: VmIdentityDomain,
+    wiring: PgSchedulerWiring,
+}
+
+enum SchedulerCommand {
+    Admit(SyncSender<DreamPid>),
+    Whereis {
+        name: AtomIndex,
+        reply: SyncSender<Option<DreamPid>>,
+    },
+    Mailbox {
+        pid: DreamPid,
+        reply: SyncSender<Vec<OffHeapTerm>>,
+    },
+    SubscribeBareMonitorNodes {
+        subscriber: DreamPid,
+        reply: SyncSender<usize>,
+    },
+    RouteDist {
+        events: Vec<DistEvent>,
+        reply: SyncSender<PendingDistSendBatch>,
+    },
+    Shutdown,
 }
 
 impl PumpedScheduler {
     fn start() -> Self {
-        let scheduler = Arc::new(Mutex::new(Scheduler::new(
-            AtomTable::default(),
-            BifTable::new(),
-        )));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pump = Arc::clone(&scheduler);
-        let pump_stop = Arc::clone(&stop);
+        let (commands, command_rx) = mpsc::channel();
+        let (ready, startup_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("dynamic-member-scheduler-pump".to_owned())
             .spawn(move || {
-                while !pump_stop.load(Ordering::Relaxed) {
-                    let result = pump.lock().expect("mesh scheduler mutex").run_one();
-                    // `Drained` is not "nothing left to do" (see `RunResult`),
-                    // it is "nothing runnable right now" -- the reply we are
-                    // waiting for may still be in flight on a tokio worker. So
-                    // a drain only stops the spin, it never ends the pump.
-                    if matches!(result, RunResult::Drained) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
+                run_scheduler_owner(ready, command_rx);
             })
             .expect("mesh scheduler pump thread spawns");
+        let startup = match startup_rx.recv() {
+            Ok(startup) => startup,
+            Err(_) => match thread.join() {
+                Ok(()) => panic!("mesh scheduler owner exited before startup"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        };
         Self {
-            scheduler,
-            stop,
+            commands,
+            atom_table: startup.atom_table,
+            identity_domain: startup.identity_domain,
+            wiring: startup.wiring,
             thread: Some(thread),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Scheduler> {
-        self.scheduler.lock().expect("mesh scheduler mutex")
+    fn atom_table(&self) -> Arc<AtomTable> {
+        Arc::clone(&self.atom_table)
+    }
+
+    fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.identity_domain
+    }
+
+    fn wiring(&self) -> PgSchedulerWiring {
+        self.wiring.clone()
+    }
+
+    fn admit(&self) -> DreamPid {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::Admit(reply))
+            .expect("mesh scheduler owner accepts admission");
+        response
+            .recv()
+            .expect("mesh scheduler owner returns admitted pid")
+    }
+
+    fn whereis(&self, name: AtomIndex) -> Option<DreamPid> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::Whereis { name, reply })
+            .expect("mesh scheduler owner accepts name observation");
+        response
+            .recv()
+            .expect("mesh scheduler owner returns name observation")
+    }
+
+    fn mailbox(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::Mailbox {
+                pid: pid.clone(),
+                reply,
+            })
+            .expect("mesh scheduler owner accepts mailbox observation");
+        response
+            .recv()
+            .expect("mesh scheduler owner returns mailbox observation")
+            .into_iter()
+            .map(OffHeapTerm::into_term)
+            .collect()
+    }
+
+    fn subscribe_bare_monitor_nodes(&self, subscriber: &DreamPid) -> usize {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::SubscribeBareMonitorNodes {
+                subscriber: subscriber.clone(),
+                reply,
+            })
+            .expect("mesh scheduler owner accepts monitor_nodes subscription");
+        response
+            .recv()
+            .expect("mesh scheduler owner returns monitor_nodes subscriber count")
+    }
+
+    fn route_dist(&self, events: Vec<DistEvent>) -> PendingDistSendBatch {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(SchedulerCommand::RouteDist { events, reply })
+            .expect("mesh scheduler owner accepts distribution events");
+        response
+            .recv()
+            .expect("mesh scheduler owner returns distribution outbox")
     }
 }
 
 impl Drop for PumpedScheduler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let already_panicking = std::thread::panicking();
+        let fence_outcome = if already_panicking {
+            None
+        } else {
+            let ack = QuiescenceAck::new();
+            let sent = self
+                .wiring
+                .host_op_tx
+                .send(HostOp::QuiescenceFence { ack: ack.clone() });
+            Some(sent.map(|()| ack.wait_timeout(Duration::from_secs(5))))
+        };
+
+        let _ = self.commands.send(SchedulerCommand::Shutdown);
+        let joined = self.thread.take().map(JoinHandle::join);
+        if already_panicking {
+            return;
         }
+        if let Some(Err(payload)) = joined {
+            std::panic::resume_unwind(payload);
+        }
+        match fence_outcome {
+            Some(Ok(QuiescenceWaitOutcome::Applied)) => {}
+            Some(Ok(outcome)) => {
+                panic!("mesh scheduler quiescence fence failed: {outcome:?}")
+            }
+            Some(Err(error)) => panic!("mesh scheduler quiescence fence failed: {error}"),
+            None => unreachable!("normal teardown always records a quiescence outcome"),
+        }
+    }
+}
+
+fn run_scheduler_owner(ready: SyncSender<SchedulerStartup>, commands: Receiver<SchedulerCommand>) {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    ready
+        .send(SchedulerStartup {
+            atom_table: scheduler.arc_atom_table(),
+            identity_domain: scheduler.vm_identity_domain().clone(),
+            wiring: PgSchedulerWiring::from_scheduler(&scheduler),
+        })
+        .expect("dynamic-member harness receives scheduler startup");
+
+    'owner: loop {
+        loop {
+            match commands.try_recv() {
+                Ok(command) => {
+                    if serve_scheduler_command(command, &mut scheduler) {
+                        break 'owner;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'owner,
+            }
+        }
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            match commands.recv_timeout(Duration::from_millis(1)) {
+                Ok(command) => {
+                    if serve_scheduler_command(command, &mut scheduler) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+fn serve_scheduler_command(command: SchedulerCommand, scheduler: &mut Scheduler) -> bool {
+    match command {
+        SchedulerCommand::Admit(reply) => {
+            let _ = reply.send(scheduler.test_admit_resident(SpawnOpts::default()));
+            false
+        }
+        SchedulerCommand::Whereis { name, reply } => {
+            let pid = match scheduler.process_services().whereis_name(&name) {
+                Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+                Some(dreamvm_process::RegName::Port(_)) | None => None,
+            };
+            let _ = reply.send(pid);
+            false
+        }
+        SchedulerCommand::Mailbox { pid, reply } => {
+            let messages = scheduler
+                .test_with_resident(&pid, |process| {
+                    process
+                        .inbox
+                        .peek_all()
+                        .iter()
+                        .map(OffHeapTerm::detach)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = reply.send(messages);
+            false
+        }
+        SchedulerCommand::SubscribeBareMonitorNodes { subscriber, reply } => {
+            scheduler.test_with_resident_ops(|residents| {
+                residents
+                    .subscribe_monitor_nodes(&subscriber, dreamvm_process::MonitorNodesOpts::BARE)
+            });
+            let subscribers = scheduler
+                .test_resident_pids()
+                .into_iter()
+                .filter(|pid| {
+                    scheduler.test_with_resident_ops(|residents| {
+                        residents
+                            .monitor_nodes_count(pid)
+                            .is_some_and(|count| count > 0)
+                    })
+                })
+                .count();
+            let _ = reply.send(subscribers);
+            false
+        }
+        SchedulerCommand::RouteDist { events, reply } => {
+            scheduler.apply_dist_events(events);
+            let _ = reply.send(PendingDistSendBatch::take_from(scheduler));
+            false
+        }
+        SchedulerCommand::Shutdown => true,
     }
 }
 
 /// One TLS-dist mesh node with a pg scope attached.
 ///
 /// Mirrors `partition_heal.rs`'s `MeshNode` shape, extended with a pg host and
-/// a pumped scheduler that owns the node's process table. The scope's own
+/// a pumped scheduler that owns the node's residents. The scope's own
 /// resident process carries the scope name and its mail, and the pump drives it,
 /// so this node holds no separate host-process drive handle.
 struct MeshPgNode {
+    // Drop order is contractual: the node releases its attached host clone,
+    // then the explicit pg handle closes, and only then may the scheduler
+    // fence and stop its owner thread.
     node: DreamNode,
+    pg: PgHostHandle,
     sched: PumpedScheduler,
-    atoms: Arc<AtomTable>,
     name: NodeName,
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
-    pg: PgHostHandle,
     runtime: tokio::runtime::Handle,
 }
 
@@ -194,17 +404,12 @@ impl MeshPgNode {
         ca: &Path,
         runtime: &tokio::runtime::Handle,
     ) -> Self {
-        // The scheduler is built first so its own process table is the node's:
+        // The scheduler is built first so its own resident state is the node's:
         // its identity domain is the authority the coordinator, the pg host,
         // and every pid in this test share.
         let sched = PumpedScheduler::start();
-        let (atoms, identity_domain) = {
-            let guard = sched.lock();
-            (
-                guard.arc_atom_table(),
-                guard.process_table().identity_domain().clone(),
-            )
-        };
+        let atoms = sched.atom_table();
+        let identity_domain = sched.identity_domain().clone();
 
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(node_name).expect("valid node name");
@@ -227,25 +432,20 @@ impl MeshPgNode {
         let (pg, _events, outbound) = PgHostHandle::spawn_in_domain(
             identity_domain.clone(),
             scope_atom.clone(),
-            dreamvm_host_runtime::PgSchedulerWiring::from_scheduler(&sched.lock()),
+            sched.wiring(),
             runtime.clone(),
         )
         .expect("pg host task spawns");
         pg.enable_peer_broadcast().expect("enable_peer_broadcast");
 
         // The host binds the scope name to the scope's own resident process, so
-        // inbound REG_SENDs from peers route to it via `apply_events_to_table`.
+        // inbound REG_SENDs from peers route through the scheduler.
         // Scope creation is async; wait for the binding before the mesh forms.
         {
             let scope_idx = atoms.intern(SCOPE).expect("intern scope name");
             let mut bound = false;
             for _ in 0..500 {
-                if sched
-                    .lock()
-                    .process_table()
-                    .whereis_name(&scope_idx)
-                    .is_some()
-                {
+                if sched.whereis(scope_idx.clone()).is_some() {
                     bound = true;
                     break;
                 }
@@ -261,12 +461,11 @@ impl MeshPgNode {
 
         Self {
             node,
+            pg,
             sched,
-            atoms,
             name,
             dist_tx,
             dist_rx,
-            pg,
             runtime: runtime.clone(),
         }
     }
@@ -275,28 +474,17 @@ impl MeshPgNode {
     /// scope monitors every member it is asked to join, and DREAM answers a
     /// monitor on an unknown pid with an immediate `noproc` DOWN.
     fn local_member(&self, _id: u32) -> DreamPid {
-        self.sched
-            .lock()
-            .process_table_mut()
-            .spawn(SpawnOpts::default())
+        self.sched.admit()
     }
 
     /// Spawn a bare process (for monitor_nodes subscriber).
     fn spawn(&mut self) -> DreamPid {
-        self.sched
-            .lock()
-            .process_table_mut()
-            .spawn(SpawnOpts::default())
+        self.sched.admit()
     }
 
     /// Peek at the mailbox of a pid.
     fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
-        self.sched
-            .lock()
-            .process_table()
-            .get(pid)
-            .map(|p| p.inbox.peek_all())
-            .unwrap_or_default()
+        self.sched.mailbox(pid)
     }
 
     /// One drive cycle: poll wire, route events into the scope process's
@@ -305,20 +493,17 @@ impl MeshPgNode {
     /// The scheduler pump drains that mailbox into the host. The outbound leg
     /// needs the explicit flush: a scope's `discover` / `local_data` /
     /// `update` is a `HostOp::Send` with a remote `SendDest`, so it parks on
-    /// `ProcessTable::pending_dist_sends` exactly like a BEAM `!` to a remote
-    /// pid, and nothing moves it to the wire until someone drains that queue.
+    /// the scheduler's pending distribution sends exactly like a BEAM `!` to a
+    /// remote pid, and nothing moves it to the wire until someone drains that
+    /// queue.
     /// Production drains it inside `DreamNode::drive_scheduler_once`; this
     /// hand-rolled pump reaches the same routing through
-    /// `PendingDistSendBatch` + `flush_dist_send_batch`. The claim happens
-    /// under the scheduler lock and the wire write after it is released, so
-    /// the background pump thread never waits on a socket.
+    /// `PendingDistSendBatch` + `flush_dist_send_batch`. A typed command claims
+    /// the batch on the owner thread, then the async test flushes that detached
+    /// batch without making the scheduler wait on a socket.
     async fn pump(&mut self) {
         let _ = self.node.poll_all(&self.dist_tx).await;
-        let outbound = {
-            let mut sched = self.sched.lock();
-            apply_events_to_table(self.dist_rx.drain(), sched.process_table_mut(), &self.atoms);
-            PendingDistSendBatch::take_from(&mut sched)
-        };
+        let outbound = self.sched.route_dist(self.dist_rx.drain());
         self.node.flush_dist_send_batch(outbound).await;
     }
 
@@ -481,7 +666,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
         }
 
         // Settle: let the pool flags, pg discover/local_data exchange, and
-        // process table routes establish fully before adding n4.
+        // resident/name routes establish fully before adding n4.
         for _ in 0..10 {
             n1.pump().await;
             n2.pump().await;
@@ -507,17 +692,11 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // --- Step 2: Subscribe n1 to monitor_nodes(true). ---
     let subscriber = n1.spawn();
-    {
-        let mut sched = n1.sched.lock();
-        n1.node
-            .monitor_nodes(&subscriber, false, false, sched.process_table_mut());
-        assert_eq!(
-            n1.node
-                .count_monitor_nodes_subscribers(sched.process_table()),
-            1,
-            "n1 must have exactly one monitor_nodes subscriber"
-        );
-    }
+    assert_eq!(
+        n1.sched.subscribe_bare_monitor_nodes(&subscriber),
+        1,
+        "n1 must have exactly one monitor_nodes subscriber"
+    );
 
     // --- Step 3: n1 joins a pg member BEFORE n4 connects. ---
     // This exercises the sync-on-connect (local_data reply to n4's discover):

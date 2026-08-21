@@ -237,11 +237,12 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
-                let has_trap_waiting = sched.process_table().iter_pids().any(|pid| {
+                let has_trap_waiting = sched.test_resident_pids().into_iter().any(|pid| {
                     sched
-                        .process_table()
-                        .get(&pid)
-                        .is_some_and(|process| process.status == ProcessStatus::TrapWaiting)
+                        .test_with_resident(&pid, |process| {
+                            process.status == ProcessStatus::TrapWaiting
+                        })
+                        .unwrap_or(false)
                 });
                 if has_trap_waiting {
                     let started = trap_park_started.get_or_insert_with(std::time::Instant::now);

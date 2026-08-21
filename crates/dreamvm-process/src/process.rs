@@ -1047,8 +1047,9 @@ impl ProcessStatus {
 }
 
 /// The DREAM-honest lowercase atom name for a [`ProcessStatus`], used by the
-/// typed introspection twin ([`super::ProcessTable::process_summary`]). This is
-/// a DREAM-native surface (not the OTP-diffed `process_info(P, status)` BIF), so
+/// typed introspection twin. The standalone ProcessTable reference backend
+/// exposes it through [`super::ProcessTable::process_summary`]. This is a
+/// DREAM-native surface (not the OTP-diffed `process_info(P, status)` BIF), so
 /// it names DREAM's real internal states rather than folding them onto the
 /// coarser OTP status set.
 pub fn process_status_atom_name(status: &ProcessStatus) -> &'static str {
@@ -1258,7 +1259,7 @@ impl MonitorNodesOpts {
 /// Per-process behavioural flags.
 ///
 /// Set by `process_flag/2`. `priority` drives the scheduler's four-level
-/// priority run queue (`dreamvm-sched::queue`).
+/// resident run lanes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessFlags {
     /// Whether this process traps exit signals as messages.
@@ -1279,10 +1280,9 @@ pub struct ProcessFlags {
 
     /// Process priority (`low | normal | high | max`).
     ///
-    /// Honored by the scheduler: it is mirrored into `Task.priority` (synced
-    /// from this field at each re-enqueue) which selects the lane in
-    /// `dreamvm-sched::queue::PriorityQueue`, with strict `Max`/`High` plus the
-    /// BEAM 1:8 `Normal`/`Low` fairness ratio. A change via
+    /// Honored by the scheduler: the resident store reads this field at each
+    /// enqueue to select a lane, with strict `Max`/`High` plus the BEAM 1:8
+    /// `Normal`/`Low` fairness ratio. A change via
     /// `process_flag(priority, P)` takes effect at the process's next
     /// scheduling decision, matching OTP `erts_set_process_priority`.
     pub priority: ProcessPriority,
@@ -1292,9 +1292,10 @@ pub struct ProcessFlags {
     /// APPLIED: when set, a distributed send over a busy (`+zdbbl`-crossed)
     /// connection does NOT suspend the sender. OTP sets `ctx->ignore_busy` for a
     /// process with `F_ASYNC_DIST`, skipping the busy-port suspend. DREAM
-    /// honors it at [`crate::ProcessTable::suspend_on_dist_port`] (the
-    /// busy-dist-port park seam): an `async_dist` sender is never parked off
-    /// the run queue.
+    /// honors it at the resident owner's busy-dist-port park seam: an
+    /// `async_dist` sender is never parked off the run lanes. The standalone
+    /// reference backend exposes the same rule through
+    /// [`crate::ProcessTable::suspend_on_dist_port`].
     ///
     /// OTP: `F_ASYNC_DIST` (`1 << 28`) and the `process_flag_2`
     /// `am_async_dist` arm.
@@ -1549,7 +1550,7 @@ pub struct ProcessFlags {
     /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
     /// queried component in that state. `Some(token)` carries the live token
     /// state set via `seq_trace/2`. The token is propagated through local-node
-    /// send/receive automatically (see `ProcessTable::deliver_send` and
+    /// send/receive automatically (see the resident delivery path and
     /// `Process::apply_inbound_seq_trace_token`). The serial pair is the most
     /// recent event/wire snapshot; the counters that produce the next snapshot
     /// live separately in the process-owned cold state, matching OTP's process
@@ -1701,9 +1702,9 @@ impl SeqTraceToken {
     ///
     /// The `label` is an arbitrary term (OTP 21+) that may be heap-resident in
     /// a source process's arena. When a token is captured OUT of a process that
-    /// then GCs or dies -- the spawn-inheritance copy into a child
-    /// (`ProcessTable::spawn_impl`) and the exit-signal capture out of a dying
-    /// process (`ProcessTable::exit_process`) -- a bare `clone` word-copies the
+    /// then GCs or dies. The spawn-inheritance copy into a child and the
+    /// exit-signal capture out of a dying process must not use a bare `clone`,
+    /// which word-copies the
     /// source-heap label cells, which dangle once that arena is freed. This is
     /// the same ownership escape a sent token's label takes in
     /// `Process::copy_message_home`; here the destination is the heap-
@@ -2293,9 +2294,9 @@ pub struct SpawnOpts {
 
 /// Defaults applied to processes spawned by one VM.
 ///
-/// A [`SpawnDefaultsStore`] owns the live snapshot. Every process table shard
-/// in one VM shares that store, while independently constructed VMs own
-/// different stores.
+/// A [`SpawnDefaultsStore`] owns the live snapshot. Every resident owner in one
+/// VM shares that store, while independently constructed VMs own different
+/// stores. Standalone ProcessTable reference backends share it the same way.
 ///
 /// OTP: `system_flag_2` stores into `erts_max_gen_gcs`, `H_MIN_SIZE`,
 /// `BIN_VH_MIN_SIZE`, `erts_backtrace_depth`, and the multi-scheduling suspend
@@ -2794,11 +2795,13 @@ pub fn set_time_warp_mode(name: &str) -> bool {
     }
 }
 
-/// The entry intent recorded on a freshly-spawned process.
+/// The detached entry intent for a pending BEAM child.
 ///
-/// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling
-/// `ProcessTable::spawn`. The scheduler reads and clears this field after each
-/// `run_one` slot, creating a `Task<P>` so the spawned process executes.
+/// The production scheduler retains this value in
+/// `ResidentExecution::PendingSpawn(PendingPlan::Beam)` until Store activation
+/// installs the child's Task and lane membership atomically. The standalone
+/// `ProcessTable` reference backend retains the same value on `Process` until
+/// its direct pending-intent drain runs.
 #[derive(Debug, Clone)]
 pub enum SpawnIntent {
     /// Direct module-function-args dispatch: child enters
@@ -4499,6 +4502,20 @@ impl Process {
         })
     }
 
+    /// Retain capacity for one link inserted after a sibling state owner has
+    /// atomically staged the peer half.
+    #[doc(hidden)]
+    pub fn try_reserve_ready_link(&mut self) -> Result<(), std::collections::TryReserveError> {
+        let rare_was_absent = self.rare.is_none();
+        if let Err(error) = self.rare_mut().links.try_reserve(1) {
+            if rare_was_absent {
+                self.rare = None;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Split the process into its heap and the fields admitted to root
     /// inventory construction.
     ///
@@ -4721,9 +4738,10 @@ impl Process {
     ///
     /// Filling the slot here, at the point the DOWN is produced, is the same
     /// short-circuit the `{io_reply, Ref, _}` intercept in
-    /// [`crate::table::ProcessTable::send_msg_token_prio`] already performs for
-    /// the success path: the reply rendezvous is the trap slot, not the
-    /// mailbox, so both outcomes have to reach it there.
+    /// the resident delivery path already performs for success: the reply
+    /// rendezvous is the trap slot, not the mailbox, so both outcomes have to
+    /// reach it there. The standalone ProcessTable reference backend preserves
+    /// the same rule in `send_msg_token_prio`.
     pub fn settle_io_reply_on_down(&mut self, monitor_ref: &DreamRef) -> bool {
         let Some(slot) = self
             .rare_opt_mut()
@@ -4827,10 +4845,11 @@ impl Process {
 
     /// Allocate a process using a snapshot from its owning VM.
     ///
-    /// Runtime process creation goes through [`crate::ProcessTable`], which
-    /// supplies the current snapshot from that VM's [`SpawnDefaultsStore`].
-    /// [`Self::new`] remains useful for standalone constructed processes and
-    /// applies the ordinary OTP defaults.
+    /// Runtime process creation receives the current snapshot from its VM's
+    /// [`SpawnDefaultsStore`] before ResidentStore admission. Standalone
+    /// ProcessTable reference backends supply the same snapshot.
+    /// [`Self::new`] remains useful for constructed processes and applies the
+    /// ordinary OTP defaults.
     ///
     /// # Panics
     ///
@@ -5753,12 +5772,11 @@ impl Process {
     /// Clear the armed receive-after bookkeeping and return the wheel ref (if
     /// any) so the caller can cancel it in the per-scheduler timer wheel.
     ///
-    /// This is the process-local half of
-    /// [`ProcessTable::cancel_receive_timer`](crate::ProcessTable::cancel_receive_timer):
-    /// the two receive-timeout candidate/fired fields are always cleared,
-    /// and `receive_timer` is taken so the caller cancels exactly the armed
-    /// entry. Splitting the wheel side out lets `remove_message` fold the token
-    /// consume and the timer take into a single current-process borrow.
+    /// This is the process-local half of resident-owner receive-timer
+    /// cancellation: the two receive-timeout candidate/fired fields are always
+    /// cleared, and `receive_timer` is taken so the caller cancels exactly the
+    /// armed entry. The standalone reference backend exposes the same split via
+    /// [`ProcessTable::cancel_receive_timer`](crate::ProcessTable::cancel_receive_timer).
     pub fn take_armed_receive_timer(&mut self) -> Option<DreamRef> {
         self.receive_timeout_ip = None;
         self.receive_timed_out = None;
@@ -5979,8 +5997,8 @@ mod tests {
 
     #[test]
     fn take_armed_receive_timer_clears_bookkeeping_and_yields_ref() {
-        // Mirror an armed `receive ... after T`: all three fields set in lockstep
-        // (`ProcessTable::arm_receive_timer`).
+        // Mirror an armed `receive ... after T`: the resident owner sets all
+        // three fields in lockstep.
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let timer = test_identity_domain()
             .classify_ref(
@@ -6136,7 +6154,7 @@ mod tests {
     /// construction.
     ///
     /// This exercises the cross-scheduler race: readers and writers share one
-    /// store but never share a process table.
+    /// defaults store but never share resident state.
     #[test]
     fn spawn_defaults_concurrent_get_vs_with_mut_never_tears() {
         let store = Arc::new(SpawnDefaultsStore::new());

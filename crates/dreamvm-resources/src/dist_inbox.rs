@@ -3,7 +3,7 @@
 //! A thread-safe, non-blocking channel that the distribution coordinator
 //! pushes [`DistEvent`]s onto and the scheduler drains at slot entry.
 //! This is the substrate for decoupling `DreamNode::poll_all` from
-//! `&mut ProcessTable` so the dist coordinator can live on its own
+//! ProcessState or the resident Store so the dist coordinator can live on its own
 //! thread without holding a `Mutex<Scheduler>`.
 //!
 //! # Placement
@@ -19,7 +19,7 @@
 //!   [`OffHeapTerm`] for the exit reason rather than `dreamvm-process`'s
 //!   `ExitReason`, which lives in a higher crate. The scheduler materializes a
 //!   process-local term and converts it to `ExitReason` before writing to
-//!   `ProcessTable`.
+//!   the resident through its scheduler owner.
 //!
 //! - Pids and refs use the in-VM wrappers [`dreamvm_term::Pid`] /
 //!   [`dreamvm_term::Ref`], the canonical `erly_symbols` types wrapped for
@@ -240,7 +240,7 @@ pub enum DistEvent {
     /// `EXIT` or a link propagation.
     ///
     /// `reason` is detached; the scheduler materializes and converts it to
-    /// `ExitReason` before writing to `ProcessTable`.
+    /// `ExitReason` before applying it to the resident.
     ///
     /// `trace_token` is `Some` when the wire opcode was `DOP_EXIT_TT` (op 13)
     /// or `DOP_EXIT2_TT` (op 18). Carried as a detached DREAM term (a 5-tuple
@@ -338,7 +338,7 @@ pub enum DistEvent {
     /// peer (`DOP_REG_SEND` op 6 / `DOP_REG_SEND_TT` op 16).
     ///
     /// Carries the registered name as a raw string so the scheduler can look
-    /// it up in its `AtomTable` + `ProcessTable` without requiring a
+    /// it up in its atom and name authorities without requiring a
     /// pre-interned `AtomIndex`. The scheduler resolves the name, finds the
     /// local pid, and delivers the message, matching OTP's
     /// `erts_whereis_process` path in the `DOP_REG_SEND` handler.
@@ -411,7 +411,7 @@ pub enum DistEvent {
     ///
     /// Delivered by a remote peer via `DOP_GROUP_LEADER` (opcode 7).  When the
     /// scheduler applies this event it sets `process.group_leader = Some(leader)`
-    /// on the target process.  If `to` is not in the local process table the
+    /// on the target process. If `to` is not in the local resident Store the
     /// event is silently dropped (matching OTP's `erts_proc_sig_send_group_leader`
     /// which enqueues the signal and discards it when the target process is gone).
     ///
@@ -428,7 +428,7 @@ pub enum DistEvent {
     /// local node (rather than a pid).
     ///
     /// `collect_dist_events` cannot resolve the name because it has no access
-    /// to `ProcessTable`.  It defers the resolution to the scheduler's drain
+    /// to ProcessState. It defers the resolution to the scheduler's drain
     /// path: `apply_dist_events` resolves `name` via `whereis_name`, and then
     /// either delivers `Signal::Monitor` to the found pid or synthesises a
     /// `noproc` reply.
@@ -450,7 +450,7 @@ pub enum DistEvent {
     /// bits (OTP 28+, `DFLAG_ALTACT_SIG`).
     ///
     /// `collect_dist_events` cannot resolve the name because it has no access to
-    /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
+    /// ProcessState. The scheduler drain resolves `name` via `whereis_name`
     /// and, if it names a live local pid, pushes a direct (`exit/2`-style, not
     /// link-propagated) `Signal::Exit`.  If the name does not resolve to a live
     /// local pid the signal is silently dropped, matching OTP, which resolves
@@ -487,7 +487,7 @@ pub enum DistEvent {
     /// (OTP 28+, `DFLAG_ALTACT_SIG`).
     ///
     /// `collect_dist_events` carries the alias `Ref` through; the scheduler
-    /// drain resolves it in `ProcessTable::alias_table` to the owning pid and
+    /// drain resolves it in ProcessState's alias authority to the owning pid and
     /// pushes a direct (not link-propagated) `Signal::Exit`.  A deregistered /
     /// unaliased ref is a no-op, matching OTP, which passes the ref to
     /// `erts_proc_sig_send_dist_exit` and resolves the owner at delivery time.
@@ -526,7 +526,7 @@ pub enum DistEvent {
     /// local node (rather than a pid).
     ///
     /// `collect_dist_events` cannot resolve the name because it has no access to
-    /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
+    /// ProcessState. The scheduler drain resolves `name` via `whereis_name`
     /// and, if it names a live local pid, removes the matching `monitors_in`
     /// entry (keyed by `ref`) on that process, the same removal the pid-target
     /// [`DistEvent::DemonitorP`] performs.  An unresolved name is a no-op.
@@ -546,7 +546,7 @@ pub enum DistEvent {
     /// opcode 33 / `DOP_ALIAS_SEND_TT`, opcode 34).
     ///
     /// The alias is a [`Ref`] that was previously registered in the local
-    /// `ProcessTable::alias_table` by `erlang:alias/1` or `erlang:monitor/3`
+    /// ProcessState's alias authority by `erlang:alias/1` or `erlang:monitor/3`
     /// with the `{alias, ...}` option (OTP 24+).  At apply time the ref is
     /// resolved to the owning pid and the message is delivered.  If no alias
     /// entry is found (alias was demonitored or unaliased) the message is
@@ -721,7 +721,7 @@ pub enum DistEvent {
     /// distribution coordinator when `PeerConnection::take_busy_dist_parks`
     /// reports a sender whose frame crossed the busy limit under the accumulating
     /// producer (where the queue does not drain within the same send). The
-    /// scheduler's `apply_dist_events` calls `ProcessTable::suspend_on_dist_port`,
+    /// scheduler's drain suspends the resident on the busy distribution port,
     /// holding the sender off the run queue until a matching
     /// [`Self::ResumeDistSenders`] fires on the down-crossing.
     ///
@@ -748,7 +748,7 @@ pub enum DistEvent {
     /// The down-crossing counterpart of [`Self::SuspendDistSender`]: pushed by
     /// the distribution coordinator when `PeerConnection::take_busy_dist_resumes`
     /// reports a peer whose queue drained below half the busy limit. The
-    /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
+    /// scheduler's drain resumes the residents parked on that port,
     /// which returns EVERY sender parked on that port to the run queue at once.
     ///
     /// OTP reference: when `qsize < erts_dist_buf_busy_limit/2` the emulator
@@ -920,7 +920,7 @@ impl DistInboxSender {
 
 /// The consumer half of a [`DistInbox`].
 ///
-/// Held by the scheduler. Called at slot entry, before `pool.dequeue`.
+/// Held by the scheduler. Called at slot entry, before resident dequeue.
 #[derive(Clone)]
 pub struct DistInboxReceiver {
     inner: Inner,

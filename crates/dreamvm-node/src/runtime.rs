@@ -313,7 +313,7 @@ impl DistributionRuntime {
         self.coordinator_notify = Some(notify);
     }
 
-    /// Publish the static node identity which sibling process tables inherit
+    /// Publish the static node identity which sibling resident owners inherit
     /// when their service instances begin driving.
     pub(crate) fn set_worker_node_name(&mut self, node: erly_symbols::NodeName) {
         self.worker_node_name = Some(node);
@@ -1075,22 +1075,22 @@ mod tests {
         activate_test_identity(&scheduler, "worker-demonitor@identity.test", 0);
         let target = test_pid(&scheduler, "peer@host", 9, 1);
         let ref_ = test_ref(&scheduler, "worker-demonitor@identity.test", 0, 71);
-        let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let watcher = scheduler.test_admit_resident(SpawnOpts::default());
         scheduler
-            .process_table_mut()
-            .get_mut(&watcher)
-            .unwrap()
-            .rare_mut()
-            .monitors_out
-            .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
-        scheduler
-            .process_table_mut()
-            .pending_dist_monitors
-            .push(PendingDistMonitor {
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
+            })
+            .expect("watcher remains resident");
+        scheduler.test_with_resident_ops(|residents| {
+            residents.queue_dist_monitor(PendingDistMonitor {
                 watcher: watcher.clone(),
                 target: DistMonitorTarget::Pid(target.clone()),
                 ref_: ref_.clone(),
             });
+        });
 
         let (ops, queued) = mpsc::channel();
         let mut worker = DistributionWorkerRuntime {
@@ -1101,9 +1101,7 @@ mod tests {
         };
         worker.publish_ops(&mut scheduler);
 
-        scheduler
-            .process_table_mut()
-            .exit_process(&watcher, ExitReason::Normal);
+        scheduler.terminate_process(&watcher, ExitReason::Normal);
         worker.publish_ops(&mut scheduler);
 
         let WorkerDistOp::Monitors(monitors) = queued.try_recv().unwrap() else {
@@ -1136,14 +1134,13 @@ mod tests {
         let local = test_pid(&scheduler, "worker-noproc@identity.test", 19, 0);
         let watcher = test_pid(&scheduler, "peer@host", 7, 1);
         let ref_ = test_ref(&scheduler, "peer@host", 1, 72);
-        scheduler
-            .process_table_mut()
-            .pending_dist_relationship_noprocs
-            .push(PendingDistRelationshipNoproc::Monitor {
+        scheduler.test_with_resident_ops(|residents| {
+            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
                 local: local.clone(),
                 watcher: watcher.clone(),
                 ref_: ref_.clone(),
             });
+        });
 
         let (ops, queued) = mpsc::channel();
         let mut worker = DistributionWorkerRuntime {
@@ -1176,46 +1173,34 @@ mod tests {
         let requester = test_pid(&scheduler, "worker-spawn@identity.test", 19, 0);
         let child = test_pid(&scheduler, "peer@host", 7, 1);
         let request_ref = test_ref(&scheduler, "worker-spawn@identity.test", 0, 73);
-        scheduler
-            .process_table_mut()
-            .pending_dist_spawn_requests
-            .push(PendingDistSpawnRequest {
-                target_node: peer.clone(),
-                from: requester.clone(),
-                group_leader: requester.clone(),
-                module: Atom::known("erlang"),
-                function: Atom::known("node"),
-                arity: 0,
-                args: OffHeapTerm::detach(&Term::nil()),
-                request_ref: request_ref.clone(),
-                options: OffHeapTerm::detach(&Term::cons(
-                    Term::atom(Atom::known("link")),
-                    Term::nil(),
-                )),
-            });
-        scheduler
-            .process_table_mut()
-            .pending_dist_spawn_req_replies
-            .push(PendingDistSpawnReply {
-                peer_node: peer.clone(),
-                to: child.clone(),
-                request_id: request_ref,
-                result: Some(requester.clone()),
-                error_reason: String::new(),
-                link_setup: true,
-                monitor_setup: false,
-            });
-        scheduler
-            .process_table_mut()
-            .pending_dist_spawn_links
-            .push(PendingDistSpawnLink {
-                peer_node: peer.clone(),
-                requester,
-                child,
-                outcome: DistSpawnLinkOutcome::Exit(OffHeapTerm::detach(&Term::atom(Atom::known(
-                    "abandoned",
-                )))),
-            });
+        scheduler.test_queue_dist_spawn_request(PendingDistSpawnRequest {
+            target_node: peer.clone(),
+            from: requester.clone(),
+            group_leader: requester.clone(),
+            module: Atom::known("erlang"),
+            function: Atom::known("node"),
+            arity: 0,
+            args: OffHeapTerm::detach(&Term::nil()),
+            request_ref: request_ref.clone(),
+            options: OffHeapTerm::detach(&Term::cons(Term::atom(Atom::known("link")), Term::nil())),
+        });
+        scheduler.test_queue_dist_spawn_reply(PendingDistSpawnReply {
+            peer_node: peer.clone(),
+            to: child.clone(),
+            request_id: request_ref,
+            result: Some(requester.clone()),
+            error_reason: String::new(),
+            link_setup: true,
+            monitor_setup: false,
+        });
+        scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
+            peer_node: peer.clone(),
+            requester,
+            child,
+            outcome: DistSpawnLinkOutcome::Exit(OffHeapTerm::detach(&Term::atom(Atom::known(
+                "abandoned",
+            )))),
+        });
         scheduler.apply_dist_events(vec![DistEvent::MonitorP {
             peer_node: peer,
             to: test_pid(&scheduler, "worker-spawn@identity.test", 88, 0),

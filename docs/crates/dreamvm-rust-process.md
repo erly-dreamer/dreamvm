@@ -5,7 +5,7 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 ## Purpose
 
 This crate hosts Rust values as DREAM processes. A `RustProcess` receives terms
-from an ordinary process-table mailbox and has the same pid, registration,
+from an ordinary resident mailbox and has the same pid, registration,
 link, monitor, trace-token, and exit lifecycle as a bytecode process.
 `RustProcessHost` keeps the Rust value in a resource so process teardown closes
 the value deterministically.
@@ -37,13 +37,13 @@ APIs and by DREAM's Rust implementations of OTP services.
 
 ## Runtime contract
 
-Native processes use the same pid generator and process table as bytecode
-processes. The returned pid and the host's retained pid preserve their
+Native processes use the same pid generator, ProcessState, and resident Store
+as bytecode processes. The returned pid and the host's retained pid preserve their
 `VmIdentityDomain` provenance; they cannot accidentally authorize a
 same-number process in another VM. An external pid with identical visible BEAM
 fields is likewise not local authority. Message consumption validates the
 wrapper before touching the mailbox, and a host cannot be driven or exited
-through another VM's process table. Messages sent to their pid enter a normal
+through another VM's resident authority. Messages sent to their pid enter a normal
 DREAM mailbox. The
 scheduler drives each registered host, charges one reduction for each message
 removed from that mailbox, and owns the complete exit cleanup across process,

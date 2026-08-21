@@ -1,10 +1,11 @@
 //! Scheduler-owned execution state for one BEAM process.
 //!
 //! [`Task`] combines interpreter state with the immutable code generation and
-//! scheduling metadata needed to run a process. Its lifecycle record remains
-//! in `ProcessTable`: heap, mailbox, links, monitors, flags, and status are not
-//! duplicated here. `dreamvm-sched` is the layer that composes those records
-//! because the process and interpreter crates do not depend on each other.
+//! scheduling metadata needed to run a process. The resident store co-owns it
+//! with the process lifecycle record, so heap, mailbox, links, monitors, flags,
+//! and status are not duplicated here. `dreamvm-sched` is the layer that
+//! composes those records because the process and interpreter crates do not
+//! depend on each other.
 
 use std::sync::Arc;
 
@@ -12,15 +13,12 @@ use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_term::Pid;
 
-use crate::Priority;
-
-/// Per-process execution state held by `Pool<P>`.
+/// Per-process execution state co-owned by a resident body.
 ///
-/// The scheduler picks a runnable task from the run queue, borrows it
-/// mutably to drive `Dispatcher::run()`, and then inspects `ProcessTable`
-/// for the lifecycle outcome. Lifecycle state (status, mailbox, links,
-/// monitors, flags) is the canonical record in `ProcessTable`; `Task<P>`
-/// holds only the execution-side state needed for one scheduler slot.
+/// The resident store selects a runnable BEAM resident and lends its task and
+/// process together for one scheduler slot. Lifecycle state (status, mailbox,
+/// links, monitors, flags) remains canonical in that resident's `Process`;
+/// `Task<P>` holds only the execution-side state needed for the slot.
 pub struct Task<P: SchedulingPolicy> {
     /// Canonical pid used to correlate the task with its lifecycle record.
     pub(crate) pid: Pid,
@@ -35,12 +33,6 @@ pub struct Task<P: SchedulingPolicy> {
     /// a new generation replaces the registry entry without changing tasks
     /// that still execute the old generation.
     pub(crate) module: Arc<DreamModule>,
-
-    /// The priority at which this task is queued.
-    ///
-    /// The pool updates this from the process flag before queue placement and
-    /// uses it again when a yielded or woken task is enqueued.
-    pub priority: Priority,
 
     /// Whether `system_profile(runnable_procs)` currently counts this task as
     /// active.
@@ -81,23 +73,16 @@ impl TaskDetachedRootAuthority {
 impl<P: SchedulingPolicy> Task<P> {
     /// Create a new task.
     ///
-    /// The caller must set `interp.ip` to the entry offset and register the
-    /// process in `ProcessTable` before its first slot runs.
+    /// The caller must set `interp.ip` to the entry offset before admitting the
+    /// task and process together to the resident store.
     ///
-    /// Lifecycle state for this process lives in `ProcessTable`; `Task` does
-    /// not own a `Process` copy. The scheduler accesses lifecycle state via
-    /// `process_table().get(pid)`.
-    pub(crate) fn new(
-        pid: Pid,
-        interp: ProcessImpl<P>,
-        module: Arc<DreamModule>,
-        priority: Priority,
-    ) -> Self {
+    /// Lifecycle state for this process lives in the co-owned resident body;
+    /// `Task` does not own a `Process` copy.
+    pub(crate) fn new(pid: Pid, interp: ProcessImpl<P>, module: Arc<DreamModule>) -> Self {
         Self {
             pid,
             interp,
             module,
-            priority,
             profile_runnable: false,
         }
     }
@@ -111,12 +96,10 @@ impl<P: SchedulingPolicy> Task<P> {
             pid,
             interp,
             module,
-            priority,
             profile_runnable,
         } = self;
         let _: &Pid = pid;
         let _: &Arc<DreamModule> = module;
-        let _: &Priority = priority;
         let _: &bool = profile_runnable;
         TaskGcRootParts {
             interp,

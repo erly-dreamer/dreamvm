@@ -241,7 +241,7 @@ fn get_supervised_procs_enumerates_file_server_2() {
     let fs2_name = sched.atom_table().intern("file_server_2").expect("atom");
     assert!(
         matches!(
-            sched.process_table().whereis_name(&fs2_name),
+            sched.test_with_resident_ops(|residents| residents.whereis_name(&fs2_name)),
             Some(RegName::Pid(_))
         ),
         "file_server_2 must be registered after kernel boot (the registration \

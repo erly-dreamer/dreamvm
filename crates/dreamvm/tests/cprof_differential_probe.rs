@@ -173,58 +173,52 @@ fn cprof_analyse_call_counts_match_otp() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Boot kernel + AC so code:ensure_loaded / autoload work for cprof + deps.
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the OTP code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-    drop(atoms);
-
-    let boot = BootScript {
-        name: "cprof_differential_probe".into(),
-        version: "1.0".into(),
-        instructions: vec![
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("application_controller"),
-                module: atom("application_controller"),
-                function: atom("start"),
-                args: vec![packed_kernel],
-            }),
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("logger"),
-                module: atom("logger_server"),
-                function: atom("start_link"),
-                args: vec![],
-            }),
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("application"),
-                function: atom("ensure_all_started"),
-                args: vec![EtfTerm::Atom(atom("kernel"))],
-            }),
-        ],
-    };
-    BootExecutor::new(&mut sched)
-        .run(&boot)
-        .expect("kernel boot must succeed before the cprof probe");
-
-    // Preload the driver fixture (cprof + tools deps autoload from the OTP path).
-    let driver_mod = preload_bytes(
-        &mut sched,
-        "cprof_driver",
-        dreamvm_test_fixtures::fixture_bytes("cprof_driver"),
-    );
-
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
     let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("cprof-differential-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on the OTP code path");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                drop(atoms);
+                let boot = BootScript {
+                    name: "cprof_differential_probe".into(),
+                    version: "1.0".into(),
+                    instructions: vec![
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("application_controller"),
+                            module: atom("application_controller"),
+                            function: atom("start"),
+                            args: vec![packed_kernel],
+                        }),
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("logger"),
+                            module: atom("logger_server"),
+                            function: atom("start_link"),
+                            args: vec![],
+                        }),
+                        BootInstruction::Apply(ApplyEntry {
+                            module: atom("application"),
+                            function: atom("ensure_all_started"),
+                            args: vec![EtfTerm::Atom(atom("kernel"))],
+                        }),
+                    ],
+                };
+                BootExecutor::new(&mut sched)
+                    .run(&boot)
+                    .expect("kernel boot must succeed before the cprof probe");
+                let driver_mod = preload_bytes(
+                    &mut sched,
+                    "cprof_driver",
+                    dreamvm_test_fixtures::fixture_bytes("cprof_driver"),
+                );
+                let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,
                     EntryPoint {

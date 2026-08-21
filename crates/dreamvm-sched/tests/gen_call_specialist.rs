@@ -173,15 +173,14 @@ fn spawn_client(serial: u32, deadline: Term) -> (Scheduler, TermPid, TermRef) {
         SpawnOpts::default(),
     );
     for _ in 0..10 {
-        if sched.process_table().get(&pid).map(|p| p.status.clone())
-            == Some(ProcessStatus::TrapWaiting)
+        if sched.test_with_resident(&pid, |p| p.status.clone()) == Some(ProcessStatus::TrapWaiting)
         {
             break;
         }
         sched.run_one();
     }
     assert_eq!(
-        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        sched.test_with_resident(&pid, |p| p.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "the client must park TrapWaiting on the gen_call await before we reply"
     );
@@ -213,21 +212,23 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
     let (mut sched, client, mref) = spawn_client(1, atom(b"infinity"));
 
     // A server process to receive the request (a real process with a mailbox).
-    let server = sched.process_table_mut().spawn(SpawnOpts::default());
+    let server = sched.test_admit_resident(SpawnOpts::default());
     assert!(
-        sched
-            .process_table_mut()
-            .monitor(&client, &server, mref.clone())
-            .is_some(),
+        sched.test_with_resident_ops(|residents| {
+            residents.monitor(&client, &server, mref.clone()).is_some()
+        }),
         "the call monitor must be installed before sending"
     );
-    let await_state = sched
-        .process_table_mut()
-        .get_mut(&client)
-        .and_then(|process| process.mailbox_await.as_mut())
-        .expect("the client has an installed mailbox await");
-    let spec = std::mem::replace(&mut await_state.spec, MailboxAwait::new([], None));
-    await_state.spec = spec.with_monitor_cleanup(mref.clone(), server.clone(), None);
+    sched
+        .test_with_resident_mut_preserving_membership(&client, |process| {
+            let await_state = process
+                .mailbox_await
+                .as_mut()
+                .expect("the client has an installed mailbox await");
+            let spec = std::mem::replace(&mut await_state.spec, MailboxAwait::new([], None));
+            await_state.spec = spec.with_monitor_cleanup(mref.clone(), server.clone(), None);
+        })
+        .expect("client remains resident");
 
     // 1) The client's outbound request: the OTP local-infinity envelope
     //    `{'$gen_call', {client, Mref}, encode(Ping)}` that gen_call_send emits.
@@ -237,15 +238,14 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         encode_term(&Ping { seq: 7 }),
     );
     assert!(
-        sched.process_table_mut().deliver_routed(&server, request),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&server, request)),
         "the request must reach the server mailbox"
     );
 
     // 2) The server unwraps its inbound request with the REAL classify.
     let inbound = sched
-        .process_table()
-        .get(&server)
-        .and_then(|p| p.inbox.peek_all().first().cloned())
+        .test_with_resident(&server, |p| p.inbox.peek_all().first().cloned())
+        .flatten()
         .expect("server received the request");
     let from = match classify::<Ping>(OwnedTerm::from_raw(&inbound), KernelMask::EMPTY) {
         Delivery::Call { msg, from } => {
@@ -266,7 +266,7 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         "the plain-form reply targets the caller pid"
     );
     assert!(
-        sched.process_table_mut().deliver_routed(&client, reply_msg),
+        sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, reply_msg)),
         "the reply must reach the parked client"
     );
 
@@ -282,12 +282,12 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         "the native continuation ran and updated Rust state"
     );
     assert!(
-        sched.process_table().get(&server).is_some_and(|process| {
+        sched.test_with_resident(&server, |process| {
             process
                 .rare
                 .as_deref()
                 .is_none_or(|rare| rare.monitors_in.is_empty())
-        }),
+        }) == Some(true),
         "resuming the call must remove its target-side monitor"
     );
 }
@@ -306,17 +306,14 @@ fn resumed_native_await_observes_its_deadline() {
 fn resumed_native_await_observes_a_trapped_link_exit() {
     let (mut sched, client, _mref) = spawn_client(3, atom(b"infinity"));
     sched
-        .process_table_mut()
-        .get_mut(&client)
-        .expect("client exists")
-        .flags
-        .trap_exit = true;
+        .test_with_resident_mut_preserving_membership(&client, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("client exists");
 
-    let peer = sched.process_table_mut().spawn(SpawnOpts::default());
-    assert!(sched.process_table_mut().link(&client, &peer));
-    sched
-        .process_table_mut()
-        .exit_process(&peer, ExitReason::Abnormal(atom(b"boom")));
+    let peer = sched.test_admit_resident(SpawnOpts::default());
+    assert!(sched.test_with_resident_ops(|residents| residents.link(&client, &peer)));
+    sched.terminate_process(&peer, ExitReason::Abnormal(atom(b"boom")));
 
     let (reason, value) = drive_until_exit(&mut sched, &client, 200)
         .expect("a trapped linked exit must resume the native continuation");
@@ -328,7 +325,7 @@ fn resumed_native_await_observes_a_trapped_link_exit() {
 fn resumed_native_await_can_raise_after_decoding_the_reply() {
     let (mut sched, client, mref) = spawn_client(4, atom(b"infinity"));
     let malformed = Term::tuple2(ref_term(&mref), atom(b"not_a_pong"));
-    assert!(sched.process_table_mut().deliver_routed(&client, malformed));
+    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, malformed)));
 
     let raised = (0..200).any(|_| match sched.run_one() {
         RunResult::Exception(pid, _) if pid == client => true,

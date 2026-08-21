@@ -304,7 +304,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
 
     // Prime the storm: every scheduler routes MSGS_PER_PAIR sends to every
     // receiver owned by a DIFFERENT scheduler, via the exact `bif_send`
-    // cross-scheduler arm (`ProcessTable::try_route_cross_sched`), so each send
+    // cross-scheduler routing arm, so each send
     // lands on the target's sibling inbox for that sibling to drain. At N=1 there
     // is no sibling and no outbox is installed, so the storm is empty -- the
     // baseline is the pure receiver-park CPU cost, the correct N=1 reference for
@@ -320,14 +320,12 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
                 continue; // skip self-owned receivers
             }
             for m in 0..MSGS_PER_PAIR {
-                let routed = sched
-                    .process_table()
-                    .try_route_cross_sched(CrossSchedSignal::Send {
-                        target: target.clone(),
-                        msg: OffHeapTerm::detach(&Term::int(m as i64)),
-                        token: dreamvm_sched::StagedToken::Preserve,
-                        priority: false,
-                    });
+                let routed = sched.test_try_route_cross_sched(CrossSchedSignal::Send {
+                    target: target.clone(),
+                    msg: OffHeapTerm::detach(&Term::int(m as i64)),
+                    token: dreamvm_sched::StagedToken::Preserve,
+                    priority: false,
+                });
                 debug_assert!(routed, "a sibling-owned send must route through the inbox");
             }
         }

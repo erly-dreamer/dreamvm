@@ -90,7 +90,7 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
     panic!("factorial did not exit in 2000 slots")
 }
 
-fn scheduler_with_parked_task() -> (Scheduler, dreamvm_term::Pid) {
+fn scheduler_with_park_entry() -> (Scheduler, DreamModule, dreamvm_term::AtomIndex) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
     let atom_table = AtomTable::default();
@@ -100,37 +100,18 @@ fn scheduler_with_parked_task() -> (Scheduler, dreamvm_term::Pid) {
     let mut scheduler = Scheduler::new(atom_table, bif_table);
     scheduler.register_module(Arc::new(module.clone()));
     let park = scheduler.atom_table().intern("park").expect("intern park");
-    let pid = scheduler.spawn(
-        module,
-        EntryPoint {
-            function: park,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-
-    for _ in 0..16 {
-        if matches!(scheduler.run_one(), RunResult::Waiting(waiting) if waiting == pid) {
-            assert_eq!(
-                scheduler.process_count(),
-                1,
-                "the parked task remains owned by the pool"
-            );
-            return (scheduler, pid);
-        }
-    }
-    panic!("process did not park")
+    (scheduler, module, park)
 }
 
 /// `fill_quiescent_crashdump` populates `spawned_as`, `reductions`,
 /// `stack_heap_words`, and the `modules` section from stopped scheduler state.
 ///
 /// The process has exited by the time we snapshot (factorial:fact(10) runs
-/// to completion before we take the quiescent snapshot), so the process table
-/// may be empty (process was cleaned up on exit). The interesting invariant is
+/// to completion before we take the quiescent snapshot), so the resident Store
+/// may be empty after exact exit cleanup. The interesting invariant is
 /// therefore the `modules` section and the CBOR round-trip. We also verify
-/// that if any process remains (the scheduler's internal AC placeholder), its
-/// optional fields are populated with real values.
+/// that if any resident remains, its optional fields are populated with real
+/// values.
 #[test]
 fn fill_quiescent_crashdump_populates_modules_and_process_fields() {
     let sched = run_factorial_and_keep_scheduler();
@@ -159,9 +140,9 @@ fn fill_quiescent_crashdump_populates_modules_and_process_fields() {
     );
 
     // --- Process section: verify field presence for any live processes. ---
-    // After factorial exits normally, the process table may be empty.  If
-    // the AC placeholder is present, its `reductions` and `stack_heap_words`
-    // fields are populated (possibly 0 for the placeholder, but Some).
+    // After factorial exits normally, the resident Store may be empty. If a
+    // process remains, its `reductions` and `stack_heap_words` fields are
+    // populated (possibly 0, but Some).
     for proc in &dump.processes {
         assert!(
             proc.reductions.is_some(),
@@ -359,9 +340,8 @@ fn emit_text_from_quiescent_scheduler_produces_valid_otp_format() {
     );
 
     // --- Required: at least one =proc: section (if any processes exist) ---
-    // After factorial:fact(10) exits, the process table may be empty (the
-    // process was cleaned up). We only assert =proc: is present when the
-    // dump actually has processes.
+    // After factorial:fact(10) exits, the resident Store may be empty after
+    // cleanup. We only assert =proc: is present when the dump has processes.
     if !dump.processes.is_empty() {
         assert!(
             text.contains("=proc:"),
@@ -496,18 +476,51 @@ fn two_scheduler_crashdump_includes_every_scheduler() {
 
 #[test]
 fn crashdump_run_queue_excludes_a_parked_task() {
-    let (scheduler, parked_pid) = scheduler_with_parked_task();
-    let handle = scheduler.crashdump_handle();
+    let (scheduler, module, park) = scheduler_with_park_entry();
     let set = SchedulerSet::build(scheduler, 1);
+    let handle = set.primary().crashdump_handle();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let mut scheduler = set.into_schedulers().remove(0);
+    let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
+        let parked_pid = scheduler.spawn(
+            module,
+            EntryPoint {
+                function: park,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut parked = false;
+        for _ in 0..16 {
+            if matches!(scheduler.run_one(), RunResult::Waiting(ref waiting) if *waiting == parked_pid)
+            {
+                assert_eq!(
+                    scheduler.process_count(),
+                    1,
+                    "the parked task remains resident"
+                );
+                parked_tx
+                    .send(Ok(parked_pid.clone()))
+                    .expect("the crashdump observer remains present");
+                parked = true;
+                break;
+            }
+        }
+        if !parked {
+            let _ = parked_tx.send(Err("process did not park"));
+            return;
+        }
         while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
             let _ = scheduler.run_one();
             std::thread::yield_now();
         }
     });
+    let parked_pid = parked_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("the scheduler reports its park attempt")
+        .expect("the process parks on its scheduler home");
     let mut dump = CrashDump::new("parked task", "now", "DREAM test");
 
     handle.fill_crashdump(

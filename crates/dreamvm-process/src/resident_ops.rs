@@ -2,11 +2,13 @@
 //!
 //! [`ResidentOps`] is the process-aware BIF boundary. It deliberately hides
 //! the resident store and exposes only named process effects and owned
-//! observations. The sole production backend remains [`ProcessTable`], which
-//! implements the same private operation interface as the inactive scoped
-//! callback path selected for the resident-store switch. A scheduler slot also
-//! supplies the exact current pid and packed local key so self-directed
-//! operations do not have to recover identity from visible pid fields.
+//! observations. A production scheduler binds the callback backend to its
+//! exact `ResidentStore` lease for a run slice and to the unleased store at a
+//! scheduler boundary. [`ProcessTable`] implements the same private operation
+//! interface for standalone process-layer consumers and conformance tests. A
+//! scheduler slot also supplies the exact current pid and packed local key so
+//! self-directed operations do not have to recover identity from visible pid
+//! fields.
 //!
 //! The type is neither cloneable nor transferable between threads. No method
 //! returns a resident, table, collection, queue, route, or home handle, and no

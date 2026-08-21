@@ -339,20 +339,19 @@ pub struct ProcessHeap {
     /// # Why the regions live in one `Box`
     ///
     /// The regions are heap-indirected so their addresses stay stable across
-    /// a `Process` move. `Process` lives by value, inline, in
-    /// `ProcessTable.processes: HashMap<ErlPid, Process>` (the central
-    /// invariant that lets a mid-slot spawn insert into that `HashMap`
-    /// synchronously and rehash, relocating the running `Process` and with
-    /// it any inline field). Boxing the regions lets the arena allocation
-    /// survive a `Process` move unchanged: the `Box` pointer moves, while
-    /// its pointee stays put.
+    /// any `Process` move. Production keeps `Process` in one boxed resident
+    /// body. `RunLease` withdraws and restores that same box while exclusively
+    /// borrowing `ResidentStore`, so a slot never relocates the live body.
+    /// Lower-layer standalone `ProcessTable` composition may still move a
+    /// `Process` value as its map grows. In either composition, boxing the
+    /// regions keeps the arena allocation unchanged: the `Box` pointer may
+    /// move, while its pointee stays put.
     ///
-    /// The same reasoning covers migration-via-inbox: a `Process` migrates
-    /// between schedulers as a by-value record move at a slot boundary, and
-    /// the installed pointer is live only within a slot (set at context-in,
-    /// cleared at context-out). So no migration can move the `Region` while a
-    /// pointer to it is installed; and even if it could, the `Box`'s pointee
-    /// is move-stable, so the address would remain valid regardless.
+    /// Production residency is currently fixed. A future owner-granted
+    /// transfer must first consume `RunLease` after context-out, so it cannot
+    /// move the boxed resident while this pointer is installed. Moving the
+    /// resident box later still leaves the separately boxed `Region` at its
+    /// stable address.
     ///
     /// The fields do not exist without `unsafe-arena`; that configuration uses
     /// the snapshot vectors above.
@@ -506,11 +505,12 @@ impl ProcessHeap {
     /// # Slot-stable by construction
     ///
     /// The returned pointer addresses the *heap* `Region` the `Box` owns
-    /// (`&raw mut self.regions.young`), NOT an inline field. So it survives a
-    /// mid-slot `ProcessTable` rehash or a migration-via-inbox `Process` move:
-    /// relocating the `Process` memcpies the `Box`'s 8-byte pointer but leaves the
-    /// boxed `Region` exactly where it was allocated. Cons allocation may safely
-    /// dereference the installed pointer for the duration of the scheduler slot.
+    /// (`&raw mut self.regions.young`), not an inline field. It therefore
+    /// survives Store slot bookkeeping, lease withdrawal and restoration, and
+    /// lower-layer standalone table growth: moving an outer owner moves only
+    /// the `Box` pointer and leaves the boxed `Region` where it was allocated.
+    /// Cons allocation may safely dereference the installed pointer for the
+    /// duration of the scheduler slot.
     ///
     /// The scheduler's thread-local arena slot uses `*mut ()` because it also
     /// represents the current and off-heap destination states. Bounded term
@@ -556,13 +556,14 @@ impl ProcessHeap {
     /// This is the scheduler context-in entry point. Context-out is RAII:
     /// dropping the guard restores the previous arena even during unwinding.
     ///
-    /// Safe Rust cannot express the full contract. Holding a lexical `&mut
-    /// ProcessHeap` borrow for the slot would prevent the scheduler from
-    /// looking the running process up through `ProcessTable`, while omitting
-    /// that borrow would let a nominally safe caller drop the heap first.
-    /// Moreover, `Term` does not carry a region lifetime. The operation is
-    /// therefore explicitly unsafe rather than presenting a guard whose type
-    /// cannot enforce its promise.
+    /// Safe Rust cannot express the full contract. Production already holds
+    /// the exact boxed resident and the whole `ResidentStore` through
+    /// `RunLease`. Holding a lexical `&mut ProcessHeap` borrow for the slot
+    /// would overlap the process mutation and exact root inventory that lease
+    /// must expose, while omitting the borrow would let a nominally safe caller
+    /// dispose the lease and drop the heap first. Moreover, `Term` does not
+    /// carry a region lifetime. The operation is therefore explicitly unsafe
+    /// rather than presenting a guard whose type cannot enforce its promise.
     ///
     /// Safe code cannot install the raw process arena:
     ///

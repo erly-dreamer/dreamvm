@@ -53,7 +53,7 @@ use tokio::sync::mpsc::{
 
 /// The `RustProcess` that supervises the `file_server_2` drive task.
 ///
-/// Its `ProcessTable` pid is the identity `file_server_2` is registered to, so
+/// Its resident pid is the identity `file_server_2` is registered to, so
 /// inbound `'$gen_call'` envelopes land in this process's mailbox; the
 /// `RustProcess` implementation forwards each message to the Tokio task. Its
 /// lifecycle owns the task's: on exit, `Drop` closes the
@@ -79,8 +79,8 @@ pub struct FileHostInbound {
     rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
 
-/// The scheduler-side wiring a [`SupervisedFileHost`] needs to talk to the
-/// `ProcessTable`: the shared inputs `DreamSubstrateTx::with_self_pid` takes, in
+/// The scheduler-side wiring a [`SupervisedFileHost`] needs to submit resident
+/// effects: the shared inputs `DreamSubstrateTx::with_self_pid` takes, in
 /// one bundle. The drive task builds its `DreamSubstrateTx` from these and the
 /// resident supervisor pid, and
 /// [`SupervisedFileHost::start`] reuses `host_op_tx` to push the authoritative
@@ -145,7 +145,7 @@ impl SupervisedFileHost {
     /// The returned [`FileDeviceDriver`] must be installed into the same
     /// scheduler (`Scheduler::install_file_device_service`) for the `{open, ...}`
     /// streaming-device path to work: it is the per-slot driver that gives each
-    /// spawned device pid a `ProcessTable` mailbox and routes its
+    /// spawned device pid a resident mailbox and routes its
     /// `io_request`s back to the host. Without it the whole-file ops still work
     /// but a `file:open/2` -> device-pid caller hangs.
     ///
@@ -193,7 +193,7 @@ impl SupervisedFileHost {
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally on panic. Clone the pid and host-operation sender before both are
         // moved into `drive` / the device service below.
-        let exit_route = Some(crate::supervise::HostExitRoute::new(
+        let exit_route = Some(crate::supervise::HostExitRoute::terminal_producer(
             supervisor_pid.clone(),
             host_op_tx.clone(),
         ));
@@ -328,7 +328,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
 /// A device-pid lifecycle event captured by [`DeviceObservingTx`] and replayed
 /// to [`FileDeviceDriver`] over the lifecycle channel.
 ///
-/// The driver creates a `ProcessTable` mailbox slot for a `Spawned` pid (so
+/// The driver creates a resident mailbox slot for a `Spawned` pid (so
 /// caller `{io_request, ...}` sends land) and stops tracking a `Terminated` pid
 /// (the host's `terminate_local` already queued the slot reclamation via
 /// `HostOp::TerminateLocal`).
@@ -697,9 +697,9 @@ async fn drive(
     // with_substrate mints its setup pid and queues its own HostOp::Register for
     // file_server_2 (which loses to the supervisor's earlier one). The seeded
     // self-pid remains the outbound sender, so every ordinary HostOp::Send /
-    // HostOp::Reply retains a resident process-table authority. Serve setup
-    // through the observing wrapper so its spawn_local_named pid is not
-    // mistaken for a device.
+    // HostOp::Reply retains the authoritative resident sender identity for the
+    // Store-backed owner to resolve. Serve setup through the observing wrapper
+    // so its spawn_local_named pid is not mistaken for a device.
     let mut host = {
         let mut obs = DeviceObservingTx {
             inner: &mut tx,
@@ -851,12 +851,12 @@ mod tests {
 
         let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
         let type_name = std::any::type_name::<FileDeviceDriver>();
-        let resident_count = scheduler.process_table().len();
+        let resident_count = scheduler.test_resident_count();
         scheduler.install_file_device_service(Box::new(driver));
 
-        assert_eq!(scheduler.process_table().len(), resident_count);
+        assert_eq!(scheduler.test_resident_count(), resident_count);
         let _ = scheduler.run_one();
-        assert_eq!(scheduler.process_table().len(), resident_count);
+        assert_eq!(scheduler.test_resident_count(), resident_count);
         assert_eq!(
             scheduler
                 .drive_ledger()
@@ -886,18 +886,16 @@ mod tests {
         let mut caller_home = schedulers.remove(0);
 
         let supervisor_pid = owner
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("supervisor process capacity");
         let caller_pid = caller_home
-            .process_table_mut()
-            .try_spawn(SpawnOpts::default())
+            .try_test_admit_resident(SpawnOpts::default())
             .expect("caller process capacity");
         caller_home
-            .process_table_mut()
-            .get_mut(&caller_pid)
-            .expect("caller resident")
-            .status = ProcessStatus::Waiting;
+            .test_with_resident_mut_rescheduled(&caller_pid, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("caller resident");
 
         let mref = owner
             .vm_identity_domain()
@@ -952,12 +950,9 @@ mod tests {
         let device_pid = wait_probe_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("device spawn reaches its publication wait");
-        assert!(!owner.process_table().owns(&device_pid));
+        assert!(!owner.test_contains_resident(&device_pid));
         assert_eq!(
-            owner
-                .process_table()
-                .pid_directory_handle()
-                .directory_generation(&device_pid),
+            owner.test_resident_generation(&device_pid),
             None,
             "the reservation is not yet a published directory generation"
         );
@@ -967,11 +962,8 @@ mod tests {
         let _ = caller_home.run_one();
         assert!(
             caller_home
-                .process_table()
-                .get(&caller_pid)
-                .expect("caller resident")
-                .inbox
-                .message_is_empty(),
+                .test_with_resident(&caller_pid, |process| process.inbox.message_is_empty())
+                .expect("caller resident"),
             "the sibling caller cannot observe a pre-publication reply"
         );
 
@@ -981,13 +973,9 @@ mod tests {
             .expect("ack releases reply production");
         assert_eq!(replied_pid, device_pid.to_erly());
         worker.join().expect("device spawn worker");
-        assert!(owner.process_table().owns(&device_pid));
+        assert!(owner.test_contains_resident(&device_pid));
         assert!(
-            owner
-                .process_table()
-                .pid_directory_handle()
-                .directory_generation(&device_pid)
-                .is_some(),
+            owner.test_resident_generation(&device_pid).is_some(),
             "the exact directory record precedes the reply"
         );
 
@@ -996,11 +984,10 @@ mod tests {
         let _ = owner.run_one();
         let _ = caller_home.run_one();
         let reply = match caller_home
-            .process_table_mut()
-            .get_mut(&caller_pid)
+            .test_with_resident_mut_preserving_membership(&caller_pid, |process| {
+                process.inbox.try_receive(|_| true)
+            })
             .expect("caller resident")
-            .inbox
-            .try_receive(|_| true)
         {
             RecvResult::Consumed(reply) => reply,
             other => panic!("sibling caller must receive the device reply, got {other:?}"),

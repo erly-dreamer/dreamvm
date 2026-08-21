@@ -1,9 +1,9 @@
 //! Typed effects from native hosts to the scheduler.
 //!
-//! A native host cannot borrow the scheduler-owned process table. It sends a
-//! [`HostOp`] instead, using [`HostOpSender`]. The sender preserves channel
-//! order and wakes an idle scheduler after a successful enqueue. The scheduler
-//! drains each value while it owns the process table.
+//! A native host cannot borrow the scheduler-owned ProcessState or resident
+//! Store. It sends a [`HostOp`] instead, using [`HostOpSender`]. The sender
+//! preserves channel order and wakes an idle scheduler after a successful
+//! enqueue. The scheduler drains each value while it owns both authorities.
 //!
 //! Effects retain DREAM identity provenance and carry detached DREAM terms.
 //! Canonical identities are imported at the native boundary before an effect
@@ -43,6 +43,32 @@ impl std::fmt::Display for HostOpSendError {
 }
 
 impl std::error::Error for HostOpSendError {}
+
+/// Terminal outcome observed by the watcher which owns one supervised host
+/// task's join handle.
+///
+/// This is distinct from an ordinary hosted-service completion. Cancellation
+/// means the task disappeared without running its completion fence, while a
+/// panic carries the exact detached BEAM exit reason reported by the watcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisedHostTaskOutcome {
+    /// The task panicked and the watcher retained its structured exit reason.
+    Panicked {
+        /// Detached `{rust_panic, Message}` reason.
+        reason: OffHeapTerm,
+    },
+    /// The task was cancelled without producing an orderly completion fence.
+    Cancelled,
+}
+
+/// Lifecycle authority carried by one supervised host task watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisedHostTaskRole {
+    /// The primary drive task is the producer of an orderly completion fence.
+    TerminalProducer,
+    /// An auxiliary reply or blocking task cannot prove that producer is gone.
+    Auxiliary,
+}
 
 impl HostOpSender {
     /// Pair the trusted host-effect channel with its scheduler wake signal.
@@ -630,7 +656,7 @@ pub enum HostOp {
     /// Fire-and-forget send from an off-VM [`EvalHandle`](crate::EvalHandle).
     ///
     /// Unlike [`Self::Send`], the caller is a synthetic wire identity and is
-    /// deliberately not resident in the process table. Keeping this operation
+    /// deliberately not resident in the Store. Keeping this operation
     /// distinct prevents the scheduler from weakening the resident-host
     /// authority required by ordinary native process sends.
     OffVmSend {
@@ -657,7 +683,7 @@ pub enum HostOp {
         tag: OffHeapTerm,
     },
 
-    /// Register `pid` under `name` (`ProcessTable::register_name`).
+    /// Register `pid` under `name` in the scheduler's name authority.
     ///
     /// The spawn itself (slot allocation) is a separate host-runtime concern;
     /// `HostOp::Register` carries only the authoritative name binding.
@@ -668,14 +694,14 @@ pub enum HostOp {
         pid: Pid,
     },
 
-    /// Unregister `name` (`ProcessTable::unregister_name`).
+    /// Unregister `name` from the scheduler's name authority.
     Unregister {
         /// The name to release.
         name: Atom,
     },
 
-    /// Terminate a locally-spawned process and reclaim its slot
-    /// (`ProcessTable::exit_process`): unregister its name, fire EXIT to links +
+    /// Terminate a locally-spawned process and reclaim its resident slot:
+    /// unregister its name, fire EXIT to links and
     /// DOWN to monitors, free the slot. Idempotent on an unknown pid. Distinct
     /// from [`HostOp::Exit`], which only *delivers* a signal.
     ///
@@ -687,10 +713,7 @@ pub enum HostOp {
     /// - `Some(term)` -> an abnormal exit carrying `term` as the reason (mapped
     ///   through `ExitReason::from_exit_term`, so any non-sentinel term is an
     ///   `Abnormal`). The drain's `exit_process` then propagates `{'EXIT', ..,
-    ///   term}` to links and `{'DOWN', .., term}` to monitors. A supervised
-    ///   host's watcher translates a host-task
-    ///   panic into a real `{rust_panic, Msg}` BEAM exit signal so the host's
-    ///   peers see a reason, not a silently-closed channel.
+    ///   term}` to links and `{'DOWN', .., term}` to monitors.
     TerminateLocal {
         /// The local pid to terminate.
         pid: Pid,
@@ -701,9 +724,9 @@ pub enum HostOp {
 
     /// Start an orderly exit initiated by the hosted service itself.
     ///
-    /// The scheduler keeps the process table entry alive and marks it
-    /// `Exiting`. Callback effects queued after this operation therefore run
-    /// before [`Self::CompleteHostedExit`] publishes links and monitors.
+    /// The scheduler keeps the resident alive and marks it `Exiting`. Callback
+    /// effects queued after this operation therefore run before
+    /// [`Self::CompleteHostedExit`] publishes links and monitors.
     BeginHostedExit {
         /// The hosted service pid.
         pid: Pid,
@@ -722,6 +745,22 @@ pub enum HostOp {
         pid: Pid,
         /// The exact reason used for link and monitor propagation.
         reason: OffHeapTerm,
+    },
+
+    /// Lowered terminal outcome from an exact generation-bound supervised
+    /// host task.
+    ///
+    /// Production watchers emit [`ResidentHostOp::SupervisedHostTaskStopped`].
+    /// The scheduler constructs this subject-bearing form only after validating
+    /// that operation's resident envelope.
+    #[doc(hidden)]
+    SupervisedHostTaskStopped {
+        /// Exact hosted service PID validated by the resident envelope.
+        pid: Pid,
+        /// Whether the stopped task owned the terminal completion producer.
+        role: SupervisedHostTaskRole,
+        /// Watcher-observed task outcome.
+        outcome: SupervisedHostTaskOutcome,
     },
 
     /// Establish a monitor from `from` to `target`, recorded under `ref_`.
@@ -1025,7 +1064,7 @@ pub enum HostOp {
     },
 
     /// Cancel the native timer keyed by `ref_` in the draining scheduler's wheel
-    /// (`ProcessTable::access_native_timer(ref_, cancel = true)`).
+    /// through the scheduler's timer authority.
     ///
     /// Rust process homes attach an acknowledgement and receive the scheduler's
     /// remaining-time result. The synchronous erly substrate contract uses
@@ -1136,7 +1175,7 @@ pub enum HostOp {
 
     /// Wait for one process to exit through a monitored channel alias.
     ///
-    /// Local registration is atomic with the process table's live-set check.
+    /// Local registration is atomic with the resident live-set check.
     /// A remote target establishes `DOP_MONITOR_P` and completes through the
     /// same channel route when `DOWN` arrives. No request message is sent.
     Wait {
@@ -1202,6 +1241,14 @@ pub enum ResidentHostOp {
     CompleteHostedExit {
         /// Exact exit reason.
         reason: OffHeapTerm,
+    },
+    /// Report that this exact resident's supervised task stopped without its
+    /// ordinary completion fence.
+    SupervisedHostTaskStopped {
+        /// Whether the stopped task owned the terminal completion producer.
+        role: SupervisedHostTaskRole,
+        /// Watcher-observed task outcome.
+        outcome: SupervisedHostTaskOutcome,
     },
     /// Establish a monitor owned by this resident.
     Monitor {
@@ -1358,6 +1405,9 @@ impl ResidentHostOp {
             Self::TerminateSelf { reason } => HostOp::TerminateLocal { pid, reason },
             Self::BeginHostedExit { reason } => HostOp::BeginHostedExit { pid, reason },
             Self::CompleteHostedExit { reason } => HostOp::CompleteHostedExit { pid, reason },
+            Self::SupervisedHostTaskStopped { role, outcome } => {
+                HostOp::SupervisedHostTaskStopped { pid, role, outcome }
+            }
             Self::Monitor {
                 target,
                 ref_,
@@ -1483,6 +1533,7 @@ impl ResidentHostOp {
             | Self::TerminateSelf { .. }
             | Self::BeginHostedExit { .. }
             | Self::CompleteHostedExit { .. }
+            | Self::SupervisedHostTaskStopped { .. }
             | Self::Monitor { ack: None, .. }
             | Self::CommitMonitor { .. }
             | Self::Demonitor { ack: None, .. }
@@ -1535,6 +1586,26 @@ impl ResidentHostEffects {
             generation,
             directory,
         }
+    }
+
+    /// Bind one trusted scheduler lane to the PID's exact current directory
+    /// generation.
+    ///
+    /// This is the narrow post-admission constructor used by supervised host
+    /// task watchers. A late watcher therefore cannot act on a reincarnated
+    /// compact PID.
+    #[doc(hidden)]
+    pub fn try_bind_current(sender: HostOpSender, pid: Pid) -> Result<Self, HostOpSendError> {
+        let directory = sender.pid_directory_handle().ok_or(HostOpSendError)?;
+        let generation = directory
+            .directory_generation(&pid)
+            .ok_or(HostOpSendError)?;
+        Ok(Self {
+            sender,
+            pid,
+            generation,
+            directory,
+        })
     }
 
     /// Borrow the exact resident PID bound into every subject position.
@@ -1601,6 +1672,9 @@ impl ResidentHostEffects {
             }
             HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExit { reason }
+            }
+            HostOp::SupervisedHostTaskStopped { pid, role, outcome } if &pid == resident => {
+                ResidentHostOp::SupervisedHostTaskStopped { role, outcome }
             }
             HostOp::Monitor {
                 from,

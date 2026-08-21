@@ -1319,17 +1319,15 @@ mod tests {
             cleanup_limit,
         ));
 
-        let scheduler = seed.build_persistent_scheduler();
+        let mut scheduler = seed.build_persistent_scheduler();
 
-        assert_eq!(scheduler.process_table().max_processes(), 64);
         assert_eq!(
-            scheduler.process_table().pending_work_defaults().get(),
-            pending_work_limits
+            scheduler.test_with_resident_ops(|residents| residents.process_limit()),
+            64
         );
-        assert_eq!(
-            scheduler.process_table().dist_spawn_cleanup_limit(),
-            cleanup_limit
-        );
+        assert_eq!(scheduler.max_message_queue_len(), 17);
+        assert_eq!(scheduler.max_signal_queue_len(), 23);
+        assert_eq!(scheduler.test_dist_spawn_cleanup_limit(), cleanup_limit);
     }
 
     #[test]

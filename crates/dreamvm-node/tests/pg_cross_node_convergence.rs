@@ -39,19 +39,18 @@
 //! the merged local + remote overlay (`pg.erl::get_members/2` lines 357-375).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_distribution::apply_events_to_table;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
 use dreamvm_node::{DreamNode, PendingDistSendBatch};
-use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
@@ -74,13 +73,29 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime builds")
 }
 
-/// A real [`Scheduler`] -- and so the node's authoritative `ProcessTable` --
-/// driven by a background thread for as long as this value lives.
+enum SchedulerCommand {
+    ApplyDistAndTake(
+        Vec<DistEvent>,
+        std::sync::mpsc::SyncSender<PendingDistSendBatch>,
+    ),
+    AdmitResident(std::sync::mpsc::SyncSender<DreamPid>),
+    NameIsBound(AtomIndex, std::sync::mpsc::SyncSender<bool>),
+    Stop,
+}
+
+struct SchedulerHandles {
+    wiring: PgSchedulerWiring,
+    identity_domain: VmIdentityDomain,
+    atom_table: Arc<AtomTable>,
+}
+
+/// A real [`Scheduler`] and its resident Store, constructed, driven, observed,
+/// and dropped on one background thread for as long as this value lives.
 ///
 /// # Why the node needs one
 ///
 /// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-/// host ops and a bare `ProcessTable` with nothing draining it is survivable.
+/// host ops and a bare resident Store with nothing draining it is survivable.
 /// That stops being true with the substrate move
 /// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
 /// each scope gets a real resident pid, which makes scope creation a
@@ -92,31 +107,55 @@ fn runtime() -> tokio::runtime::Runtime {
 ///
 /// The test waits on the host by blocking the test thread
 /// (`runtime.block_on(handle.get_members(..))`), so the test thread cannot also
-/// be the thing calling `run_one`. The table stays reachable from the test
-/// thread through [`Self::lock`], which is what the coordinator's own service
-/// cycle uses.
+/// be the thing calling `run_one`. Typed commands ask the owner thread for
+/// detached observations and distribution batches without lending Scheduler.
 struct PumpedScheduler {
-    scheduler: Arc<Mutex<Scheduler>>,
-    stop: Arc<AtomicBool>,
+    command: Sender<SchedulerCommand>,
+    wiring: PgSchedulerWiring,
+    identity_domain: VmIdentityDomain,
+    atom_table: Arc<AtomTable>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PumpedScheduler {
     fn start() -> Self {
-        let scheduler = Arc::new(Mutex::new(Scheduler::new(
-            AtomTable::default(),
-            BifTable::new(),
-        )));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pump = Arc::clone(&scheduler);
-        let pump_stop = Arc::clone(&stop);
+        let (command, commands) = channel();
+        let (handles_tx, handles_rx) = sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("pg-converge-scheduler-pump".to_owned())
             .spawn(move || {
-                while !pump_stop.load(Ordering::Relaxed) {
-                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+                handles_tx
+                    .send(SchedulerHandles {
+                        wiring: PgSchedulerWiring::from_scheduler(&scheduler),
+                        identity_domain: scheduler.vm_identity_domain().clone(),
+                        atom_table: scheduler.arc_atom_table(),
+                    })
+                    .expect("send pg scheduler handles");
+                loop {
+                    while let Ok(command) = commands.try_recv() {
+                        match command {
+                            SchedulerCommand::ApplyDistAndTake(events, reply) => {
+                                scheduler.apply_dist_events(events);
+                                let _ = reply.send(PendingDistSendBatch::take_from(&mut scheduler));
+                            }
+                            SchedulerCommand::AdmitResident(reply) => {
+                                let pid = scheduler
+                                    .test_admit_resident(dreamvm_process::SpawnOpts::default());
+                                let _ = reply.send(pid);
+                            }
+                            SchedulerCommand::NameIsBound(name, reply) => {
+                                let bound = scheduler.test_with_resident_ops(|residents| {
+                                    residents.whereis_name(&name).is_some()
+                                });
+                                let _ = reply.send(bound);
+                            }
+                            SchedulerCommand::Stop => return,
+                        }
+                    }
+                    let result = scheduler.run_one();
                     // `Drained` is not "nothing left to do" (see `RunResult`),
-                    // it is "nothing runnable right now" -- the reply we are
+                    // it is "nothing runnable right now". The reply we are
                     // waiting for may still be in flight on a tokio worker. So
                     // a drain only stops the spin, it never ends the pump.
                     if matches!(result, RunResult::Drained) {
@@ -125,21 +164,58 @@ impl PumpedScheduler {
                 }
             })
             .expect("pg test scheduler pump thread spawns");
+        let handles = handles_rx.recv().expect("receive pg scheduler handles");
         Self {
-            scheduler,
-            stop,
+            command,
+            wiring: handles.wiring,
+            identity_domain: handles.identity_domain,
+            atom_table: handles.atom_table,
             thread: Some(thread),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Scheduler> {
-        self.scheduler.lock().expect("pg test scheduler mutex")
+    fn wiring(&self) -> PgSchedulerWiring {
+        self.wiring.clone()
+    }
+
+    fn identity_domain(&self) -> VmIdentityDomain {
+        self.identity_domain.clone()
+    }
+
+    fn atom_table(&self) -> Arc<AtomTable> {
+        Arc::clone(&self.atom_table)
+    }
+
+    fn apply_dist_and_take(&self, events: Vec<DistEvent>) -> PendingDistSendBatch {
+        let (reply, reply_rx) = sync_channel(0);
+        self.command
+            .send(SchedulerCommand::ApplyDistAndTake(events, reply))
+            .expect("pg scheduler command lane remains open");
+        reply_rx
+            .recv()
+            .expect("pg scheduler returns its detached dist batch")
+    }
+
+    fn admit_resident(&self) -> DreamPid {
+        let (reply, reply_rx) = sync_channel(0);
+        self.command
+            .send(SchedulerCommand::AdmitResident(reply))
+            .expect("pg scheduler command lane remains open");
+        reply_rx.recv().expect("pg scheduler admits resident")
+    }
+
+    fn name_is_bound(&self, name: AtomIndex) -> bool {
+        let (reply, reply_rx) = sync_channel(0);
+        self.command
+            .send(SchedulerCommand::NameIsBound(name, reply))
+            .expect("pg scheduler command lane remains open");
+        reply_rx.recv().expect("pg scheduler answers name query")
     }
 }
 
 impl Drop for PumpedScheduler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.command.send(SchedulerCommand::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -147,13 +223,12 @@ impl Drop for PumpedScheduler {
 }
 
 /// Everything a DREAM node needs to participate in the pg overlay: the
-/// coordinator, its pumped scheduler (which owns the shared process table and
+/// coordinator, its pumped scheduler (which owns the resident Store and
 /// drives each scope's resident process), and the host handle (for `join` /
 /// `get_members`).
 struct PgNode {
     node: DreamNode,
     sched: PumpedScheduler,
-    atom_table: Arc<AtomTable>,
     handle: PgHostHandle,
     runtime: tokio::runtime::Handle,
     // Shared inbox sender/receiver for chunk-3b inbox-based routing.
@@ -168,28 +243,20 @@ impl PgNode {
     /// The scheduler pump drains the mailbox into `handle_peer_message`. The
     /// outbound leg needs the explicit flush: a scope's `discover` /
     /// `local_data` / `update` is a `HostOp::Send` with a remote `SendDest`,
-    /// so it parks on `ProcessTable::pending_dist_sends` exactly like a BEAM
+    /// so it parks in the owner-local distribution outbox exactly like a BEAM
     /// `!` to a remote pid, and nothing moves it to the wire until someone
-    /// drains that queue. Production drains it inside
+    /// drains that outbox. Production drains it inside
     /// `DreamNode::drive_scheduler_once`; this hand-rolled pump reaches the
     /// same routing through `PendingDistSendBatch` + `flush_dist_send_batch`.
-    /// The claim happens under the scheduler lock and the wire write after it
-    /// is released, so the background pump thread never waits on a socket.
+    /// The scheduler owner claims the batch before the wire write, so the
+    /// background pump thread never waits on a socket.
     async fn pump(&mut self) {
         let _ = self
             .node
             .poll_all(&self.dist_tx)
             .await
             .expect("poll_all drives every peer");
-        let outbound = {
-            let mut sched = self.sched.lock();
-            apply_events_to_table(
-                self.dist_rx.drain(),
-                sched.process_table_mut(),
-                &self.atom_table,
-            );
-            PendingDistSendBatch::take_from(&mut sched)
-        };
+        let outbound = self.sched.apply_dist_and_take(self.dist_rx.drain());
         self.node.flush_dist_send_batch(outbound).await;
     }
 
@@ -203,30 +270,22 @@ impl PgNode {
     /// scope monitors every member it is asked to join, and DREAM answers a
     /// monitor on an unknown pid with an immediate `noproc` DOWN.
     fn local_member(&self, _id: u32) -> DreamPid {
-        self.sched
-            .lock()
-            .process_table_mut()
-            .spawn(dreamvm_process::SpawnOpts::default())
+        self.sched.admit_resident()
     }
 }
 
 /// Build a DREAM node hosting a pg scope: spawn the host task, register the
-/// scope name -> the supervised host process in the shared table, attach the
+/// scope name -> the supervised host process in resident state, attach the
 /// host (handle + outbound receiver) to the coordinator, and enable peer
 /// broadcast. `runtime` is the tokio runtime the host task runs on; this is
 /// called from the sync test body (`spawn_in_domain` block_ons internally).
 fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Handle) -> PgNode {
-    // The scheduler is built first so its own process table is the node's:
-    // its identity domain is the authority the coordinator, the pg host, and
+    // The scheduler is built first so its identity domain is the node's
+    // authority shared by the coordinator, the pg host, and
     // every pid in this test share.
     let sched = PumpedScheduler::start();
-    let (atom_table, identity_domain): (Arc<AtomTable>, VmIdentityDomain) = {
-        let guard = sched.lock();
-        (
-            guard.arc_atom_table(),
-            guard.process_table().identity_domain().clone(),
-        )
-    };
+    let atom_table = sched.atom_table();
+    let identity_domain = sched.identity_domain();
 
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
@@ -243,7 +302,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
         identity_domain.clone(),
         erl_atom(SCOPE),
-        PgSchedulerWiring::from_scheduler(&sched.lock()),
+        sched.wiring(),
         rt.clone(),
     )
     .expect("pg host task spawns");
@@ -258,12 +317,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
         let mut bound = false;
         for _ in 0..500 {
-            if sched
-                .lock()
-                .process_table()
-                .whereis_name(&scope_idx)
-                .is_some()
-            {
+            if sched.name_is_bound(scope_idx.clone()) {
                 bound = true;
                 break;
             }
@@ -279,7 +333,6 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     PgNode {
         node,
         sched,
-        atom_table,
         handle,
         runtime: rt.clone(),
         dist_tx,

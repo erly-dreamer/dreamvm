@@ -129,14 +129,12 @@ fn run_spawn_link_scenario() -> Vec<Term> {
         SpawnOpts::default(),
     );
 
-    {
-        let proc = sched
-            .process_table_mut()
-            .get_mut(&root_pid)
-            .expect("root exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
-        proc.flags.tracer = Some(tracer_pid.clone());
-    }
+    sched
+        .test_with_resident_mut_preserving_membership(&root_pid, |proc| {
+            proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
+            proc.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("root exists");
 
     for _ in 0..200_000 {
         match sched.run_one() {
@@ -149,11 +147,8 @@ fn run_spawn_link_scenario() -> Vec<Term> {
     }
 
     sched
-        .process_table_mut()
-        .get(&tracer_pid)
+        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
         .expect("tracer exists")
-        .inbox
-        .peek_all()
 }
 
 /// Render a term into a compact canonical string for assertion. Concrete pids

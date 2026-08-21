@@ -4,11 +4,11 @@
 //! or transferred to their heir. [`EtsOwnerExitHook`] records the owner's PID
 //! so that [`EtsRegistry::handle_owner_exit`] can be called with it.
 //!
-//! The scheduler holds both an [`EtsRegistry`] and a process table, so it is
-//! responsible for calling `handle_owner_exit` when a process exits and then
-//! delivering the heir-transfer messages via the mailbox API. The hook is a
-//! plain struct carrying the PID rather than a trait object, which keeps this
-//! crate from depending on the process layer.
+//! The scheduler holds both an [`EtsRegistry`] and resident process authority,
+//! so it is responsible for calling `handle_owner_exit` when a process exits
+//! and then delivering the heir-transfer messages via the mailbox API. The
+//! hook is a plain struct carrying the PID rather than a trait object, which
+//! keeps this crate from depending on the process layer.
 
 use dreamvm_term::Pid;
 

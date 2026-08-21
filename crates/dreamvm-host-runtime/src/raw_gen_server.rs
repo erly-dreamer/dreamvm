@@ -141,7 +141,7 @@ impl<'a> Context<'a> {
             op,
         )?;
         let mut lifetime = self.lifetime.subscribe();
-        let exit_route = self.host_op_tx.exit_route(self.service_pid);
+        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
         crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
             let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
             tokio::select! {
@@ -215,7 +215,7 @@ impl<'a> Context<'a> {
             }
         };
         let mut lifetime = self.lifetime.subscribe();
-        let exit_route = self.host_op_tx.exit_route(self.service_pid);
+        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
         crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
             let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
             tokio::select! {
@@ -1043,7 +1043,14 @@ mod context_tests {
     #[cfg(feature = "beam")]
     #[test]
     fn raw_blocking_work_is_cancelled_with_its_service_router() {
-        let (router, _rx) = router_on("raw-blocking@local");
+        let runtime = tokio::runtime::Runtime::new().expect("raw context test runtime");
+        let mut scheduler = dreamvm_sched::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let service_pid = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
+        let mut router = ReplyRouter::from_scheduler(&scheduler, runtime.handle());
+        router.bind_pid(&service_pid.to_erly());
         let (started_tx, started_rx) = mpsc::channel();
         let (cancelled_tx, cancelled_rx) = mpsc::channel();
         {
@@ -1070,6 +1077,7 @@ mod context_tests {
         cancelled_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("service teardown cancels its worker");
+        scheduler.terminate_process(&service_pid, dreamvm_process::ExitReason::Normal);
     }
 
     // Keep distributed test nodes distinct: the nested-payload regression

@@ -192,17 +192,20 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
         },
         SpawnOpts::default(),
     );
-    if trap_exit && let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.flags.trap_exit = true;
+    if trap_exit {
+        sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+            process.flags.trap_exit = true;
+        });
     }
 
     let mut parked = false;
     for _ in 0..200 {
         let _ = sched.run_one();
         if sched
-            .process_table()
-            .get(&victim)
-            .is_some_and(|p| p.status == ProcessStatus::TrapWaiting)
+            .test_with_resident(&victim, |process| {
+                process.status == ProcessStatus::TrapWaiting
+            })
+            .unwrap_or(false)
         {
             parked = true;
             break;
@@ -215,7 +218,7 @@ fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
 /// A table-resident peer with no interpreter task: it never runs, so anything
 /// delivered to it stays in its signal queue where the test can read it.
 fn quiet_peer(sched: &mut Scheduler) -> Pid {
-    sched.process_table_mut().spawn(SpawnOpts::default())
+    sched.test_admit_resident(SpawnOpts::default())
 }
 
 fn atom_term(sched: &Scheduler, name: &str) -> Term {
@@ -235,23 +238,19 @@ fn fatal_exit(sched: &Scheduler, from: u32, reason: &str) -> Signal {
 
 fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
     sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_ref([id, 0, 0])
         .expect("valid local reference")
 }
 
 /// The reason of the first `Signal::Down` queued for `observer` under `mref`.
 fn queued_down_reason(sched: &Scheduler, observer: &Pid, mref: &Ref) -> Option<Term> {
-    sched
-        .process_table()
-        .get(observer)?
-        .inbox
-        .signal_iter()
-        .find_map(|signal| match signal {
+    sched.test_with_resident(observer, |process| {
+        process.inbox.signal_iter().find_map(|signal| match signal {
             Signal::Down { ref_id, reason, .. } if ref_id == mref => Some(reason.clone()),
             _ => None,
         })
+    })?
 }
 
 fn atom_name(term: &Term) -> String {
@@ -265,8 +264,11 @@ fn atom_name(term: &Term) -> String {
 /// it ever received the victim's continuation message.
 fn drive_and_watch(sched: &mut Scheduler, watcher: &Pid) -> bool {
     for _ in 0..400 {
-        if let Some(p) = sched.process_table().get(watcher)
-            && (p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting))
+        if sched
+            .test_with_resident(watcher, |process| {
+                process.inbox.message_len() > 0 || !matches!(process.status, ProcessStatus::Waiting)
+            })
+            .unwrap_or(false)
         {
             return true;
         }
@@ -275,9 +277,10 @@ fn drive_and_watch(sched: &mut Scheduler, watcher: &Pid) -> bool {
         }
     }
     sched
-        .process_table()
-        .get(watcher)
-        .is_some_and(|p| p.inbox.message_len() > 0 || !matches!(p.status, ProcessStatus::Waiting))
+        .test_with_resident(watcher, |process| {
+            process.inbox.message_len() > 0 || !matches!(process.status, ProcessStatus::Waiting)
+        })
+        .unwrap_or(false)
 }
 
 /// A `Signal::Monitor` that arrives BEFORE the fatal exit is a real monitor by
@@ -292,14 +295,14 @@ fn a_monitor_queued_ahead_of_a_fatal_exit_still_answers_its_observer() {
     let mref = mint_ref(&sched, 41);
 
     let exit = fatal_exit(&sched, 901, "die");
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::Monitor {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
             registered_name: None,
         });
-        p.push_signal(exit);
-    }
+        process.push_signal(exit);
+    });
     sched.wake_for_signal(victim.clone());
 
     let reason = queued_down_reason(&sched, &observer, &mref).expect(
@@ -325,14 +328,14 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
     let mref = mint_ref(&sched, 42);
 
     let exit = fatal_exit(&sched, 902, "die");
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(exit);
-        p.push_signal(Signal::Monitor {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(exit);
+        process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
             registered_name: None,
         });
-    }
+    });
     sched.wake_for_signal(victim.clone());
 
     let reason = queued_down_reason(&sched, &observer, &mref)
@@ -352,28 +355,26 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
     let linker = quiet_peer(&mut sched);
 
     let exit = fatal_exit(&sched, 903, "die");
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::Link {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Link {
             from: linker.clone(),
         });
-        p.push_signal(exit);
-    }
+        process.push_signal(exit);
+    });
     sched.wake_for_signal(victim.clone());
 
     let reason = sched
-        .process_table()
-        .get(&linker)
-        .expect("the linker is still alive")
-        .inbox
-        .signal_iter()
-        .find_map(|signal| match signal {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(term),
-                link_exit: true,
-                ..
-            } => Some(term.clone()),
-            _ => None,
+        .test_with_resident(&linker, |process| {
+            process.inbox.signal_iter().find_map(|signal| match signal {
+                Signal::Exit {
+                    reason: ExitReason::Abnormal(term),
+                    link_exit: true,
+                    ..
+                } => Some(term.clone()),
+                _ => None,
+            })
         })
+        .expect("the linker is still alive")
         .expect(
             "the linker must be told: a link request queued ahead of the fatal exit was \
              destroyed by the trap-interrupt drain, so the linker holds a half-link to a \
@@ -396,23 +397,24 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
     let unlinker = quiet_peer(&mut sched);
 
     let exit = fatal_exit(&sched, 904, "die");
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::Unlink {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Unlink {
             from: unlinker.clone(),
             id: 4242,
         });
-        p.push_signal(exit);
-    }
+        process.push_signal(exit);
+    });
     sched.wake_for_signal(victim.clone());
 
     assert!(
         sched
-            .process_table()
-            .get(&unlinker)
-            .expect("the unlinker is still alive")
-            .inbox
-            .signal_iter()
-            .any(|signal| matches!(signal, Signal::UnlinkAck { id: 4242, .. })),
+            .test_with_resident(&unlinker, |process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .any(|signal| matches!(signal, Signal::UnlinkAck { id: 4242, .. }))
+            })
+            .expect("the unlinker is still alive"),
         "the unlink acknowledgement must still be sent: destroying the request leaves the \
          unlinker's `links_unlinking` entry pending forever"
     );
@@ -426,29 +428,32 @@ fn an_unlink_queued_ahead_of_a_fatal_exit_is_still_acknowledged() {
 fn a_port_exit_to_a_parked_non_trapping_owner_is_fatal() {
     let (mut sched, victim, watcher) = park_a_victim(false);
     let port = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(77)
         .expect("valid local port");
     let badsig = atom_term(&sched, "badsig");
 
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::PortExit {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::PortExit {
             from: port,
             reason: ExitReason::Abnormal(badsig),
         });
-    }
+    });
     sched.wake_for_signal(victim.clone());
 
     // Read the disposition AT THE SIGNAL, before anything is driven: the port
     // exit must have ended the owner here. A resumed owner would run to the end
     // of `run/1` and exit `normal`, which looks the same afterwards.
-    let status = sched.process_table().get(&victim).map(|p| p.status.clone());
+    let status = sched.test_with_resident(&victim, |process| process.status.clone());
     assert!(
         sched
-            .process_table()
-            .get(&victim)
-            .is_none_or(|p| matches!(p.status, ProcessStatus::Exited | ProcessStatus::Exiting(_))),
+            .test_with_resident(&victim, |process| {
+                matches!(
+                    process.status,
+                    ProcessStatus::Exited | ProcessStatus::Exiting(_)
+                )
+            })
+            .unwrap_or(true),
         "an abnormal port exit must terminate its non-trapping owner where it stands, not \
          resume it; status at the signal was {status:?}"
     );
@@ -468,23 +473,22 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
     let observer = quiet_peer(&mut sched);
     let mref = mint_ref(&sched, 43);
     let port = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(79)
         .expect("valid local port");
     let badsig = atom_term(&sched, "badsig");
 
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::Monitor {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Monitor {
             ref_id: mref.clone(),
             by: observer.clone(),
             registered_name: None,
         });
-        p.push_signal(Signal::PortExit {
+        process.push_signal(Signal::PortExit {
             from: port,
             reason: ExitReason::Abnormal(badsig),
         });
-    }
+    });
     sched.wake_for_signal(victim.clone());
 
     let reason = queued_down_reason(&sched, &observer, &mref)
@@ -504,18 +508,17 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
 fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
     let (mut sched, victim, watcher) = park_a_victim(true);
     let port = sched
-        .process_table()
-        .identity_domain()
+        .vm_identity_domain()
         .mint_port(78)
         .expect("valid local port");
     let badsig = atom_term(&sched, "badsig");
 
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::PortExit {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::PortExit {
             from: port,
             reason: ExitReason::Abnormal(badsig),
         });
-    }
+    });
     sched.wake_for_signal(victim.clone());
 
     assert!(
@@ -524,18 +527,19 @@ fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
          `{{'EXIT', Port, badsig}}` message when the operation completes"
     );
     assert_eq!(
-        sched.process_table().get(&victim).map(|p| p.status.clone()),
+        sched.test_with_resident(&victim, |process| process.status.clone()),
         Some(ProcessStatus::TrapWaiting),
         "a trapped port exit must not interrupt the parked operation"
     );
     assert!(
         sched
-            .process_table()
-            .get(&victim)
-            .expect("the trapping owner survives")
-            .inbox
-            .signal_iter()
-            .any(|signal| matches!(signal, Signal::PortExit { .. })),
+            .test_with_resident(&victim, |process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .any(|signal| matches!(signal, Signal::PortExit { .. }))
+            })
+            .expect("the trapping owner survives"),
         "the port exit stays queued behind the in-flight operation"
     );
 }
@@ -546,8 +550,8 @@ fn a_port_exit_to_a_parked_trapping_owner_leaves_it_parked() {
 #[test]
 fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
     let (mut sched, victim, watcher) = park_a_victim(false);
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::Exit {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::Exit {
             from: sender_pid(905),
             reason: ExitReason::Kill,
             link_exit: false,
@@ -555,7 +559,7 @@ fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
             trace_token: None,
             priority: false,
         });
-    }
+    });
     sched.wake_for_signal(victim.clone());
 
     assert!(
@@ -564,9 +568,13 @@ fn a_fatal_exit_still_kills_the_parked_victim_without_a_continuation() {
     );
     assert!(
         sched
-            .process_table()
-            .get(&victim)
-            .is_none_or(|p| matches!(p.status, ProcessStatus::Exited | ProcessStatus::Exiting(_))),
+            .test_with_resident(&victim, |process| {
+                matches!(
+                    process.status,
+                    ProcessStatus::Exited | ProcessStatus::Exiting(_)
+                )
+            })
+            .unwrap_or(true),
         "an unconditional kill terminates the trap-parked victim"
     );
 }
@@ -585,31 +593,33 @@ fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
     let request_id = mint_ref(&sched, 44);
 
     let exit = fatal_exit(&sched, 906, "die");
-    if let Some(p) = sched.process_table_mut().get_mut(&victim) {
-        p.push_signal(Signal::SystemTask {
+    sched.test_with_resident_mut_preserving_membership(&victim, |process| {
+        process.push_signal(Signal::SystemTask {
             request_id: Term::reference(request_id),
             requester: requester.clone(),
             kind: SystemTaskKind::GarbageCollect {
                 mode: GcRequest::Major,
             },
         });
-        p.push_signal(exit);
-    }
+        process.push_signal(exit);
+    });
     sched.wake_for_signal(victim.clone());
 
     let answered = sched
-        .process_table()
-        .get(&requester)
-        .expect("the requester is still alive")
-        .inbox
-        .peek_all()
-        .iter()
-        .any(|message| match message.view() {
-            ReprView::Tuple(fields) if fields.len() == 3 => {
-                atom_name(&fields[0]) == "garbage_collect" && atom_name(&fields[2]) == "false"
-            }
-            _ => false,
-        });
+        .test_with_resident(&requester, |process| {
+            process
+                .inbox
+                .peek_all()
+                .iter()
+                .any(|message| match message.view() {
+                    ReprView::Tuple(fields) if fields.len() == 3 => {
+                        atom_name(&fields[0]) == "garbage_collect"
+                            && atom_name(&fields[2]) == "false"
+                    }
+                    _ => false,
+                })
+        })
+        .expect("the requester is still alive");
     assert!(
         answered,
         "the requester must be told its system task will not run"

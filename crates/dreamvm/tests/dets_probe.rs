@@ -126,22 +126,6 @@ fn dets_open_insert_lookup_close() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    for ebin in &otp_ebins {
-        sched.code_path_mut().add_pathz(ebin.clone());
-    }
-
-    // Preload the dets_probe fixture so dets_probe:run/0 is callable.
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dets_probe");
-    preload_bytes(&mut sched, "dets_probe", probe_bytes);
-
-    // Build the packed kernel descriptor off the code path.  The same shape
-    // that `daemon_cmd::run_start_apps` synthesizes at boot.
-    let atoms = sched.arc_atom_table();
-    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for the dets probe");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
-
     // Full boot sequence:
     //   1. Start application_controller (real OTP gen_server -- registers
     //      itself as `application_controller`, creates `ac_tab`).
@@ -149,35 +133,6 @@ fn dets_open_insert_lookup_close() {
     //   3. ensure_all_started(kernel) -- starts kernel_sup, which starts
     //      kernel_safe_sup as its last normal-mode child.
     //   4. dets_probe:run/0 -- exercises open_file/insert/lookup/close.
-    let script = BootScript {
-        name: "dets_probe".into(),
-        version: "1.0".into(),
-        instructions: vec![
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("application_controller"),
-                module: atom("application_controller"),
-                function: atom("start"),
-                args: vec![packed_kernel],
-            }),
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("logger"),
-                module: atom("logger_server"),
-                function: atom("start_link"),
-                args: vec![],
-            }),
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("application"),
-                function: atom("ensure_all_started"),
-                args: vec![EtfTerm::Atom(atom("kernel"))],
-            }),
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("dets_probe"),
-                function: atom("run"),
-                args: vec![],
-            }),
-        ],
-    };
-
     // Build a multi-thread tokio runtime so `prim_file:pwrite` and
     // `prim_file:pread` async BIFs can spawn their blocking tasks.
     // The boot-executor thread enters the runtime handle so
@@ -194,6 +149,47 @@ fn dets_open_insert_lookup_close() {
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
                 let _guard = handle.enter();
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                for ebin in &otp_ebins {
+                    sched.code_path_mut().add_pathz(ebin.clone());
+                }
+                preload_bytes(
+                    &mut sched,
+                    "dets_probe",
+                    dreamvm_test_fixtures::fixture_bytes("dets_probe"),
+                );
+                let atoms = sched.arc_atom_table();
+                let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                    .expect("kernel.app must be on the code path for the dets probe");
+                let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+                let script = BootScript {
+                    name: "dets_probe".into(),
+                    version: "1.0".into(),
+                    instructions: vec![
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("application_controller"),
+                            module: atom("application_controller"),
+                            function: atom("start"),
+                            args: vec![packed_kernel],
+                        }),
+                        BootInstruction::KernelProcess(KernelProcessEntry {
+                            name: atom("logger"),
+                            module: atom("logger_server"),
+                            function: atom("start_link"),
+                            args: vec![],
+                        }),
+                        BootInstruction::Apply(ApplyEntry {
+                            module: atom("application"),
+                            function: atom("ensure_all_started"),
+                            args: vec![EtfTerm::Atom(atom("kernel"))],
+                        }),
+                        BootInstruction::Apply(ApplyEntry {
+                            module: atom("dets_probe"),
+                            function: atom("run"),
+                            args: vec![],
+                        }),
+                    ],
+                };
                 BootExecutor::new(&mut sched).run(&script)
             })
             .expect("spawn dets probe thread")

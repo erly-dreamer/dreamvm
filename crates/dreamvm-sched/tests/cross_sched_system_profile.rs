@@ -1,8 +1,8 @@
 //! Cross-scheduler delivery for `erlang:system_profile/2` events.
 //!
 //! A system profiler is node-wide, while each scheduler owns a separate
-//! `ProcessTable`. The emitter therefore has to route profile messages to the
-//! profiler's current owner. A local-table send silently loses every event
+//! ResidentStore. The emitter therefore has to route profile messages to the
+//! profiler's fixed owner. An owner-local send silently loses every event
 //! produced by a sibling scheduler.
 //!
 //! This test uses two real `.beam` fixtures over a two-scheduler set with
@@ -125,19 +125,15 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(
-            schedulers[PROFILER_SCHED].process_table_mut(),
-            None,
-        );
+    schedulers[PROFILER_SCHED].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             Term::pid(profiler.clone()),
             profile_options(),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("register the system profiler");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let spin = schedulers[WORKER_SCHED]
@@ -171,19 +167,15 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     assert!(worker_exited, "the real-BEAM profile worker must exit");
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    {
-        let mut resident_ops = dreamvm_process::ResidentOps::bind(
-            schedulers[PROFILER_SCHED].process_table_mut(),
-            None,
-        );
+    schedulers[PROFILER_SCHED].test_with_resident_ops(|resident_ops| {
         dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
             &profiler,
             atom("undefined"),
             Term::nil(),
-            &mut resident_ops,
+            resident_ops,
         )
         .expect("clear the system profiler");
-    }
+    });
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // Drain scheduler 1's cross-scheduler inbox. `stuck/0` has no receive
@@ -195,11 +187,8 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
 
     let messages = schedulers[PROFILER_SCHED]
-        .process_table()
-        .get(&profiler)
-        .expect("profiler remains parked")
-        .inbox
-        .peek_all();
+        .test_with_resident(&profiler, |process| process.inbox.peek_all())
+        .expect("profiler remains parked");
     assert!(
         messages
             .iter()

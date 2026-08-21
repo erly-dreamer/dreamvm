@@ -117,7 +117,7 @@ fn phase3_daemon_env_seed_after_ac() {
 
     // Confirm AC is registered (sanity: AC started successfully).
     let ac_name = atoms.intern("application_controller").expect("atom");
-    let ac_pid = match sched.process_table().whereis_name(&ac_name) {
+    let ac_pid = match sched.test_with_resident_ops(|residents| residents.whereis_name(&ac_name)) {
         Some(RegName::Pid(p)) => p,
         other => {
             panic!("application_controller must be registered after kernelProcess; got {other:?}")

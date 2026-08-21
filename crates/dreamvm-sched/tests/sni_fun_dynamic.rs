@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -57,7 +58,10 @@ make_sni_fun(CertA, KeyA) ->
 ";
 
 fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
+    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()?;
     erlc.is_file().then_some(erlc)
 }
 
@@ -111,26 +115,6 @@ fn etf_charlist(s: &str) -> EtfTerm {
     EtfTerm::List {
         elements: s.chars().map(|c| EtfTerm::SmallInteger(c as u8)).collect(),
         tail: Box::new(EtfTerm::Nil),
-    }
-}
-
-/// Pump the scheduler while awaiting `fut`, so a native-callback apply (the
-/// `sni_fun` on the VM) resolves. Mirrors the custom-epmd test's `drive`.
-async fn drive<F: std::future::Future>(scheduler: &mut Scheduler, fut: F) -> F::Output {
-    tokio::pin!(fut);
-    loop {
-        tokio::task::block_in_place(|| {
-            for _ in 0..256 {
-                if matches!(scheduler.run_one(), RunResult::Drained) {
-                    break;
-                }
-            }
-        });
-        tokio::select! {
-            biased;
-            out = &mut fut => return out,
-            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-        }
     }
 }
 
@@ -251,19 +235,15 @@ async fn client_served_cert(port: u16, sni: &'static str) -> Vec<u8> {
 /// drives the handshake for one inbound `sni` connection, and return the leaf
 /// cert the client saw.
 async fn one_round(
-    sched: &mut Scheduler,
     cell: &TlsListenerCell,
     sni_state: &SniFunState,
     handle: &NativeCallbackHandle,
+    io_accounting: &Arc<dreamvm_resources::io_accounting::IoAccounting>,
     port: u16,
     sni: &'static str,
 ) -> Vec<u8> {
-    let io_accounting = sched.io_accounting();
     let (accept_res, served) = tokio::join!(
-        drive(
-            sched,
-            tls_listener_accept_sni(cell, sni_state, handle, io_accounting)
-        ),
+        tls_listener_accept_sni(cell, sni_state, handle, io_accounting.clone()),
         client_served_cert(port, sni),
     );
     accept_res.expect("server-side accept + handshake must succeed");
@@ -294,21 +274,39 @@ async fn sni_fun_selects_cert_per_client_hello_on_the_vm() {
         def_ck.key_pair.serialize_der(),
     ));
 
-    let mut sched = scheduler_with_probe(&dir, &erlc);
+    let sched = scheduler_with_probe(&dir, &erlc);
     let handle = sched.native_callback_handle();
+    let io_accounting = sched.io_accounting();
+
+    // Tokio may move this test future after any await. Move the still-unclaimed
+    // scheduler onto one dedicated owner thread before its first slot, then
+    // keep apply, close, and drop on that thread for the full test.
+    let stop = Arc::new(AtomicBool::new(false));
+    let pump = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut sched = sched;
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..256 {
+                    if matches!(sched.run_one(), RunResult::Drained) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
 
     // Obtain the live sni_fun closure from the VM as an ETF fun value:
     // make_sni_fun(CertAPath, KeyAPath). Pumped so the apply resolves.
-    let fun = drive(
-        &mut sched,
-        handle.apply(
+    let fun = handle
+        .apply(
             atom("sni_probe"),
             atom("make_sni_fun"),
             vec![etf_charlist(&cert_a_path), etf_charlist(&key_a_path)],
-        ),
-    )
-    .await
-    .expect("make_sni_fun must apply");
+        )
+        .await
+        .expect("make_sni_fun must apply");
     assert!(
         matches!(fun, EtfTerm::NewFun(_)),
         "make_sni_fun/2 must yield a NEW_FUN_EXT closure, got {fun:?}"
@@ -329,7 +327,15 @@ async fn sni_fun_selects_cert_per_client_hello_on_the_vm() {
 
     // Round 1: SNI "sni-a.test" -> the fun runs on the VM, returns cert A opts,
     // and cert A is served.
-    let served_a = one_round(&mut sched, &cell, &sni_state, &handle, port, "sni-a.test").await;
+    let served_a = one_round(
+        &cell,
+        &sni_state,
+        &handle,
+        &io_accounting,
+        port,
+        "sni-a.test",
+    )
+    .await;
     assert_eq!(
         served_a, cert_a_der,
         "the fun-chosen cert A must be served for SNI sni-a.test"
@@ -337,8 +343,15 @@ async fn sni_fun_selects_cert_per_client_hello_on_the_vm() {
 
     // Round 2: SNI "other.test" -> the fun returns `undefined` -> the listener
     // default cert is served (the OTP `undefined` fallback), NOT cert A.
-    let served_default =
-        one_round(&mut sched, &cell, &sni_state, &handle, port, "other.test").await;
+    let served_default = one_round(
+        &cell,
+        &sni_state,
+        &handle,
+        &io_accounting,
+        port,
+        "other.test",
+    )
+    .await;
     assert_eq!(
         served_default, def_der,
         "an unrecognised SNI must fall back to the listener default cert"
@@ -348,5 +361,7 @@ async fn sni_fun_selects_cert_per_client_hello_on_the_vm() {
         "the undefined fallback must NOT serve cert A"
     );
 
+    stop.store(true, Ordering::Relaxed);
+    pump.join().expect("scheduler owner thread joins");
     let _ = std::fs::remove_dir_all(&dir);
 }

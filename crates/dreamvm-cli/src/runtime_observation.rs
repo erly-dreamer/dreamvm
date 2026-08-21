@@ -14,7 +14,6 @@ use dreamvm_interp::map_update_observation::{
 };
 use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
-use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
 use dreamvm_sched::runtime_observation::{
     GcObservationSnapshot, RunningProcessGcRootSnapshot, SocketListConstructionCounts,
     take_gc_observation, take_socket_list_construction_counts,
@@ -28,7 +27,6 @@ pub(crate) const OUTPUT_PATH_ENV: &str = "DREAMVM_PERF_RUNTIME_JSON";
 
 /// One scheduler thread's snapshots, captured after its drive loop stops.
 pub(crate) struct StoppedRuntimeObservation {
-    fast_resume: FastResumeSnapshot,
     scheduler_work: SchedulerWorkSnapshot,
     message_path: MessageSnapshot,
     garbage_collection: GcObservationSnapshot,
@@ -46,7 +44,6 @@ impl StoppedRuntimeObservation {
     /// storage after joining it.
     pub(crate) fn capture(scheduler: &Scheduler) -> Self {
         Self {
-            fast_resume: scheduler.fast_resume_observation(),
             scheduler_work: scheduler.scheduler_work_observation(),
             message_path: scheduler.message_observation(),
             garbage_collection: take_gc_observation(),
@@ -62,7 +59,6 @@ impl StoppedRuntimeObservation {
 struct RuntimeObservationReport {
     schema: &'static str,
     scheduler_count: usize,
-    fast_resume: FastResumeReport,
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
@@ -77,7 +73,6 @@ struct RuntimeObservationReport {
 #[derive(Debug, Serialize)]
 struct SchedulerObservationReport {
     scheduler_index: usize,
-    fast_resume: FastResumeReport,
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
@@ -88,20 +83,9 @@ struct SchedulerObservationReport {
 }
 
 #[derive(Debug, Serialize)]
-struct FastResumeReport {
-    attempts: u64,
-    accepts: u64,
-    declines: u64,
-    decline_reasons: BTreeMap<&'static str, u64>,
-}
-
-#[derive(Debug, Serialize)]
 struct SchedulerWorkReport {
     useful_process_slots: u64,
     normal_process_slots: u64,
-    inline_process_slots: u64,
-    run_queue_dequeues: u64,
-    empty_run_queue_polls: u64,
     park_attempts: u64,
     cross_home_process_signals: u64,
 }
@@ -245,40 +229,6 @@ struct CodeServiceOperationReport {
     max_code_server_lock_wait_ns: u64,
 }
 
-fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
-    match reason {
-        FastResumeDeclineReason::RunnableProcess => "runnable_process",
-        FastResumeDeclineReason::ContinuationBurstLimit => "continuation_burst_limit",
-        FastResumeDeclineReason::HaltDrain => "halt_drain",
-        FastResumeDeclineReason::PendingHalt => "pending_halt",
-        FastResumeDeclineReason::VmHalt => "vm_halt",
-        FastResumeDeclineReason::NativeFinalizer => "native_finalizer",
-        FastResumeDeclineReason::DueTimer => "due_timer",
-        FastResumeDeclineReason::StagedWakeup => "staged_wakeup",
-        FastResumeDeclineReason::PendingTrap => "pending_trap",
-        FastResumeDeclineReason::PendingSignalArm => "pending_signal_arm",
-        FastResumeDeclineReason::RegisteredSocket => "registered_socket",
-        FastResumeDeclineReason::NativeMessageDelivery => "native_message_delivery",
-        FastResumeDeclineReason::PendingPortMessage => "pending_port_message",
-        FastResumeDeclineReason::IpTracer => "ip_tracer",
-        FastResumeDeclineReason::OpenPort => "open_port",
-        FastResumeDeclineReason::RustHost => "rust_host",
-        FastResumeDeclineReason::FileDeviceService => "file_device_service",
-        FastResumeDeclineReason::ApplyResultRoute => "apply_result_route",
-        FastResumeDeclineReason::DistributionInbox => "distribution_inbox",
-        FastResumeDeclineReason::SchedulerInbox => "scheduler_inbox",
-        FastResumeDeclineReason::AutoloadCompletion => "autoload_completion",
-        FastResumeDeclineReason::CodeOperationInbox => "code_operation_inbox",
-        FastResumeDeclineReason::OsSignal => "os_signal",
-        FastResumeDeclineReason::ModuleTrace => "module_trace",
-        FastResumeDeclineReason::CodeOperation => "code_operation",
-        FastResumeDeclineReason::MicrostateAccounting => "microstate_accounting",
-        FastResumeDeclineReason::SchedulerWallTime => "scheduler_wall_time",
-        FastResumeDeclineReason::SystemProfile => "system_profile",
-        FastResumeDeclineReason::SystemMonitor => "system_monitor",
-    }
-}
-
 fn mailbox_state_name(state: MailboxTargetState) -> &'static str {
     match state {
         MailboxTargetState::Created => "created",
@@ -294,34 +244,10 @@ fn mailbox_state_name(state: MailboxTargetState) -> &'static str {
     }
 }
 
-fn fast_resume_report(snapshot: FastResumeSnapshot) -> FastResumeReport {
-    let declines = snapshot.declined();
-    assert_eq!(
-        snapshot.attempts(),
-        snapshot
-            .accepts()
-            .checked_add(declines)
-            .expect("fast-resume accounting overflow"),
-        "fast-resume attempts must equal accepts plus declines"
-    );
-    FastResumeReport {
-        attempts: snapshot.attempts(),
-        accepts: snapshot.accepts(),
-        declines,
-        decline_reasons: FastResumeDeclineReason::ALL
-            .into_iter()
-            .map(|reason| (decline_reason_name(reason), snapshot.declines(reason)))
-            .collect(),
-    }
-}
-
 fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport {
     SchedulerWorkReport {
         useful_process_slots: snapshot.useful_process_slots(),
         normal_process_slots: snapshot.normal_process_slots(),
-        inline_process_slots: snapshot.inline_process_slots(),
-        run_queue_dequeues: snapshot.run_queue_dequeues(),
-        empty_run_queue_polls: snapshot.empty_run_queue_polls(),
         park_attempts: snapshot.park_attempts(),
         cross_home_process_signals: snapshot.cross_home_process_signals(),
     }
@@ -647,7 +573,6 @@ fn report_from_snapshots_and_code_service(
         "runtime output requires one stopped snapshot per scheduler"
     );
 
-    let mut fast_resume = FastResumeSnapshot::default();
     let mut scheduler_work = SchedulerWorkSnapshot::default();
     let mut message_path = MessageSnapshot::default();
     let mut garbage_collection = GcObservationSnapshot::default();
@@ -656,7 +581,6 @@ fn report_from_snapshots_and_code_service(
     let mut running_process_gc_roots = RunningProcessGcRootSnapshot::default();
     let mut map_updates = MapUpdateObservationSnapshot::default();
     for snapshot in snapshots {
-        fast_resume.merge_from(snapshot.fast_resume);
         scheduler_work.merge_from(snapshot.scheduler_work);
         message_path.merge_from(snapshot.message_path);
         garbage_collection.merge_from(snapshot.garbage_collection);
@@ -671,7 +595,6 @@ fn report_from_snapshots_and_code_service(
         .enumerate()
         .map(|(scheduler_index, snapshot)| SchedulerObservationReport {
             scheduler_index,
-            fast_resume: fast_resume_report(snapshot.fast_resume),
             scheduler_work: scheduler_work_report(snapshot.scheduler_work),
             message_path: message_path_report(snapshot.message_path),
             garbage_collection: garbage_collection_report(snapshot.garbage_collection),
@@ -689,7 +612,6 @@ fn report_from_snapshots_and_code_service(
     RuntimeObservationReport {
         schema: "dreamvm-runtime-observation-v1",
         scheduler_count,
-        fast_resume: fast_resume_report(fast_resume),
         scheduler_work: scheduler_work_report(scheduler_work),
         message_path: message_path_report(message_path),
         garbage_collection: garbage_collection_report(garbage_collection),
@@ -764,7 +686,6 @@ mod tests {
 
     fn empty_snapshot() -> StoppedRuntimeObservation {
         StoppedRuntimeObservation {
-            fast_resume: FastResumeSnapshot::default(),
             scheduler_work: SchedulerWorkSnapshot::default(),
             message_path: MessageSnapshot::default(),
             garbage_collection: GcObservationSnapshot::default(),
@@ -811,7 +732,6 @@ mod tests {
         assert_eq!(schedulers.len(), 2);
         assert_eq!(schedulers[0]["scheduler_index"], 0);
         assert_eq!(schedulers[1]["scheduler_index"], 1);
-        assert_eq!(value["fast_resume"]["attempts"], 0);
         assert_eq!(value["scheduler_work"]["useful_process_slots"], 0);
         assert_eq!(value["message_path"]["local_delivery_attempts"], 0);
         assert_eq!(value["message_path"]["alias_stage_attempts"], 0);
@@ -867,17 +787,6 @@ mod tests {
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
         assert_eq!(
             schedulers[1]["socket_list_construction"]["list_cells_constructed"],
-            0
-        );
-        assert_eq!(
-            value["fast_resume"]["decline_reasons"]
-                .as_object()
-                .unwrap()
-                .len(),
-            FastResumeDeclineReason::ALL.len()
-        );
-        assert_eq!(
-            value["fast_resume"]["decline_reasons"]["file_device_service"],
             0
         );
         assert_eq!(

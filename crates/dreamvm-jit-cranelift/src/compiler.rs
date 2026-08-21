@@ -19742,9 +19742,9 @@ fn native_stack_headroom_low() -> bool {
 
 /// Fairness backstop for the native-resume batch loops (#25): the maximum
 /// number of uninterrupted continuation slots before a mandatory unwind, even
-/// when every world-quiet check keeps passing. Mirrors the scheduler-side
-/// `dreamvm_sched::run_loop::SAME_PROCESS_CONTINUATION_BURST` so the JIT-side
-/// in-region batching and the scheduler-side R2 continuation share one bound.
+/// when every world-quiet check keeps passing. The scheduler continuation
+/// surface is retired; this local defensive cap remains so unsafe-JIT batching
+/// stays bounded if an exact Store-selected quiet projection is introduced.
 #[cfg(feature = "unsafe-jit")]
 const NATIVE_RESUME_CONTINUATION_BURST: u32 = 512;
 
@@ -19762,8 +19762,8 @@ const NATIVE_RESUME_CONTINUATION_BURST: u32 = 512;
 ///   through the ctx the interp holds (`fast_resume_ctx_quiet`); a `None` ctx
 ///   (bench / standalone) never batches;
 /// - scheduler-only facts (run queue, cross-scheduler inboxes, host routes,
-///   halt drain/cell, observability): read through the installed
-///   [`dreamvm_interp::FastResumeProbe`].
+///   halt drain/cell, observability): currently force an unwind through the
+///   conservative scheduler quiet check.
 #[cfg(feature = "unsafe-jit")]
 #[inline]
 fn native_resume_world_quiet(
@@ -19796,8 +19796,9 @@ fn native_resume_world_quiet(
     if !ctx.fast_resume_ctx_quiet() {
         return false;
     }
-    // scheduler-only facts (constraints 1/2): run queue empty, inboxes idle, no
-    // observer active. `false` when no probe is installed.
+    // Scheduler-only facts (constraints 1/2): run queue empty, inboxes idle,
+    // and no observer active. The conservative check returns false until an
+    // exact Store-selected projection exists.
     dreamvm_interp::fast_resume_scheduler_quiet()
 }
 

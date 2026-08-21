@@ -98,12 +98,8 @@ impl RunningProcessGcRootSnapshot {
         self.y_stack_root_slots = self
             .y_stack_root_slots
             .saturating_add(other.y_stack_root_slots);
-        self.other_root_slots = self
-            .other_root_slots
-            .saturating_add(other.other_root_slots);
-        self.max_x_register_extent = self
-            .max_x_register_extent
-            .max(other.max_x_register_extent);
+        self.other_root_slots = self.other_root_slots.saturating_add(other.other_root_slots);
+        self.max_x_register_extent = self.max_x_register_extent.max(other.max_x_register_extent);
         self.max_y_stack_extent = self.max_y_stack_extent.max(other.max_y_stack_extent);
         self.category_seal_enumerations = self
             .category_seal_enumerations
@@ -117,9 +113,7 @@ impl RunningProcessGcRootSnapshot {
         self.inbox_front_slots = self
             .inbox_front_slots
             .saturating_add(other.inbox_front_slots);
-        self.inbox_back_slots = self
-            .inbox_back_slots
-            .saturating_add(other.inbox_back_slots);
+        self.inbox_back_slots = self.inbox_back_slots.saturating_add(other.inbox_back_slots);
     }
 }
 
@@ -152,15 +146,12 @@ impl RunningProcessGcRootCounters {
         let category_seal_enumerations =
             u64::try_from(category_seal_enumerations).unwrap_or(u64::MAX);
         let category_seal_slots = u64::try_from(category_seal_slots).unwrap_or(u64::MAX);
-        let retained_zero_categories =
-            u64::try_from(retained_zero_categories).unwrap_or(u64::MAX);
+        let retained_zero_categories = u64::try_from(retained_zero_categories).unwrap_or(u64::MAX);
         let inbox_front_slots = u64::try_from(inbox_front_slots).unwrap_or(u64::MAX);
         let inbox_back_slots = u64::try_from(inbox_back_slots).unwrap_or(u64::MAX);
 
-        self.snapshot.running_process_collections = self
-            .snapshot
-            .running_process_collections
-            .saturating_add(1);
+        self.snapshot.running_process_collections =
+            self.snapshot.running_process_collections.saturating_add(1);
         self.snapshot.x_register_root_slots = self
             .snapshot
             .x_register_root_slots
@@ -169,16 +160,10 @@ impl RunningProcessGcRootCounters {
             .snapshot
             .y_stack_root_slots
             .saturating_add(y_stack_slots);
-        self.snapshot.other_root_slots = self
-            .snapshot
-            .other_root_slots
-            .saturating_add(other_slots);
-        self.snapshot.max_x_register_extent = self
-            .snapshot
-            .max_x_register_extent
-            .max(x_register_extent);
-        self.snapshot.max_y_stack_extent =
-            self.snapshot.max_y_stack_extent.max(y_stack_extent);
+        self.snapshot.other_root_slots = self.snapshot.other_root_slots.saturating_add(other_slots);
+        self.snapshot.max_x_register_extent =
+            self.snapshot.max_x_register_extent.max(x_register_extent);
+        self.snapshot.max_y_stack_extent = self.snapshot.max_y_stack_extent.max(y_stack_extent);
         self.snapshot.category_seal_enumerations = self
             .snapshot
             .category_seal_enumerations

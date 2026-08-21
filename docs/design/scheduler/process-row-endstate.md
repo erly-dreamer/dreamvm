@@ -1,23 +1,22 @@
 # Process-row end state
 
-Status: active performance design. Per-slot by-value process checkout was
-measured and rejected; the production runtime keeps lifecycle records in the
-process table. ADR 0043 selects the later joined resident, and ADR 0045 selects
-same-process Rust-to-BEAM invocation on that resident. Current measurements and
-current-behavior statements below remain evidence, not the final endpoint.
+Status: maintained performance design. Per-slot by-value process checkout was
+measured and rejected. Production now implements ADR 0043's joined boxed
+resident and exact run lease. ADR 0045's same-process Rust-to-BEAM invocation
+on that resident remains future work. Historical measurements below explain
+the selected shape rather than current split storage.
 
-This document describes the next coherent change to DREAM's process and
-message hot path. It is deliberately a structural design, not a list of small
-optimizations. The current measurements do not identify one local scheduler or
-mailbox function large enough to explain the ring and `gen_server` gap. They
-show repeated process-table lookups, scheduler re-entry, term copying, and
-interpreter dispatch spread across each message round trip.
+This document records the coherent change to DREAM's process and message hot
+path and the remaining follow-up policy. It is deliberately structural, not a
+list of small optimizations. The measurements did not identify one local
+scheduler or mailbox function large enough to explain the ring and
+`gen_server` gap. They showed repeated resident lookup, scheduler re-entry,
+term copying, and interpreter dispatch spread across each message round trip.
 
-The design goal is to reduce scheduler and process-table work without weakening
-the single-owner lifecycle model. Small slot snapshots and cached local keys
-already remove repeated reads. Larger changes must avoid copying the process
-record at every slot boundary and must leave self-directed work, migration,
-exit, and cross-scheduler routing exact.
+The design goal is to reduce scheduler and resident-owner work without
+weakening the single-owner lifecycle model. The joined Store avoids copying the
+process record at every slot boundary and keeps self-directed work, exit, and
+cross-scheduler routing exact. Future movement must preserve the same cohort.
 
 The current measurements and rejected local experiments are kept under
 [`docs/perf/runs/`](../../perf/runs). In particular:
@@ -37,21 +36,17 @@ The current measurements and rejected local experiments are kept under
 
 ## Current shape
 
-One running BEAM process is split across two records:
+One running BEAM process is one boxed `ResidentBody` in its scheduler-local
+`ResidentStore`. The body owns the lifecycle `Process`, the BEAM `Task` and its
+interpreter state, and detached resident roots. The Store owns the body's stable
+slot and sole lane membership. The Task owns its process-local native-recursion
+parent continuation; no separate resident attachment represents that state.
 
-- `ProcessImpl` owns execution state: registers, stack, instruction pointer,
-  reductions, call frames, and the process heap. The scheduler task already
-  keeps this record resident while the interpreter runs.
-- `dreamvm_process::Process` owns runtime state: the inbox, links and monitors,
-  aliases, flags, receive timer, and sequence-trace token. It remains stored by
-  value in `ProcessTable`'s local-pid hash map.
-
-The scheduler derives a packed local table key once after dequeue. It uses that
-key for its current-process entry, arena, accounting, and common result work,
-then passes the same key into `CurrentProcessSlot` with a borrowed pid. Each
-receive, wait, timer, link, monitor, and signal-drain operation uses the key to
-borrow the runtime record again. This is safe because a table rehash may move a
-by-value `Process`; no record borrow survives across dispatch.
+Dequeue withdraws that membership and mints one non-cloneable `RunLease`.
+Interpreter dispatch receives disjoint task, process, peer-operation, and root
+capabilities scoped to that lease. Yield, park, or close consumes it exactly
+once. No raw process-table accessor, task map, or independent priority queue
+remains in production.
 
 The inbox itself is already the right general shape. A single
 `VecDeque<InboxEntry>` preserves message and signal arrival order, cross-worker
@@ -77,7 +72,7 @@ common-path branch or ownership transition. Send, receive, `LoopRec`,
 same lifecycle record, but the rejected checkout shows that joining access is
 not enough when the join itself copies that record twice per slot.
 
-No process-table change will close the full `gen_server` gap by itself. Current
+No resident-storage change closes the full `gen_server` gap by itself. The
 profiles also assign substantial work to term copy/drop and interpreter
 dispatch. Re-profile the complete message round trip after each structural
 change rather than treating one local cost as the end state.
@@ -102,23 +97,20 @@ slot costs more than the keyed lookups it removes. The measurements and exact
 prototype shape are recorded in
 [`process-table-boxing.md`](../../perf/experiments/process-table-boxing.md).
 
-DREAM therefore keeps the by-value table and does not perform per-slot process
-checkout. A future ownership change must avoid those record copies. Plausible
-directions are a dense/indexed store with stable slots, or a more substantial
-task/lifecycle co-location proven against the same workloads. An unsafe cached
-pointer is not the default: it requires ADR 0009's feature gate, benchmark
-threshold, and a lifetime proof covering table growth, removal, migration, and
-exit.
+DREAM therefore rejected by-value checkout and adopted a dense indexed Store
+with stable boxed bodies and task/lifecycle co-location. The Store's lease is
+the lifetime proof; it does not expose a cached resident pointer. Any future
+unsafe pointer fast path still requires ADR 0009's feature gate, benchmark
+threshold, and a proof covering Store growth, removal, movement, and exit.
 
 The near-term path is smaller and safer:
 
-- extend `RunningSlotContext` only with state already read at the slot boundary;
-- combine repeated table mutations into one borrow where the API stays clear;
-- retain the packed local key across process operations;
-- cache rarely changed VM policy values behind an explicit generation, as the
-  pending-work defaults now do, while checking the generation at each policy
-  read; this is a copied small value, not a lifecycle-state mirror;
-- avoid mirroring authoritative lifecycle state; and
+- profile the complete Store-owned slot before adding another fast path;
+- keep resident operations inside the exact lease scope;
+- cache rarely changed VM policy values only behind an explicit generation;
+- avoid mirroring authoritative lifecycle or membership state;
+- retain ordinary Store selection until an exact expected-resident selector
+  can prove fairness; and
 - re-profile after JIT or interpreter changes alter the cost balance.
 
 ## Receive markers
@@ -172,7 +164,7 @@ monitor reference for each `gen:call`; the reference is simultaneously the
 monitor identity, reply alias, and receive-marker identity. Reuse would make
 late replies or `DOWN` messages ambiguous.
 
-Combine caller and target updates under the existing two-process table borrow
+Combine caller and target updates under one lease-scoped resident operation
 where possible. Minting a fresh reference and maintaining both sides of the
 relationship remain required behavior.
 
@@ -212,12 +204,11 @@ observe the same underlying mailbox transitions.
 
 ## Implementation sequence
 
-### Slot-boundary consolidation
+### Post-cut slot work
 
-- Profile the current slot before choosing another field or table call.
-- Extend the existing identity and snapshot context without moving the
-  lifecycle record or duplicating authoritative state.
-- Combine related reads or writes under one table borrow.
+- Profile the current slot before choosing another capability or Store visit.
+- Keep identity and snapshots owned without moving or duplicating the resident.
+- Combine related reads or writes within one exact lease operation.
 - Measure ring, `gen_server`, and a compute row after each coherent increment.
 
 ### Receive-marker behavior
@@ -229,8 +220,9 @@ observe the same underlying mailbox transitions.
 ### Process-op JIT
 
 - Admit process operations only when they avoid a per-op C-ABI transition.
-- If a future stable-slot representation exposes a pointer, treat the native
-  receive loop and pointer lifetime as one benchmarked unsafe feature.
+- Do not let a native receive loop retain a pointer or lease-derived reference
+  across yield or Store mutation. Any future pointer path is one benchmarked
+  unsafe feature.
 - Keep the continuation stack; this design does not require stack maps.
 
 ## Verification
@@ -252,8 +244,8 @@ differentials against the pinned OTP version for:
 
 The cross-worker loom model must stage messages and signals through an
 `InboxProducer` while the owner is running, then prove that ingest loses and
-reorders nothing. Migration tests must prove that the record, timer, and
-pending relationships arrive at exactly one destination table.
+reorders nothing. Future movement tests must prove that the complete resident,
+timer, and pending relationships arrive at exactly one destination Store.
 
 Performance acceptance uses hardware instruction counts alongside cycles and
 wall time. Lower instruction count with worse cycles is not a win. Any unsafe
@@ -266,7 +258,8 @@ workload.
   receive justifies another container.
 - Keep fresh per-call alias monitors.
 - Keep alias resolution in one place for pid and Rust-channel targets.
-- Do not copy the by-value lifecycle record at every slot boundary. A stable
-  pointer needs the feature gate and aggregate evidence required by ADR 0009.
+- Do not copy the resident body at every slot boundary or expose a stable raw
+  pointer. A pointer path needs the feature gate and aggregate evidence required
+  by ADR 0009.
 - Do not land another isolated hot-path branch without measuring the complete
   message round trip it changes.

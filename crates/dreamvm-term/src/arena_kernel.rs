@@ -1093,10 +1093,10 @@ impl RegionScanCursor {
 /// `ProcessHeap::young_region_ptr` for a `ProcessHeap` that is still alive. The
 /// `Region` pointee is the `young` field inside the boxed `HeapRegions` pair
 /// and is move-stable across a `Process` relocation, so a pointer captured
-/// when the process is scheduled stays valid for the whole slot even
-/// across a mid-slot `ProcessTable` rehash. The running scheduler thread holds
-/// the only `&mut` to that process this slot (`ProcessHeap` is `Send + !Sync`),
-/// so the `&mut Region` taken here does not alias a live borrow.
+/// when the process is scheduled stays valid for the whole exact resident
+/// lease. The running scheduler thread holds the only `&mut` to that process
+/// this slot (`ProcessHeap` is `Send + !Sync`), so the `&mut Region` taken here
+/// does not alias a live borrow.
 #[inline]
 pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> ConsPtr {
     debug_assert!(!arena.is_null(), "region_bump on a null arena pointer");

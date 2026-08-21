@@ -76,7 +76,7 @@ fn sibling_pid_stamp_does_not_bleed_across_schedulers() {
 
     let slot_a = scheds[0].async_bif_vm_state();
     let slot_b = scheds[1].async_bif_vm_state();
-    let domain = scheds[0].process_table().identity_domain();
+    let domain = scheds[0].vm_identity_domain();
     let pid_100 = domain.mint_pid(100, 0).expect("valid scheduler pid");
     let pid_200 = domain.mint_pid(200, 0).expect("valid scheduler pid");
 

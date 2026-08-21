@@ -1,7 +1,7 @@
 //! `erlang:memory/0` and `erlang:memory/1` BIF handlers.
 //!
 //! Each call captures the VM-local aggregates once, then projects every
-//! requested category from that snapshot. The process-table walk reports its
+//! requested category from that snapshot. The resident walk reports its
 //! actual work to the runtime-intercept accounting seam.
 
 use dreamvm_error::Exception;
@@ -35,7 +35,7 @@ pub(crate) const MEMORY_CATEGORIES: &[&str] = &[
 /// categories cannot disagree merely because they were recomputed separately.
 ///
 /// Per-category sources:
-/// - `processes` / `processes_used`: walk `ProcessTable`, sum
+/// - `processes` / `processes_used`: walk the resident set, sum
 ///   `heap.young_len() + heap.old_len()` per process and multiply by the
 ///   host word size. `processes` = capacity; `processes_used` = same (DREAM
 ///   does not track the used/capacity split inside each generation).

@@ -109,9 +109,8 @@ fn run_until_waiting(scheduler: &mut Scheduler, pid: &Pid) {
     for _ in 0..16 {
         let _ = scheduler.run_one();
         if scheduler
-            .process_table()
-            .get(pid)
-            .is_some_and(|process| process.status == ProcessStatus::Waiting)
+            .test_with_resident(pid, |process| process.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
         {
             return;
         }
