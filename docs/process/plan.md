@@ -233,11 +233,14 @@ admission, one private typed semantic-source walker, immutable path-copy nodes,
 and an O(depth) owning cursor. Its production adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, tuples, self-describing
 NativeRecords, and cons cells. A NativeRecord whose value reaches a deferred
-family rejects before publication. The private physical B5 HAMT join now adds
-one exact detached store edge, qualified projection, stopped relocation,
-rollback, and current-universe zero-lease scanning. Full-family adapters and
-semantic HAMT admission remain open. These precursors remain unreachable from
-`ProcessHeap` and grant no production constructor.
+family rejects before publication. Its VM-bound scope can also produce one
+caller-owned BEAM-key-ordered root-pair sequence without changing the store or
+default cursor; no public or production observable-order consumer exists yet.
+The private physical B5 HAMT join now adds one exact detached store edge,
+qualified projection, stopped relocation, rollback, and current-universe
+zero-lease scanning. Full-family adapters and semantic HAMT admission remain
+open. These precursors remain unreachable from `ProcessHeap` and grant no
+production constructor.
 
 The next C1 train closes unrestricted valid graphs, the callable-generation
 and code lease and Fun family, production Resource

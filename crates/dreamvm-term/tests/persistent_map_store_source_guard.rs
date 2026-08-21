@@ -26,6 +26,13 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "SemanticObjectHeader::NativeRecord",
         "fn native_record_field_name(",
         "OtpHamtMap::build_preplanned",
+        "struct PersistentMapOrderedMaterialization",
+        "fn materialize_beam_key_order(",
+        "stable_sort_indices(&mut order, &mut scratch",
+        "materialization_inline_bytes: size_of::<PersistentMapOrderedMaterialization>()",
+        "assert!(size_of::<PersistentMapOrderedMaterialization>() == 24);",
+        "key_root_clone_operations: usize_u64(key_clones)?",
+        "value_root_clone_operations: usize_u64(value_clones)?",
     ] {
         assert!(
             production.contains(required),
@@ -73,6 +80,67 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "| PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound"
     ));
     assert!(!production.contains("NativeRecordSemanticKernel"));
+
+    let ordered_result = production
+        .split_once("struct PersistentMapOrderedMaterialization")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("/// Owning O(depth) traversal state"))
+        .map(|(result, _)| result)
+        .expect("ordered materialization result boundary");
+    assert!(ordered_result.contains("rows: Vec<(PersistentRoot, PersistentRoot)>,"));
+    for forbidden in [
+        "PersistentMapStore",
+        "VmIdentityDomain",
+        "OtpHamtEntry",
+        "Arc<",
+        "Term",
+        "OffHeapTerm",
+        "ExecutionWord",
+        "cache",
+        "#[derive(Clone)]",
+        "impl Clone",
+    ] {
+        assert!(
+            !ordered_result.contains(forbidden),
+            "ordered materialization result must not retain {forbidden}"
+        );
+    }
+
+    let materializer = production
+        .split_once("fn materialize_beam_key_order(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("/// One caller-owned root-pair sequence"))
+        .map(|(materializer, _)| materializer)
+        .expect("ordered materializer boundary");
+    for stage in [
+        "persistent ordered entry references",
+        "persistent ordered indices",
+        "persistent ordered sort scratch",
+        "persistent ordered result rows",
+    ] {
+        assert!(
+            materializer.contains(stage),
+            "missing reserve stage {stage}"
+        );
+    }
+    assert_eq!(
+        materializer
+            .matches("PersistentSemanticWorkspace::default()")
+            .count(),
+        1,
+        "one semantic workspace must serve the whole ordered sort"
+    );
+    let sort = materializer
+        .find("stable_sort_indices(&mut order, &mut scratch")
+        .expect("stable semantic sort");
+    let first_clone = materializer
+        .find("let key = entry.key().clone();")
+        .expect("first retained root clone");
+    assert!(
+        sort < first_clone,
+        "all sorting must complete before retained roots are cloned"
+    );
+    assert!(!materializer.contains("current_entry_handle"));
 
     for definition in [
         "fn exact_semantic_hash<Source>",

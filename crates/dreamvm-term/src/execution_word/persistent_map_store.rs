@@ -308,6 +308,8 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapFault {
     BeforeKernelMutation,
+    BeforeOrderedMaterializationReserve { ordinal: usize },
+    AfterOrderedMaterializationRootClone { cloned: usize },
 }
 
 #[cfg(test)]
@@ -2355,6 +2357,24 @@ fn ensure_exclusive(root: &PersistentRoot) -> Result<(), PersistentMapRejection>
     Ok(())
 }
 
+fn reserve_ordered_materialization<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    stage: &'static str,
+    ordinal: usize,
+) -> Result<(), PersistentMapRejection> {
+    if additional == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    inject_fault(PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal })?;
+    #[cfg(not(test))]
+    let _ = ordinal;
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| PersistentMapRejection::Storage { stage })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PutPolicy {
     LastWins,
@@ -2369,6 +2389,80 @@ struct PersistentMapOperationReport {
     inserted: bool,
     replaced: bool,
     removed: bool,
+}
+
+/// Detached accounting for one caller-owned BEAM-key materialization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PersistentMapMaterializationReport {
+    len: usize,
+    row_capacity: usize,
+    materialization_inline_bytes: usize,
+    retained_root_slots: usize,
+    retained_fragment_root_edges: usize,
+    retained_portable_atom_edges: usize,
+    retained_fragment_requested_bytes: u64,
+    retained_fragment_requested_allocations: u64,
+    retained_known_payload_bytes: u64,
+    key_comparisons: u64,
+    semantic_work: SemanticWork,
+    transient_entry_ref_capacity: usize,
+    transient_order_capacity: usize,
+    transient_sort_scratch_capacity: usize,
+    transient_known_payload_bytes: u64,
+    root_clone_operations: u64,
+    key_root_clone_operations: u64,
+    value_root_clone_operations: u64,
+    fragment_root_clone_operations: u64,
+    portable_atom_clone_operations: u64,
+    inert_immediate_clone_operations: u64,
+    known_simultaneous_peak_payload_bytes: u64,
+    allocator_header_bytes: Option<u64>,
+    hash_table_bucket_bytes: Option<u64>,
+    rss_bytes: Option<u64>,
+}
+
+impl PersistentMapMaterializationReport {
+    fn record_root(&mut self, root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
+        self.retained_root_slots = self
+            .retained_root_slots
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if let Some(immediate) = root.as_inline() {
+            if immediate.as_atom().is_some() {
+                self.retained_portable_atom_edges = self
+                    .retained_portable_atom_edges
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.portable_atom_clone_operations = self
+                    .portable_atom_clone_operations
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            } else {
+                self.inert_immediate_clone_operations = self
+                    .inert_immediate_clone_operations
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+        } else {
+            self.retained_fragment_root_edges = self
+                .retained_fragment_root_edges
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.fragment_root_clone_operations = self
+                .fragment_root_clone_operations
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.retained_fragment_requested_bytes = self
+                .retained_fragment_requested_bytes
+                .checked_add(root.retained_fragment_requested_bytes())
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.retained_fragment_requested_allocations = self
+                .retained_fragment_requested_allocations
+                .checked_add(root.retained_fragment_requested_allocations())
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        }
+        Ok(())
+    }
 }
 
 struct PersistentMapMutation {
@@ -3224,6 +3318,167 @@ impl PersistentMapScope<'_, '_> {
             removed: removal.removed,
             unused: None,
         })
+    }
+
+    /// Materialize this exact VM's entries in BEAM key order for one caller.
+    ///
+    /// The immutable store retains no schedule or cache. All fallible storage
+    /// and semantic comparison completes before the sorted key and value roots
+    /// are cloned into the caller-owned result.
+    fn materialize_beam_key_order(
+        &self,
+    ) -> Result<
+        (
+            PersistentMapOrderedMaterialization,
+            PersistentMapMaterializationReport,
+        ),
+        PersistentMapRejection,
+    > {
+        let len = self.store.len();
+        let mut entries = Vec::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>::new();
+        reserve_ordered_materialization(
+            &mut entries,
+            len,
+            "persistent ordered entry references",
+            0,
+        )?;
+        entries.extend(self.store.map.iter());
+        if entries.len() != len {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "ordered materialization entry count differs from store length",
+            });
+        }
+
+        let mut order = Vec::<usize>::new();
+        reserve_ordered_materialization(&mut order, len, "persistent ordered indices", 1)?;
+        order.extend(0..len);
+        let mut scratch = Vec::<usize>::new();
+        reserve_ordered_materialization(&mut scratch, len, "persistent ordered sort scratch", 2)?;
+        scratch.resize(len, 0);
+        let mut rows = Vec::<(PersistentRoot, PersistentRoot)>::new();
+        reserve_ordered_materialization(&mut rows, len, "persistent ordered result rows", 3)?;
+
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let mut key_comparisons = 0_u64;
+        stable_sort_indices(&mut order, &mut scratch, |left, right| {
+            key_comparisons = key_comparisons
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            workspace.compare_roots(entries[left].key(), entries[right].key())
+        })?;
+
+        let mut cloned = 0_usize;
+        let mut key_clones = 0_usize;
+        let mut value_clones = 0_usize;
+        for source in order.iter().copied() {
+            let entry = entries.get(source).copied().ok_or(
+                PersistentMapRejection::InvalidHamtInvariant {
+                    message: "ordered materialization index is outside the entry census",
+                },
+            )?;
+            let key = entry.key().clone();
+            key_clones = key_clones
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            cloned = cloned
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            #[cfg(test)]
+            inject_fault(PersistentMapFault::AfterOrderedMaterializationRootClone { cloned })?;
+            let value = entry.value().clone();
+            value_clones = value_clones
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            cloned = cloned
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            #[cfg(test)]
+            inject_fault(PersistentMapFault::AfterOrderedMaterializationRootClone { cloned })?;
+            rows.push((key, value));
+        }
+
+        let semantic_work = workspace.work();
+        let retained_known_payload_bytes = payload_bytes(
+            rows.capacity(),
+            size_of::<(PersistentRoot, PersistentRoot)>(),
+        )?;
+        let entry_ref_bytes = payload_bytes(
+            entries.capacity(),
+            size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+        )?;
+        let order_bytes = payload_bytes(order.capacity(), size_of::<usize>())?;
+        let scratch_bytes = payload_bytes(scratch.capacity(), size_of::<usize>())?;
+        let transient_known_payload_bytes = entry_ref_bytes
+            .checked_add(order_bytes)
+            .and_then(|bytes| bytes.checked_add(scratch_bytes))
+            .and_then(|bytes| bytes.checked_add(semantic_work.scratch_peak_known_payload_bytes))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let known_simultaneous_peak_payload_bytes = retained_known_payload_bytes
+            .checked_add(transient_known_payload_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let mut report = PersistentMapMaterializationReport {
+            len: rows.len(),
+            row_capacity: rows.capacity(),
+            materialization_inline_bytes: size_of::<PersistentMapOrderedMaterialization>(),
+            retained_known_payload_bytes,
+            key_comparisons,
+            semantic_work,
+            transient_entry_ref_capacity: entries.capacity(),
+            transient_order_capacity: order.capacity(),
+            transient_sort_scratch_capacity: scratch.capacity(),
+            transient_known_payload_bytes,
+            root_clone_operations: usize_u64(cloned)?,
+            key_root_clone_operations: usize_u64(key_clones)?,
+            value_root_clone_operations: usize_u64(value_clones)?,
+            known_simultaneous_peak_payload_bytes,
+            allocator_header_bytes: None,
+            hash_table_bucket_bytes: None,
+            rss_bytes: None,
+            ..PersistentMapMaterializationReport::default()
+        };
+        for (key, value) in &rows {
+            report.record_root(key)?;
+            report.record_root(value)?;
+        }
+        debug_assert_eq!(report.retained_root_slots, cloned);
+        debug_assert_eq!(report.key_root_clone_operations, usize_u64(report.len)?);
+        debug_assert_eq!(report.value_root_clone_operations, usize_u64(report.len)?);
+        debug_assert_eq!(
+            report.root_clone_operations,
+            report.key_root_clone_operations + report.value_root_clone_operations
+        );
+        debug_assert_eq!(
+            report.root_clone_operations,
+            report.fragment_root_clone_operations
+                + report.portable_atom_clone_operations
+                + report.inert_immediate_clone_operations
+        );
+        Ok((PersistentMapOrderedMaterialization { rows }, report))
+    }
+}
+
+/// One caller-owned root-pair sequence in exact BEAM key order.
+#[must_use = "ordered map roots retain their Fragment and atom owners"]
+struct PersistentMapOrderedMaterialization {
+    rows: Vec<(PersistentRoot, PersistentRoot)>,
+}
+
+const _: () = {
+    assert!(size_of::<PersistentMapOrderedMaterialization>() == 24);
+    assert!(align_of::<PersistentMapOrderedMaterialization>() == 8);
+};
+
+impl PersistentMapOrderedMaterialization {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn rows(&self) -> &[(PersistentRoot, PersistentRoot)] {
+        &self.rows
     }
 }
 
@@ -4208,6 +4463,32 @@ mod tests {
             root.as_inline().and_then(PortableImmediate::as_small),
             Some(expected)
         );
+    }
+
+    fn assert_root_matches_current_term(root: &PersistentRoot, term: &Term) {
+        let persistent = PersistentRootSemanticSource::new(root).unwrap();
+        let current = CurrentTermSemanticSource { root: term };
+        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare(&persistent, &current).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &persistent)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
+        );
+    }
+
+    fn physical_small_values(store: &PersistentMapStore) -> Vec<i64> {
+        let mut cursor = store.cursor().unwrap();
+        let mut values = Vec::with_capacity(store.len());
+        while let Some((_, value)) = cursor.current() {
+            values.push(value.as_inline().unwrap().as_small().unwrap());
+            cursor.advance().unwrap();
+        }
+        values
     }
 
     #[test]
@@ -6231,6 +6512,509 @@ mod tests {
     }
 
     #[test]
+    fn ordered_materialization_matches_current_term_and_is_caller_owned() {
+        let domains = TestDomains::new();
+        let bigint = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(17_u8);
+        let (bigint_root, bigint_probe) = domains.boxed_bigint(&bigint);
+        let (negative_zero_root, negative_zero_probe) = domains.boxed_float(-0.0);
+        let (positive_zero_root, positive_zero_probe) = domains.boxed_float(0.0);
+        let (tuple_root, tuple_probe) = domains.tuple_of_smalls(&[1, 2]);
+        let (nested_record_root, nested_record_probe) = domains.nested_native_record();
+        let (dag_record_root, dag_record_probe) = domains.native_record_dag(true);
+        let (cons_root, cons_probe) = domains.proper_list(&[7]);
+        let late_atom = atom_registry::intern_atom(&Atom::known("zz_ordered_index_first"));
+        let early_atom = atom_registry::intern_atom(&Atom::known("aa_ordered_index_second"));
+        assert!(late_atom.index() < early_atom.index());
+        assert!(early_atom.atom().as_str() < late_atom.atom().as_str());
+        let nested_record_term = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
+            name: atom_registry::intern_atom(&Atom::known("outer_record")),
+            is_exported: true,
+            fields: vec![(
+                atom_registry::intern_atom(&Atom::known("child")),
+                Term::native_record(NativeRecord {
+                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
+                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
+                    is_exported: false,
+                    fields: vec![(
+                        atom_registry::intern_atom(&Atom::known("value")),
+                        Term::int(9),
+                    )],
+                }),
+            )],
+        });
+        let dag_value = || Term::cons(Term::int(7), Term::nil());
+        let dag_record_term = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("record_dag_module")),
+            name: atom_registry::intern_atom(&Atom::known("record_dag_name")),
+            is_exported: true,
+            fields: vec![
+                (
+                    atom_registry::intern_atom(&Atom::known("left")),
+                    dag_value(),
+                ),
+                (
+                    atom_registry::intern_atom(&Atom::known("right")),
+                    dag_value(),
+                ),
+            ],
+        });
+        let probes = [
+            bigint_probe,
+            negative_zero_probe,
+            positive_zero_probe,
+            tuple_probe,
+            nested_record_probe,
+            dag_record_probe,
+            cons_probe,
+        ];
+        let mut semantic_rows = vec![
+            (small(-1), Term::int(-1)),
+            (bigint_root, Term::bigint(bigint)),
+            (negative_zero_root, Term::float(-0.0)),
+            (positive_zero_root, Term::float(0.0)),
+            (
+                atom("aa_ordered_index_second"),
+                Term::atom(Atom::known("aa_ordered_index_second")),
+            ),
+            (
+                atom("zz_ordered_index_first"),
+                Term::atom(Atom::known("zz_ordered_index_first")),
+            ),
+            (tuple_root, Term::tuple(vec![Term::int(1), Term::int(2)])),
+            (nested_record_root, nested_record_term),
+            (dag_record_root, dag_record_term),
+            (nil(), Term::nil()),
+            (cons_root, Term::cons(Term::int(7), Term::nil())),
+        ];
+        semantic_rows.sort_by(|left, right| left.1.cmp(&right.1));
+        let expected: Vec<_> = semantic_rows
+            .iter()
+            .enumerate()
+            .map(|(index, (_, term))| {
+                (
+                    term.clone(),
+                    i64::try_from(semantic_rows.len() - index).unwrap() * 10,
+                )
+            })
+            .collect();
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            semantic_rows
+                .into_iter()
+                .zip(expected.iter().map(|(_, value)| *value))
+                .rev()
+                .map(|((root, _), value)| (root, small(value)))
+                .collect(),
+        )
+        .unwrap();
+        let physical_values = physical_small_values(&store);
+        let expected_values: Vec<_> = expected.iter().map(|(_, value)| *value).collect();
+        assert_ne!(physical_values, expected_values);
+
+        let (materialization, report) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(materialization.len(), expected.len());
+        assert!(!materialization.is_empty());
+        for ((key, value), (term, expected_value)) in materialization.rows().iter().zip(&expected) {
+            assert_root_matches_current_term(key, term);
+            assert_small(value, *expected_value);
+        }
+        for pair in expected.windows(2) {
+            assert_eq!(pair[0].0.cmp(&pair[1].0), Ordering::Less);
+        }
+
+        assert_eq!(size_of::<(PersistentRoot, PersistentRoot)>(), 64);
+        assert_eq!(report.len, expected.len());
+        assert_eq!(report.row_capacity, materialization.rows.capacity());
+        assert_eq!(report.materialization_inline_bytes, 24);
+        assert!(report.row_capacity >= report.len);
+        assert_eq!(report.retained_root_slots, expected.len() * 2);
+        let roots: Vec<_> = materialization
+            .rows()
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .collect();
+        let expected_fragment_edges = roots
+            .iter()
+            .filter(|root| root.as_inline().is_none())
+            .count();
+        let expected_atom_edges = roots
+            .iter()
+            .filter(|root| {
+                root.as_inline()
+                    .is_some_and(|value| value.as_atom().is_some())
+            })
+            .count();
+        let expected_inert_immediates = roots.len() - expected_fragment_edges - expected_atom_edges;
+        assert_eq!(report.retained_fragment_root_edges, probes.len());
+        assert_eq!(report.retained_fragment_root_edges, expected_fragment_edges);
+        assert_eq!(report.retained_portable_atom_edges, expected_atom_edges);
+        assert_eq!(
+            report.root_clone_operations,
+            u64::try_from(roots.len()).unwrap()
+        );
+        assert_eq!(
+            report.key_root_clone_operations,
+            u64::try_from(expected.len()).unwrap()
+        );
+        assert_eq!(
+            report.value_root_clone_operations,
+            u64::try_from(expected.len()).unwrap()
+        );
+        assert_eq!(
+            report.fragment_root_clone_operations,
+            u64::try_from(expected_fragment_edges).unwrap()
+        );
+        assert_eq!(
+            report.portable_atom_clone_operations,
+            u64::try_from(expected_atom_edges).unwrap()
+        );
+        assert_eq!(
+            report.inert_immediate_clone_operations,
+            u64::try_from(expected_inert_immediates).unwrap()
+        );
+        assert_eq!(
+            report.retained_known_payload_bytes,
+            u64::try_from(64 * report.row_capacity).unwrap()
+        );
+        let expected_fragment_bytes = materialization
+            .rows()
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .map(PersistentRoot::retained_fragment_requested_bytes)
+            .sum::<u64>();
+        let expected_fragment_allocations = materialization
+            .rows()
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .map(PersistentRoot::retained_fragment_requested_allocations)
+            .sum::<u64>();
+        assert_eq!(
+            report.retained_fragment_requested_bytes,
+            expected_fragment_bytes
+        );
+        assert_eq!(
+            report.retained_fragment_requested_allocations,
+            expected_fragment_allocations
+        );
+        assert!(report.key_comparisons > 0);
+        assert!(report.key_comparisons <= 44);
+        assert!(report.semantic_work.exact_comparisons >= report.key_comparisons);
+        assert!(report.transient_entry_ref_capacity >= report.len);
+        assert!(report.transient_order_capacity >= report.len);
+        assert!(report.transient_sort_scratch_capacity >= report.len);
+        let expected_transient = payload_bytes(
+            report.transient_entry_ref_capacity,
+            size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+        )
+        .unwrap()
+        .checked_add(payload_bytes(report.transient_order_capacity, size_of::<usize>()).unwrap())
+        .unwrap()
+        .checked_add(
+            payload_bytes(report.transient_sort_scratch_capacity, size_of::<usize>()).unwrap(),
+        )
+        .unwrap()
+        .checked_add(report.semantic_work.scratch_peak_known_payload_bytes)
+        .unwrap();
+        assert_eq!(report.transient_known_payload_bytes, expected_transient);
+        assert_eq!(
+            report.known_simultaneous_peak_payload_bytes,
+            report.retained_known_payload_bytes + report.transient_known_payload_bytes
+        );
+        assert_eq!(report.allocator_header_bytes, None);
+        assert_eq!(report.hash_table_bucket_bytes, None);
+        assert_eq!(report.rss_bytes, None);
+
+        drop(store);
+        assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+        drop(materialization);
+        assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
+    }
+
+    #[test]
+    fn ordered_materialization_empty_single_repeated_and_version_lifetimes_are_exact() {
+        let domains = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let (empty_rows, empty_report) = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert!(empty_rows.is_empty());
+        assert_eq!(empty_report.len, 0);
+        assert_eq!(empty_report.row_capacity, 0);
+        assert_eq!(empty_report.materialization_inline_bytes, 24);
+        assert_eq!(empty_report.retained_known_payload_bytes, 0);
+        assert_eq!(empty_report.transient_known_payload_bytes, 0);
+        assert_eq!(empty_report.root_clone_operations, 0);
+        assert_eq!(empty_report.key_root_clone_operations, 0);
+        assert_eq!(empty_report.value_root_clone_operations, 0);
+
+        let (key, key_probe) = domains.tuple_of_smalls(&[1, 2]);
+        let (value, value_probe) = domains.proper_list(&[3, 4]);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+                .unwrap();
+        let cursor_store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap();
+        let cursor_before = physical_small_values(&cursor_store);
+        let (first, first_report) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        let (second, second_report) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first_report, second_report);
+        assert!(first.rows()[0].0.same_storage(&second.rows()[0].0));
+        assert!(first.rows()[0].1.same_storage(&second.rows()[0].1));
+        assert_eq!(first.rows()[0].0.fragment_backing_strong_count(), Some(3));
+        assert_eq!(first.rows()[0].1.fragment_backing_strong_count(), Some(3));
+        let _ = cursor_store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(cursor_before, physical_small_values(&cursor_store));
+        drop(store);
+        assert_eq!(first.rows()[0].0.fragment_backing_strong_count(), Some(2));
+        assert_eq!(first.rows()[0].1.fragment_backing_strong_count(), Some(2));
+        drop(first);
+        assert_eq!(second.rows()[0].0.fragment_backing_strong_count(), Some(1));
+        assert_eq!(second.rows()[0].1.fragment_backing_strong_count(), Some(1));
+        drop(second);
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn ordered_materialization_survives_replacement_removal_and_store_retirement() {
+        let domains = TestDomains::new();
+        let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[7, 8]);
+        let (stored_value, stored_value_probe) = domains.proper_list(&[9, 10]);
+        let first = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, stored_value)],
+        )
+        .unwrap();
+        let (materialization, _) = first
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+
+        let (replacement_key, replacement_key_probe) = domains.tuple_of_smalls(&[7, 8]);
+        let (replacement_value, replacement_value_probe) = domains.native_record_of_smalls(
+            "replacement_module",
+            "replacement",
+            false,
+            &[("v", 11)],
+        );
+        let PersistentMapMutation { store: second, .. } = first
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement_key, replacement_value)
+            .unwrap();
+        drop(first);
+        assert!(stored_key_probe.upgrade().is_some());
+        assert!(stored_value_probe.upgrade().is_some());
+        assert!(replacement_key_probe.upgrade().is_some());
+        assert!(replacement_value_probe.upgrade().is_some());
+
+        let (removal_key, removal_key_probe) = domains.tuple_of_smalls(&[7, 8]);
+        let PersistentMapMutation {
+            store: empty_store, ..
+        } = second
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&removal_key)
+            .unwrap();
+        drop(removal_key);
+        assert!(removal_key_probe.upgrade().is_none());
+        assert!(empty_store.is_empty());
+        drop(second);
+        drop(empty_store);
+        assert!(replacement_key_probe.upgrade().is_none());
+        assert!(replacement_value_probe.upgrade().is_none());
+        assert!(stored_key_probe.upgrade().is_some());
+        assert!(stored_value_probe.upgrade().is_some());
+
+        assert_eq!(materialization.len(), 1);
+        assert_eq!(
+            materialization.rows()[0].0.fragment_backing_strong_count(),
+            Some(1)
+        );
+        assert_eq!(
+            materialization.rows()[0].1.fragment_backing_strong_count(),
+            Some(1)
+        );
+        drop(materialization);
+        assert!(stored_key_probe.upgrade().is_none());
+        assert!(stored_value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn ordered_materialization_ignores_insertion_route_and_collision_order() {
+        let vm = VmIdentityDomain::new();
+        let orders = [
+            vec![7, 1, 9, 3, 5, 0, 8, 2, 6, 4],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+        ];
+        let expected_values: Vec<_> = (0..10).map(|key| 90 - key).collect();
+        let mut saw_nonsemantic_physical_order = false;
+        for order in orders {
+            let store = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                order
+                    .into_iter()
+                    .map(|key| (small(key), small(90 - key)))
+                    .collect(),
+            )
+            .unwrap();
+            saw_nonsemantic_physical_order |= physical_small_values(&store) != expected_values;
+            let (materialization, report) = store
+                .scope(&vm)
+                .unwrap()
+                .materialize_beam_key_order()
+                .unwrap();
+            let actual: Vec<_> = materialization
+                .rows()
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_inline().unwrap().as_small().unwrap(),
+                        value.as_inline().unwrap().as_small().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                (0..10).map(|key| (key, 90 - key)).collect::<Vec<_>>()
+            );
+            assert!(report.key_comparisons <= 40);
+        }
+        assert!(saw_nonsemantic_physical_order);
+
+        let rows = (0..10)
+            .map(|key| PreplannedRow::new(MapKeyHash64::from_raw(17), small(key), small(90 - key)))
+            .collect();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
+            Ok(map) => map,
+            Err(_) => panic!("forced collision store must build"),
+        };
+        let collision_store = PersistentMapStore {
+            vm: vm.clone(),
+            map,
+        };
+        assert_eq!(
+            collision_store.observe().unwrap().maximum_collision_width,
+            10
+        );
+        let (collision_order, _) = collision_store
+            .scope(&vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        let collision_values: Vec<_> = collision_order
+            .rows()
+            .iter()
+            .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
+            .collect();
+        assert_eq!(collision_values, expected_values);
+    }
+
+    #[test]
+    fn ordered_materialization_faults_leave_store_and_root_owners_unchanged() {
+        let domains = TestDomains::new();
+        let (first_key, first_key_probe) = domains.proper_list(&(0..64).collect::<Vec<_>>());
+        let (first_value, first_value_probe) = domains.tuple_of_smalls(&[1, 2]);
+        let (second_key, second_key_probe) = domains.proper_list(&(1..65).collect::<Vec<_>>());
+        let (second_value, second_value_probe) = domains.native_record_of_smalls(
+            "fault_value_module",
+            "fault_value",
+            false,
+            &[("v", 3)],
+        );
+        let probes = [
+            first_key_probe,
+            first_value_probe,
+            second_key_probe,
+            second_value_probe,
+        ];
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(first_key, first_value), (second_key, second_value)],
+        )
+        .unwrap();
+
+        for ordinal in 0..4 {
+            let fault = PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal };
+            arm_fault(fault);
+            let error = match store
+                .scope(&domains.vm)
+                .unwrap()
+                .materialize_beam_key_order()
+            {
+                Ok(_) => panic!("ordered reserve fault must reject"),
+                Err(error) => error,
+            };
+            assert_eq!(error, PersistentMapRejection::FaultInjected(fault));
+            assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+            assert_eq!(store.len(), 2);
+        }
+
+        arm_semantic_reserve_fault(0);
+        assert!(matches!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .materialize_beam_key_order(),
+            Err(PersistentMapRejection::Storage { .. })
+        ));
+        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
+        assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+
+        for cloned in 1..=4 {
+            let fault = PersistentMapFault::AfterOrderedMaterializationRootClone { cloned };
+            arm_fault(fault);
+            let error = match store
+                .scope(&domains.vm)
+                .unwrap()
+                .materialize_beam_key_order()
+            {
+                Ok(_) => panic!("ordered clone fault must reject"),
+                Err(error) => error,
+            };
+            assert_eq!(error, PersistentMapRejection::FaultInjected(fault));
+            assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+            assert_eq!(store.len(), 2);
+        }
+
+        let (materialization, _) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(materialization.len(), 2);
+        drop(materialization);
+        drop(store);
+        assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
+    }
+
+    #[test]
     fn cursor_retains_only_a_bounded_path_and_visits_every_entry_once() {
         let vm = VmIdentityDomain::new();
         let pairs = (0..256)
@@ -6411,6 +7195,46 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn property_ordered_materialization_matches_last_wins_btree_order(
+            pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..128)
+        ) {
+            let vm = VmIdentityDomain::new();
+            let store = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            ).unwrap();
+            let model: std::collections::BTreeMap<_, _> = pairs.into_iter().collect();
+            let (materialization, report) = store
+                .scope(&vm)
+                .unwrap()
+                .materialize_beam_key_order()
+                .unwrap();
+            let actual: Vec<_> = materialization
+                .rows()
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_inline().unwrap().as_small().unwrap(),
+                        value.as_inline().unwrap().as_small().unwrap(),
+                    )
+                })
+                .collect();
+            prop_assert_eq!(actual, model.into_iter().collect::<Vec<_>>());
+            let comparison_bound = if report.len < 2 {
+                0
+            } else {
+                report.len * usize::try_from(report.len.next_power_of_two().ilog2()).unwrap()
+            };
+            prop_assert!(usize::try_from(report.key_comparisons).unwrap() <= comparison_bound);
+            prop_assert_eq!(report.root_clone_operations, u64::try_from(report.len * 2).unwrap());
+            prop_assert_eq!(report.key_root_clone_operations, u64::try_from(report.len).unwrap());
+            prop_assert_eq!(report.value_root_clone_operations, u64::try_from(report.len).unwrap());
+        }
+
         #[test]
         fn property_last_wins_matches_btree_model(
             pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..200)
@@ -6603,6 +7427,62 @@ mod tests {
         drop(record_clone);
         assert!(record_key_probe.upgrade().is_none());
         assert!(record_value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix() {
+        let domains = TestDomains::new();
+        let (key, key_probe) = domains.nested_native_record();
+        let (value, value_probe) = domains.native_record_dag(true);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+                .unwrap();
+
+        arm_fault(PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal: 2 });
+        let reserve_error = match store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+        {
+            Ok(_) => panic!("Miri reserve fault must reject"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            reserve_error,
+            PersistentMapRejection::FaultInjected(
+                PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal: 2 }
+            )
+        );
+        arm_fault(PersistentMapFault::AfterOrderedMaterializationRootClone { cloned: 2 });
+        let clone_error = match store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+        {
+            Ok(_) => panic!("Miri clone fault must reject"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            clone_error,
+            PersistentMapRejection::FaultInjected(
+                PersistentMapFault::AfterOrderedMaterializationRootClone { cloned: 2 }
+            )
+        );
+        assert_eq!(key_probe.strong_count(), 1);
+        assert_eq!(value_probe.strong_count(), 1);
+
+        let (materialization, report) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(report.root_clone_operations, 2);
+        drop(store);
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+        drop(materialization);
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
     }
 
     #[test]

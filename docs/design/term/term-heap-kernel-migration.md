@@ -807,6 +807,26 @@ deferred families remain open, so this does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
 are private and rebuildable.
 
+One VM-bound `PersistentMapScope` now provides the corresponding private
+caller-owned ordered materialization. It collects borrowed entry references,
+stably sorts indices by the reusable `PersistentSemanticWorkspace`, then
+clones every sorted key and value root exactly once after all four vector
+reserves and the complete sort succeed. The result contains only root pairs;
+the store retains no order schedule or cache and its bounded default cursor is
+unchanged. Its report names retained row length and capacity, the 24-byte
+vector control, 64-byte row payload, root and Fragment or portable-atom edges,
+requested Fragment bytes, the two root-clone operations per row, semantic
+comparisons and work, and the transient reference, index, merge-scratch, and
+workspace peaks. Clone operations split exactly into one key and one value per
+row, then into Fragment, portable-atom, and inert-immediate edges. Allocator
+headers, hash-table bucket storage, and RSS stay explicitly unavailable.
+Faults at every reserve, semantic workspace growth, and every partial root
+clone leave the immutable store and its owners unchanged. Materialized roots
+outlive replacement, removal, and source-store retirement, then retire when
+the caller drops the result. This closes no public ordered-map surface,
+identity family, nested-map family, deterministic ETF path, or production
+holder.
+
 The 64-bit store evidence pins 72-byte direct-root entries, 16-byte children,
 a 24-byte store, and a 584-byte owning cursor. Observations split
 HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
@@ -917,8 +937,10 @@ and ETF rejects an exact duplicate.
 
 Default `keys`, `values`, `to_list`, and iterator order is unspecified. The
 default iterator holds a bounded path cursor rather than an O(n) snapshot.
-Ordered or custom iteration and deterministic ETF may materialize an order at
-the caller, but persistent schedules and caches retain only roots or positions.
+The private admitted-universe precursor can materialize caller-owned root pairs
+in BEAM key order, but no public map, custom iterator, or deterministic ETF
+consumer uses it yet. Persistent schedules and caches retain only roots or
+positions.
 An order cache is allowed only when every key remains order-stable for that
 owner lifetime; lifecycle-sensitive identity keys evaluate current order
 through the scope. Reading a compound key or value attaches it through the
@@ -1926,7 +1948,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys, values, schedules, default snapshots, and recursive detachment when exact map-key equality, ordering, routing and public hashes, duplicate policies, updates, reads, cursors, nested maps, and cross-VM rebuilding pass |
+| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, Store-retained order schedules, snapshots and caches, and recursive detachment when exact map-key equality, ordering, routing and public hashes, duplicate policies, updates, reads, cursors, nested maps, and cross-VM rebuilding pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |

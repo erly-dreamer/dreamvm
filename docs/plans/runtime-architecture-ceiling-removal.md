@@ -370,9 +370,16 @@ RegionSet convergence uses these review boundaries:
   values enter the iterative DAG walk. It rejects non-i61 values exposed
   through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
   floats, and a deferred record descendant before equality or publication.
-  Pinned OTP behavior, properties, faults, strict-provenance Miri, layout,
-  ownership, and truthful scratch observations cover the private precursor.
-  Full-family production adapters, observable ordering, public hashes,
+  Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
+  sequence. Four fallible buffer reserves and the complete stable semantic sort
+  precede the single key and value clone per row; the store retains no schedule
+  or cache. Retained 24-byte vector control, row payload and root edges,
+  transient sort and semantic workspace, clone operations, and unavailable
+  allocator, bucket, and RSS axes are reported separately. Pinned OTP behavior,
+  properties, faults, strict-provenance Miri, layout, ownership, and truthful
+  scratch observations cover the private precursor. Full-family production
+  adapters, public or observable ordered iteration, deterministic ETF, public
+  hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its eight-byte record owns one store `Arc`, exposes

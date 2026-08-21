@@ -248,6 +248,13 @@ Slice 4 and Slice 5a are necessary but insufficient:
   then all-values ordering. Only values enter iterative DAG tasks, and a
   deferred descendant rejects atomically. Binary and BitBinary remain rejected
   by PersistentRoot until their representation-neutral semantic kernel closes.
+  A VM-bound scope can now borrow the immutable entries, stably sort indices
+  with one semantic workspace, and publish caller-owned ordered root pairs only
+  after all buffers and comparisons succeed. It clones each key and value once,
+  retains no store or cache, leaves the default cursor unchanged, and reports
+  the retained 24-byte vector control and row payload separately from transient
+  capacity. This remains private prerequisite evidence with no public
+  iteration, ETF, cross-VM, or production holder consumer.
   The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
   code `0x87`; its prepublication and terminal guards contain hostile final
@@ -284,7 +291,7 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, and bounded iteration cursor |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, and VM-scoped caller-owned BEAM-order root-pair materialization |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 

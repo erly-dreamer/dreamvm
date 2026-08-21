@@ -459,6 +459,21 @@ pinned OTP 29 ordering. Field-name and value lookup are O(1) after seal, only
 the values enter the iterative graph walk, and a still-deferred descendant
 rejects the complete candidate without publication.
 
+The private store can also materialize one caller-owned sequence in exact BEAM
+key order, but only through `PersistentMapScope` for the store's VM. It borrows
+the immutable HAMT entries, stably sorts indices with one fallible semantic
+workspace, and reserves every input, index, scratch, and output buffer before
+cloning each sorted key and value root once. The result owns only root pairs.
+It is neither a store cache nor the default cursor, and it survives source
+replacement, removal, and retirement until its caller drops it. Its detached
+report separates the retained 24-byte vector control, 64-byte row payload, and
+Fragment or portable-atom edges from transient reference, index,
+merge-scratch, and semantic-workspace capacity. Allocator headers, hash-table
+buckets, and RSS remain typed unavailable. Root clone accounting splits the
+one key and one value clone per row, then classifies each edge by Fragment,
+portable atom, or inert immediate. This is private prerequisite evidence, not
+a public map-ordering, ETF, formatting, cross-VM, or production-holder adapter.
+
 Slice 5c may still select an attachment schema later, but it must do so from
 fresh evidence. The historical Slice-4 attachment transaction is deleted,
 along with its destination admission, pre-install candidate, publication
@@ -688,7 +703,8 @@ workspace is representation-neutral over the implemented scalar and compound
 families, including independently owned records, nested records, and shared or
 duplicated record-value DAGs. The
 production current-`Term` and scoped-execution adapters, identities, nested
-maps, observable ordering, public hashes, and cross-VM rebuilding remain open.
+maps, public and production observable ordering, public hashes, and cross-VM
+rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 
@@ -1615,7 +1631,8 @@ for test_name in \
   execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once \
   execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal \
   execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix \
-  execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact
+  execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact \
+  execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
