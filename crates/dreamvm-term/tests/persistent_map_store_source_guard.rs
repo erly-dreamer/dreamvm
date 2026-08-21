@@ -32,7 +32,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "OtpHamtMap::build_preplanned",
         "struct PersistentMapOrderedMaterialization",
         "fn materialize_beam_key_order(",
-        "stable_sort_indices(&mut order, &mut scratch",
+        "struct PersistentMapBorrowedOrder<'store>",
+        "stable_sort_indices(",
+        "fn compare_store_exact(",
+        "struct PersistentMapExactCompareReport",
         "materialization_inline_bytes: size_of::<PersistentMapOrderedMaterialization>()",
         "assert!(size_of::<PersistentMapOrderedMaterialization>() == 24);",
         "key_root_clone_operations: usize_u64(key_clones)?",
@@ -253,16 +256,151 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "one semantic workspace must serve the whole ordered sort"
     );
     let sort = materializer
-        .find("stable_sort_indices(&mut order, &mut scratch")
-        .expect("stable semantic sort");
+        .find("borrowed.sort(&mut scratch, &mut workspace)?")
+        .expect("shared borrowed semantic sort");
     let first_clone = materializer
-        .find("let key = entry.key().clone();")
+        .find("let key = source_key.clone();")
         .expect("first retained root clone");
     assert!(
         sort < first_clone,
         "all sorting must complete before retained roots are cloned"
     );
     assert!(!materializer.contains("current_entry_handle"));
+
+    let borrowed_order = production
+        .split_once("struct PersistentMapBorrowedOrder<'store>")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("struct PersistentMapLookup"))
+        .map(|(borrowed, _)| borrowed)
+        .expect("one shared borrowed-order helper");
+    for required in [
+        "entries: Vec<&'store OtpHamtEntry<PersistentRoot, PersistentRoot>>",
+        "order: Vec<usize>",
+        "workspace.compare_roots(",
+    ] {
+        assert!(
+            borrowed_order.contains(required),
+            "borrowed-order helper must retain {required}"
+        );
+    }
+    for forbidden in [
+        ".clone()",
+        "PersistentMapOrderedMaterialization",
+        "ResourceRef",
+        "OffHeapTerm",
+        "ExecutionWord",
+        "cache",
+    ] {
+        assert!(
+            !borrowed_order.contains(forbidden),
+            "borrowed-order helper must not acquire {forbidden}"
+        );
+    }
+
+    let exact_compare = production
+        .split_once("fn compare_store_exact(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("/// Materialize this exact VM's entries"))
+        .map(|(comparison, _)| comparison)
+        .expect("one exact whole-store comparator");
+    assert_eq!(production.matches("fn compare_store_exact(").count(), 1);
+    assert_eq!(
+        production
+            .matches("PersistentMapBorrowedOrder::new")
+            .count(),
+        3,
+        "borrowed ordering serves only two comparison schedules and one materializer schedule"
+    );
+    assert_eq!(
+        exact_compare
+            .matches("PersistentMapBorrowedOrder::new")
+            .count(),
+        2
+    );
+    assert_eq!(
+        materializer
+            .matches("PersistentMapBorrowedOrder::new")
+            .count(),
+        1
+    );
+    for required in [
+        "if !right_store.belongs_to_vm(self.vm)",
+        "let size_ordering = progress.left_len.cmp(&progress.right_len);",
+        "PersistentBorrowedOrderReserve::ExactCompare",
+        "entry_ordinal: 0",
+        "order_ordinal: 1",
+        "entry_ordinal: 2",
+        "order_ordinal: 3",
+        "shared sort scratch",
+        "for index in 0..progress.left_len",
+        "workspace.compare_roots(left_key, right_key)?",
+        "workspace.compare_roots(left_value, right_value)?",
+    ] {
+        assert!(
+            exact_compare.contains(required),
+            "exact Store comparator must retain {required}"
+        );
+    }
+    assert!(production.contains("PersistentMapFault::BeforeExactCompareReserve { ordinal }"));
+    assert_eq!(
+        production.matches("fn reserve_exact_compare<T>(").count(),
+        1
+    );
+    let foreign = exact_compare
+        .find("if !right_store.belongs_to_vm(self.vm)")
+        .expect("foreign Store rejection");
+    let lengths = exact_compare
+        .find("left_len: self.store.len()")
+        .expect("left length observation");
+    let size = exact_compare.find("let size_ordering").expect("size first");
+    let schedules = exact_compare
+        .find("PersistentMapBorrowedOrder::new")
+        .expect("borrowed schedules");
+    let keys = exact_compare
+        .find("PersistentMapExactCompareSemanticStage::Keys")
+        .expect("key phase");
+    let values = exact_compare
+        .find("PersistentMapExactCompareSemanticStage::Values")
+        .expect("value phase");
+    assert!(foreign < lengths && lengths < size && size < schedules);
+    assert!(keys < values, "the complete key phase must precede values");
+    for forbidden in [
+        ".clone()",
+        "materialize_beam_key_order",
+        "PersistentMapOrderedMaterialization",
+        "ResourceRef",
+        "OffHeapTerm",
+        "ExecutionWord",
+        "cache",
+        "lease",
+    ] {
+        assert!(
+            !exact_compare.contains(forbidden),
+            "exact Store comparator must not acquire {forbidden}"
+        );
+    }
+
+    let exact_report = production
+        .split_once("struct PersistentMapExactCompareReport")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("impl PersistentMapMaterializationReport"))
+        .map(|(report, _)| report)
+        .expect("detached exact-comparison report");
+    for forbidden in [
+        "PersistentRoot",
+        "PersistentMapStore",
+        "VmIdentityDomain",
+        "OtpHamtEntry",
+        "Arc<",
+        "Term",
+        "OffHeapTerm",
+        "ExecutionWord",
+    ] {
+        assert!(
+            !exact_report.contains(forbidden),
+            "exact-comparison report must not retain {forbidden}"
+        );
+    }
 
     for definition in [
         "fn exact_semantic_hash<Source>",

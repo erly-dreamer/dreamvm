@@ -386,7 +386,14 @@ RegionSet convergence uses these review boundaries:
   transient sort and semantic workspace, clone operations, and unavailable
   allocator, bucket, and RSS axes are reported separately. Pinned OTP behavior,
   properties, faults, strict-provenance Miri, layout, ownership, and truthful
-  scratch observations cover the private precursor. Full-family production
+  scratch observations cover the private precursor. The same borrowed-order
+  authority implements one private scope-bound exact whole-Store comparator.
+  It rejects foreign Stores before length observation, compares unequal sizes
+  without allocation, compares all sorted keys before values, clones no roots
+  or owners, and reports five transient vector capacities plus semantic work.
+  This is DREAM's admitted-universe exact total order under the pinned OTP 29
+  size, key, then value operator law, not a claim about OTP exact-mode
+  `cmp_term/2`'s flat-map atom-index shortcut. Full-family production
   adapters, public or observable ordered iteration, deterministic ETF, public
   hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.

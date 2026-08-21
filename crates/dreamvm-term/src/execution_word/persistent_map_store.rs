@@ -308,8 +308,27 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapFault {
     BeforeKernelMutation,
-    BeforeOrderedMaterializationReserve { ordinal: usize },
-    AfterOrderedMaterializationRootClone { cloned: usize },
+    BeforeOrderedMaterializationReserve {
+        ordinal: usize,
+    },
+    AfterOrderedMaterializationRootClone {
+        cloned: usize,
+    },
+    BeforeExactCompareReserve {
+        ordinal: usize,
+    },
+    BeforeExactCompareSemantic {
+        stage: PersistentMapExactCompareSemanticStage,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PersistentMapExactCompareSemanticStage {
+    LeftOrder,
+    RightOrder,
+    Keys,
+    Values,
 }
 
 #[cfg(test)]
@@ -2570,6 +2589,24 @@ fn reserve_ordered_materialization<T>(
         .map_err(|_| PersistentMapRejection::Storage { stage })
 }
 
+fn reserve_exact_compare<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    stage: &'static str,
+    ordinal: usize,
+) -> Result<(), PersistentMapRejection> {
+    if additional == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    inject_fault(PersistentMapFault::BeforeExactCompareReserve { ordinal })?;
+    #[cfg(not(test))]
+    let _ = ordinal;
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| PersistentMapRejection::Storage { stage })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PutPolicy {
     LastWins,
@@ -2611,6 +2648,34 @@ struct PersistentMapMaterializationReport {
     portable_atom_clone_operations: u64,
     inert_immediate_clone_operations: u64,
     known_simultaneous_peak_payload_bytes: u64,
+    allocator_header_bytes: Option<u64>,
+    hash_table_bucket_bytes: Option<u64>,
+    rss_bytes: Option<u64>,
+}
+
+/// Detached accounting for one exact whole-store comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PersistentMapExactCompareReport {
+    left_len: usize,
+    right_len: usize,
+    left_order_comparisons: u64,
+    right_order_comparisons: u64,
+    key_comparisons: u64,
+    value_comparisons: u64,
+    semantic_work: SemanticWork,
+    left_entry_ref_capacity: usize,
+    left_order_capacity: usize,
+    right_entry_ref_capacity: usize,
+    right_order_capacity: usize,
+    shared_sort_scratch_capacity: usize,
+    transient_known_payload_bytes: u64,
+    known_simultaneous_peak_payload_bytes: u64,
+    retained_known_payload_bytes: u64,
+    retained_root_slots: usize,
+    retained_store_edges: usize,
+    retained_vm_edges: usize,
+    root_clone_operations: u64,
+    owner_clone_operations: u64,
     allocator_header_bytes: Option<u64>,
     hash_table_bucket_bytes: Option<u64>,
     rss_bytes: Option<u64>,
@@ -3278,6 +3343,206 @@ struct PersistentMapScope<'store, 'vm> {
     vm: &'vm VmIdentityDomain,
 }
 
+#[derive(Clone, Copy)]
+enum PersistentBorrowedOrderReserve {
+    Materialization {
+        entry_ordinal: usize,
+        order_ordinal: usize,
+    },
+    ExactCompare {
+        entry_ordinal: usize,
+        order_ordinal: usize,
+    },
+}
+
+impl PersistentBorrowedOrderReserve {
+    fn reserve<T>(
+        self,
+        values: &mut Vec<T>,
+        additional: usize,
+        stage: &'static str,
+        entry: bool,
+    ) -> Result<(), PersistentMapRejection> {
+        match self {
+            Self::Materialization {
+                entry_ordinal,
+                order_ordinal,
+            } => reserve_ordered_materialization(
+                values,
+                additional,
+                stage,
+                if entry { entry_ordinal } else { order_ordinal },
+            ),
+            Self::ExactCompare {
+                entry_ordinal,
+                order_ordinal,
+            } => reserve_exact_compare(
+                values,
+                additional,
+                stage,
+                if entry { entry_ordinal } else { order_ordinal },
+            ),
+        }
+    }
+}
+
+/// One borrowed key schedule over an immutable store version.
+///
+/// This helper owns only transient references and indices. It is the sole
+/// authority that derives BEAM key order for both caller-owned materialization
+/// and exact whole-store comparison.
+struct PersistentMapBorrowedOrder<'store> {
+    entries: Vec<&'store OtpHamtEntry<PersistentRoot, PersistentRoot>>,
+    order: Vec<usize>,
+}
+
+impl<'store> PersistentMapBorrowedOrder<'store> {
+    fn new(
+        store: &'store PersistentMapStore,
+        reserve: PersistentBorrowedOrderReserve,
+        entry_stage: &'static str,
+        order_stage: &'static str,
+    ) -> Result<Self, PersistentMapRejection> {
+        let len = store.len();
+        let mut entries = Vec::new();
+        reserve.reserve(&mut entries, len, entry_stage, true)?;
+        entries.extend(store.map.iter());
+        if entries.len() != len {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "borrowed order entry count differs from store length",
+            });
+        }
+        let mut order = Vec::new();
+        reserve.reserve(&mut order, len, order_stage, false)?;
+        order.extend(0..len);
+        Ok(Self { entries, order })
+    }
+
+    fn sort(
+        &mut self,
+        scratch: &mut [usize],
+        workspace: &mut PersistentSemanticWorkspace,
+    ) -> Result<u64, PersistentMapRejection> {
+        if scratch.len() < self.order.len() {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "borrowed order sort scratch is incomplete",
+            });
+        }
+        let mut comparisons = 0_u64;
+        stable_sort_indices(
+            &mut self.order,
+            &mut scratch[..self.entries.len()],
+            |left, right| {
+                comparisons = comparisons
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                workspace.compare_roots(self.entries[left].key(), self.entries[right].key())
+            },
+        )?;
+        Ok(comparisons)
+    }
+
+    fn pair(
+        &self,
+        index: usize,
+    ) -> Result<(&PersistentRoot, &PersistentRoot), PersistentMapRejection> {
+        let source =
+            *self
+                .order
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "borrowed order pair index is outside the schedule",
+                })?;
+        let entry = self.entries.get(source).copied().ok_or(
+            PersistentMapRejection::InvalidHamtInvariant {
+                message: "borrowed order source index is outside the entry census",
+            },
+        )?;
+        Ok((entry.key(), entry.value()))
+    }
+
+    fn entry_ref_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    fn order_capacity(&self) -> usize {
+        self.order.capacity()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PersistentMapExactCompareProgress {
+    left_len: usize,
+    right_len: usize,
+    shared_sort_scratch_capacity: usize,
+    left_order_comparisons: u64,
+    right_order_comparisons: u64,
+    key_comparisons: u64,
+    value_comparisons: u64,
+}
+
+fn exact_compare_report(
+    progress: PersistentMapExactCompareProgress,
+    left: Option<&PersistentMapBorrowedOrder<'_>>,
+    right: Option<&PersistentMapBorrowedOrder<'_>>,
+    semantic_work: SemanticWork,
+) -> Result<PersistentMapExactCompareReport, PersistentMapRejection> {
+    let left_entry_ref_capacity = left.map_or(0, PersistentMapBorrowedOrder::entry_ref_capacity);
+    let left_order_capacity = left.map_or(0, PersistentMapBorrowedOrder::order_capacity);
+    let right_entry_ref_capacity = right.map_or(0, PersistentMapBorrowedOrder::entry_ref_capacity);
+    let right_order_capacity = right.map_or(0, PersistentMapBorrowedOrder::order_capacity);
+    let transient_known_payload_bytes = payload_bytes(
+        left_entry_ref_capacity,
+        size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+    )?
+    .checked_add(payload_bytes(left_order_capacity, size_of::<usize>())?)
+    .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(
+                right_entry_ref_capacity,
+                size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+            )
+            .ok()?,
+        )
+    })
+    .and_then(|bytes| {
+        bytes.checked_add(payload_bytes(right_order_capacity, size_of::<usize>()).ok()?)
+    })
+    .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(progress.shared_sort_scratch_capacity, size_of::<usize>()).ok()?,
+        )
+    })
+    .and_then(|bytes| bytes.checked_add(semantic_work.scratch_peak_known_payload_bytes))
+    .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let report = PersistentMapExactCompareReport {
+        left_len: progress.left_len,
+        right_len: progress.right_len,
+        left_order_comparisons: progress.left_order_comparisons,
+        right_order_comparisons: progress.right_order_comparisons,
+        key_comparisons: progress.key_comparisons,
+        value_comparisons: progress.value_comparisons,
+        semantic_work,
+        left_entry_ref_capacity,
+        left_order_capacity,
+        right_entry_ref_capacity,
+        right_order_capacity,
+        shared_sort_scratch_capacity: progress.shared_sort_scratch_capacity,
+        transient_known_payload_bytes,
+        known_simultaneous_peak_payload_bytes: transient_known_payload_bytes,
+        retained_known_payload_bytes: 0,
+        retained_root_slots: 0,
+        retained_store_edges: 0,
+        retained_vm_edges: 0,
+        root_clone_operations: 0,
+        owner_clone_operations: 0,
+        allocator_header_bytes: None,
+        hash_table_bucket_bytes: None,
+        rss_bytes: None,
+    };
+    Ok(report)
+}
+
 struct PersistentMapLookup {
     entry: Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
 }
@@ -3515,6 +3780,121 @@ impl PersistentMapScope<'_, '_> {
         })
     }
 
+    /// Compare two immutable stores in DREAM's exact map total order.
+    ///
+    /// The right store is validated against this scope before its length or
+    /// any faultable work is observed. Size decides first. Equal nonempty
+    /// stores derive borrowed key schedules, compare the complete key sequence
+    /// lexicographically, and examine values only when every key is equal. This
+    /// follows the BEAM operator law; it does not reproduce OTP's exact-mode
+    /// `cmp_term/2` flat-map atom-index shortcut, whose sign can differ.
+    fn compare_store_exact(
+        &self,
+        right_store: &PersistentMapStore,
+    ) -> Result<(Ordering, PersistentMapExactCompareReport), PersistentMapRejection> {
+        if !right_store.belongs_to_vm(self.vm) {
+            return Err(PersistentMapRejection::ForeignStoreScope);
+        }
+        let mut progress = PersistentMapExactCompareProgress {
+            left_len: self.store.len(),
+            right_len: right_store.len(),
+            ..PersistentMapExactCompareProgress::default()
+        };
+        let size_ordering = progress.left_len.cmp(&progress.right_len);
+        if size_ordering != Ordering::Equal {
+            return Ok((
+                size_ordering,
+                exact_compare_report(progress, None, None, SemanticWork::default())?,
+            ));
+        }
+        if progress.left_len == 0 {
+            return Ok((
+                Ordering::Equal,
+                exact_compare_report(progress, None, None, SemanticWork::default())?,
+            ));
+        }
+
+        let mut left = PersistentMapBorrowedOrder::new(
+            self.store,
+            PersistentBorrowedOrderReserve::ExactCompare {
+                entry_ordinal: 0,
+                order_ordinal: 1,
+            },
+            "persistent exact compare left entry references",
+            "persistent exact compare left order",
+        )?;
+        let mut right = PersistentMapBorrowedOrder::new(
+            right_store,
+            PersistentBorrowedOrderReserve::ExactCompare {
+                entry_ordinal: 2,
+                order_ordinal: 3,
+            },
+            "persistent exact compare right entry references",
+            "persistent exact compare right order",
+        )?;
+        let mut scratch = Vec::<usize>::new();
+        reserve_exact_compare(
+            &mut scratch,
+            progress.left_len,
+            "persistent exact compare shared sort scratch",
+            4,
+        )?;
+        scratch.resize(progress.left_len, 0);
+        progress.shared_sort_scratch_capacity = scratch.capacity();
+        let mut workspace = PersistentSemanticWorkspace::default();
+
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeExactCompareSemantic {
+            stage: PersistentMapExactCompareSemanticStage::LeftOrder,
+        })?;
+        progress.left_order_comparisons = left.sort(&mut scratch, &mut workspace)?;
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeExactCompareSemantic {
+            stage: PersistentMapExactCompareSemanticStage::RightOrder,
+        })?;
+        progress.right_order_comparisons = right.sort(&mut scratch, &mut workspace)?;
+
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeExactCompareSemantic {
+            stage: PersistentMapExactCompareSemanticStage::Keys,
+        })?;
+        for index in 0..progress.left_len {
+            let (left_key, _) = left.pair(index)?;
+            let (right_key, _) = right.pair(index)?;
+            progress.key_comparisons = progress
+                .key_comparisons
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let ordering = workspace.compare_roots(left_key, right_key)?;
+            if ordering != Ordering::Equal {
+                let report =
+                    exact_compare_report(progress, Some(&left), Some(&right), workspace.work())?;
+                return Ok((ordering, report));
+            }
+        }
+
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeExactCompareSemantic {
+            stage: PersistentMapExactCompareSemanticStage::Values,
+        })?;
+        for index in 0..progress.left_len {
+            let (_, left_value) = left.pair(index)?;
+            let (_, right_value) = right.pair(index)?;
+            progress.value_comparisons = progress
+                .value_comparisons
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let ordering = workspace.compare_roots(left_value, right_value)?;
+            if ordering != Ordering::Equal {
+                let report =
+                    exact_compare_report(progress, Some(&left), Some(&right), workspace.work())?;
+                return Ok((ordering, report));
+            }
+        }
+        let report = exact_compare_report(progress, Some(&left), Some(&right), workspace.work())?;
+        Ok((Ordering::Equal, report))
+    }
+
     /// Materialize this exact VM's entries in BEAM key order for one caller.
     ///
     /// The immutable store retains no schedule or cache. All fallible storage
@@ -3530,23 +3910,15 @@ impl PersistentMapScope<'_, '_> {
         PersistentMapRejection,
     > {
         let len = self.store.len();
-        let mut entries = Vec::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>::new();
-        reserve_ordered_materialization(
-            &mut entries,
-            len,
+        let mut borrowed = PersistentMapBorrowedOrder::new(
+            self.store,
+            PersistentBorrowedOrderReserve::Materialization {
+                entry_ordinal: 0,
+                order_ordinal: 1,
+            },
             "persistent ordered entry references",
-            0,
+            "persistent ordered indices",
         )?;
-        entries.extend(self.store.map.iter());
-        if entries.len() != len {
-            return Err(PersistentMapRejection::InvalidHamtInvariant {
-                message: "ordered materialization entry count differs from store length",
-            });
-        }
-
-        let mut order = Vec::<usize>::new();
-        reserve_ordered_materialization(&mut order, len, "persistent ordered indices", 1)?;
-        order.extend(0..len);
         let mut scratch = Vec::<usize>::new();
         reserve_ordered_materialization(&mut scratch, len, "persistent ordered sort scratch", 2)?;
         scratch.resize(len, 0);
@@ -3554,24 +3926,14 @@ impl PersistentMapScope<'_, '_> {
         reserve_ordered_materialization(&mut rows, len, "persistent ordered result rows", 3)?;
 
         let mut workspace = PersistentSemanticWorkspace::default();
-        let mut key_comparisons = 0_u64;
-        stable_sort_indices(&mut order, &mut scratch, |left, right| {
-            key_comparisons = key_comparisons
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            workspace.compare_roots(entries[left].key(), entries[right].key())
-        })?;
+        let key_comparisons = borrowed.sort(&mut scratch, &mut workspace)?;
 
         let mut cloned = 0_usize;
         let mut key_clones = 0_usize;
         let mut value_clones = 0_usize;
-        for source in order.iter().copied() {
-            let entry = entries.get(source).copied().ok_or(
-                PersistentMapRejection::InvalidHamtInvariant {
-                    message: "ordered materialization index is outside the entry census",
-                },
-            )?;
-            let key = entry.key().clone();
+        for index in 0..len {
+            let (source_key, source_value) = borrowed.pair(index)?;
+            let key = source_key.clone();
             key_clones = key_clones
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -3580,7 +3942,7 @@ impl PersistentMapScope<'_, '_> {
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
             #[cfg(test)]
             inject_fault(PersistentMapFault::AfterOrderedMaterializationRootClone { cloned })?;
-            let value = entry.value().clone();
+            let value = source_value.clone();
             value_clones = value_clones
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -3598,10 +3960,10 @@ impl PersistentMapScope<'_, '_> {
             size_of::<(PersistentRoot, PersistentRoot)>(),
         )?;
         let entry_ref_bytes = payload_bytes(
-            entries.capacity(),
+            borrowed.entry_ref_capacity(),
             size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
         )?;
-        let order_bytes = payload_bytes(order.capacity(), size_of::<usize>())?;
+        let order_bytes = payload_bytes(borrowed.order_capacity(), size_of::<usize>())?;
         let scratch_bytes = payload_bytes(scratch.capacity(), size_of::<usize>())?;
         let transient_known_payload_bytes = entry_ref_bytes
             .checked_add(order_bytes)
@@ -3618,8 +3980,8 @@ impl PersistentMapScope<'_, '_> {
             retained_known_payload_bytes,
             key_comparisons,
             semantic_work,
-            transient_entry_ref_capacity: entries.capacity(),
-            transient_order_capacity: order.capacity(),
+            transient_entry_ref_capacity: borrowed.entry_ref_capacity(),
+            transient_order_capacity: borrowed.order_capacity(),
             transient_sort_scratch_capacity: scratch.capacity(),
             transient_known_payload_bytes,
             root_clone_operations: usize_u64(cloned)?,
@@ -5182,6 +5544,100 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    type ExactCompareAdmittedRows = (
+        Vec<(PersistentRoot, PersistentRoot)>,
+        Vec<(Term, Term)>,
+        Vec<Weak<()>>,
+    );
+
+    fn exact_compare_admitted_rows(
+        domains: &TestDomains,
+        resource: &ResourceRef,
+    ) -> ExactCompareAdmittedRows {
+        let bigint = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(17_u8);
+        let (bigint_root, bigint_probe) = domains.boxed_bigint(&bigint);
+        let (float_root, float_probe) = domains.boxed_float(-0.0);
+        let (reference_root, reference_probe) = domains.local_ref(&[13, 17, 19]);
+        let (resource_root, resource_probe) = domains.resource(resource.clone());
+        let (port_root, port_probe) = domains.local_port(23);
+        let (pid_root, pid_probe) = domains.local_pid(29, 31);
+        let (tuple_root, tuple_probe) = domains.tuple_of_smalls(&[37, 41]);
+        let (record_root, record_probe) = domains.nested_native_record();
+        let (cons_root, cons_probe) = domains.proper_list(&[43, 47]);
+        let nested_record_term = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
+            name: atom_registry::intern_atom(&Atom::known("outer_record")),
+            is_exported: true,
+            fields: vec![(
+                atom_registry::intern_atom(&Atom::known("child")),
+                Term::native_record(NativeRecord {
+                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
+                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
+                    is_exported: false,
+                    fields: vec![(
+                        atom_registry::intern_atom(&Atom::known("value")),
+                        Term::int(9),
+                    )],
+                }),
+            )],
+        });
+        let roots = vec![
+            (small(-5), small(0)),
+            (bigint_root, small(1)),
+            (float_root, small(2)),
+            (atom("exact_compare_atom"), small(3)),
+            (reference_root, small(4)),
+            (resource_root, small(5)),
+            (port_root, small(6)),
+            (pid_root, small(7)),
+            (tuple_root, small(8)),
+            (record_root, small(9)),
+            (nil(), small(10)),
+            (cons_root, small(11)),
+        ];
+        let terms = vec![
+            (Term::int(-5), Term::int(0)),
+            (Term::bigint(bigint), Term::int(1)),
+            (Term::float(-0.0), Term::int(2)),
+            (Term::atom(Atom::known("exact_compare_atom")), Term::int(3)),
+            (
+                Term::from(domains.vm.mint_ref_words(&[13, 17, 19]).unwrap()),
+                Term::int(4),
+            ),
+            (Term::resource(resource.clone()), Term::int(5)),
+            (Term::from(domains.vm.mint_port(23).unwrap()), Term::int(6)),
+            (
+                Term::from(domains.vm.mint_pid(29, 31).unwrap()),
+                Term::int(7),
+            ),
+            (
+                Term::tuple(vec![Term::int(37), Term::int(41)]),
+                Term::int(8),
+            ),
+            (nested_record_term, Term::int(9)),
+            (Term::nil(), Term::int(10)),
+            (
+                Term::cons(Term::int(43), Term::cons(Term::int(47), Term::nil())),
+                Term::int(11),
+            ),
+        ];
+        (
+            roots,
+            terms,
+            vec![
+                bigint_probe,
+                float_probe,
+                reference_probe,
+                resource_probe,
+                port_probe,
+                pid_probe,
+                tuple_probe,
+                record_probe,
+                cons_probe,
+            ],
+        )
     }
 
     fn assert_small(root: &PersistentRoot, expected: i64) {
@@ -7620,6 +8076,27 @@ mod tests {
             assert!(semantic_equal(&left.0, &right.0).unwrap().0);
             assert!(semantic_equal(&left.1, &right.1).unwrap().0);
         }
+        let (peer_ref, peer_ref_probe) = domains.local_ref(&[31, 17, 9]);
+        let (peer_port, peer_port_probe) = domains.local_port(41);
+        let (peer_pid, peer_pid_probe) = domains.local_pid(43, 47);
+        let peer = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![
+                (peer_ref, small(1)),
+                (peer_port, small(2)),
+                (peer_pid, small(3)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
 
         drop(runtime_owner);
         assert_root_matches_same_vm_current_term(&query, &query_term, &domains.vm);
@@ -7644,8 +8121,27 @@ mod tests {
             assert!(semantic_equal(&left.0, &right.0).unwrap().0);
             assert!(semantic_equal(&left.1, &right.1).unwrap().0);
         }
-        drop((query, query_term, before, after, terminal, store, token));
-        for probe in [key_probe, port_probe, pid_probe, query_probe] {
+        assert_eq!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        drop((
+            query, query_term, before, after, terminal, store, peer, token,
+        ));
+        for probe in [
+            key_probe,
+            port_probe,
+            pid_probe,
+            query_probe,
+            peer_ref_probe,
+            peer_port_probe,
+            peer_pid_probe,
+        ] {
             assert!(probe.upgrade().is_none());
         }
     }
@@ -9246,6 +9742,47 @@ mod tests {
         }
 
         #[test]
+        fn property_exact_store_compare_matches_current_term(
+            left_pairs in prop::collection::vec((-100_i64..100, -100_i64..100), 0..64),
+            right_pairs in prop::collection::vec((-100_i64..100, -100_i64..100), 0..64),
+        ) {
+            let vm = VmIdentityDomain::new();
+            let left = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                left_pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            ).unwrap();
+            let right = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                right_pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            ).unwrap();
+            let current_left = Term::map_from_pairs(
+                left_pairs.into_iter().map(|(key, value)| {
+                    (Term::int(key), Term::int(value))
+                }).collect(),
+            );
+            let current_right = Term::map_from_pairs(
+                right_pairs.into_iter().map(|(key, value)| {
+                    (Term::int(key), Term::int(value))
+                }).collect(),
+            );
+            let (actual, report) = left.scope(&vm).unwrap()
+                .compare_store_exact(&right).unwrap();
+            prop_assert_eq!(actual, current_left.cmp(&current_right));
+            prop_assert_eq!(
+                right.scope(&vm).unwrap().compare_store_exact(&left).unwrap().0,
+                actual.reverse()
+            );
+            prop_assert_eq!(report.root_clone_operations, 0);
+            prop_assert_eq!(report.owner_clone_operations, 0);
+        }
+
+        #[test]
         fn property_last_wins_matches_btree_model(
             pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..200)
         ) {
@@ -9493,6 +10030,477 @@ mod tests {
         drop(materialization);
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_miri_fault_and_retirement_matrix() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let first = counted_resource(Arc::clone(&drops));
+        let second = counted_resource(Arc::clone(&drops));
+        let (left_first, left_first_probe) = domains.resource(first.clone());
+        let (left_second, left_second_probe) = domains.resource(second.clone());
+        let (right_first, right_first_probe) = domains.resource(first.clone());
+        let (right_second, right_second_probe) = domains.resource(second.clone());
+        let left = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(left_second, small(2)), (left_first, small(1))],
+        )
+        .unwrap();
+        let right = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(right_first, small(1)), (right_second, small(2))],
+        )
+        .unwrap();
+        let first_edges = first.strong_count();
+        let second_edges = second.strong_count();
+
+        let fault = PersistentMapFault::BeforeExactCompareSemantic {
+            stage: PersistentMapExactCompareSemanticStage::Keys,
+        };
+        arm_fault(fault);
+        assert_eq!(
+            left.scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&right)
+                .unwrap_err(),
+            PersistentMapRejection::FaultInjected(fault)
+        );
+        assert_eq!(first.strong_count(), first_edges);
+        assert_eq!(second.strong_count(), second_edges);
+        assert_eq!(
+            left.scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&right)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        assert_eq!(first.strong_count(), first_edges);
+        assert_eq!(second.strong_count(), second_edges);
+        drop((left, right));
+        for probe in [
+            left_first_probe,
+            left_second_probe,
+            right_first_probe,
+            right_second_probe,
+        ] {
+            assert!(probe.upgrade().is_none());
+        }
+        drop((first, second));
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 2);
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_never_invokes_hostile_resource_drop() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = hostile_resource(Arc::clone(&drops));
+        let left_root = domains.resource(resource.clone()).0;
+        let right_root = domains.resource(resource.clone()).0;
+        let left = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(left_root, small(1))],
+        )
+        .unwrap();
+        let right = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(right_root, small(1))],
+        )
+        .unwrap();
+        drop(resource);
+        assert_eq!(
+            left.scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&right)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+        drop(left);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+        drop(right);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_matches_current_term_and_is_scope_bound() {
+        let vm = VmIdentityDomain::new();
+        let left = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(2), small(20)), (small(1), small(10))],
+        )
+        .unwrap();
+        let right = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(21))],
+        )
+        .unwrap();
+        let current_left = Term::map_from_pairs(vec![
+            (Term::int(2), Term::int(20)),
+            (Term::int(1), Term::int(10)),
+        ]);
+        let current_right = Term::map_from_pairs(vec![
+            (Term::int(1), Term::int(10)),
+            (Term::int(2), Term::int(21)),
+        ]);
+
+        let (ordering, _report) = left
+            .scope(&vm)
+            .unwrap()
+            .compare_store_exact(&right)
+            .unwrap();
+        assert_eq!(ordering, current_left.cmp(&current_right));
+
+        // Pinned OTP 29 compares maps by size, then the complete sorted key
+        // sequence, then corresponding values. Small integers avoid OTP's
+        // exact-mode flat-map atom-index shortcut, so this independent model
+        // pins that law without sharing the production semantic workspace.
+        let independent = {
+            let left: std::collections::BTreeMap<_, _> =
+                [(2_i64, 20_i64), (1, 10)].into_iter().collect();
+            let right: std::collections::BTreeMap<_, _> =
+                [(1_i64, 10_i64), (2, 21)].into_iter().collect();
+            left.len()
+                .cmp(&right.len())
+                .then_with(|| left.keys().cmp(right.keys()))
+                .then_with(|| left.values().cmp(right.values()))
+        };
+        assert_eq!(ordering, independent);
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_matches_all_admitted_current_term_sources() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let resource_edges = resource.strong_count();
+        let (left_rows, left_terms, left_probes) = exact_compare_admitted_rows(&domains, &resource);
+        let (mut right_rows, right_terms, right_probes) =
+            exact_compare_admitted_rows(&domains, &resource);
+        right_rows.reverse();
+        let current_left = Term::map_from_pairs(left_terms);
+        let current_right = Term::map_from_pairs(right_terms);
+        let left = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), left_rows).unwrap();
+        let right =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), right_rows).unwrap();
+        let stored_resource_edges = resource.strong_count();
+
+        let (ordering, report) = left
+            .scope(&domains.vm)
+            .unwrap()
+            .compare_store_exact(&right)
+            .unwrap();
+        assert_eq!(ordering, Ordering::Equal);
+        assert_eq!(ordering, current_left.cmp(&current_right));
+        assert_eq!(report.key_comparisons, left.len() as u64);
+        assert_eq!(report.value_comparisons, left.len() as u64);
+        assert_eq!(resource.strong_count(), stored_resource_edges);
+        assert_eq!(report.root_clone_operations, 0);
+        assert_eq!(report.owner_clone_operations, 0);
+        drop((left, right, current_left, current_right));
+        assert!(
+            left_probes
+                .iter()
+                .chain(&right_probes)
+                .all(|probe| probe.upgrade().is_none())
+        );
+        assert_eq!(resource.strong_count(), resource_edges);
+        drop(resource);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_size_key_value_and_accounting_are_exact() {
+        let vm = VmIdentityDomain::new();
+        let empty = PersistentMapStore::new(vm.clone());
+        let one =
+            PersistentMapStore::from_pairs_last_wins(vm.clone(), vec![(small(1), small(100))])
+                .unwrap();
+        let (size_ordering, size_report) =
+            empty.scope(&vm).unwrap().compare_store_exact(&one).unwrap();
+        assert_eq!(size_ordering, Ordering::Less);
+        assert_eq!(size_report.left_len, 0);
+        assert_eq!(size_report.right_len, 1);
+        assert_eq!(size_report.transient_known_payload_bytes, 0);
+        assert_eq!(size_report.known_simultaneous_peak_payload_bytes, 0);
+        assert_eq!(size_report.key_comparisons, 0);
+        assert_eq!(size_report.value_comparisons, 0);
+
+        let left = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(3), small(-100)), (small(1), small(100))],
+        )
+        .unwrap();
+        let right_key = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(4), small(-100)), (small(1), small(-100))],
+        )
+        .unwrap();
+        let (key_ordering, key_report) = left
+            .scope(&vm)
+            .unwrap()
+            .compare_store_exact(&right_key)
+            .unwrap();
+        assert_eq!(key_ordering, Ordering::Less);
+        assert_eq!(key_report.key_comparisons, 2);
+        assert_eq!(key_report.value_comparisons, 0);
+
+        let right_value = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            vec![(small(3), small(-99)), (small(1), small(100))],
+        )
+        .unwrap();
+        let (value_ordering, report) = left
+            .scope(&vm)
+            .unwrap()
+            .compare_store_exact(&right_value)
+            .unwrap();
+        assert_eq!(value_ordering, Ordering::Less);
+        assert_eq!(report.key_comparisons, 2);
+        assert_eq!(report.value_comparisons, 2);
+        assert!(report.left_order_comparisons > 0);
+        assert!(report.right_order_comparisons > 0);
+        assert!(report.left_entry_ref_capacity >= report.left_len);
+        assert!(report.left_order_capacity >= report.left_len);
+        assert!(report.right_entry_ref_capacity >= report.right_len);
+        assert!(report.right_order_capacity >= report.right_len);
+        assert!(report.shared_sort_scratch_capacity >= report.left_len);
+        let expected_payload = payload_bytes(
+            report.left_entry_ref_capacity,
+            size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+        )
+        .unwrap()
+        .checked_add(payload_bytes(report.left_order_capacity, size_of::<usize>()).unwrap())
+        .unwrap()
+        .checked_add(
+            payload_bytes(
+                report.right_entry_ref_capacity,
+                size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .checked_add(payload_bytes(report.right_order_capacity, size_of::<usize>()).unwrap())
+        .unwrap()
+        .checked_add(
+            payload_bytes(report.shared_sort_scratch_capacity, size_of::<usize>()).unwrap(),
+        )
+        .unwrap()
+        .checked_add(report.semantic_work.scratch_peak_known_payload_bytes)
+        .unwrap();
+        assert_eq!(report.transient_known_payload_bytes, expected_payload);
+        assert_eq!(
+            report.known_simultaneous_peak_payload_bytes,
+            expected_payload
+        );
+        assert_eq!(report.retained_known_payload_bytes, 0);
+        assert_eq!(report.retained_root_slots, 0);
+        assert_eq!(report.retained_store_edges, 0);
+        assert_eq!(report.retained_vm_edges, 0);
+        assert_eq!(report.root_clone_operations, 0);
+        assert_eq!(report.owner_clone_operations, 0);
+        assert_eq!(report.allocator_header_bytes, None);
+        assert_eq!(report.hash_table_bucket_bytes, None);
+        assert_eq!(report.rss_bytes, None);
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_faults_preserve_stores_and_owner_edges() {
+        let domains = TestDomains::new();
+        let (left_key, left_key_probe) = domains.proper_list(&[1, 2, 3]);
+        let (left_value, left_value_probe) = domains.native_record_dag(true);
+        let (right_key, right_key_probe) = domains.proper_list(&[1, 2, 3]);
+        let (right_value, right_value_probe) = domains.native_record_dag(false);
+        let left = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(left_key, left_value), (small(9), small(90))],
+        )
+        .unwrap();
+        let right = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(right_key, right_value), (small(9), small(90))],
+        )
+        .unwrap();
+        let probes = [
+            left_key_probe,
+            left_value_probe,
+            right_key_probe,
+            right_value_probe,
+        ];
+        let left_observation = left.observe().unwrap();
+        let right_observation = right.observe().unwrap();
+        let mut left_cursor = left.cursor().unwrap();
+        let mut right_cursor = right.cursor().unwrap();
+
+        for ordinal in 0..5 {
+            let fault = PersistentMapFault::BeforeExactCompareReserve { ordinal };
+            arm_fault(fault);
+            assert_eq!(
+                left.scope(&domains.vm)
+                    .unwrap()
+                    .compare_store_exact(&right)
+                    .unwrap_err(),
+                PersistentMapRejection::FaultInjected(fault)
+            );
+            assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+        }
+        for stage in [
+            PersistentMapExactCompareSemanticStage::LeftOrder,
+            PersistentMapExactCompareSemanticStage::RightOrder,
+            PersistentMapExactCompareSemanticStage::Keys,
+            PersistentMapExactCompareSemanticStage::Values,
+        ] {
+            let fault = PersistentMapFault::BeforeExactCompareSemantic { stage };
+            arm_fault(fault);
+            assert_eq!(
+                left.scope(&domains.vm)
+                    .unwrap()
+                    .compare_store_exact(&right)
+                    .unwrap_err(),
+                PersistentMapRejection::FaultInjected(fault)
+            );
+            assert!(probes.iter().all(|probe| probe.strong_count() == 1));
+        }
+        arm_semantic_reserve_fault(0);
+        assert!(matches!(
+            left.scope(&domains.vm).unwrap().compare_store_exact(&right),
+            Err(PersistentMapRejection::Storage { .. })
+        ));
+        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
+
+        assert_eq!(left.observe().unwrap(), left_observation);
+        assert_eq!(right.observe().unwrap(), right_observation);
+        while left_cursor.current().is_some() {
+            left_cursor.advance().unwrap();
+        }
+        while right_cursor.current().is_some() {
+            right_cursor.advance().unwrap();
+        }
+        drop((left_cursor, right_cursor, left, right));
+        assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_foreign_and_size_precede_faultable_work() {
+        let local = TestDomains::new();
+        let foreign = TestDomains::new();
+        let left = PersistentMapStore::from_pairs_last_wins(
+            local.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap();
+        let foreign_right = PersistentMapStore::from_pairs_last_wins(
+            foreign.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap();
+        let local_right = PersistentMapStore::from_pairs_last_wins(
+            local.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap();
+        let fault = PersistentMapFault::BeforeExactCompareReserve { ordinal: 0 };
+        arm_fault(fault);
+        assert_eq!(
+            left.scope(&local.vm)
+                .unwrap()
+                .compare_store_exact(&foreign_right)
+                .unwrap_err(),
+            PersistentMapRejection::ForeignStoreScope
+        );
+        assert_eq!(
+            left.scope(&local.vm)
+                .unwrap()
+                .compare_store_exact(&local_right)
+                .unwrap_err(),
+            PersistentMapRejection::FaultInjected(fault)
+        );
+
+        let shorter =
+            PersistentMapStore::from_pairs_last_wins(local.vm.clone(), vec![(small(1), small(10))])
+                .unwrap();
+        arm_fault(fault);
+        assert_eq!(
+            shorter
+                .scope(&local.vm)
+                .unwrap()
+                .compare_store_exact(&local_right)
+                .unwrap()
+                .0,
+            Ordering::Less
+        );
+        assert_eq!(
+            left.scope(&local.vm)
+                .unwrap()
+                .compare_store_exact(&local_right)
+                .unwrap_err(),
+            PersistentMapRejection::FaultInjected(fault)
+        );
+    }
+
+    #[test]
+    fn persistent_map_exact_compare_ignores_routes_collisions_and_versions() {
+        let vm = VmIdentityDomain::new();
+        let normal = PersistentMapStore::from_pairs_last_wins(
+            vm.clone(),
+            (0..16)
+                .rev()
+                .map(|key| (small(key), small(100 - key)))
+                .collect(),
+        )
+        .unwrap();
+        let rows = (0..16)
+            .map(|key| PreplannedRow::new(MapKeyHash64::from_raw(41), small(key), small(100 - key)))
+            .collect();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace)
+            .unwrap_or_else(|_| panic!("forced exact-compare collision store must build"));
+        let collision = PersistentMapStore {
+            vm: vm.clone(),
+            map,
+        };
+        assert_eq!(collision.observe().unwrap().maximum_collision_width, 16);
+        assert_ne!(
+            physical_small_values(&normal),
+            physical_small_values(&collision)
+        );
+        assert_eq!(
+            normal
+                .scope(&vm)
+                .unwrap()
+                .compare_store_exact(&collision)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+
+        let retained = normal.clone();
+        let changed = normal
+            .scope(&vm)
+            .unwrap()
+            .put(small(15), small(-1))
+            .unwrap()
+            .store;
+        assert_eq!(
+            changed
+                .scope(&vm)
+                .unwrap()
+                .compare_store_exact(&collision)
+                .unwrap()
+                .0,
+            Ordering::Less
+        );
+        assert_eq!(
+            retained
+                .scope(&vm)
+                .unwrap()
+                .compare_store_exact(&collision)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
     }
 
     #[test]

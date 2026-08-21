@@ -836,6 +836,23 @@ the caller drops the result. This closes no public ordered-map surface,
 external-identity family, nested-map family, deterministic ETF path, or
 production holder.
 
+The same borrowed-order authority also serves one private VM-scoped exact
+whole-Store comparator. A foreign right Store rejects before length
+observation. Unequal lengths return without allocation; equal nonempty Stores
+reserve two borrowed-entry vectors, two order vectors, and one shared merge
+scratch, then reuse one fallible semantic workspace for both sorts and the
+comparison. Every key is compared before any value, and the first difference
+returns immediately. No root, owner, Store, or VM edge is cloned or retained.
+The detached report separates both sort comparison counts, key and value
+counts, five vector capacities, semantic work, and the known transient peak.
+Allocator headers, hash-table bucket and control storage, and RSS remain typed
+unavailable.
+This implements DREAM's exact admitted-universe map total order under the
+pinned OTP 29 size, sorted-keys, then values operator law. It does not expose a
+public comparator or reproduce OTP exact-mode `cmp_term/2`'s flat-map
+atom-index shortcut, and it closes no nested-map, arithmetic-order, ETF,
+formatting, public-hash, or cross-VM boundary.
+
 The 64-bit store evidence pins 72-byte direct-root entries, 16-byte children,
 a 24-byte store, and a 584-byte owning cursor. Observations split
 HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
@@ -1655,6 +1672,8 @@ values, routing state, bounded cursors, and ordered materializations contain
 only `PersistentRoot` handles or stable positions. No descriptor may use
 `Term`, `OffHeapTerm`, an untyped payload, or a raw process pointer, and default
 iteration may not retain an O(n) snapshot.
+Private whole-Store comparison borrows two ordered schedules through the same
+VM scope and retains neither schedule nor root after the call.
 
 Complete the Fragment authority from the slices 2 through 4 precursors in that
 same holder conversion: `Building`, `SealedUnique`, explicit shared ownership
@@ -1959,7 +1978,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, Store-retained order schedules, snapshots and caches, and recursive detachment when exact map-key equality, ordering, routing and public hashes, duplicate policies, updates, reads, cursors, nested maps, and cross-VM rebuilding pass |
+| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, Store-retained order schedules, snapshots and caches, and recursive detachment when exact map-key equality, private admitted-universe whole-Store ordering, routing, public hashes, duplicate policies, updates, reads, cursors, nested maps, and cross-VM rebuilding pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |

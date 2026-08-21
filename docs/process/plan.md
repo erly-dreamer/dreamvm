@@ -241,7 +241,12 @@ identity provenance remains unrepresentable, and foreign-VM Fragment roots
 reject before semantic work. A NativeRecord whose value reaches a deferred
 family rejects before publication. Its VM-bound scope can also produce one
 caller-owned BEAM-key-ordered root-pair sequence without changing the store or
-default cursor; no public or production observable-order consumer exists yet.
+default cursor. The same borrowed-order authority compares two Stores in
+DREAM's exact admitted-universe order without cloning roots or retaining a
+schedule. It orders size, every sorted key, then corresponding values and
+returns only an ordering plus detached transient accounting. Public comparison,
+production observable ordering, nested maps, ETF, public hashes, and cross-VM
+rebuilding remain open.
 The private physical B5 HAMT join now adds one exact detached store edge,
 qualified projection, stopped relocation, rollback, and current-universe
 zero-lease scanning. Full-family adapters and semantic HAMT admission remain

@@ -474,6 +474,22 @@ one key and one value clone per row, then classifies each edge by Fragment,
 portable atom, or inert immediate. This is private prerequisite evidence, not
 a public map-ordering, ETF, formatting, cross-VM, or production-holder adapter.
 
+The same VM-bound scope also compares two Stores without cloning roots. One
+shared borrowed-order authority reserves both entry-reference and index
+schedules, reuses one merge scratch buffer, and drives one fallible semantic
+workspace. Comparison rejects a foreign right Store before observing lengths,
+orders unequal sizes without allocation, then compares the complete sorted key
+sequences before corresponding values. The result contains only `Ordering`
+and a detached report. The report separates all five transient vector
+capacities and semantic work while recording zero retained known heap payload
+bytes, Store or VM edges, and root or owner clones. The detached scalar report
+itself remains ordinary inline return state. Allocator headers, hash-table
+bucket and control storage, and RSS remain typed unavailable. This is DREAM's
+exact map total order over the
+closed admitted universe. It follows the pinned OTP 29 size, keys, then values
+operator law, but does not claim OTP exact-mode `cmp_term/2`'s flat-map
+atom-index shortcut. No comparison schedule or result is cached.
+
 Slice 5c may still select an attachment schema later, but it must do so from
 fresh evidence. The historical Slice-4 attachment transaction is deleted,
 along with its destination admission, pre-install candidate, publication
@@ -1535,6 +1551,8 @@ This paragraph describes the current owning-`Term` representation only. The
 selected `PersistentMapStore` uses the shared private 16-way HAMT kernel. Its
 owning fixed-depth cursor reserves no heap storage and permits caller-owned
 ordered materialization whose retained state contains only roots or positions.
+Its scope-bound exact comparator reuses the same borrowed key-order authority,
+clones no roots, and returns only an ordering plus detached accounting.
 The private store orders same-VM identity shells by their lifecycle-stable
 numeric fields, independent of distribution activation or terminalization.
 For OTP 29 native records, the definition's exported flag participates in
@@ -1650,7 +1668,8 @@ for test_name in \
   execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact \
   execution_word::persistent_map_store::tests::persistent_map_local_identity_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_resource_miri_fault_and_version_retirement_matrix \
-  execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix
+  execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_exact_compare_miri_fault_and_retirement_matrix
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

@@ -263,6 +263,15 @@ Slice 4 and Slice 5a are necessary but insufficient:
   the retained 24-byte vector control and row payload separately from transient
   capacity. This remains private prerequisite evidence with no public
   iteration, ETF, cross-VM, or production holder consumer.
+  The same borrowed-order authority serves a private scope-bound whole-Store
+  comparator. It rejects a foreign right Store before length observation,
+  compares size without allocation, then compares every sorted key before any
+  corresponding value. It clones no root or owner and returns only DREAM's
+  exact admitted-universe ordering plus detached transient accounting. The
+  pinned OTP 29 size, key, then value operator law is preserved without
+  claiming OTP exact-mode `cmp_term/2`'s flat-map atom-index shortcut. Public
+  comparison, arithmetic ordering, nested maps, ETF, and cross-VM rebuilding
+  remain open.
   The Resource Fragment source remains test-only and inactive; production
   Resource holders and root integration remain open. The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
@@ -300,7 +309,7 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, and VM-scoped caller-owned BEAM-order root-pair materialization |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, and private scope-bound exact whole-Store comparison |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 
