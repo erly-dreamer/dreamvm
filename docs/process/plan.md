@@ -232,7 +232,10 @@ or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
 admission, one private typed semantic-source walker, immutable path-copy nodes,
 and an O(depth) owning cursor. Its production adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, same-VM local
-references, ports, pids, tuples, self-describing NativeRecords, and cons cells.
+references, ports, pids, joined legacy Resource identity, tuples,
+self-describing NativeRecords, and cons cells. The Resource projection is
+pointer-only and adds no owner edge; its Fragment source remains test-only and
+production Resource holder integration remains open.
 Local identity semantics retain only lifecycle-stable numeric fields. External
 identity provenance remains unrepresentable, and foreign-VM Fragment roots
 reject before semantic work. A NativeRecord whose value reaches a deferred

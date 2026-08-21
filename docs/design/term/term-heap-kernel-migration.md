@@ -745,8 +745,13 @@ retaining one `ResourceRef` Arc identity. Build, relocation, collection,
 rollback, receiver loss, and terminal retirement preserve that identity and
 never invoke explicit close. This is not a production constructor. The private
 Fragment carrier and heap-copy join now preserve the same identity and terminal
-law. HAMTs now have their physical B5 descriptor but still need the remaining
-semantic families and production adapters around `PersistentMapStore`. This
+law. The private `PersistentMapStore` semantic adapter now borrows that joined
+identity through an opaque pointer-only projection for roots and admitted
+descendants. It creates no `ResourceRef` edge, cache, close authority, or
+materialized term. The Resource Fragment source remains test-only and inactive;
+production Resource holders and root integration remain open. HAMTs now have
+their physical B5 descriptor but still need the remaining semantic families
+and production adapters around `PersistentMapStore`. This
 is current private implementation evidence, not a production constructor,
 holder cutover, production Resource holder or root integration, or a claim of
 unrestricted fresh-input family closure. The current build path does not yet
@@ -2329,8 +2334,11 @@ work.
   evidence, not production descriptors. The private B5 precursor now proves
   resident flat-map and native-record child layouts plus the detached-only
   `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
-  shells and NativeRecord with pinned OTP semantics and recursively rejects a
-  deferred descendant. External identities, the fun code lease, and the
+  shells, joined legacy Resource identities, and NativeRecord with pinned OTP
+  semantics and recursively rejects a deferred descendant. Resource equality
+  uses exact Arc allocation identity and its private routing hash uses the
+  strict-provenance address without retaining another edge. External
+  identities, the fun code lease, and the
   remaining HAMT semantic adapters must exist before arbitrary nested values
   can cross.
   Persistent keys and independently replaceable
@@ -2338,7 +2346,9 @@ work.
 - Private exact ref, port, and pid records now retain their concrete identity
   leases. One private `0x87` resource record retains the exact `ResourceRef`
   Arc identity, contains hostile final Drop, and never invokes explicit close.
-  It remains outside Fragment, 5c, production, and public term conversion.
+  The private manifest-aware Store projection can now borrow this legacy
+  identity, but the Resource Fragment source remains test-only and it stays
+  outside 5c, production holders, and public root integration.
   Private immutable owners now cover Ordinary, NativeResource, frozen
   Writable, and Repacked binary storage, with windows, match contexts, and
   qualified lease accounting. Cross-owner

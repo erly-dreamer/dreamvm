@@ -30,11 +30,18 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             .expect("Fragment copy planner source");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
+    let lifecycle_production = lifecycle
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("Fragment lifecycle production prefix");
     let structural = fs::read_to_string(manifest.join("src/execution_word/structural_fragment.rs"))
         .expect("structural Fragment source");
     let persistent_map =
         fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
             .expect("persistent map store source");
+    let persistent_roots =
+        fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
+            .expect("persistent root source");
     let identities =
         fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
     let execution_word = fs::read_to_string(manifest.join("src/execution_word.rs"))
@@ -351,6 +358,32 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "lifecycle alone joins structural Resource projection to its carrier"
     );
     assert_eq!(
+        lifecycle_production
+            .matches(".joined_resource_projection(resolved)")
+            .count(),
+        1,
+        "one opaque Resource identity projection consumes the manifest join"
+    );
+    assert_eq!(
+        lifecycle.matches("fn joined_resource_identity(").count(),
+        1,
+        "one shared-root seam exposes opaque Resource identity"
+    );
+    assert_eq!(
+        persistent_roots
+            .matches("fn joined_resource_identity(")
+            .count(),
+        1,
+        "one persistent-root seam forwards opaque Resource identity"
+    );
+    assert_eq!(
+        persistent_map
+            .matches(".joined_resource_identity(resolved)")
+            .count(),
+        1,
+        "the Store has one opaque Resource identity consumer"
+    );
+    assert_eq!(
         lifecycle
             .matches("self.backing().joined_resource_projection(root)")
             .count(),
@@ -489,6 +522,16 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             );
         }
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+        {
+            assert!(
+                !source.contains(".joined_resource_identity("),
+                "opaque Resource identity consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
         {
@@ -497,15 +540,17 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
                 "joined MagicRef projection consumer escaped into {}",
                 source_path.display()
             );
-            let production =
-                if source_path == manifest.join("src/execution_word/region_set/storage.rs") {
-                    source
-                        .split("#[cfg(test)]\nmod tests")
-                        .next()
-                        .expect("B5 production prefix")
-                } else {
-                    &source
-                };
+            let production = if source_path
+                == manifest.join("src/execution_word/region_set/storage.rs")
+                || source_path == manifest.join("src/execution_word/persistent_map_store.rs")
+            {
+                source
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .expect("production prefix")
+            } else {
+                &source
+            };
             for constructor in ["begin_magic_source(", "acquire_magic("] {
                 assert!(
                     !production.contains(constructor),
@@ -534,15 +579,17 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             );
         }
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs") {
-            let production =
-                if source_path == manifest.join("src/execution_word/region_set/storage.rs") {
-                    source
-                        .split("#[cfg(test)]\nmod tests")
-                        .next()
-                        .expect("B5 production prefix")
-                } else {
-                    &source
-                };
+            let production = if source_path
+                == manifest.join("src/execution_word/region_set/storage.rs")
+                || source_path == manifest.join("src/execution_word/persistent_map_store.rs")
+            {
+                source
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .expect("production prefix")
+            } else {
+                &source
+            };
             for constructor in ["begin_resource_source(", "acquire_resource("] {
                 assert!(
                     !production.contains(constructor),

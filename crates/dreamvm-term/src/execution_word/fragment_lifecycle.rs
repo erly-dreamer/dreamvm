@@ -729,6 +729,31 @@ pub(super) struct JoinedFragmentResourceProjection<'backing> {
     pub(super) owner: &'backing ResourceRef,
 }
 
+/// Borrowed identity-only view of one manifest-joined legacy resource.
+///
+/// This view cannot clone, close, downcast, or otherwise operate on the
+/// resource. It exposes only the pointer-identity operations needed by the
+/// private persistent semantic kernel.
+#[derive(Clone, Copy)]
+pub(super) struct JoinedFragmentResourceIdentity<'backing> {
+    owner: &'backing ResourceRef,
+}
+
+impl JoinedFragmentResourceIdentity<'_> {
+    pub(super) fn ptr_eq(self, other: Self) -> bool {
+        self.owner.ptr_eq(other.owner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ptr_eq_resource(self, other: &ResourceRef) -> bool {
+        self.owner.ptr_eq(other)
+    }
+
+    pub(super) fn address(self) -> usize {
+        self.owner.as_ptr().addr()
+    }
+}
+
 pub(super) struct JoinedFragmentMagicProjection<'backing> {
     pub(super) identity: &'backing Ref,
     pub(super) payload: &'backing MagicPayload,
@@ -2451,6 +2476,19 @@ impl SharedFragmentRoot {
             .backing
             .fragment_storage
             .numeric_projection(resolved)
+    }
+
+    /// Project exact pointer identity for one joined legacy resource locus.
+    pub(super) fn joined_resource_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection> {
+        self.fragment
+            .backing
+            .joined_resource_projection(resolved)
+            .map(|projection| JoinedFragmentResourceIdentity {
+                owner: projection.owner,
+            })
     }
 
     #[allow(

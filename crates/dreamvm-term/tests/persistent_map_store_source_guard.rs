@@ -14,6 +14,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .split_once("#[cfg(test)]\nmod tests")
         .map(|(production, _)| production)
         .expect("final persistent-map tests boundary");
+    let roots = fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
+        .expect("persistent root source");
+    let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
+        .expect("Fragment lifecycle source");
     let kernel =
         fs::read_to_string(manifest.join("src/otp_hamt.rs")).expect("shared HAMT kernel source");
 
@@ -33,6 +37,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "assert!(size_of::<PersistentMapOrderedMaterialization>() == 24);",
         "key_root_clone_operations: usize_u64(key_clones)?",
         "value_root_clone_operations: usize_u64(value_clones)?",
+        "SemanticResourceIdentity::Fragment(resource)",
+        "owner.joined_resource_identity(resolved)",
     ] {
         assert!(
             production.contains(required),
@@ -84,6 +90,67 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     ));
     assert!(!production.contains("NativeRecordSemanticKernel"));
     assert!(!production.contains("IdentityLease"));
+    assert!(!production.contains("ResourceManifest"));
+
+    assert!(lifecycle.contains("struct JoinedFragmentResourceIdentity<'backing>"));
+    assert!(lifecycle.contains("fn joined_resource_identity("));
+    assert!(roots.contains("fn joined_resource_identity("));
+    assert!(!roots.contains("Result<&ResourceRef"));
+    let joined_identity = lifecycle
+        .split_once("struct JoinedFragmentResourceIdentity<'backing>")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(super) struct JoinedFragmentMagicProjection"))
+        .map(|(identity, _)| identity)
+        .expect("one opaque joined Resource identity definition");
+    assert!(joined_identity.contains("owner: &'backing ResourceRef"));
+    assert!(joined_identity.contains("fn ptr_eq("));
+    assert!(joined_identity.contains("fn address("));
+    for forbidden in [
+        "pub(super) owner",
+        "-> &ResourceRef",
+        "clone_any_arc",
+        ".clone(",
+        ".close(",
+        "as_erased_any",
+        "downcast",
+        "materialize",
+        "manifest",
+        "lease_id",
+        "cache",
+    ] {
+        assert!(
+            !joined_identity.contains(forbidden),
+            "opaque joined Resource identity must not expose {forbidden}"
+        );
+    }
+    let resource_kernel = production
+        .split_once("enum SemanticResourceIdentity")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("enum SemanticValue"))
+        .map(|(kernel, _)| kernel)
+        .expect("one private Resource identity kernel");
+    let production_resource_arm = resource_kernel
+        .split_once("#[cfg(test)]")
+        .map(|(production, _)| production)
+        .expect("borrowed ResourceRef adapter stays test-only");
+    assert!(production_resource_arm.contains("Fragment(JoinedFragmentResourceIdentity<'source>)"));
+    assert!(!production_resource_arm.contains("ResourceRef"));
+    for forbidden in [
+        ".clone()",
+        ".clone_any_arc(",
+        ".close(",
+        ".force_close(",
+        ".as_erased_any(",
+        ".materialize(",
+        "manifest",
+        "lease_id",
+        "cache",
+    ] {
+        assert!(
+            !resource_kernel.contains(forbidden),
+            "Resource semantic kernel must not acquire {forbidden}"
+        );
+    }
 
     let identity_kernel = production
         .split_once("enum SemanticLocalIdentity")
@@ -126,6 +193,12 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("persistent Fragment scalar projection");
     assert_eq!(
         fragment_projection.matches(".identity_projection(").count(),
+        1
+    );
+    assert_eq!(
+        fragment_projection
+            .matches(".joined_resource_identity(resolved)")
+            .count(),
         1
     );
     assert!(!fragment_projection.contains(".materialize("));

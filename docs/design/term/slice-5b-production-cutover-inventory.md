@@ -243,13 +243,16 @@ Slice 4 and Slice 5a are necessary but insufficient:
   and `Pid` identities remain open.
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. The private
-  `PersistentMapStore` now admits local identity numeric shells and
-  NativeRecord through sealed projections. Reference words normalize trailing
+  `PersistentMapStore` now admits local identity numeric shells, joined legacy
+  Resource identities, and NativeRecord through sealed projections. Reference
+  words normalize trailing
   zeros and compare high to low, ports compare by id, and pids compare serial
   then id. The identity order stays stable across distribution activation and
   terminalization. Records match pinned OTP 29 module, name, export, arity,
   all-names, then all-values ordering. Only values enter iterative DAG tasks,
-  and a deferred descendant rejects atomically. External identity provenance
+  and a deferred descendant rejects atomically. Resource equality uses exact
+  Arc allocation identity through an opaque pointer-only projection; the Store
+  creates no owner edge or close authority. External identity provenance
   remains unrepresentable, foreign-VM roots reject before semantic work, and
   Binary and BitBinary remain rejected by PersistentRoot until their
   representation-neutral semantic kernels close.
@@ -260,7 +263,8 @@ Slice 4 and Slice 5a are necessary but insufficient:
   the retained 24-byte vector control and row payload separately from transient
   capacity. This remains private prerequisite evidence with no public
   iteration, ETF, cross-VM, or production holder consumer.
-  The private B5
+  The Resource Fragment source remains test-only and inactive; production
+  Resource holders and root integration remain open. The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
   code `0x87`; its prepublication and terminal guards contain hostile final
   Drop without invoking explicit close. The inactive private Fragment copy is

@@ -23,7 +23,9 @@ use std::cell::Cell;
 
 use erly_symbols::Atom;
 
-use super::fragment_lifecycle::RootResolutionRejection;
+use super::fragment_lifecycle::{
+    FragmentBuildRejection, JoinedFragmentResourceIdentity, RootResolutionRejection,
+};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
@@ -407,6 +409,20 @@ impl PersistentRoot {
                 let (backing, resolved) = root.projection()?;
                 Ok(PersistentRootProjection::Fragment { backing, resolved })
             }
+        }
+    }
+
+    /// Project one joined legacy resource identity through this root's owner.
+    ///
+    /// The caller supplies only a resolved locus previously projected from
+    /// this root. No manifest or owner handle escapes this semantic borrow.
+    pub(super) fn joined_resource_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Option<Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection>> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.joined_resource_identity(resolved)),
         }
     }
 

@@ -3,7 +3,8 @@
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
-//! floats, canonical bignums, and VM-local identity shells from one exact VM.
+//! floats, canonical bignums, legacy resources, and VM-local identity shells
+//! from one exact VM.
 //! Immutable HAMT nodes path-copy across versions while each semantic key and
 //! value remains one independently retireable Fragment cohort.
 
@@ -21,6 +22,8 @@ use std::cell::Cell;
 
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
+#[cfg(test)]
+use crate::ResourceRef;
 use crate::VmIdentityDomain;
 use crate::atom_registry;
 use crate::otp_hamt::{
@@ -30,7 +33,7 @@ use crate::otp_hamt::{
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
-use super::fragment_lifecycle::RootResolutionRejection;
+use super::fragment_lifecycle::{JoinedFragmentResourceIdentity, RootResolutionRejection};
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
@@ -118,7 +121,6 @@ enum PersistentMapDeferredFamily {
     InternalSentinel,
     MagicManifest,
     CallableLease,
-    ResourceManifest,
     NestedMapSemanticKernel,
     BinarySemanticKernel,
     MatchCursorLease,
@@ -137,9 +139,9 @@ const fn persistent_map_family_admission(
         PersistentMapTermFamily::NonValue => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
         }
-        PersistentMapTermFamily::BigInt | PersistentMapTermFamily::Float => {
-            PersistentMapFamilyAdmission::FragmentScalar
-        }
+        PersistentMapTermFamily::BigInt
+        | PersistentMapTermFamily::Float
+        | PersistentMapTermFamily::Resource => PersistentMapFamilyAdmission::FragmentScalar,
         PersistentMapTermFamily::Ref
         | PersistentMapTermFamily::Port
         | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
@@ -148,9 +150,6 @@ const fn persistent_map_family_admission(
         }
         PersistentMapTermFamily::Fun => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::CallableLease)
-        }
-        PersistentMapTermFamily::Resource => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::ResourceManifest)
         }
         PersistentMapTermFamily::FlatMap | PersistentMapTermFamily::HamtMap => {
             PersistentMapFamilyAdmission::Rejected(
@@ -771,7 +770,37 @@ enum SemanticScalar<'source> {
     Float(ExactFiniteFloat),
     Atom(&'source str),
     LocalIdentity(SemanticLocalIdentity),
+    Resource(SemanticResourceIdentity<'source>),
     Nil,
+}
+
+#[derive(Clone, Copy)]
+enum SemanticResourceIdentity<'source> {
+    Fragment(JoinedFragmentResourceIdentity<'source>),
+    #[cfg(test)]
+    Borrowed(&'source ResourceRef),
+}
+
+impl SemanticResourceIdentity<'_> {
+    fn ptr_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Fragment(left), Self::Fragment(right)) => left.ptr_eq(right),
+            #[cfg(test)]
+            (Self::Fragment(left), Self::Borrowed(right)) => left.ptr_eq_resource(right),
+            #[cfg(test)]
+            (Self::Borrowed(left), Self::Fragment(right)) => right.ptr_eq_resource(left),
+            #[cfg(test)]
+            (Self::Borrowed(left), Self::Borrowed(right)) => left.ptr_eq(right),
+        }
+    }
+
+    fn address(self) -> usize {
+        match self {
+            Self::Fragment(resource) => resource.address(),
+            #[cfg(test)]
+            Self::Borrowed(resource) => resource.as_ptr().addr(),
+        }
+    }
 }
 
 enum SemanticValue<'source, Object> {
@@ -866,6 +895,7 @@ enum PersistentSemanticProjection<'root> {
 }
 
 struct PersistentRootSemanticSource<'root> {
+    owner: Option<&'root PersistentRoot>,
     projection: PersistentSemanticProjection<'root>,
 }
 
@@ -882,12 +912,16 @@ impl<'root> PersistentRootSemanticSource<'root> {
                 }
             }
         };
-        Ok(Self { projection })
+        Ok(Self {
+            owner: Some(root),
+            projection,
+        })
     }
 
     #[cfg(test)]
     fn fragment_projection(backing: &'root FragmentBackingV1, root: ResolvedFragmentRoot) -> Self {
         Self {
+            owner: None,
             projection: PersistentSemanticProjection::Fragment { backing, root },
         }
     }
@@ -926,9 +960,18 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     ),
                 )))
             }
+            FragmentObjectShape::Resource => {
+                let resource = self
+                    .owner
+                    .and_then(|owner| owner.joined_resource_identity(resolved))
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(SemanticValue::Scalar(SemanticScalar::Resource(
+                    SemanticResourceIdentity::Fragment(resource),
+                )))
+            }
             FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
-            | FragmentObjectShape::Resource
             | FragmentObjectShape::MagicRef => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
@@ -1035,6 +1078,7 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
         (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
             left.rank() == right.rank() && left.compare_same_family(right) == Ordering::Equal
         }
+        (SemanticScalar::Resource(left), SemanticScalar::Resource(right)) => left.ptr_eq(*right),
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
     }
@@ -1174,6 +1218,10 @@ fn hash_scalar(
             }
             .hash(&mut hasher);
             identity.hash_numeric_shell(&mut hasher);
+        }
+        SemanticScalar::Resource(resource) => {
+            8_u8.hash(&mut hasher);
+            resource.address().hash(&mut hasher);
         }
         SemanticScalar::Nil => 4_u8.hash(&mut hasher),
     }
@@ -1604,6 +1652,7 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::Float(_) => 1,
         SemanticScalar::Atom(_) => 2,
         SemanticScalar::LocalIdentity(identity) => identity.rank(),
+        SemanticScalar::Resource(_) => 3,
         SemanticScalar::Nil => 10,
     }
 }
@@ -1638,6 +1687,21 @@ fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ord
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left.cmp(right),
         (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
             left.compare_same_family(right)
+        }
+        (
+            SemanticScalar::LocalIdentity(SemanticLocalIdentity::Ref { .. }),
+            SemanticScalar::Resource(_),
+        ) => Ordering::Less,
+        (
+            SemanticScalar::Resource(_),
+            SemanticScalar::LocalIdentity(SemanticLocalIdentity::Ref { .. }),
+        ) => Ordering::Greater,
+        (SemanticScalar::Resource(left), SemanticScalar::Resource(right)) => {
+            if left.ptr_eq(*right) {
+                Ordering::Equal
+            } else {
+                left.address().cmp(&right.address())
+            }
         }
         (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
         _ => Ordering::Equal,
@@ -3807,6 +3871,8 @@ impl PersistentMapObservation {
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Weak};
 
     use erly_symbols::Atom;
@@ -3814,7 +3880,8 @@ mod tests {
 
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        NativeRecord, NodeIdentityReservation, NodeName, ReprView, Term, VmIdentityRuntimeOwner,
+        ErasedResource, NativeRecord, NodeIdentityReservation, NodeName, ReprView, ResourceRef,
+        Term, VmIdentityRuntimeOwner,
     };
 
     use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
@@ -3989,6 +4056,44 @@ mod tests {
         root: &'term Term,
     }
 
+    /// Independent borrowed resource oracle with no Fragment or Term storage.
+    struct IndependentResourceSemanticSource<'resource> {
+        resource: &'resource ResourceRef,
+    }
+
+    impl ExactMapKeySemanticSource for IndependentResourceSemanticSource<'_> {
+        type Object = Infallible;
+
+        fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+            Ok(SemanticValue::Scalar(SemanticScalar::Resource(
+                SemanticResourceIdentity::Borrowed(self.resource),
+            )))
+        }
+
+        fn object_header(
+            &self,
+            _object: Self::Object,
+        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+            unreachable!("resource source has no compound object")
+        }
+
+        fn native_record_field_name(
+            &self,
+            _object: Self::Object,
+            _index: usize,
+        ) -> Result<&str, PersistentMapRejection> {
+            unreachable!("resource source has no record metadata")
+        }
+
+        fn object_field_value(
+            &self,
+            _object: Self::Object,
+            _index: usize,
+        ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+            unreachable!("resource source has no compound value")
+        }
+    }
+
     impl<'term> CurrentTermSemanticSource<'term> {
         fn value(
             &self,
@@ -4008,6 +4113,9 @@ mod tests {
                 ReprView::Atom(atom) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
                     atom.atom().as_str(),
                 ))),
+                ReprView::Resource(resource) => Ok(SemanticValue::Scalar(
+                    SemanticScalar::Resource(SemanticResourceIdentity::Borrowed(resource)),
+                )),
                 ReprView::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 ReprView::Tuple(_) | ReprView::NativeRecord(_) | ReprView::Cons(_, _) => {
                     Ok(SemanticValue::Object(BorrowedTermObject(term)))
@@ -4015,7 +4123,6 @@ mod tests {
                 ReprView::Ref(_)
                 | ReprView::Fun(_)
                 | ReprView::Port(_)
-                | ReprView::Resource(_)
                 | ReprView::Pid(_)
                 | ReprView::Map(_)
                 | ReprView::HamtMap(_)
@@ -4235,6 +4342,171 @@ mod tests {
             drop(shared);
             let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
             (root, weak)
+        }
+
+        fn resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            self.resource_graph(
+                resource,
+                vec![
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Resource,
+                )],
+                FragmentRootShape::Boxed,
+                1,
+            )
+        }
+
+        fn resource_graph(
+            &self,
+            resource: ResourceRef,
+            mut words: Vec<FragmentStorageWord>,
+            starts: Vec<FragmentObjectStart>,
+            root_shape: FragmentRootShape,
+            resource_payload_offset: u64,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_resource_source(resource)
+                .unwrap_or_else(|_| panic!("fixture Resource owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire_resource(
+                    &source,
+                    segment,
+                    WordOffset::new(resource_payload_offset).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            words[usize::try_from(resource_payload_offset).unwrap()] =
+                proof.fragment_resource_lease_id(id.get()).unwrap();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+                words,
+                starts,
+            );
+            let root =
+                proof.fragment_root_location(root_shape, segment, WordOffset::new(0).unwrap());
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let shared = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
+        }
+
+        fn tuple_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.resource_graph(
+                resource,
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+                3,
+            )
+        }
+
+        fn cons_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.resource_graph(
+                resource,
+                vec![
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_nil(),
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Cons,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                ],
+                FragmentRootShape::Cons,
+                3,
+            )
+        }
+
+        fn native_record_with_resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("resource_record_module"));
+            let name = atom_registry::intern_atom(&Atom::known("resource_record"));
+            let field = atom_registry::intern_atom(&Atom::known("resource"));
+            self.resource_graph(
+                resource,
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(name.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_atom(field.index()).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(6).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::Resource,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+                7,
+            )
         }
 
         fn tuple_of_smalls(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {
@@ -4813,6 +5085,71 @@ mod tests {
         }
     }
 
+    struct PersistentMapTestResource {
+        closed: AtomicBool,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PersistentMapTestResource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    impl ErasedResource for PersistentMapTestResource {
+        fn is_closed(&self) -> bool {
+            self.closed.load(AtomicOrdering::Relaxed)
+        }
+
+        fn force_close(&self) {
+            self.closed.store(true, AtomicOrdering::Relaxed);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn counted_resource(drops: Arc<AtomicUsize>) -> ResourceRef {
+        ResourceRef::from_erased(
+            Arc::new(PersistentMapTestResource {
+                closed: AtomicBool::new(false),
+                drops,
+            }),
+            "persistent-map-test-resource",
+        )
+    }
+
+    struct HostilePersistentMapResource {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for HostilePersistentMapResource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::Relaxed);
+            panic!("hostile persistent-map resource destructor");
+        }
+    }
+
+    impl ErasedResource for HostilePersistentMapResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn hostile_resource(drops: Arc<AtomicUsize>) -> ResourceRef {
+        ResourceRef::from_erased(
+            Arc::new(HostilePersistentMapResource { drops }),
+            "hostile-persistent-map-resource",
+        )
+    }
+
     fn small(value: i64) -> PersistentRoot {
         PersistentRoot::inline(PortableImmediate::small(value).unwrap())
     }
@@ -4924,7 +5261,7 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentScalar
                 ))
                 .count(),
-            5
+            6
         );
         assert_eq!(
             admitted
@@ -4941,7 +5278,7 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            9
+            8
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -4971,6 +5308,7 @@ mod tests {
                 PersistentMapTermFamily::Float,
                 PersistentMapTermFamily::Ref,
                 PersistentMapTermFamily::Port,
+                PersistentMapTermFamily::Resource,
                 PersistentMapTermFamily::Pid,
                 PersistentMapTermFamily::Tuple,
                 PersistentMapTermFamily::NativeRecord,
@@ -4986,7 +5324,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Resource),
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::ResourceManifest)
+            PersistentMapFamilyAdmission::FragmentScalar
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::HamtMap),
@@ -6198,6 +6536,491 @@ mod tests {
         assert!(stored_probe.upgrade().is_none());
         assert!(lookup_probe.upgrade().is_none());
         assert!(verify_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_resource_identity_matches_current_term_and_retires_exactly() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let current_term = Term::resource(resource.clone());
+        let (stored_key, stored_probe) = domains.resource(resource.clone());
+        let (lookup_key, lookup_probe) = domains.resource(resource.clone());
+        let (verify_key, verify_probe) = domains.resource(resource.clone());
+
+        let persistent = PersistentRootSemanticSource::new(&lookup_key).unwrap();
+        let current = CurrentTermSemanticSource {
+            root: &current_term,
+        };
+        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare(&persistent, &current).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &persistent)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
+        );
+
+        let first = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, small(1))],
+        )
+        .unwrap();
+        assert_small(
+            first
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&lookup_key)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        let replaced = first
+            .scope(&domains.vm)
+            .unwrap()
+            .put(lookup_key, small(2))
+            .unwrap();
+        assert!(replaced.report.replaced);
+        assert_small(
+            replaced
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&verify_key)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            2,
+        );
+        let removed = replaced
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&verify_key)
+            .unwrap();
+        assert!(removed.report.removed);
+
+        drop((first, replaced, removed, verify_key));
+        assert!(stored_probe.upgrade().is_none());
+        assert!(lookup_probe.upgrade().is_none());
+        assert!(verify_probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+        drop((current_term, resource));
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_resource_order_nested_values_and_accounting_are_exact() {
+        let domains = TestDomains::new();
+        let first_drops = Arc::new(AtomicUsize::new(0));
+        let second_drops = Arc::new(AtomicUsize::new(0));
+        let first = counted_resource(Arc::clone(&first_drops));
+        let second = counted_resource(Arc::clone(&second_drops));
+        let (first_root, first_probe) = domains.resource(first.clone());
+        let (same_root, same_probe) = domains.resource(first.clone());
+        let (second_root, second_probe) = domains.resource(second.clone());
+        let expected_requested_bytes = first_root
+            .retained_fragment_requested_bytes()
+            .checked_add(second_root.retained_fragment_requested_bytes())
+            .unwrap();
+        let expected_requested_allocations = first_root
+            .retained_fragment_requested_allocations()
+            .checked_add(second_root.retained_fragment_requested_allocations())
+            .unwrap();
+        let first_edges = first.strong_count();
+        let second_edges = second.strong_count();
+
+        let persistent = PersistentRootSemanticSource::new(&first_root).unwrap();
+        let independent = IndependentResourceSemanticSource { resource: &first };
+        assert!(exact_semantic_equal(&persistent, &independent).unwrap().0);
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &persistent)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &independent)
+                .unwrap()
+                .0
+        );
+        assert!(semantic_equal(&first_root, &same_root).unwrap().0);
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &first_root).unwrap().0,
+            semantic_hash(&FixedMapKeyState, &same_root).unwrap().0
+        );
+        let expected = first.as_ptr().addr().cmp(&second.as_ptr().addr());
+        assert_ne!(expected, Ordering::Equal);
+        assert_eq!(
+            semantic_compare(&first_root, &second_root).unwrap().0,
+            expected
+        );
+        assert_eq!(
+            Term::resource(first.clone()).cmp(&Term::resource(second.clone())),
+            expected
+        );
+        assert_eq!(first.strong_count(), first_edges);
+        assert_eq!(second.strong_count(), second_edges);
+
+        let (reference, reference_probe) = domains.local_ref(&[1]);
+        let (port, port_probe) = domains.local_port(1);
+        assert_eq!(
+            semantic_compare(&reference, &first_root).unwrap().0,
+            Ordering::Less
+        );
+        assert_eq!(
+            semantic_compare(&first_root, &port).unwrap().0,
+            Ordering::Less
+        );
+
+        let (tuple, tuple_probe) = domains.tuple_with_resource(first.clone());
+        let (cons, cons_probe) = domains.cons_with_resource(first.clone());
+        let (record, record_probe) = domains.native_record_with_resource(first.clone());
+        assert_root_matches_current_term(&tuple, &Term::tuple(vec![Term::resource(first.clone())]));
+        assert_root_matches_current_term(
+            &cons,
+            &Term::cons(Term::resource(first.clone()), Term::nil()),
+        );
+        assert_root_matches_current_term(
+            &record,
+            &Term::native_record(NativeRecord {
+                module: atom_registry::intern_atom(&Atom::known("resource_record_module")),
+                name: atom_registry::intern_atom(&Atom::known("resource_record")),
+                is_exported: true,
+                fields: vec![(
+                    atom_registry::intern_atom(&Atom::known("resource")),
+                    Term::resource(first.clone()),
+                )],
+            }),
+        );
+        first.close();
+        assert!(first.is_closed());
+        assert!(semantic_equal(&first_root, &same_root).unwrap().0);
+        let (tuple_query, tuple_query_probe) = domains.tuple_with_resource(first.clone());
+        let nested_store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(tuple, cons), (small(9), record), (small(10), same_root)],
+        )
+        .unwrap();
+        let tuple_value = nested_store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&tuple_query)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_root_matches_current_term(
+            tuple_value.value(),
+            &Term::cons(Term::resource(first.clone()), Term::nil()),
+        );
+        let resource_value = nested_store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&small(10))
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(
+            exact_semantic_equal(
+                &PersistentRootSemanticSource::new(resource_value.value()).unwrap(),
+                &IndependentResourceSemanticSource { resource: &first },
+            )
+            .unwrap()
+            .0
+        );
+        let retained_first_edges = first.strong_count();
+        let retained_second_edges = second.strong_count();
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(second_root, small(2)), (first_root, small(1))],
+        )
+        .unwrap();
+        let observation = store.observe().unwrap();
+        assert_eq!(observation.fragment_backing_arc_edges, 2);
+        assert_eq!(
+            observation.fragment_requested_bytes,
+            expected_requested_bytes
+        );
+        assert_eq!(
+            observation.fragment_requested_allocations,
+            expected_requested_allocations
+        );
+        assert_eq!(
+            store.external_lease_observation(),
+            PersistentMapExternalLeaseObservation::default()
+        );
+        let (ordered, report) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(
+            ordered
+                .rows()
+                .iter()
+                .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            if expected == Ordering::Less {
+                vec![1, 2]
+            } else {
+                vec![2, 1]
+            }
+        );
+        assert_eq!(
+            report.retained_fragment_requested_bytes,
+            expected_requested_bytes
+        );
+        assert_eq!(
+            report.retained_fragment_requested_allocations,
+            expected_requested_allocations
+        );
+        assert_eq!(first.strong_count(), retained_first_edges);
+        assert_eq!(second.strong_count(), retained_second_edges);
+
+        drop((
+            tuple_value,
+            resource_value,
+            tuple_query,
+            nested_store,
+            reference,
+            port,
+            ordered,
+            store,
+        ));
+        for probe in [
+            first_probe,
+            same_probe,
+            second_probe,
+            reference_probe,
+            port_probe,
+            tuple_probe,
+            cons_probe,
+            record_probe,
+            tuple_query_probe,
+        ] {
+            assert!(probe.upgrade().is_none());
+        }
+        drop((first, second));
+        assert_eq!(first_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(second_drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_resource_fault_collision_foreign_and_hostile_retirement_are_exact() {
+        let domains = TestDomains::new();
+        let foreign = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let foreign_drops = Arc::new(AtomicUsize::new(0));
+        let (foreign_root, foreign_probe) =
+            foreign.resource(counted_resource(Arc::clone(&foreign_drops)));
+        arm_semantic_reserve_fault(0);
+        assert_eq!(
+            empty
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&foreign_root)
+                .err()
+                .unwrap(),
+            PersistentMapRejection::ForeignFragmentRoot
+        );
+        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
+        drop(foreign_root);
+        assert!(foreign_probe.upgrade().is_none());
+        assert_eq!(foreign_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let deferred_drops = Arc::new(AtomicUsize::new(0));
+        let (resource_key, resource_probe) =
+            domains.resource(counted_resource(Arc::clone(&deferred_drops)));
+        let (deferred_value, deferred_probe) = domains.native_record_with_binary_value();
+        let error = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(resource_key, deferred_value)],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.cause(),
+            &PersistentMapRejection::InvalidFragmentProjection
+        );
+        let (_, pairs) = error.into_parts();
+        assert!(resource_probe.upgrade().is_some());
+        assert!(deferred_probe.upgrade().is_some());
+        drop(pairs);
+        assert!(resource_probe.upgrade().is_none());
+        assert!(deferred_probe.upgrade().is_none());
+        assert_eq!(deferred_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let fault_drops = Arc::new(AtomicUsize::new(0));
+        let (fault_key, fault_probe) = domains.resource(counted_resource(Arc::clone(&fault_drops)));
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let error = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(fault_key, small(1))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        let (_, fault_key, _) = error.into_parts();
+        assert!(fault_probe.upgrade().is_some());
+        drop(fault_key);
+        assert!(fault_probe.upgrade().is_none());
+        assert_eq!(fault_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let left_drops = Arc::new(AtomicUsize::new(0));
+        let right_drops = Arc::new(AtomicUsize::new(0));
+        let left_resource = counted_resource(Arc::clone(&left_drops));
+        let right_resource = counted_resource(Arc::clone(&right_drops));
+        let left_address = left_resource.as_ptr().addr();
+        let right_address = right_resource.as_ptr().addr();
+        assert_ne!(left_address, right_address);
+        let (left, left_probe) = domains.resource(left_resource);
+        let (right, right_probe) = domains.resource(right_resource);
+        let rows = if left_address < right_address {
+            vec![
+                PreplannedRow::new(MapKeyHash64::from_raw(37), left, small(10)),
+                PreplannedRow::new(MapKeyHash64::from_raw(37), right, small(20)),
+            ]
+        } else {
+            vec![
+                PreplannedRow::new(MapKeyHash64::from_raw(37), right, small(20)),
+                PreplannedRow::new(MapKeyHash64::from_raw(37), left, small(10)),
+            ]
+        };
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
+            Ok(map) => map,
+            Err(error) => panic!(
+                "forced Resource collision store must build: {:?}",
+                error.cause()
+            ),
+        };
+        let collision_store = PersistentMapStore {
+            vm: domains.vm.clone(),
+            map,
+        };
+        assert_eq!(
+            collision_store.observe().unwrap().maximum_collision_width,
+            2
+        );
+        drop(collision_store);
+        assert!(left_probe.upgrade().is_none());
+        assert!(right_probe.upgrade().is_none());
+        assert_eq!(left_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(right_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let hostile_drops = Arc::new(AtomicUsize::new(0));
+        let (hostile, hostile_probe) =
+            domains.resource(hostile_resource(Arc::clone(&hostile_drops)));
+        drop(hostile);
+        assert!(hostile_probe.upgrade().is_none());
+        assert_eq!(hostile_drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_resource_duplicate_update_cursor_and_remove_policies_are_exact() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let pairs = vec![
+            (domains.resource(resource.clone()).0, small(1)),
+            (domains.resource(resource.clone()).0, small(2)),
+        ];
+        let store = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs).unwrap();
+        assert_eq!(store.len(), 1);
+        let (query, query_probe) = domains.resource(resource.clone());
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            2,
+        );
+        let mut cursor = store.cursor().unwrap();
+        assert_small(cursor.current().unwrap().1, 2);
+        cursor.advance().unwrap();
+        assert!(cursor.current().is_none());
+
+        let duplicate_pairs = vec![
+            (domains.resource(resource.clone()).0, small(3)),
+            (domains.resource(resource.clone()).0, small(4)),
+        ];
+        let duplicate =
+            PersistentMapStore::from_pairs_reject_duplicates(domains.vm.clone(), duplicate_pairs)
+                .err()
+                .unwrap();
+        assert_eq!(duplicate.cause(), &PersistentMapRejection::DuplicateKey);
+        drop(duplicate);
+
+        let updated = store
+            .scope(&domains.vm)
+            .unwrap()
+            .update_existing(domains.resource(resource.clone()).0, small(5))
+            .unwrap();
+        assert_small(
+            updated
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            5,
+        );
+        let removed = updated
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&query)
+            .unwrap();
+        assert!(removed.store.is_empty());
+        drop((cursor, store, updated, removed, query));
+        assert!(query_probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+        drop(resource);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_resource_miri_fault_and_version_retirement_matrix() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let (key, key_probe) = domains.resource(resource.clone());
+        let first =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
+                .unwrap();
+        let retained = first.clone();
+        let (replacement, replacement_probe) = domains.resource(resource.clone());
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let error = first
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement, small(2))
+            .err()
+            .unwrap();
+        let (_, replacement, _) = error.into_parts();
+        assert!(replacement_probe.upgrade().is_some());
+        drop(replacement);
+        assert!(replacement_probe.upgrade().is_none());
+        drop(first);
+        assert!(key_probe.upgrade().is_some());
+        drop(retained);
+        assert!(key_probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
+        drop(resource);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
@@ -8286,6 +9109,45 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn property_resource_identity_materialization_ignores_insertion_order(
+            rotation in 0_usize..6,
+            reverse in any::<bool>(),
+        ) {
+            let domains = TestDomains::new();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let resources: Vec<_> = (0..6)
+                .map(|_| counted_resource(Arc::clone(&drops)))
+                .collect();
+            let mut indices: Vec<_> = (0..resources.len()).collect();
+            indices.rotate_left(rotation);
+            if reverse {
+                indices.reverse();
+            }
+            let store = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                indices
+                    .into_iter()
+                    .map(|index| {
+                        (
+                            domains.resource(resources[index].clone()).0,
+                            small(i64::try_from(index).unwrap()),
+                        )
+                    })
+                    .collect(),
+            ).unwrap();
+            let materialization = store.scope(&domains.vm).unwrap()
+                .materialize_beam_key_order().unwrap().0;
+            let actual: Vec<_> = materialization.rows().iter().map(|(_, value)| {
+                usize::try_from(value.as_inline().unwrap().as_small().unwrap()).unwrap()
+            }).collect();
+            let mut expected: Vec<_> = (0..resources.len()).collect();
+            expected.sort_by_key(|index| resources[*index].as_ptr().addr());
+            prop_assert_eq!(actual, expected);
+            drop((materialization, store, resources));
+            prop_assert_eq!(drops.load(AtomicOrdering::Relaxed), 6);
+        }
+
         #[test]
         fn property_vm_local_identity_shells_match_same_vm_sources(
             first in 0_u32..(1_u32 << 18),

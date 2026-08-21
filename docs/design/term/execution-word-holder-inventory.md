@@ -129,7 +129,10 @@ co-located in the descriptor's exact recorded owner; a descriptor cannot pair
 the range with another owner or recover it globally. No descriptor payload may
 contain `Term`, `OffHeapTerm`, `Any`, or a direct process pointer. HAMT maps use
 a detached-only `PersistentMapStore` whose keys and values retain portable
-immediates or independently retireable sealed Fragment roots. Default
+immediates or independently retireable sealed Fragment roots. Its semantic
+adapter admits joined legacy Resource identity through a pointer-only borrow,
+with no additional `ResourceRef` owner edge. The Resource Fragment source and
+production holder integration remain open. Default
 iteration uses a bounded cursor; caller-owned ordered materialization retains
 only roots or positions. A persistent key and independently replaceable value
 cannot share one backing or manifest-retirement unit. Multi-root storage is

@@ -687,9 +687,12 @@ no production adapter and weakens none of the new store's provenance coverage.
 The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
 bignums, exact finite-float bits, canonical atoms, same-VM local identities,
-nil, tuples, native records, and cons cells. It uses typed root, borrowed
-object-header metadata, and indexed value projection rather than assuming
-contiguous Fragment fields.
+legacy resources, nil, tuples, native records, and cons cells. It uses typed
+root, borrowed object-header metadata, and indexed value projection rather
+than assuming contiguous Fragment fields. A manifest-aware opaque resource
+projection exposes only pointer equality and address. The Store neither clones
+nor closes the `ResourceRef`, and the existing Fragment manifest remains the
+sole Store-retained `ResourceRef` owner edge.
 Record metadata compares lexically by canonical atom name in definition order,
 not by packed atom index, and all field names precede all values. A small arm
 outside i61, a boxed bignum whose value fits the i61 arm, every nonfinite float,
@@ -698,9 +701,10 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 `phash2`, whose portable float hash intentionally canonicalizes signed zero.
 
 `PersistentRoot` is the sole production adapter. It projects selected finite
-floats, canonical bignums, and same-VM local identity shells, including
-admitted descendants anywhere in the selected Fragment DAG, without
-allocating or creating a second owner. The bignum view revalidates one sign
+floats, canonical bignums, same-VM local identity shells, and joined legacy
+resource identities, including admitted descendants anywhere in the selected
+Fragment DAG, without allocating or creating a second owner. The bignum view
+revalidates one sign
 and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
 sources before equality or routing. Local references normalize trailing zero
 words and compare the remaining words from high to low; ports compare by id,
@@ -710,7 +714,9 @@ representation-neutral over the implemented scalar and compound families,
 including retained local identities after VM terminalization, independently
 owned records, nested records, and shared or duplicated record-value DAGs.
 External identity provenance remains unrepresentable, and foreign-VM Fragment
-roots reject before semantic work. The production current-`Term` and
+roots reject before semantic work. Legacy resource Fragment construction
+remains test-only and inactive; production Resource holders and root
+integration remain open. The production current-`Term` and
 scoped-execution adapters, nested maps, public and production observable
 ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
@@ -1643,6 +1649,7 @@ for test_name in \
   execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix \
   execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact \
   execution_word::persistent_map_store::tests::persistent_map_local_identity_miri_fault_and_retirement_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_resource_miri_fault_and_version_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
