@@ -745,16 +745,16 @@ retaining one `ResourceRef` Arc identity. Build, relocation, collection,
 rollback, receiver loss, and terminal retirement preserve that identity and
 never invoke explicit close. This is not a production constructor. The private
 Fragment carrier and heap-copy join now preserve the same identity and terminal
-law. HAMTs now have their physical B5 descriptor but still need full semantic
-adapters around `PersistentMapStore`. This is current private implementation
-evidence, not a production constructor, holder cutover, production Resource
-holder or root integration, or a claim of unrestricted fresh-input family
-closure. The current build path does not yet establish arbitrary graph
-admission, so a successful stopped collection proves closure only for the
-already admitted physical universe. Production usage accounting, cross-owner
-destination-lease minting, Fragment and message transfer, alias-sensitive
-introspection, and complete five-word binary-vheap adoption remain joined to
-the holder cut.
+law. HAMTs now have their physical B5 descriptor but still need the remaining
+semantic families and production adapters around `PersistentMapStore`. This
+is current private implementation evidence, not a production constructor,
+holder cutover, production Resource holder or root integration, or a claim of
+unrestricted fresh-input family closure. The current build path does not yet
+establish arbitrary graph admission, so a successful stopped collection proves
+closure only for the already admitted physical universe. Production usage
+accounting, cross-owner destination-lease minting, Fragment and message
+transfer, alias-sensitive introspection, and complete five-word binary-vheap
+adoption remain joined to the holder cut.
 
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.
@@ -788,8 +788,8 @@ of one while consuming the root cannot race upward. Old versions, lookups, and
 cursors retain entries through ordinary `Arc` edges and release them exactly
 when their final handle drops.
 
-One private semantic-source seam exposes a root, object shape and arity, and an
-indexed field projection. Its reusable fallible workspace supplies exact
+One private semantic-source seam exposes a root, borrowed object-header
+metadata, and indexed value projection. Its reusable fallible workspace supplies exact
 equality, ordering, and a private equality-consistent routing hash without
 assuming Fragment-contiguous fields. `PersistentRoot` is its only production
 adapter. Selected finite-float
@@ -797,9 +797,13 @@ and canonical-bignum roots and descendants use the same Fragment cohort. Their
 allocation-free semantic views preserve exact float bits and project one
 canonical sign plus little-endian `u64` limb stream across Fragment and
 `NumBigInt` sources. Test-only current `Term` and independent arena adapters
-cover the admitted scalar, tuple, cons, proper-list, improper-list, and DAG
-shapes. The current-`Term` and scoped-execution production adapters and every
-deferred family remain open, so this does not close the complete
+cover the admitted scalar, tuple, cons, native-record, proper-list,
+improper-list, and DAG shapes. NativeRecord compares module, name, export,
+arity, every canonical field-name atom in definition order, then every value,
+matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
+indexed metadata and value access stays O(1) without a cache or another owner.
+The current-`Term` and scoped-execution production adapters and the remaining
+deferred families remain open, so this does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
 are private and rebuildable.
 
@@ -839,12 +843,13 @@ broad HAMT admission until the remaining semantic adapters land.
 
 The physical join keeps detached HAMT inputs separate from resident descriptor
 inputs and validates input order and exact VM provenance before clocks or raw
-allocation. Its current admitted immediate, tuple, cons, finite-float, and
-canonical-bignum HAMT roots cannot own a binary lease, so the binary-vheap
-scanner records zero for a reachable HAMT descriptor. VM-local
-`Ref`/`Port`/`Pid` and self-describing NativeRecord belong only to the broader
-private Fragment-copy cohort: the HAMT adapter still rejects them for
-`IdentityLease` and `NativeRecordSemanticKernel`, respectively. The zero-lease
+allocation. Its current admitted immediate, tuple, cons, finite-float,
+canonical-bignum, and self-describing NativeRecord HAMT roots cannot own a
+binary lease, so the binary-vheap scanner records zero for a reachable HAMT
+descriptor. VM-local `Ref`/`Port`/`Pid` belong only to the broader private
+Fragment-copy cohort, and the HAMT adapter still rejects them for
+`IdentityLease`. A NativeRecord value that reaches a deferred family rejects
+the whole candidate. The zero-lease
 result is a closed-universe result: a future root admission that reports any
 external lease fails with a typed closure requirement until the scanner can
 enumerate and deduplicate exact qualified lease identities. Raw B5 requested
@@ -876,8 +881,9 @@ semantic domain and sealed owners and permits typed projection failure. Store
 nodes contain roots, routing hashes, and positions, never `Term`,
 `OffHeapTerm`, `ExecutionWord`, or a process borrow.
 
-One iterative representation-neutral semantic kernel projects current `Term`,
-scoped execution values, and persistent roots. `exact map-key equality` is its
+One iterative representation-neutral semantic kernel currently projects
+persistent roots in production and current `Term` plus an independent arena in
+tests. `exact map-key equality` is its
 named key operation and always means `=:=`. Numeric types remain distinct,
 positive and negative float zero remain distinct by bits, compound keys recurse
 exactly, and nonfinite floats fail store admission. Nested map equality, hash,
@@ -2281,10 +2287,11 @@ work.
   transactional shared-root publication, and final-owner shared retirement.
   Full `SegmentId` plus `WordOffset` identity governs that family-neutral
   backing carrier. It grants no identity projection or materialization
-  authority and does not expose NativeRecord metadata or value fields.
-  Selected finite-float and canonical-bignum roots and descendants now project
-  through the private allocation-free `PersistentRoot` semantic adapter while
-  retaining that same Fragment cohort.
+  authority. Selected finite-float, canonical-bignum, and self-describing
+  NativeRecord roots and descendants now project through the private
+  allocation-free `PersistentRoot` semantic adapter while retaining that same
+  Fragment cohort. The record projection exposes only canonical metadata and
+  indexed values from the sealed backing; it creates no owner or cache.
   Production holders, complete typed scan, descriptor trace, retirement, and
   reuse remain blocking for 5b. Mailbox attachment remains a separate possible
   5c opening.
@@ -2292,8 +2299,10 @@ work.
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The private B5 precursor now proves
   resident flat-map and native-record child layouts plus the detached-only
-  `PersistentMapStore` HAMT bridge, but the fun code lease and complete HAMT
-  semantic adapters must exist before arbitrary nested values can cross.
+  `PersistentMapStore` HAMT bridge. The store now admits NativeRecord with
+  pinned OTP metadata-before-values semantics and recursively rejects a
+  deferred descendant, but the fun code lease and remaining HAMT semantic
+  adapters must exist before arbitrary nested values can cross.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity

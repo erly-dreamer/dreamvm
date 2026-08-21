@@ -32,6 +32,9 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         .expect("Fragment lifecycle source");
     let structural = fs::read_to_string(manifest.join("src/execution_word/structural_fragment.rs"))
         .expect("structural Fragment source");
+    let persistent_map =
+        fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
+            .expect("persistent map store source");
     let identities =
         fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
     let execution_word = fs::read_to_string(manifest.join("src/execution_word.rs"))
@@ -148,12 +151,17 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             .matches("pub(super) fn native_record_projection(")
             .count(),
         1,
-        "one planner-only NativeRecord projection remains"
+        "one canonical sealed NativeRecord projection remains"
     );
     assert_eq!(
         planner.matches(".native_record_projection(").count(),
         2,
-        "the planner alone traverses and prepares NativeRecord values"
+        "the planner traverses and prepares NativeRecord values"
+    );
+    assert_eq!(
+        persistent_map.matches(".native_record_projection(").count(),
+        3,
+        "the semantic kernel reads one header plus indexed names and values"
     );
     assert_eq!(
         planner.matches("copy_faults.check_allocation(").count(),
@@ -390,9 +398,6 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "the prepared MagicRef cache has one deterministic terminal seam"
     );
-    let persistent_map =
-        fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
-            .expect("persistent map store source");
     assert!(persistent_map.contains(
         "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"
     ));
@@ -459,6 +464,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         if source_path != manifest.join("src/execution_word/structural_fragment.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
         {
             assert!(
                 !source.contains(".native_record_projection("),

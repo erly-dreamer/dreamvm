@@ -942,7 +942,9 @@ fn require_canonical_atom_word(
         .ok_or(StructuralFragmentSealRejection::UnknownCanonicalAtom { index })
 }
 
-fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativeRecordLayout> {
+fn native_record_shape_layout(
+    payload: &[FragmentStorageWord],
+) -> Option<FragmentNativeRecordLayout> {
     let variable_words = payload
         .len()
         .checked_sub(NATIVE_RECORD_FIXED_METADATA_WORDS)?;
@@ -958,14 +960,19 @@ fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativ
         0 | 1 => {}
         _ => return None,
     }
-    for word in payload.get(field_names_start..values_start)? {
-        decoded_atom_index(*word)?;
-    }
     Some(FragmentNativeRecordLayout {
         field_count,
         field_names_start,
         values_start,
     })
+}
+
+fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativeRecordLayout> {
+    let layout = native_record_shape_layout(payload)?;
+    for word in payload.get(layout.field_names_start..layout.values_start)? {
+        decoded_atom_index(*word)?;
+    }
+    Some(layout)
 }
 
 fn validate_local_identity_payload(
@@ -1536,8 +1543,11 @@ impl FragmentBackingV1 {
         let offset = usize::try_from(resolved.word_offset())
             .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
         let payload = boxed_payload(segment, offset, ObjectKind::NativeRecord)?;
-        let layout =
-            native_record_layout(payload).ok_or(FragmentProjectionRejection::MalformedObject)?;
+        // Sealing already validated every field-name atom. Recompute only the
+        // constant-time slice layout here so indexed semantic consumers do not
+        // rescan all names for every record value.
+        let layout = native_record_shape_layout(payload)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
         let module = canonical_atom_word(payload[0])
             .ok_or(FragmentProjectionRejection::MalformedObject)?
             .atom_index()
@@ -1682,12 +1692,32 @@ pub(super) struct FragmentNativeRecordProjection<'backing> {
 }
 
 impl FragmentNativeRecordProjection<'_> {
+    pub(super) fn module_str(&self) -> &'static str {
+        atom_registry::resolve(self.module.index())
+            .expect("sealed NativeRecord module atom remains canonical")
+            .name()
+    }
+
+    pub(super) fn name_str(&self) -> &'static str {
+        atom_registry::resolve(self.name.index())
+            .expect("sealed NativeRecord name atom remains canonical")
+            .name()
+    }
+
     pub(super) fn field_count(&self) -> usize {
         self.field_names.len()
     }
 
     pub(super) fn field_name(&self, index: usize) -> Option<AtomIndex> {
         canonical_atom_word(*self.field_names.get(index)?).map(|entry| entry.atom_index().clone())
+    }
+
+    pub(super) fn field_name_str(&self, index: usize) -> Option<&'static str> {
+        canonical_atom_word(*self.field_names.get(index)?).map(atom_registry::AtomEntry::name)
+    }
+
+    pub(super) fn value(&self, index: usize) -> Option<FragmentStorageWord> {
+        self.values.get(index).copied()
     }
 }
 

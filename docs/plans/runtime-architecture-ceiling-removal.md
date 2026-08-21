@@ -362,16 +362,18 @@ RegionSet convergence uses these review boundaries:
   fixed DREAM-local semantic hash stream, independently retireable direct-root
   key and value cohorts, exact collision checks, atomic bulk construction,
   replacement, removal, and a fixed-depth owning cursor with no heap reserve.
-  One indexed-field semantic-source seam serves the production
-  `PersistentRoot` adapter and test-only current-`Term` and independent
-  adapters for small, canonical boxed-bignum, exact finite-float, atom, nil,
-  tuple, and cons semantics. It rejects non-i61 values exposed through a small
-  arm, i61 values exposed through a boxed bignum arm, and nonfinite floats
-  before equality or routing. Pinned OTP behavior, properties, faults,
-  strict-provenance Miri, layout, ownership, and truthful scratch observations
-  cover the private precursor. Full-family production
-  adapters, observable ordering, public hashes, cross-VM rebuilding,
-  `ProcessHeap`, mailbox, and 5c consumers remain open.
+  One borrowed-header and indexed-value semantic-source seam serves the
+  production `PersistentRoot` adapter and test-only current-`Term` and
+  independent adapters for small, canonical boxed-bignum, exact finite-float,
+  atom, nil, tuple, NativeRecord, and cons semantics. Records follow pinned OTP
+  29 module, name, export, arity, all-field-names, then all-values order; only
+  values enter the iterative DAG walk. It rejects non-i61 values exposed
+  through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
+  floats, and a deferred record descendant before equality or publication.
+  Pinned OTP behavior, properties, faults, strict-provenance Miri, layout,
+  ownership, and truthful scratch observations cover the private precursor.
+  Full-family production adapters, observable ordering, public hashes,
+  cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its eight-byte record owns one store `Arc`, exposes
   no execution-word child, preserves repeated store aliases across stopped
@@ -418,7 +420,9 @@ RegionSet convergence uses these review boundaries:
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
   production Resource holders and exhaustive root integration, and the full
-  map semantic adapters. Close
+  remaining map semantic adapters. NativeRecord's private semantic shell is
+  complete, but arbitrary nested maps and the other deferred descendants still
+  block valid-graph closure. Close
   the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
@@ -540,9 +544,10 @@ RegionSet convergence uses these review boundaries:
   transaction terminal. Each joined MagicRef locus receives one fresh cold
   `0x84` descriptor and qualified `INITIAL` slot without invoking save or
   recovery.
-  NativeRecord needs no definition lease in this transaction, but
-  `PersistentRoot` still rejects it until its representation-neutral semantic
-  kernel closes. This prerequisite does not close arbitrary families, external
+  NativeRecord needs no definition lease in this transaction. Its private
+  `PersistentRoot` semantic kernel is now closed for exact metadata ordering
+  and recursively admitted values, while a deferred descendant rejects the
+  candidate. This prerequisite does not close arbitrary families, external
   manifest families beyond the closed Binary, Resource, and MagicRef carrier,
   production holders, or the exhaustive `RootInventory` join
   required to check this item.

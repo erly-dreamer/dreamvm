@@ -452,9 +452,12 @@ final `N` values are term children. Duplicate field names and definition order
 are preserved. Value aliases use full Fragment loci, while self, same-segment,
 and cross-segment cycles remain rejected by the iterative structural graph
 law. Copying builds the existing B5 resident NativeRecord descriptor off-side;
-the empty manifest gains no definition or external lease. Persistent-map roots
-still reject NativeRecord until their representation-neutral equality, hash,
-routing, and recursive value semantic kernel closes.
+the empty manifest gains no definition or external lease. The private
+`PersistentMapStore` now admits this shell through a sealed projection whose
+module, name, export flag, arity, all field names, and then all values follow
+pinned OTP 29 ordering. Field-name and value lookup are O(1) after seal, only
+the values enter the iterative graph walk, and a still-deferred descendant
+rejects the complete candidate without publication.
 
 Slice 5c may still select an attachment schema later, but it must do so from
 fresh evidence. The historical Slice-4 attachment transaction is deleted,
@@ -643,9 +646,11 @@ reports the one known 24-byte store payload and one `Arc` edge separately while
 leaving the `Arc` header, allocator header, and RSS typed unavailable.
 
 The current closed root universe contains portable immediates and tuple, cons,
-finite-float, or canonical-bignum Fragment cohorts. None of those roots carries
-a binary lease or exposes an execution-word child. That zero result is a
-current admission proof, not a promise about future root families. The B5
+finite-float, canonical-bignum, or self-describing NativeRecord Fragment
+cohorts. A record contributes only its value range to graph traversal; its
+canonical atom metadata stays outside the child inventory. None of these roots
+carries a binary lease or exposes an execution-word child. That zero result is
+a current admission proof, not a promise about future root families. The B5
 scanner returns a typed closure requirement if the store reports a nonzero
 external lease before complete qualified lease enumeration lands. Build and
 relocation fault matrices, strict-provenance Miri, randomized alias schedules,
@@ -663,13 +668,15 @@ no production adapter and weakens none of the new store's provenance coverage.
 
 The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
-bignums, exact finite-float bits, canonical atoms, nil, tuples, and cons cells.
-It uses typed root, object-arity, and indexed-field projection rather than
-assuming contiguous Fragment fields. A small arm outside i61, a boxed bignum
-whose value fits the i61 arm, and every nonfinite float fail the typed semantic
-boundary. Signed-zero bits remain distinct. The routing hash does not reuse
-`phash` or `phash2`, whose portable float hash intentionally canonicalizes
-signed zero.
+bignums, exact finite-float bits, canonical atoms, nil, tuples, native records,
+and cons cells. It uses typed root, borrowed object-header metadata, and
+indexed value projection rather than assuming contiguous Fragment fields.
+Record metadata compares lexically by canonical atom name in definition order,
+not by packed atom index, and all field names precede all values. A small arm
+outside i61, a boxed bignum whose value fits the i61 arm, every nonfinite float,
+and every still-deferred record descendant fail the typed semantic boundary.
+Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
+`phash2`, whose portable float hash intentionally canonicalizes signed zero.
 
 `PersistentRoot` is the sole production adapter. It projects selected finite
 floats and canonical bignums, including numeric descendants anywhere in the
@@ -678,7 +685,8 @@ bignum view revalidates one sign and a little-endian `u64` limb stream across
 both Fragment and `NumBigInt` sources before equality or routing. A test-only
 current-`Term` adapter and an independent typed oracle prove the production
 workspace is representation-neutral over the implemented scalar and compound
-families. The
+families, including independently owned records, nested records, and shared or
+duplicated record-value DAGs. The
 production current-`Term` and scoped-execution adapters, identities, nested
 maps, observable ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every

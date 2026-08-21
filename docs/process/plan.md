@@ -230,12 +230,14 @@ receives one fresh cold `0x84` descriptor and qualified `INITIAL` slot without
 invoking save or recovery. It has no production consumer
 or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
 admission, one private typed semantic-source walker, immutable path-copy nodes,
-and an O(depth) owning cursor. Its production adapter admits only small
-integers, atoms, nil, tuples, and cons cells. The private physical B5 HAMT join
-now adds one exact detached store edge, qualified projection, stopped
-relocation, rollback, and current-universe zero-lease scanning. Full-family
-adapters and semantic HAMT admission remain open. These precursors remain
-unreachable from `ProcessHeap` and grant no production constructor.
+and an O(depth) owning cursor. Its production adapter admits small integers,
+canonical atoms, nil, finite floats, canonical bignums, tuples, self-describing
+NativeRecords, and cons cells. A NativeRecord whose value reaches a deferred
+family rejects before publication. The private physical B5 HAMT join now adds
+one exact detached store edge, qualified projection, stopped relocation,
+rollback, and current-universe zero-lease scanning. Full-family adapters and
+semantic HAMT admission remain open. These precursors remain unreachable from
+`ProcessHeap` and grant no production constructor.
 
 The next C1 train closes unrestricted valid graphs, the callable-generation
 and code lease and Fun family, production Resource

@@ -242,10 +242,13 @@ Slice 4 and Slice 5a are necessary but insufficient:
   and materialize against the exact same VM. Ordinary External `Ref`, `Port`,
   and `Pid` identities remain open.
   NativeRecord retains ordered canonical field-name atoms, export, and its
-  values-only child range in the existing resident descriptor. It remains
-  rejected by PersistentRoot until the representation-neutral record semantic
-  kernel closes. Binary and BitBinary remain rejected by PersistentRoot until
-  their representation-neutral semantic kernel closes. The private B5
+  values-only child range in the existing resident descriptor. The private
+  `PersistentMapStore` now admits NativeRecord through one sealed O(1)
+  projection and matches pinned OTP 29 module, name, export, arity, all-names,
+  then all-values ordering. Only values enter iterative DAG tasks, and a
+  deferred descendant rejects atomically. Binary and BitBinary remain rejected
+  by PersistentRoot until their representation-neutral semantic kernel closes.
+  The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
   code `0x87`; its prepublication and terminal guards contain hostile final
   Drop without invoking explicit close. The inactive private Fragment copy is

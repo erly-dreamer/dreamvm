@@ -23,6 +23,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "OtpHamtCursor<PersistentRoot, PersistentRoot>",
         ".physical_events()",
         "PersistentSemanticWorkspace",
+        "SemanticObjectHeader::NativeRecord",
+        "fn native_record_field_name(",
         "OtpHamtMap::build_preplanned",
     ] {
         assert!(
@@ -67,6 +69,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     );
     assert!(kernel.contains("pub(crate) struct OtpHamtMap<K, V>"));
     assert!(kernel.contains("const BITS_PER_LEVEL: u32 = 4;"));
+    assert!(production.contains(
+        "| PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound"
+    ));
+    assert!(!production.contains("NativeRecordSemanticKernel"));
 
     for definition in [
         "fn exact_semantic_hash<Source>",

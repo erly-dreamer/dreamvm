@@ -116,8 +116,9 @@ identity for this closed family cohort. The evidence does not prove that
 `RootInventory` supplied every runtime root and has no process, mailbox,
 holder, or other production consumer.
 The atomic holder conversion and exhaustive root join therefore remain open.
-PersistentRoot still rejects NativeRecord because its representation-neutral
-record semantic kernel is open; this copy transaction mints no map authority.
+PersistentRoot now admits NativeRecord through its private
+representation-neutral semantic kernel, but this copy transaction mints no map
+authority and a deferred record descendant still rejects the candidate.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
 `ImmutableChildren::Literal`; Fragment ranges contain

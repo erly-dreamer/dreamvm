@@ -2,10 +2,10 @@
 //!
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
-//! sealed local Fragment roots for tuples, cons cells, finite floats, and
-//! canonical bignums from one exact VM. Immutable HAMT nodes path-copy across
-//! versions while each semantic key and value remains one independently
-//! retireable Fragment cohort.
+//! sealed local Fragment roots for tuples, native records, cons cells, finite
+//! floats, and canonical bignums from one exact VM. Immutable HAMT nodes
+//! path-copy across versions while each semantic key and value remains one
+//! independently retireable Fragment cohort.
 
 use core::cmp::Ordering;
 use core::convert::Infallible;
@@ -119,7 +119,6 @@ enum PersistentMapDeferredFamily {
     NestedMapSemanticKernel,
     BinarySemanticKernel,
     MatchCursorLease,
-    NativeRecordSemanticKernel,
 }
 
 const fn persistent_map_family_admission(
@@ -129,9 +128,9 @@ const fn persistent_map_family_admission(
         PersistentMapTermFamily::Small
         | PersistentMapTermFamily::Atom
         | PersistentMapTermFamily::Nil => PersistentMapFamilyAdmission::PortableImmediate,
-        PersistentMapTermFamily::Cons | PersistentMapTermFamily::Tuple => {
-            PersistentMapFamilyAdmission::FragmentCompound
-        }
+        PersistentMapTermFamily::Cons
+        | PersistentMapTermFamily::Tuple
+        | PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound,
         PersistentMapTermFamily::NonValue => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
         }
@@ -165,9 +164,6 @@ const fn persistent_map_family_admission(
         PersistentMapTermFamily::MatchContext => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MatchCursorLease)
         }
-        PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::Rejected(
-            PersistentMapDeferredFamily::NativeRecordSemanticKernel,
-        ),
     }
 }
 
@@ -670,25 +666,63 @@ enum SemanticValue<'source, Object> {
     Object(Object),
 }
 
+#[derive(Clone, Copy)]
+enum SemanticObjectHeader<'source> {
+    Tuple {
+        arity: usize,
+    },
+    /// Metadata compares and hashes inline. Only the values are graph children.
+    NativeRecord {
+        module: &'source str,
+        name: &'source str,
+        is_exported: bool,
+        field_count: usize,
+    },
+    Cons,
+}
+
+impl SemanticObjectHeader<'_> {
+    const fn value_count(self) -> usize {
+        match self {
+            Self::Tuple { arity } => arity,
+            Self::NativeRecord { field_count, .. } => field_count,
+            Self::Cons => 2,
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Tuple { .. } => 3,
+            Self::NativeRecord { .. } => 4,
+            Self::Cons => 6,
+        }
+    }
+}
+
 /// One private typed source for exact admitted-universe map-key semantics.
 ///
 /// Store nodes never retain this interface. Adapters project one borrowed
-/// root into typed scalars and immutable tuple or cons objects. Boxed numeric
-/// roots and descendants become scalars before entering the object walk. The
-/// Production storage uses the reusable fallible workspace below. Test-only
-/// adapters feed the same typed projection into an independent oracle so
-/// current `Term` behavior cannot silently broaden this closed universe.
+/// root into typed scalars and immutable tuple, record, or cons objects. Boxed
+/// numeric roots and descendants become scalars before entering the object
+/// walk. Production storage uses the reusable fallible workspace below.
+/// Test-only adapters feed the same typed projection into an independent
+/// oracle so current `Term` behavior cannot silently broaden this closed
+/// universe.
 trait ExactMapKeySemanticSource {
     type Object: Copy + Eq + Hash;
 
     fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
 
-    fn object_shape(
+    fn object_header(
         &self,
         object: Self::Object,
-    ) -> Result<FragmentObjectShape, PersistentMapRejection>;
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection>;
 
-    fn object_arity(&self, object: Self::Object) -> Result<usize, PersistentMapRejection>;
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection>;
 
     fn object_field_value(
         &self,
@@ -759,9 +793,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
         resolved: ResolvedFragmentRoot,
     ) -> Result<SemanticValue<'_, ResolvedFragmentRoot>, PersistentMapRejection> {
         match resolved.shape() {
-            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
-                Ok(SemanticValue::Object(resolved))
-            }
+            FragmentObjectShape::Tuple
+            | FragmentObjectShape::Cons
+            | FragmentObjectShape::NativeRecord => Ok(SemanticValue::Object(resolved)),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 match self.backing()?.numeric_projection(resolved)? {
                     FragmentNumericProjection::FloatBits(bits) => Ok(SemanticValue::Scalar(
@@ -775,7 +809,6 @@ impl<'root> PersistentRootSemanticSource<'root> {
             FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -796,20 +829,31 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
         }
     }
 
-    fn object_shape(
+    fn object_header(
         &self,
         object: Self::Object,
-    ) -> Result<FragmentObjectShape, PersistentMapRejection> {
-        self.backing()?;
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        let backing = self.backing()?;
         match object.shape() {
-            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => Ok(object.shape()),
+            FragmentObjectShape::Tuple => Ok(SemanticObjectHeader::Tuple {
+                arity: backing.object_fields(object)?.len(),
+            }),
+            FragmentObjectShape::Cons => Ok(SemanticObjectHeader::Cons),
+            FragmentObjectShape::NativeRecord => {
+                let record = backing.native_record_projection(object)?;
+                Ok(SemanticObjectHeader::NativeRecord {
+                    module: record.module_str(),
+                    name: record.name_str(),
+                    is_exported: record.is_exported,
+                    field_count: record.field_count(),
+                })
+            }
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
             FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
-            | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -819,8 +863,15 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
         }
     }
 
-    fn object_arity(&self, object: Self::Object) -> Result<usize, PersistentMapRejection> {
-        Ok(self.backing()?.object_fields(object)?.len())
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        self.backing()?
+            .native_record_projection(object)?
+            .field_name_str(index)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
     fn object_field_value(
@@ -829,10 +880,17 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         let backing = self.backing()?;
-        let field = *backing
-            .object_fields(object)?
-            .get(index)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let field = if object.shape() == FragmentObjectShape::NativeRecord {
+            backing
+                .native_record_projection(object)?
+                .value(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+        } else {
+            *backing
+                .object_fields(object)?
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+        };
         match field.decode()? {
             DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(
                 SemanticScalar::Small(CanonicalSmall::new(value)?),
@@ -859,6 +917,109 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left == right,
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
+    }
+}
+
+fn compare_object_headers<Left, Right>(
+    left_source: &Left,
+    left_object: Left::Object,
+    left: SemanticObjectHeader<'_>,
+    right_source: &Right,
+    right_object: Right::Object,
+    right: SemanticObjectHeader<'_>,
+) -> Result<Ordering, PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
+    let rank = left.rank().cmp(&right.rank());
+    if rank != Ordering::Equal {
+        return Ok(rank);
+    }
+    match (left, right) {
+        (
+            SemanticObjectHeader::Tuple { arity: left },
+            SemanticObjectHeader::Tuple { arity: right },
+        ) => Ok(left.cmp(&right)),
+        (SemanticObjectHeader::Cons, SemanticObjectHeader::Cons) => Ok(Ordering::Equal),
+        (
+            SemanticObjectHeader::NativeRecord {
+                module: left_module,
+                name: left_name,
+                is_exported: left_exported,
+                field_count: left_count,
+            },
+            SemanticObjectHeader::NativeRecord {
+                module: right_module,
+                name: right_name,
+                is_exported: right_exported,
+                field_count: right_count,
+            },
+        ) => {
+            let metadata = left_module
+                .cmp(right_module)
+                .then_with(|| left_name.cmp(right_name))
+                .then_with(|| left_exported.cmp(&right_exported))
+                .then_with(|| left_count.cmp(&right_count));
+            if metadata != Ordering::Equal {
+                return Ok(metadata);
+            }
+            for index in 0..left_count {
+                let field = left_source
+                    .native_record_field_name(left_object, index)?
+                    .cmp(right_source.native_record_field_name(right_object, index)?);
+                if field != Ordering::Equal {
+                    return Ok(field);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SemanticHashHeader {
+    Tuple,
+    NativeRecord(u64),
+    Cons,
+}
+
+fn hash_object_header<Source>(
+    routing: &FixedMapKeyState,
+    source: &Source,
+    object: Source::Object,
+    header: SemanticObjectHeader<'_>,
+    work: &mut SemanticWork,
+) -> Result<SemanticHashHeader, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    match header {
+        SemanticObjectHeader::Tuple { .. } => Ok(SemanticHashHeader::Tuple),
+        SemanticObjectHeader::Cons => Ok(SemanticHashHeader::Cons),
+        SemanticObjectHeader::NativeRecord {
+            module,
+            name,
+            is_exported,
+            field_count,
+        } => {
+            let mut hasher = routing.build_hasher();
+            module.hash(&mut hasher);
+            name.hash(&mut hasher);
+            is_exported.hash(&mut hasher);
+            field_count.hash(&mut hasher);
+            for index in 0..field_count {
+                source
+                    .native_record_field_name(object, index)?
+                    .hash(&mut hasher);
+            }
+            work.mixer_finishes = work
+                .mixer_finishes
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Ok(SemanticHashHeader::NativeRecord(hasher.finish()))
+        }
     }
 }
 
@@ -908,7 +1069,7 @@ enum HashTask<Object> {
     },
     Finish {
         object: Object,
-        shape: FragmentObjectShape,
+        header: SemanticHashHeader,
         arity: usize,
     },
 }
@@ -1019,8 +1180,9 @@ where
                     None => {}
                 }
                 memo.insert(object, HashMemo::Visiting);
-                let shape = source.object_shape(object)?;
-                let arity = source.object_arity(object)?;
+                let object_header = source.object_header(object)?;
+                let arity = object_header.value_count();
+                let header = hash_object_header(routing, source, object, object_header, &mut work)?;
                 work.object_visits = work
                     .object_visits
                     .checked_add(1)
@@ -1034,7 +1196,7 @@ where
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
                 tasks.push(HashTask::Finish {
                     object,
-                    shape,
+                    header,
                     arity,
                 });
                 tasks.extend(
@@ -1051,7 +1213,7 @@ where
             },
             HashTask::Finish {
                 object,
-                shape,
+                header,
                 arity,
             } => {
                 let first = digests
@@ -1060,21 +1222,12 @@ where
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 let children = digests.split_off(first);
                 let mut hasher = routing.build_hasher();
-                match shape {
-                    FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
-                    FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
-                    FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    FragmentObjectShape::Ref
-                    | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid
-                    | FragmentObjectShape::NativeRecord
-                    | FragmentObjectShape::Binary
-                    | FragmentObjectShape::BitBinary
-                    | FragmentObjectShape::Resource
-                    | FragmentObjectShape::MagicRef => {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                match header {
+                    SemanticHashHeader::Tuple => 5_u8.hash(&mut hasher),
+                    SemanticHashHeader::Cons => 6_u8.hash(&mut hasher),
+                    SemanticHashHeader::NativeRecord(metadata) => {
+                        7_u8.hash(&mut hasher);
+                        metadata.hash(&mut hasher);
                     }
                 }
                 arity.hash(&mut hasher);
@@ -1157,8 +1310,16 @@ where
                 }
             }
             (SemanticValue::Object(left_object), SemanticValue::Object(right_object)) => {
-                if left_source.object_shape(left_object)?
-                    != right_source.object_shape(right_object)?
+                let left_header = left_source.object_header(left_object)?;
+                let right_header = right_source.object_header(right_object)?;
+                if compare_object_headers(
+                    left_source,
+                    left_object,
+                    left_header,
+                    right_source,
+                    right_object,
+                    right_header,
+                )? != Ordering::Equal
                 {
                     equal = false;
                     break;
@@ -1173,12 +1334,9 @@ where
                         seen.insert(pair, EqualityVisit::Visiting);
                     }
                 }
-                let left_arity = left_source.object_arity(left_object)?;
-                let right_arity = right_source.object_arity(right_object)?;
-                if left_arity != right_arity {
-                    equal = false;
-                    break;
-                }
+                let left_arity = left_header.value_count();
+                let right_arity = right_header.value_count();
+                debug_assert_eq!(left_arity, right_arity);
                 work.object_visits = work
                     .object_visits
                     .checked_add(2)
@@ -1316,7 +1474,7 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => 0,
         SemanticScalar::Float(_) => 1,
         SemanticScalar::Atom(_) => 2,
-        SemanticScalar::Nil => 4,
+        SemanticScalar::Nil => 5,
     }
 }
 
@@ -1350,20 +1508,6 @@ fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ord
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left.cmp(right),
         (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
         _ => Ordering::Equal,
-    }
-}
-
-fn semantic_value_rank<Object: Copy>(
-    source: &impl ExactMapKeySemanticSource<Object = Object>,
-    value: &SemanticValue<'_, Object>,
-) -> Result<u8, PersistentMapRejection> {
-    match value {
-        SemanticValue::Scalar(scalar) => Ok(scalar_rank(scalar)),
-        SemanticValue::Object(object) => match source.object_shape(*object)? {
-            FragmentObjectShape::Tuple => Ok(3),
-            FragmentObjectShape::Cons => Ok(5),
-            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
-        },
     }
 }
 
@@ -1401,8 +1545,25 @@ where
             .exact_comparisons
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
-        let rank = semantic_value_rank(left_source, &left)?
-            .cmp(&semantic_value_rank(right_source, &right)?);
+        let left_header = match &left {
+            SemanticValue::Scalar(_) => None,
+            SemanticValue::Object(object) => Some(left_source.object_header(*object)?),
+        };
+        let right_header = match &right {
+            SemanticValue::Scalar(_) => None,
+            SemanticValue::Object(object) => Some(right_source.object_header(*object)?),
+        };
+        let left_rank = match (&left, left_header) {
+            (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+            (SemanticValue::Object(_), Some(header)) => header.rank(),
+            _ => unreachable!(),
+        };
+        let right_rank = match (&right, right_header) {
+            (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+            (SemanticValue::Object(_), Some(header)) => header.rank(),
+            _ => unreachable!(),
+        };
+        let rank = left_rank.cmp(&right_rank);
         if rank != Ordering::Equal {
             return Ok((rank, work));
         }
@@ -1414,6 +1575,19 @@ where
                 }
             }
             (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                let left_header = left_header.expect("object has a projected header");
+                let right_header = right_header.expect("object has a projected header");
+                let header_order = compare_object_headers(
+                    left_source,
+                    left,
+                    left_header,
+                    right_source,
+                    right,
+                    right_header,
+                )?;
+                if header_order != Ordering::Equal {
+                    return Ok((header_order, work));
+                }
                 match seen.get(&(left, right)) {
                     Some(EqualityVisit::Visiting) => {
                         return Err(PersistentMapRejection::CyclicFragmentGraph);
@@ -1423,12 +1597,9 @@ where
                         seen.insert((left, right), EqualityVisit::Visiting);
                     }
                 }
-                let left_arity = left_source.object_arity(left)?;
-                let right_arity = right_source.object_arity(right)?;
-                let arity_order = left_arity.cmp(&right_arity);
-                if arity_order != Ordering::Equal {
-                    return Ok((arity_order, work));
-                }
+                let left_arity = left_header.value_count();
+                let right_arity = right_header.value_count();
+                debug_assert_eq!(left_arity, right_arity);
                 stack.push(CompareTask::Finish(left, right));
                 for index in (0..left_arity).rev() {
                     stack.push(CompareTask::Values(
@@ -1723,8 +1894,10 @@ impl PersistentSemanticWorkspace {
                         "persistent semantic hash memo",
                     )?;
                     self.hash_memo.insert(object, HashMemo::Visiting);
-                    let shape = source.object_shape(object)?;
-                    let arity = source.object_arity(object)?;
+                    let object_header = source.object_header(object)?;
+                    let arity = object_header.value_count();
+                    let header =
+                        hash_object_header(routing, source, object, object_header, &mut work)?;
                     maximum_arity = maximum_arity.max(arity);
                     let task_count = arity
                         .checked_add(1)
@@ -1737,7 +1910,7 @@ impl PersistentSemanticWorkspace {
                     )?;
                     self.hash_tasks.push(HashTask::Finish {
                         object,
-                        shape,
+                        header,
                         arity,
                     });
                     for index in (0..arity).rev() {
@@ -1777,7 +1950,7 @@ impl PersistentSemanticWorkspace {
                 }
                 HashTask::Finish {
                     object,
-                    shape,
+                    header,
                     arity,
                 } => {
                     let first = self
@@ -1786,10 +1959,13 @@ impl PersistentSemanticWorkspace {
                         .checked_sub(arity)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     let mut hasher = routing.build_hasher();
-                    match shape {
-                        FragmentObjectShape::Tuple => 5_u8.hash(&mut hasher),
-                        FragmentObjectShape::Cons => 6_u8.hash(&mut hasher),
-                        _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                    match header {
+                        SemanticHashHeader::Tuple => 5_u8.hash(&mut hasher),
+                        SemanticHashHeader::Cons => 6_u8.hash(&mut hasher),
+                        SemanticHashHeader::NativeRecord(metadata) => {
+                            7_u8.hash(&mut hasher);
+                            metadata.hash(&mut hasher);
+                        }
                     }
                     arity.hash(&mut hasher);
                     for digest in &self.hash_digests[first..] {
@@ -1934,8 +2110,25 @@ impl PersistentSemanticWorkspace {
                 .exact_comparisons
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
-            let rank = semantic_value_rank(&left_source, &left_value)?
-                .cmp(&semantic_value_rank(&right_source, &right_value)?);
+            let left_header = match &left_value {
+                SemanticValue::Scalar(_) => None,
+                SemanticValue::Object(object) => Some(left_source.object_header(*object)?),
+            };
+            let right_header = match &right_value {
+                SemanticValue::Scalar(_) => None,
+                SemanticValue::Object(object) => Some(right_source.object_header(*object)?),
+            };
+            let left_rank = match (&left_value, left_header) {
+                (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+                (SemanticValue::Object(_), Some(header)) => header.rank(),
+                _ => unreachable!(),
+            };
+            let right_rank = match (&right_value, right_header) {
+                (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+                (SemanticValue::Object(_), Some(header)) => header.rank(),
+                _ => unreachable!(),
+            };
+            let rank = left_rank.cmp(&right_rank);
             if rank != Ordering::Equal {
                 return self.finish_compare(work, task_peak_len, seen_peak_len, rank);
             }
@@ -1947,6 +2140,24 @@ impl PersistentSemanticWorkspace {
                     }
                 }
                 (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                    let left_header = left_header.expect("object has a projected header");
+                    let right_header = right_header.expect("object has a projected header");
+                    let header_order = compare_object_headers(
+                        &left_source,
+                        left,
+                        left_header,
+                        &right_source,
+                        right,
+                        right_header,
+                    )?;
+                    if header_order != Ordering::Equal {
+                        return self.finish_compare(
+                            work,
+                            task_peak_len,
+                            seen_peak_len,
+                            header_order,
+                        );
+                    }
                     let pair = (left, right);
                     match self.pair_seen.get(&pair).copied() {
                         Some(EqualityVisit::Visiting) => {
@@ -1963,17 +2174,9 @@ impl PersistentSemanticWorkspace {
                             self.pair_seen.insert(pair, EqualityVisit::Visiting);
                         }
                     }
-                    let left_arity = left_source.object_arity(left)?;
-                    let right_arity = right_source.object_arity(right)?;
-                    let arity_order = left_arity.cmp(&right_arity);
-                    if arity_order != Ordering::Equal {
-                        return self.finish_compare(
-                            work,
-                            task_peak_len,
-                            seen_peak_len,
-                            arity_order,
-                        );
-                    }
+                    let left_arity = left_header.value_count();
+                    let right_arity = right_header.value_count();
+                    debug_assert_eq!(left_arity, right_arity);
                     let task_count = left_arity
                         .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -3224,7 +3427,7 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-    use crate::{ReprView, Term};
+    use crate::{NativeRecord, ReprView, Term};
 
     use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
     use super::super::{
@@ -3242,6 +3445,13 @@ mod tests {
         Atom(Atom),
         Nil,
         Tuple(Vec<usize>),
+        NativeRecord {
+            module: Atom,
+            name: Atom,
+            is_exported: bool,
+            field_names: Vec<Atom>,
+            values: Vec<usize>,
+        },
         Cons([usize; 2]),
     }
 
@@ -3276,9 +3486,9 @@ mod tests {
                     Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
                 }
                 IndependentNode::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                IndependentNode::Tuple(_) | IndependentNode::Cons(_) => {
-                    Ok(SemanticValue::Object(index))
-                }
+                IndependentNode::Tuple(_)
+                | IndependentNode::NativeRecord { .. }
+                | IndependentNode::Cons(_) => Ok(SemanticValue::Object(index)),
             }
         }
 
@@ -3307,21 +3517,41 @@ mod tests {
             self.value(self.root)
         }
 
-        fn object_shape(
+        fn object_header(
             &self,
             object: Self::Object,
-        ) -> Result<FragmentObjectShape, PersistentMapRejection> {
+        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
             match self.nodes.get(object) {
-                Some(IndependentNode::Tuple(_)) => Ok(FragmentObjectShape::Tuple),
-                Some(IndependentNode::Cons(_)) => Ok(FragmentObjectShape::Cons),
+                Some(IndependentNode::Tuple(fields)) => Ok(SemanticObjectHeader::Tuple {
+                    arity: fields.len(),
+                }),
+                Some(IndependentNode::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                    values,
+                }) if field_names.len() == values.len() => Ok(SemanticObjectHeader::NativeRecord {
+                    module: module.as_str(),
+                    name: name.as_str(),
+                    is_exported: *is_exported,
+                    field_count: field_names.len(),
+                }),
+                Some(IndependentNode::Cons(_)) => Ok(SemanticObjectHeader::Cons),
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             }
         }
 
-        fn object_arity(&self, object: Self::Object) -> Result<usize, PersistentMapRejection> {
+        fn native_record_field_name(
+            &self,
+            object: Self::Object,
+            index: usize,
+        ) -> Result<&str, PersistentMapRejection> {
             match self.nodes.get(object) {
-                Some(IndependentNode::Tuple(fields)) => Ok(fields.len()),
-                Some(IndependentNode::Cons(_)) => Ok(2),
+                Some(IndependentNode::NativeRecord { field_names, .. }) => field_names
+                    .get(index)
+                    .map(Atom::as_str)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection),
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             }
         }
@@ -3333,6 +3563,7 @@ mod tests {
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             let field = match self.nodes.get(object) {
                 Some(IndependentNode::Tuple(fields)) => fields.get(index).copied(),
+                Some(IndependentNode::NativeRecord { values, .. }) => values.get(index).copied(),
                 Some(IndependentNode::Cons(fields)) => fields.get(index).copied(),
                 _ => None,
             }
@@ -3386,7 +3617,7 @@ mod tests {
                     atom.atom().as_str(),
                 ))),
                 ReprView::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                ReprView::Tuple(_) | ReprView::Cons(_, _) => {
+                ReprView::Tuple(_) | ReprView::NativeRecord(_) | ReprView::Cons(_, _) => {
                     Ok(SemanticValue::Object(BorrowedTermObject(term)))
                 }
                 ReprView::Ref(_)
@@ -3399,8 +3630,7 @@ mod tests {
                 | ReprView::Binary(_)
                 | ReprView::BitBinary(_)
                 | ReprView::NonValue
-                | ReprView::MatchContext(_)
-                | ReprView::NativeRecord(_) => {
+                | ReprView::MatchContext(_) => {
                     Err(PersistentMapRejection::InvalidFragmentProjection)
                 }
             }
@@ -3414,21 +3644,36 @@ mod tests {
             self.value(self.root)
         }
 
-        fn object_shape(
+        fn object_header(
             &self,
             object: Self::Object,
-        ) -> Result<FragmentObjectShape, PersistentMapRejection> {
+        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
             match object.0.view() {
-                ReprView::Tuple(_) => Ok(FragmentObjectShape::Tuple),
-                ReprView::Cons(_, _) => Ok(FragmentObjectShape::Cons),
+                ReprView::Tuple(fields) => Ok(SemanticObjectHeader::Tuple {
+                    arity: fields.len(),
+                }),
+                ReprView::NativeRecord(record) => Ok(SemanticObjectHeader::NativeRecord {
+                    module: record.module.atom().as_str(),
+                    name: record.name.atom().as_str(),
+                    is_exported: record.is_exported,
+                    field_count: record.fields.len(),
+                }),
+                ReprView::Cons(_, _) => Ok(SemanticObjectHeader::Cons),
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             }
         }
 
-        fn object_arity(&self, object: Self::Object) -> Result<usize, PersistentMapRejection> {
+        fn native_record_field_name(
+            &self,
+            object: Self::Object,
+            index: usize,
+        ) -> Result<&str, PersistentMapRejection> {
             match object.0.view() {
-                ReprView::Tuple(fields) => Ok(fields.len()),
-                ReprView::Cons(_, _) => Ok(2),
+                ReprView::NativeRecord(record) => record
+                    .fields
+                    .get(index)
+                    .map(|(name, _)| name.atom().as_str())
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection),
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             }
         }
@@ -3440,6 +3685,7 @@ mod tests {
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             let field = match object.0.view() {
                 ReprView::Tuple(fields) => fields.get(index),
+                ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
                 ReprView::Cons(head, _) if index == 0 => Some(head),
                 ReprView::Cons(_, tail) if index == 1 => Some(tail),
                 _ => None,
@@ -3678,6 +3924,171 @@ mod tests {
             )
         }
 
+        fn native_record_of_smalls(
+            &self,
+            module: &str,
+            name: &str,
+            is_exported: bool,
+            fields: &[(&str, i64)],
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let module = atom_registry::intern_atom(&Atom::known(module));
+            let name = atom_registry::intern_atom(&Atom::known(name));
+            let mut words = vec![
+                proof
+                    .fragment_header(
+                        ObjectKind::NativeRecord,
+                        u64::try_from(3 + fields.len() * 2).unwrap(),
+                    )
+                    .unwrap(),
+                proof.fragment_atom(module.index()).unwrap(),
+                proof.fragment_atom(name.index()).unwrap(),
+                proof.fragment_bigint_limb(u64::from(is_exported)),
+            ];
+            words.extend(fields.iter().map(|(field, _)| {
+                proof
+                    .fragment_atom(atom_registry::intern_atom(&Atom::known(field)).index())
+                    .unwrap()
+            }));
+            words.extend(
+                fields
+                    .iter()
+                    .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+            );
+            self.root(
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::NativeRecord,
+                )],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn native_record_dag(&self, shared: bool) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("record_dag_module"));
+            let name = atom_registry::intern_atom(&Atom::known("record_dag_name"));
+            let left = atom_registry::intern_atom(&Atom::known("left"));
+            let right = atom_registry::intern_atom(&Atom::known("right"));
+            let second_cons = if shared { 8 } else { 10 };
+            let mut words = vec![
+                proof.fragment_header(ObjectKind::NativeRecord, 7).unwrap(),
+                proof.fragment_atom(module.index()).unwrap(),
+                proof.fragment_atom(name.index()).unwrap(),
+                proof.fragment_bigint_limb(1),
+                proof.fragment_atom(left.index()).unwrap(),
+                proof.fragment_atom(right.index()).unwrap(),
+                proof.fragment_local(
+                    FragmentReferenceKind::Cons,
+                    segment,
+                    WordOffset::new(8).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Cons,
+                    segment,
+                    WordOffset::new(second_cons).unwrap(),
+                ),
+                proof.fragment_small(7).unwrap(),
+                proof.fragment_nil(),
+            ];
+            let mut starts = vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::NativeRecord,
+                ),
+                proof.fragment_object_start(WordOffset::new(8).unwrap(), FragmentObjectShape::Cons),
+            ];
+            if !shared {
+                words.extend([proof.fragment_small(7).unwrap(), proof.fragment_nil()]);
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(10).unwrap(),
+                    FragmentObjectShape::Cons,
+                ));
+            }
+            self.root(words, starts, FragmentRootShape::Boxed)
+        }
+
+        fn native_record_with_ref_value(&self) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("record_ref_module"));
+            let name = atom_registry::intern_atom(&Atom::known("record_ref_name"));
+            let field = atom_registry::intern_atom(&Atom::known("identity"));
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(name.index()).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(field.index()).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(6).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Ref, 3).unwrap(),
+                    proof.fragment_bigint_limb(7),
+                    proof.fragment_bigint_limb(1 << 16),
+                    proof.fragment_bigint_limb(3),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::Ref,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn nested_native_record(&self) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let outer_module = atom_registry::intern_atom(&Atom::known("outer_record_module"));
+            let outer_name = atom_registry::intern_atom(&Atom::known("outer_record"));
+            let child = atom_registry::intern_atom(&Atom::known("child"));
+            let inner_module = atom_registry::intern_atom(&Atom::known("inner_record_module"));
+            let inner_name = atom_registry::intern_atom(&Atom::known("inner_record"));
+            let value = atom_registry::intern_atom(&Atom::known("value"));
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(outer_module.index()).unwrap(),
+                    proof.fragment_atom(outer_name.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_atom(child.index()).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(6).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(inner_module.index()).unwrap(),
+                    proof.fragment_atom(inner_name.index()).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(value.index()).unwrap(),
+                    proof.fragment_small(9).unwrap(),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
         fn proper_list(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {
             assert!(!values.is_empty());
             let proof = execution_word_proof();
@@ -3770,6 +4181,28 @@ mod tests {
         PersistentRoot::inline(PortableImmediate::atom(Atom::known(name)))
     }
 
+    fn native_record_term(
+        module: &str,
+        name: &str,
+        is_exported: bool,
+        fields: &[(&str, i64)],
+    ) -> Term {
+        Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known(module)),
+            name: atom_registry::intern_atom(&Atom::known(name)),
+            is_exported,
+            fields: fields
+                .iter()
+                .map(|(field, value)| {
+                    (
+                        atom_registry::intern_atom(&Atom::known(field)),
+                        Term::int(*value),
+                    )
+                })
+                .collect(),
+        })
+    }
+
     fn assert_small(root: &PersistentRoot, expected: i64) {
         assert_eq!(
             root.as_inline().and_then(PortableImmediate::as_small),
@@ -3811,14 +4244,14 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentCompound
                 ))
                 .count(),
-            2
+            3
         );
         assert_eq!(
             admitted
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            13
+            12
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -3847,6 +4280,7 @@ mod tests {
                 PersistentMapTermFamily::BigInt,
                 PersistentMapTermFamily::Float,
                 PersistentMapTermFamily::Tuple,
+                PersistentMapTermFamily::NativeRecord,
             ]
         );
         assert_eq!(
@@ -3869,9 +4303,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::NativeRecord),
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::NativeRecordSemanticKernel
-            )
+            PersistentMapFamilyAdmission::FragmentCompound
         );
         for family in [
             PersistentMapTermFamily::Binary,
@@ -3970,6 +4402,10 @@ mod tests {
             vec![(small(1), small(10)), (small(1), small(20))],
         )
         .unwrap();
+        assert_eq!(
+            store.external_lease_observation(),
+            PersistentMapExternalLeaseObservation::default()
+        );
         assert_eq!(store.len(), 1);
         let found = store.scope(&vm).unwrap().get(&small(1)).unwrap().0.unwrap();
         assert_small(found.value(), 20);
@@ -4524,6 +4960,16 @@ mod tests {
             domains.improper_list(1, 2).0,
             domains.dag_tuple(true).0,
             domains.dag_tuple(false).0,
+            domains
+                .native_record_of_smalls(
+                    "workspace_record_module",
+                    "workspace_record_name",
+                    true,
+                    &[("first", 1), ("second", 2)],
+                )
+                .0,
+            domains.native_record_dag(true).0,
+            domains.nested_native_record().0,
         ];
         for root in &roots {
             assert_production_workspace_matches_oracle(root, root);
@@ -4858,6 +5304,7 @@ mod tests {
                 IndependentNode::BigInt(_)
                 | IndependentNode::Float(_)
                 | IndependentNode::Tuple(_)
+                | IndependentNode::NativeRecord { .. }
                 | IndependentNode::Cons(_) => unreachable!(),
             };
             let persistent = PersistentRootSemanticSource::new(&persistent_root).unwrap();
@@ -4905,6 +5352,272 @@ mod tests {
                 exact_semantic_hash(&routing, &term_source).unwrap().0
             );
         }
+    }
+
+    #[test]
+    fn native_record_fragment_matches_current_term_and_drives_store_replacement() {
+        let domains = TestDomains::new();
+        let fields = [("left", 7), ("right", 11)];
+        let (stored_key, stored_probe) =
+            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
+        let (lookup_key, lookup_probe) =
+            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
+        let (verify_key, verify_probe) =
+            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
+        let current = native_record_term("record_module", "record_name", true, &fields);
+        let persistent = PersistentRootSemanticSource::new(&lookup_key).unwrap();
+        let current = CurrentTermSemanticSource { root: &current };
+
+        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare(&persistent, &current).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &persistent)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
+        );
+
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, small(1))],
+        )
+        .unwrap();
+        let scope = store.scope(&domains.vm).unwrap();
+        assert_small(scope.get(&lookup_key).unwrap().0.unwrap().value(), 1);
+        let replacement = scope.put(lookup_key, small(2)).unwrap();
+        assert!(replacement.report.replaced);
+        assert_small(replacement.previous.as_deref().unwrap().value(), 1);
+        assert_small(
+            replacement
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&verify_key)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            2,
+        );
+        drop(store);
+        drop(replacement);
+        drop(verify_key);
+        assert!(stored_probe.upgrade().is_none());
+        assert!(lookup_probe.upgrade().is_none());
+        assert!(verify_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn native_record_order_matches_pinned_otp_metadata_then_values() {
+        let domains = TestDomains::new();
+        let late_atom = atom_registry::intern_atom(&Atom::known("zz_record_index_first"));
+        let early_atom = atom_registry::intern_atom(&Atom::known("aa_record_index_second"));
+        assert!(late_atom.index() < early_atom.index());
+        assert!(early_atom.atom().as_str() < late_atom.atom().as_str());
+
+        let assert_order = |left: (&str, &str, bool, &[(&str, i64)]),
+                            right: (&str, &str, bool, &[(&str, i64)]),
+                            expected: Ordering| {
+            let (left_root, _) = domains.native_record_of_smalls(left.0, left.1, left.2, left.3);
+            let (right_root, _) =
+                domains.native_record_of_smalls(right.0, right.1, right.2, right.3);
+            let left_term = native_record_term(left.0, left.1, left.2, left.3);
+            let right_term = native_record_term(right.0, right.1, right.2, right.3);
+            assert_production_workspace_matches_oracle(&left_root, &right_root);
+            assert_production_workspace_matches_oracle(&right_root, &left_root);
+            let fragment_order = semantic_compare(&left_root, &right_root).unwrap().0;
+            let term_order = left_term.cmp(&right_term);
+            assert_eq!(fragment_order, expected);
+            assert_eq!(fragment_order, term_order);
+        };
+
+        assert_order(
+            ("aa_record_index_second", "r", false, &[("a", 0)]),
+            ("zz_record_index_first", "r", false, &[("a", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "aa_record_name", false, &[("a", 0)]),
+            ("m", "zz_record_name", false, &[("a", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "r", false, &[("a", 0)]),
+            ("m", "r", true, &[("a", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "r", true, &[("z", 255)]),
+            ("m", "r", true, &[("a", 0), ("b", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "r", true, &[("a", 100), ("b", 0)]),
+            ("m", "r", true, &[("a", 0), ("c", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "r", true, &[("z", 1), ("a", 2)]),
+            ("m", "r", true, &[("a", 1), ("z", 2)]),
+            Ordering::Greater,
+        );
+        assert_order(
+            ("m", "r", true, &[("a", 1), ("b", 100)]),
+            ("m", "r", true, &[("a", 2), ("b", 0)]),
+            Ordering::Less,
+        );
+        assert_order(
+            ("m", "r", true, &[("a", 1), ("b", 2)]),
+            ("m", "r", true, &[("a", 1), ("b", 3)]),
+            Ordering::Less,
+        );
+    }
+
+    #[test]
+    fn native_record_values_preserve_dag_semantics_and_cross_family_rank() {
+        let domains = TestDomains::new();
+        let (shared, _) = domains.native_record_dag(true);
+        let (duplicated, _) = domains.native_record_dag(false);
+        let routing = FixedMapKeyState;
+        assert!(semantic_equal(&shared, &duplicated).unwrap().0);
+        assert_eq!(
+            semantic_compare(&shared, &duplicated).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            semantic_hash(&routing, &shared).unwrap().0,
+            semantic_hash(&routing, &duplicated).unwrap().0
+        );
+        assert_production_workspace_matches_oracle(&shared, &duplicated);
+
+        let list = || Term::cons(Term::int(7), Term::nil());
+        let current = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("record_dag_module")),
+            name: atom_registry::intern_atom(&Atom::known("record_dag_name")),
+            is_exported: true,
+            fields: vec![
+                (atom_registry::intern_atom(&Atom::known("left")), list()),
+                (atom_registry::intern_atom(&Atom::known("right")), list()),
+            ],
+        });
+        let shared_source = PersistentRootSemanticSource::new(&shared).unwrap();
+        let current_source = CurrentTermSemanticSource { root: &current };
+        assert!(
+            exact_semantic_equal(&shared_source, &current_source)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_hash(&routing, &shared_source).unwrap().0,
+            exact_semantic_hash(&routing, &current_source).unwrap().0
+        );
+
+        let independent = IndependentSemanticSource {
+            nodes: vec![
+                IndependentNode::Small(7),
+                IndependentNode::Nil,
+                IndependentNode::Cons([0, 1]),
+                IndependentNode::NativeRecord {
+                    module: Atom::known("record_dag_module"),
+                    name: Atom::known("record_dag_name"),
+                    is_exported: true,
+                    field_names: vec![Atom::known("left"), Atom::known("right")],
+                    values: vec![2, 2],
+                },
+            ],
+            root: 3,
+        };
+        assert!(
+            exact_semantic_equal(&shared_source, &independent)
+                .unwrap()
+                .0
+        );
+
+        let (tuple, _) = domains.tuple_of_smalls(&[0]);
+        let (cons, _) = domains.proper_list(&[0]);
+        assert_eq!(semantic_compare(&tuple, &shared).unwrap().0, Ordering::Less);
+        assert_eq!(semantic_compare(&shared, &nil()).unwrap().0, Ordering::Less);
+        assert_eq!(semantic_compare(&nil(), &cons).unwrap().0, Ordering::Less);
+
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let (_, shared_signature) = workspace
+            .hash_root_with_signature(&routing, &shared)
+            .unwrap();
+        let (_, duplicated_signature) = workspace
+            .hash_root_with_signature(&routing, &duplicated)
+            .unwrap();
+        assert_eq!(shared_signature.object_count, 2);
+        assert_eq!(duplicated_signature.object_count, 3);
+        assert_eq!(shared_signature.max_object_arity, 2);
+        assert_eq!(duplicated_signature.max_object_arity, 2);
+
+        let (nested, _) = domains.nested_native_record();
+        let (nested_peer, _) = domains.nested_native_record();
+        assert_production_workspace_matches_oracle(&nested, &nested_peer);
+        let nested_current = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
+            name: atom_registry::intern_atom(&Atom::known("outer_record")),
+            is_exported: true,
+            fields: vec![(
+                atom_registry::intern_atom(&Atom::known("child")),
+                Term::native_record(NativeRecord {
+                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
+                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
+                    is_exported: false,
+                    fields: vec![(
+                        atom_registry::intern_atom(&Atom::known("value")),
+                        Term::int(9),
+                    )],
+                }),
+            )],
+        });
+        let nested_source = PersistentRootSemanticSource::new(&nested).unwrap();
+        let nested_current_source = CurrentTermSemanticSource {
+            root: &nested_current,
+        };
+        assert!(
+            exact_semantic_equal(&nested_source, &nested_current_source)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_compare(&nested_source, &nested_current_source)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&routing, &nested_source).unwrap().0,
+            exact_semantic_hash(&routing, &nested_current_source)
+                .unwrap()
+                .0
+        );
+    }
+
+    #[test]
+    fn native_record_rejects_deferred_descendants_and_retires_exact_source() {
+        let domains = TestDomains::new();
+        let (record, record_probe) = domains.native_record_with_ref_value();
+        let error = match PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(record, small(1))],
+        ) {
+            Ok(_) => panic!("record with deferred Ref descendant must reject"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.cause(),
+            &PersistentMapRejection::InvalidFragmentProjection
+        );
+        assert!(record_probe.upgrade().is_some());
+        let (cause, pairs) = error.into_parts();
+        assert_eq!(cause, PersistentMapRejection::InvalidFragmentProjection);
+        assert_eq!(pairs.len(), 1);
+        drop(pairs);
+        assert!(record_probe.upgrade().is_none());
     }
 
     /// Pinned OTP 29.0.5 uses raw float bits for exact equality and its private
@@ -5854,6 +6567,42 @@ mod tests {
         drop(clone);
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let (faulted_record, faulted_probe) = domains.native_record_dag(true);
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        assert_eq!(
+            empty
+                .scope(&domains.vm)
+                .unwrap()
+                .put(faulted_record, small(1))
+                .err()
+                .unwrap(),
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        assert!(empty.is_empty());
+        assert!(faulted_probe.upgrade().is_none());
+
+        let (record_key, record_key_probe) = domains.native_record_dag(false);
+        let (record_value, record_value_probe) = domains.native_record_of_smalls(
+            "miri_record_module",
+            "miri_record_name",
+            false,
+            &[("field", 9)],
+        );
+        let record_store = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(record_key, record_value)
+            .unwrap()
+            .store;
+        let record_clone = record_store.clone();
+        drop(record_store);
+        assert!(record_key_probe.upgrade().is_some());
+        assert!(record_value_probe.upgrade().is_some());
+        drop(record_clone);
+        assert!(record_key_probe.upgrade().is_none());
+        assert!(record_value_probe.upgrade().is_none());
     }
 
     #[test]
