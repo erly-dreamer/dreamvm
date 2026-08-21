@@ -345,6 +345,25 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "the planner has one joined owner-bearing binary projection consumer"
     );
+    assert_eq!(
+        lifecycle.matches("fn joined_binary_semantic_view(").count(),
+        2,
+        "one backing view and one persistent-root forwarding seam remain"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("self.joined_binary_projection(resolved)?")
+            .count(),
+        1,
+        "the restricted bit view is the sole second consumer of the manifest join"
+    );
+    assert_eq!(
+        persistent_roots
+            .matches("fn joined_binary_semantic_view(")
+            .count(),
+        1,
+        "persistent roots expose one restricted bit-only projection"
+    );
     assert!(!planner.contains(".leases()") && !planner.contains(".lease("));
     assert!(!planner.contains(".binary_projection("));
     assert_eq!(
@@ -557,6 +576,16 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".joined_binary_projection("),
                 "joined binary projection consumer escaped into {}",
+                source_path.display()
+            );
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+        {
+            assert!(
+                !source.contains(".joined_binary_semantic_view("),
+                "restricted binary semantic view escaped into {}",
                 source_path.display()
             );
         }

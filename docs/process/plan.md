@@ -233,8 +233,11 @@ admission, one private typed semantic-source walker, immutable path-copy nodes,
 and an O(depth) owning cursor. Its production adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, same-VM local
 references, ports, pids, joined local MagicRef identity, joined legacy Resource
-identity, tuples, self-describing NativeRecords, and cons cells. The Resource
-projection is pointer-only and adds no owner edge. The MagicRef projection
+identity, tuples, self-describing NativeRecords, cons cells, and validated
+Binary/BitBinary windows. The Resource projection is pointer-only and adds no
+owner edge. The binary projection exposes significant bits and length without
+owner, storage, lease, recovery, or materialization authority. The MagicRef
+projection
 copies only its normalized local reference shell, retains its opaque payload
 through the existing Fragment manifest, and invokes no save or recovery. Both
 Fragment sources remain test-only, and production Resource and MagicRef holder
@@ -243,7 +246,8 @@ Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 external identity provenance remains unrepresentable, external MagicRef
 provenance rejects before semantic work, and foreign-VM Fragment roots
 reject before semantic work. A NativeRecord whose value reaches a deferred
-family rejects before publication. Its VM-bound scope can also produce one
+family rejects before publication, while an admitted binary descendant uses
+the same iterative semantic workspace. Its VM-bound scope can also produce one
 caller-owned BEAM-key-ordered root-pair sequence without changing the store or
 default cursor. The same borrowed-order authority compares two Stores in
 DREAM's exact admitted-universe order without cloning roots or retaining a
@@ -251,11 +255,15 @@ schedule. It orders size, every sorted key, then corresponding values and
 returns only an ordering plus detached transient accounting. Public comparison,
 production observable ordering, nested maps, ETF, public hashes, and cross-VM
 rebuilding remain open.
-The private physical B5 HAMT join now adds one exact detached store edge,
-qualified projection, stopped relocation, rollback, and current-universe
-zero-lease scanning. Full-family adapters and semantic HAMT admission remain
-open. These precursors remain unreachable from `ProcessHeap` and grant no
-production constructor.
+The private physical B5 HAMT join now adds one exact detached store edge and
+one owner-local binary-lease generation, qualified projection, stopped
+relocation, rollback, and neutral complete-manifest lease scanning. Fresh
+admission validates that fallible census before publication-marker clock
+advancement and before any raw B5 allocation attempt. Traversal-bound
+validation checks it without charge, and reachable tracing folds it once per
+descriptor. Full-family adapters and semantic HAMT admission remain open.
+These precursors remain unreachable from `ProcessHeap` and grant no production
+constructor.
 
 The next C1 train closes unrestricted valid graphs, the callable-generation
 and code lease and Fun family, production Resource

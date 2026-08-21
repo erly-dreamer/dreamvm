@@ -4,7 +4,8 @@
 //! exposes no runtime facade. The store admits only portable immediates and
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
 //! floats, canonical bignums, legacy resources, ordinary VM-local identities,
-//! and manifest-joined local MagicRef numeric shells from one exact VM.
+//! manifest-joined local MagicRef numeric shells, and validated binary or bit
+//! binary windows from one exact VM.
 //! Immutable HAMT nodes path-copy across versions while each semantic key and
 //! value remains one independently retireable Fragment cohort.
 
@@ -34,8 +35,8 @@ use crate::otp_hamt::{
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
 use super::fragment_lifecycle::{
-    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
-    RootResolutionRejection,
+    JoinedFragmentBinarySemanticView, JoinedFragmentLocalMagicIdentityRejection,
+    JoinedFragmentResourceIdentity, RootResolutionRejection,
 };
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
 use super::structural_fragment::{
@@ -43,7 +44,8 @@ use super::structural_fragment::{
     FragmentProjectionRejection, ResolvedFragmentRoot,
 };
 use super::{
-    DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError, SMALL_MAX, SMALL_MIN,
+    DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError, ObjectKind,
+    SMALL_MAX, SMALL_MIN,
 };
 
 #[cfg(test)]
@@ -126,7 +128,6 @@ enum PersistentMapDeferredFamily {
     InternalSentinel,
     CallableLease,
     NestedMapSemanticKernel,
-    BinarySemanticKernel,
     MatchCursorLease,
 }
 
@@ -159,9 +160,7 @@ const fn persistent_map_family_admission(
             )
         }
         PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::BinarySemanticKernel,
-            )
+            PersistentMapFamilyAdmission::FragmentScalar
         }
         PersistentMapTermFamily::MatchContext => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MatchCursorLease)
@@ -313,6 +312,7 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapFault {
+    BeforeExternalLeaseObservation,
     BeforeKernelMutation,
     BeforeOrderedMaterializationReserve {
         ordinal: usize,
@@ -404,7 +404,7 @@ fn semantic_reserve_attempt(_stage: &'static str) -> Result<(), PersistentMapRej
 }
 
 #[cfg(test)]
-fn arm_fault(fault: PersistentMapFault) {
+pub(super) fn arm_fault(fault: PersistentMapFault) {
     ARMED_FAULT.with(|armed| {
         assert!(
             armed.replace(Some(fault)).is_none(),
@@ -796,7 +796,77 @@ enum SemanticScalar<'source> {
     Atom(&'source str),
     LocalIdentity(SemanticLocalIdentity),
     Resource(SemanticResourceIdentity<'source>),
+    Binary(SemanticBinary<'source>),
     Nil,
+}
+
+#[derive(Clone, Copy)]
+enum SemanticBinary<'source> {
+    Fragment(JoinedFragmentBinarySemanticView<'source>),
+    #[cfg(test)]
+    Borrowed {
+        data: &'source [u8],
+        bit_start: u64,
+        bit_len: u64,
+    },
+}
+
+impl SemanticBinary<'_> {
+    fn bit_len(self) -> u64 {
+        match self {
+            Self::Fragment(view) => view.bit_len(),
+            #[cfg(test)]
+            Self::Borrowed { bit_len, .. } => bit_len,
+        }
+    }
+
+    fn chunk_bits(self, start: u64) -> Option<(u64, u8)> {
+        match self {
+            Self::Fragment(view) => view.chunk_bits(start),
+            #[cfg(test)]
+            Self::Borrowed {
+                data,
+                bit_start,
+                bit_len,
+            } => {
+                if start >= bit_len {
+                    return None;
+                }
+                let width = u8::try_from((bit_len - start).min(64)).ok()?;
+                let mut chunk = 0_u64;
+                for offset in 0..u64::from(width) {
+                    let absolute = bit_start.checked_add(start)?.checked_add(offset)?;
+                    let byte = *data.get(usize::try_from(absolute / 8).ok()?)?;
+                    let bit = u64::from((byte >> (7 - (absolute % 8))) & 1);
+                    chunk |= bit << (63 - offset);
+                }
+                Some((chunk, width))
+            }
+        }
+    }
+}
+
+fn compare_binary_bits(left: SemanticBinary<'_>, right: SemanticBinary<'_>) -> Ordering {
+    let shared = left.bit_len().min(right.bit_len());
+    let mut start = 0_u64;
+    while start < shared {
+        let (left_chunk, left_width) = left
+            .chunk_bits(start)
+            .expect("validated binary view covers its significant extent");
+        let (right_chunk, right_width) = right
+            .chunk_bits(start)
+            .expect("validated binary view covers its significant extent");
+        let width = left_width
+            .min(right_width)
+            .min(u8::try_from(shared - start).unwrap_or(64));
+        let mask = u64::MAX << (64 - u32::from(width));
+        let order = (left_chunk & mask).cmp(&(right_chunk & mask));
+        if order != Ordering::Equal {
+            return order;
+        }
+        start += u64::from(width);
+    }
+    left.bit_len().cmp(&right.bit_len())
 }
 
 #[derive(Clone, Copy)]
@@ -1014,7 +1084,22 @@ impl<'root> PersistentRootSemanticSource<'root> {
                 )))
             }
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
-                Err(PersistentMapRejection::InvalidFragmentProjection)
+                let view = self
+                    .owner
+                    .and_then(|owner| owner.joined_binary_semantic_view(resolved))
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let family_matches = matches!(
+                    (resolved.shape(), view.kind()),
+                    (FragmentObjectShape::Binary, ObjectKind::Binary)
+                        | (FragmentObjectShape::BitBinary, ObjectKind::BitBinary)
+                );
+                if !family_matches {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                Ok(SemanticValue::Scalar(SemanticScalar::Binary(
+                    SemanticBinary::Fragment(view),
+                )))
             }
         }
     }
@@ -1120,6 +1205,9 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
             left.rank() == right.rank() && left.compare_same_family(right) == Ordering::Equal
         }
         (SemanticScalar::Resource(left), SemanticScalar::Resource(right)) => left.ptr_eq(*right),
+        (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
+            compare_binary_bits(*left, *right) == Ordering::Equal
+        }
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
     }
@@ -1263,6 +1351,18 @@ fn hash_scalar(
         SemanticScalar::Resource(resource) => {
             8_u8.hash(&mut hasher);
             resource.address().hash(&mut hasher);
+        }
+        SemanticScalar::Binary(binary) => {
+            9_u8.hash(&mut hasher);
+            binary.bit_len().hash(&mut hasher);
+            let mut start = 0_u64;
+            while let Some((chunk, width)) = binary.chunk_bits(start) {
+                chunk.hash(&mut hasher);
+                width.hash(&mut hasher);
+                start = start
+                    .checked_add(u64::from(width))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
         }
         SemanticScalar::Nil => 4_u8.hash(&mut hasher),
     }
@@ -1695,6 +1795,7 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::LocalIdentity(identity) => identity.rank(),
         SemanticScalar::Resource(_) => 3,
         SemanticScalar::Nil => 10,
+        SemanticScalar::Binary(_) => 12,
     }
 }
 
@@ -1743,6 +1844,9 @@ fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ord
             } else {
                 left.address().cmp(&right.address())
             }
+        }
+        (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
+            compare_binary_bits(*left, *right)
         }
         (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
         _ => Ordering::Equal,
@@ -3347,16 +3451,44 @@ impl PersistentMapStore {
         PersistentMapObservation::measure(self)
     }
 
-    /// External leases reachable through the currently closed root universe.
+    /// Neutral binary-owner leases retained by all Store root cohorts.
     ///
-    /// `PersistentRoot` can currently contain only portable immediates or the
-    /// exact canonical Fragment backing. Neither admitted form has a
-    /// binary-vheap lease. This explicit result is the seam the B5 scanner
-    /// consumes; admitting another root form must update this proof before the
-    /// broad HAMT family can leave typed deferral.
-    pub(super) fn external_lease_observation(&self) -> PersistentMapExternalLeaseObservation {
-        let _ = self;
-        PersistentMapExternalLeaseObservation::default()
+    /// The census walks each distinct sealed Fragment backing retained by the
+    /// immutable Store and includes every binary owner in its complete
+    /// manifest, even when the selected semantic root is not a binary. It
+    /// reports retained words using the same per-lease floor law as the B5
+    /// binary-vheap scanner, but owns no Young or Old generation policy.
+    pub(super) fn external_lease_observation(
+        &self,
+    ) -> Result<PersistentMapExternalLeaseObservation, PersistentMapRejection> {
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeExternalLeaseObservation)?;
+        let mut observation = PersistentMapExternalLeaseObservation::default();
+        let mut cursor = self.cursor()?;
+        while let Some((key, value)) = cursor.current() {
+            for root in [key, value] {
+                let current =
+                    root.retained_binary_lease_observation()
+                        .map_err(|error| {
+                            match error {
+                        super::fragment_lifecycle::FragmentBuildRejection::AccountingOverflow => {
+                            PersistentMapRejection::CounterOverflow
+                        }
+                        _ => PersistentMapRejection::InvalidFragmentProjection,
+                    }
+                        })?;
+                observation.retained_words = observation
+                    .retained_words
+                    .checked_add(current.retained_words)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                observation.lease_count = observation
+                    .lease_count
+                    .checked_add(current.lease_count)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+            cursor.advance()?;
+        }
+        Ok(observation)
     }
 }
 
@@ -4115,10 +4247,8 @@ pub(super) struct PersistentMapObservation {
 /// Closed external-lease result for one immutable persistent store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PersistentMapExternalLeaseObservation {
-    pub(super) young_binary_words: usize,
-    pub(super) old_binary_words: usize,
-    pub(super) young_binary_leases: usize,
-    pub(super) old_binary_leases: usize,
+    pub(super) retained_words: usize,
+    pub(super) lease_count: usize,
 }
 
 impl PersistentMapObservation {
@@ -4263,6 +4393,7 @@ mod tests {
     use erly_symbols::Atom;
     use proptest::prelude::*;
 
+    use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
         ErasedResource, MagicPayload, NativeRecord, NodeIdentityReservation, NodeName, ReprView,
@@ -4279,12 +4410,62 @@ mod tests {
     };
     use super::*;
 
+    struct TestBinaryAllocation {
+        bytes: Box<[u8]>,
+        reference: crate::Ref,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl crate::NativeResourceAllocationManifest for TestBinaryAllocation {
+        fn reference(&self) -> &crate::Ref {
+            &self.reference
+        }
+
+        fn value_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl Drop for TestBinaryAllocation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    fn native_binary_storage(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> BinaryStorage {
+        let allocation =
+            crate::NativeResourceAllocationLease::from_manifest(Arc::new(TestBinaryAllocation {
+                bytes: bytes.into_boxed_slice(),
+                reference: crate::Ref::external(
+                    erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[91, 0, 0]).unwrap(),
+                ),
+                drops,
+            }));
+        let lease = crate::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+            &manifest
+                .as_any()
+                .downcast_ref::<TestBinaryAllocation>()
+                .expect("test binary allocation")
+                .bytes
+        });
+        BinaryStorage::native_resource(lease)
+    }
+
     enum IndependentNode {
         Small(i64),
         BigInt(NumBigInt),
         Float(f64),
         Atom(Atom),
         LocalIdentity(SemanticLocalIdentity),
+        Binary {
+            data: Vec<u8>,
+            bit_start: u64,
+            bit_len: u64,
+        },
         Nil,
         Tuple(Vec<usize>),
         NativeRecord {
@@ -4330,6 +4511,17 @@ mod tests {
                 IndependentNode::LocalIdentity(identity) => Ok(SemanticValue::Scalar(
                     SemanticScalar::LocalIdentity(*identity),
                 )),
+                IndependentNode::Binary {
+                    data,
+                    bit_start,
+                    bit_len,
+                } => Ok(SemanticValue::Scalar(SemanticScalar::Binary(
+                    SemanticBinary::Borrowed {
+                        data,
+                        bit_start: *bit_start,
+                        bit_len: *bit_len,
+                    },
+                ))),
                 IndependentNode::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 IndependentNode::Tuple(_)
                 | IndependentNode::NativeRecord { .. }
@@ -4502,6 +4694,23 @@ mod tests {
                 ReprView::Resource(resource) => Ok(SemanticValue::Scalar(
                     SemanticScalar::Resource(SemanticResourceIdentity::Borrowed(resource)),
                 )),
+                ReprView::Binary(binary) => Ok(SemanticValue::Scalar(SemanticScalar::Binary(
+                    SemanticBinary::Borrowed {
+                        data: binary,
+                        bit_start: 0,
+                        bit_len: u64::try_from(binary.len())
+                            .ok()
+                            .and_then(|bytes| bytes.checked_mul(8))
+                            .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    },
+                ))),
+                ReprView::BitBinary(binary) => Ok(SemanticValue::Scalar(SemanticScalar::Binary(
+                    SemanticBinary::Borrowed {
+                        data: binary.data(),
+                        bit_start: binary.bit_offset(),
+                        bit_len: binary.bit_len(),
+                    },
+                ))),
                 ReprView::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 ReprView::Tuple(_) | ReprView::NativeRecord(_) | ReprView::Cons(_, _) => {
                     Ok(SemanticValue::Object(BorrowedTermObject(term)))
@@ -4512,8 +4721,6 @@ mod tests {
                 | ReprView::Pid(_)
                 | ReprView::Map(_)
                 | ReprView::HamtMap(_)
-                | ReprView::Binary(_)
-                | ReprView::BitBinary(_)
                 | ReprView::NonValue
                 | ReprView::MatchContext(_) => {
                     Err(PersistentMapRejection::InvalidFragmentProjection)
@@ -4728,6 +4935,203 @@ mod tests {
             drop(shared);
             let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
             (root, weak)
+        }
+
+        fn leased_binary(
+            &self,
+            storage: BinaryStorage,
+            kind: ObjectKind,
+            bit_len: u64,
+            bit_start: u64,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let shape = match kind {
+                ObjectKind::Binary => FragmentObjectShape::Binary,
+                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                _ => panic!("leased binary fixture requires a binary family"),
+            };
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire(&source, segment, WordOffset::new(4).unwrap())
+                .unwrap();
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(5).unwrap(),
+                vec![
+                    proof.fragment_header(kind, 4).unwrap(),
+                    proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+                    proof.fragment_bigint_limb(bit_len),
+                    proof.fragment_bigint_limb(bit_start),
+                    proof.fragment_bigint_limb(u64::from(id.get().get())),
+                ],
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let shared = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
+        }
+
+        fn inline_binary(&self, bytes: &[u8], bit_len: u64) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let kind = if bit_len.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            };
+            let shape = if bit_len.is_multiple_of(8) {
+                FragmentObjectShape::Binary
+            } else {
+                FragmentObjectShape::BitBinary
+            };
+            let word_count = usize::try_from(bit_len.div_ceil(64)).unwrap();
+            let mut words = vec![
+                proof
+                    .fragment_header(kind, u64::try_from(word_count + 2).unwrap())
+                    .unwrap(),
+                proof.fragment_bigint_limb(super::super::BINARY_WINDOW_INLINE),
+                proof.fragment_bigint_limb(bit_len),
+            ];
+            for word_index in 0..word_count {
+                let mut word = 0_u64;
+                for offset in 0..64_u64 {
+                    let index = u64::try_from(word_index).unwrap() * 64 + offset;
+                    if index >= bit_len {
+                        break;
+                    }
+                    let byte = bytes[usize::try_from(index / 8).unwrap()];
+                    let bit = u64::from((byte >> (7 - (index % 8))) & 1);
+                    word |= bit << (63 - offset);
+                }
+                words.push(proof.fragment_bigint_limb(word));
+            }
+            self.root(
+                words,
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn tuple_with_leased_binary_sibling(
+            &self,
+            storage: BinaryStorage,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire(&source, segment, WordOffset::new(6).unwrap())
+                .unwrap();
+            drop(source);
+            let words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                proof.fragment_small(17).unwrap(),
+                proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+                proof.fragment_bigint_limb(520),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(u64::from(id.get().get())),
+            ];
+            let starts = vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+                proof.fragment_object_start(
+                    WordOffset::new(2).unwrap(),
+                    FragmentObjectShape::Binary,
+                ),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(7).unwrap(),
+                words,
+                starts,
+            );
+            let roots = [
+                proof.fragment_root_location(
+                    FragmentRootShape::Boxed,
+                    segment,
+                    WordOffset::new(0).unwrap(),
+                ),
+                proof.fragment_root_location(
+                    FragmentRootShape::Boxed,
+                    segment,
+                    WordOffset::new(2).unwrap(),
+                ),
+            ];
+            let mut candidate =
+                proof.fragment_storage_seal_candidate(vec![structural], roots.into());
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let shared = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
+        }
+
+        fn tuple_with_inline_binary(&self, byte: u8) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Binary, 3).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+                    proof.fragment_bigint_limb(8),
+                    proof.fragment_bigint_limb(u64::from(byte) << 56),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Binary,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
         }
 
         fn resource(&self, resource: ResourceRef) -> (PersistentRoot, Weak<()>) {
@@ -5971,7 +6375,7 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentScalar
                 ))
                 .count(),
-            7
+            9
         );
         assert_eq!(
             admitted
@@ -5988,7 +6392,7 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            7
+            5
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -6022,6 +6426,8 @@ mod tests {
                 PersistentMapTermFamily::Resource,
                 PersistentMapTermFamily::Pid,
                 PersistentMapTermFamily::Tuple,
+                PersistentMapTermFamily::Binary,
+                PersistentMapTermFamily::BitBinary,
                 PersistentMapTermFamily::NativeRecord,
             ]
         );
@@ -6053,9 +6459,7 @@ mod tests {
         ] {
             assert_eq!(
                 persistent_map_family_admission(family),
-                PersistentMapFamilyAdmission::Rejected(
-                    PersistentMapDeferredFamily::BinarySemanticKernel
-                )
+                PersistentMapFamilyAdmission::FragmentScalar
             );
         }
     }
@@ -6146,7 +6550,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             store.external_lease_observation(),
-            PersistentMapExternalLeaseObservation::default()
+            Ok(PersistentMapExternalLeaseObservation::default())
         );
         assert_eq!(store.len(), 1);
         let found = store.scope(&vm).unwrap().get(&small(1)).unwrap().0.unwrap();
@@ -6187,6 +6591,233 @@ mod tests {
                 .value(),
             30,
         );
+    }
+
+    #[test]
+    fn persistent_map_leased_binary_root_admission_matches_current_term() {
+        let domains = TestDomains::new();
+        let bytes = (0_u8..65).collect::<Vec<_>>();
+        let (key, key_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let (query, query_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let expected = Term::binary(bytes);
+        assert_root_matches_current_term(&key, &expected);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(7))])
+                .expect("manifest-joined leased Binary roots are admitted");
+        assert_eq!(store.len(), 1);
+        let found = store.scope(&domains.vm).unwrap().get(&query).unwrap().0;
+        assert!(found.is_some());
+        drop((found, query, store));
+        assert!(key_probe.upgrade().is_none());
+        assert!(query_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_binary_bit_forms_order_hash_and_observation_are_exact() {
+        let domains = TestDomains::new();
+        let backing = (0_u8..65).collect::<Vec<_>>();
+        let routing = FixedMapKeyState;
+        let mut roots = Vec::new();
+        let mut probes = Vec::new();
+        for bit_len in [0, 1, 7, 8, 63, 64, 511, 512] {
+            let (root, probe) = domains.inline_binary(&backing, bit_len);
+            let current = Term::bitstring(Arc::from(backing.clone()), 0, bit_len);
+            assert_root_matches_current_term(&root, &current);
+            roots.push((root, current));
+            probes.push(probe);
+        }
+        let forced_byte = BinaryStorage::writable(1)
+            .continue_writable(0, &backing[..1], 8, 8)
+            .expect("fresh writable binary continues in place");
+        let (leased_byte, leased_byte_probe) =
+            domains.leased_binary(forced_byte, ObjectKind::Binary, 8, 0);
+        let (inline_byte, inline_byte_probe) = domains.inline_binary(&backing, 8);
+        assert!(semantic_equal(&leased_byte, &inline_byte).unwrap().0);
+        assert_eq!(
+            semantic_hash(&routing, &leased_byte).unwrap().0,
+            semantic_hash(&routing, &inline_byte).unwrap().0
+        );
+
+        let (offset_bits, offset_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(backing.clone())),
+            ObjectKind::BitBinary,
+            513,
+            3,
+        );
+        let offset_current = Term::bitstring(Arc::from(backing.clone()), 3, 513);
+        assert_root_matches_current_term(&offset_bits, &offset_current);
+        let independent = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Binary {
+                data: backing.clone(),
+                bit_start: 3,
+                bit_len: 513,
+            }],
+            root: 0,
+        };
+        let persistent = PersistentRootSemanticSource::new(&offset_bits).unwrap();
+        assert!(exact_semantic_equal(&persistent, &independent).unwrap().0);
+        assert_eq!(
+            exact_semantic_hash(&routing, &persistent).unwrap().0,
+            exact_semantic_hash(&routing, &independent).unwrap().0
+        );
+
+        let (lower_bits, lower_probe) = domains.inline_binary(&[0x40], 8);
+        let (higher_bits, higher_probe) = domains.inline_binary(&[0x80], 8);
+        assert_eq!(
+            semantic_compare(&lower_bits, &higher_bits).unwrap().0,
+            Ordering::Less
+        );
+        assert_eq!(
+            semantic_compare(&lower_bits, &higher_bits).unwrap().0,
+            Term::binary(vec![0x40]).cmp(&Term::binary(vec![0x80]))
+        );
+        drop((lower_bits, higher_bits));
+
+        let (tuple_binary, tuple_binary_probe) = domains.tuple_with_inline_binary(0xa5);
+        let tuple_current = Term::tuple(vec![Term::binary(vec![0xa5])]);
+        assert_root_matches_current_term(&tuple_binary, &tuple_current);
+        let tuple_store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(tuple_binary, small(101))],
+        )
+        .unwrap();
+        let (tuple_query, tuple_query_probe) = domains.tuple_with_inline_binary(0xa5);
+        assert!(
+            tuple_store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&tuple_query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        drop((tuple_query, tuple_store, tuple_current));
+        assert!(tuple_binary_probe.upgrade().is_none());
+        assert!(tuple_query_probe.upgrade().is_none());
+
+        for pair in roots.windows(2) {
+            let left = PersistentRootSemanticSource::new(&pair[0].0).unwrap();
+            let right = PersistentRootSemanticSource::new(&pair[1].0).unwrap();
+            let current_order = pair[0].1.cmp(&pair[1].1);
+            assert_eq!(
+                exact_semantic_compare(&left, &right).unwrap().0,
+                current_order
+            );
+        }
+
+        let (sibling_only_root, sibling_only_probe) = domains
+            .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
+        let sibling_only = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(sibling_only_root, small(99))],
+        )
+        .unwrap();
+        assert_eq!(
+            sibling_only.external_lease_observation().unwrap(),
+            PersistentMapExternalLeaseObservation {
+                retained_words: 65 / size_of::<u64>(),
+                lease_count: 1,
+            }
+        );
+        drop(sibling_only);
+        assert!(sibling_only_probe.upgrade().is_none());
+        let (sibling, sibling_probe) = domains
+            .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(sibling, offset_bits), (leased_byte, inline_byte)],
+        )
+        .unwrap();
+        assert_eq!(
+            store.external_lease_observation().unwrap(),
+            PersistentMapExternalLeaseObservation {
+                retained_words: (65 / size_of::<u64>()) * 2,
+                lease_count: 3,
+            }
+        );
+        let (materialized, _) = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(materialized.len(), 2);
+        drop((materialized, store, roots));
+        for probe in probes.into_iter().chain([
+            leased_byte_probe,
+            inline_byte_probe,
+            offset_probe,
+            sibling_probe,
+            lower_probe,
+            higher_probe,
+        ]) {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn persistent_map_binary_retained_storage_variants_and_faults_are_exact() {
+        let domains = TestDomains::new();
+        let visible = (0_u8..65).rev().collect::<Vec<_>>();
+        let native_drops = Arc::new(AtomicUsize::new(0));
+        let native_storage = native_binary_storage(visible.clone(), Arc::clone(&native_drops));
+        let repacked_storage =
+            BinaryStorage::ordinary(Arc::from(vec![0x7e; 71])).repacked(visible.clone());
+        let (native, native_probe) =
+            domains.leased_binary(native_storage, ObjectKind::Binary, 520, 0);
+        let (native_query, native_query_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(visible.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let (repacked, repacked_probe) =
+            domains.leased_binary(repacked_storage, ObjectKind::Binary, 520, 0);
+        let current = Term::binary(visible);
+        assert_root_matches_current_term(&native, &current);
+        assert_root_matches_current_term(&repacked, &current);
+        assert!(semantic_equal(&native, &native_query).unwrap().0);
+
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), native), (small(2), repacked)],
+        )
+        .unwrap();
+        assert_eq!(
+            store.external_lease_observation().unwrap(),
+            PersistentMapExternalLeaseObservation {
+                retained_words: (65 / size_of::<u64>()) + (71 / size_of::<u64>()),
+                lease_count: 2,
+            }
+        );
+        let before = store.observe().unwrap();
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let failure = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(native_query, small(99))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            failure.cause,
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        ));
+        assert_eq!(store.observe().unwrap(), before);
+        let (_, returned_key, returned_value) = failure.into_parts();
+        drop((returned_key, returned_value, store, current));
+        assert_eq!(native_drops.load(AtomicOrdering::SeqCst), 1);
+        for probe in [native_probe, native_query_probe, repacked_probe] {
+            assert!(probe.upgrade().is_none());
+        }
     }
 
     #[test]
@@ -7142,6 +7773,7 @@ mod tests {
                 IndependentNode::BigInt(_)
                 | IndependentNode::Float(_)
                 | IndependentNode::LocalIdentity(_)
+                | IndependentNode::Binary { .. }
                 | IndependentNode::Tuple(_)
                 | IndependentNode::NativeRecord { .. }
                 | IndependentNode::Cons(_) => unreachable!(),
@@ -7587,7 +8219,7 @@ mod tests {
         );
         assert_eq!(
             store.external_lease_observation(),
-            PersistentMapExternalLeaseObservation::default()
+            Ok(PersistentMapExternalLeaseObservation::default())
         );
         let (tuple_query, tuple_query_probe) =
             domains.tuple_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(9_u8)));
@@ -7785,25 +8417,28 @@ mod tests {
             domains.vm.mint_ref_words(&[97, 101]).unwrap(),
             deferred_payload,
         );
-        let (deferred_value, deferred_value_probe) = domains.native_record_with_binary_value();
-        let failure = PersistentMapStore::from_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(deferred_key, deferred_value)],
-        )
-        .err()
-        .unwrap();
+        let (fault_value, fault_value_probe) = domains.native_record_with_binary_value();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let failure = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(deferred_key, fault_value)
+            .err()
+            .unwrap();
         assert_eq!(
             failure.cause(),
-            &PersistentMapRejection::InvalidFragmentProjection
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
         );
-        let (_, rows) = failure.into_parts();
+        let (_, deferred_key, fault_value) = failure.into_parts();
+        assert!(empty.is_empty());
         assert_eq!(deferred_program.strong_count(), 1);
         assert_eq!(deferred_saves.load(AtomicOrdering::Relaxed), 0);
         assert!(deferred_key_probe.upgrade().is_some());
-        assert!(deferred_value_probe.upgrade().is_some());
-        drop(rows);
+        assert!(fault_value_probe.upgrade().is_some());
+        drop((deferred_key, fault_value));
         assert!(deferred_key_probe.upgrade().is_none());
-        assert!(deferred_value_probe.upgrade().is_none());
+        assert!(fault_value_probe.upgrade().is_none());
         assert_eq!(deferred_program.strong_count(), 0);
         assert_eq!(deferred_drops.load(AtomicOrdering::Relaxed), 1);
 
@@ -8082,7 +8717,7 @@ mod tests {
         );
         assert_eq!(
             store.external_lease_observation(),
-            PersistentMapExternalLeaseObservation::default()
+            Ok(PersistentMapExternalLeaseObservation::default())
         );
         let (ordered, report) = store
             .scope(&domains.vm)
@@ -8166,23 +8801,25 @@ mod tests {
         let deferred_drops = Arc::new(AtomicUsize::new(0));
         let (resource_key, resource_probe) =
             domains.resource(counted_resource(Arc::clone(&deferred_drops)));
-        let (deferred_value, deferred_probe) = domains.native_record_with_binary_value();
-        let error = PersistentMapStore::from_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(resource_key, deferred_value)],
-        )
-        .err()
-        .unwrap();
+        let (fault_value, fault_probe) = domains.native_record_with_binary_value();
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let error = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(resource_key, fault_value)
+            .err()
+            .unwrap();
         assert_eq!(
             error.cause(),
-            &PersistentMapRejection::InvalidFragmentProjection
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
         );
-        let (_, pairs) = error.into_parts();
+        let (_, resource_key, fault_value) = error.into_parts();
+        assert!(empty.is_empty());
         assert!(resource_probe.upgrade().is_some());
-        assert!(deferred_probe.upgrade().is_some());
-        drop(pairs);
+        assert!(fault_probe.upgrade().is_some());
+        drop((resource_key, fault_value));
         assert!(resource_probe.upgrade().is_none());
-        assert!(deferred_probe.upgrade().is_none());
+        assert!(fault_probe.upgrade().is_none());
         assert_eq!(deferred_drops.load(AtomicOrdering::Relaxed), 1);
 
         let fault_drops = Arc::new(AtomicUsize::new(0));
@@ -8543,26 +9180,36 @@ mod tests {
     }
 
     #[test]
-    fn native_record_rejects_deferred_descendants_and_retires_exact_source() {
+    fn native_record_admits_binary_descendants_and_matches_current_term() {
         let domains = TestDomains::new();
         let (record, record_probe) = domains.native_record_with_binary_value();
-        let error = match PersistentMapStore::from_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(record, small(1))],
-        ) {
-            Ok(_) => panic!("record with deferred Binary descendant must reject"),
-            Err(error) => error,
-        };
-        assert_eq!(
-            error.cause(),
-            &PersistentMapRejection::InvalidFragmentProjection
+        let current = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("record_binary_module")),
+            name: atom_registry::intern_atom(&Atom::known("record_binary_name")),
+            is_exported: false,
+            fields: vec![(
+                atom_registry::intern_atom(&Atom::known("payload")),
+                Term::binary(Vec::new()),
+            )],
+        });
+        assert_root_matches_current_term(&record, &current);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(record, small(1))])
+                .unwrap();
+        let (query, query_probe) = domains.native_record_with_binary_value();
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .is_some()
         );
         assert!(record_probe.upgrade().is_some());
-        let (cause, pairs) = error.into_parts();
-        assert_eq!(cause, PersistentMapRejection::InvalidFragmentProjection);
-        assert_eq!(pairs.len(), 1);
-        drop(pairs);
+        drop((query, store, current));
         assert!(record_probe.upgrade().is_none());
+        assert!(query_probe.upgrade().is_none());
     }
 
     #[test]
@@ -8739,7 +9386,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             ordered.external_lease_observation(),
-            PersistentMapExternalLeaseObservation::default()
+            Ok(PersistentMapExternalLeaseObservation::default())
         );
         let (materialization, _) = ordered
             .scope(&domains.vm)
@@ -10482,6 +11129,35 @@ mod tests {
 
     proptest! {
         #[test]
+        fn property_binary_significant_bits_match_current_term_and_store_lookup(
+            bytes in any::<[u8; 16]>(),
+            bit_len in 0_u64..=128,
+        ) {
+            let domains = TestDomains::new();
+            let (key, key_probe) = domains.inline_binary(&bytes, bit_len);
+            let current = Term::bitstring(Arc::from(bytes.to_vec()), 0, bit_len);
+            assert_root_matches_current_term(&key, &current);
+
+            let mut query_bytes = bytes;
+            if !bit_len.is_multiple_of(8) {
+                let final_index = usize::try_from(bit_len / 8).unwrap();
+                let significant = u8::try_from(bit_len % 8).unwrap();
+                let mask = u8::MAX << (8 - significant);
+                query_bytes[final_index] = (query_bytes[final_index] & mask) | !mask;
+            }
+            let (query, query_probe) = domains.inline_binary(&query_bytes, bit_len);
+            prop_assert!(semantic_equal(&key, &query).unwrap().0);
+            let store = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(key, small(1))],
+            ).unwrap();
+            prop_assert!(store.scope(&domains.vm).unwrap().get(&query).unwrap().0.is_some());
+            drop((query, store, current));
+            prop_assert!(key_probe.upgrade().is_none());
+            prop_assert!(query_probe.upgrade().is_none());
+        }
+
+        #[test]
         fn property_resource_identity_materialization_ignores_insertion_order(
             rotation in 0_usize..6,
             reverse in any::<bool>(),
@@ -10917,6 +11593,93 @@ mod tests {
         drop(record_clone);
         assert!(record_key_probe.upgrade().is_none());
         assert!(record_value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_binary_miri_fault_and_retirement_matrix() {
+        let domains = TestDomains::new();
+        let bytes = (0_u8..65).collect::<Vec<_>>();
+        let (key, key_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
+                .unwrap();
+        let retained = store.clone();
+        let (replacement, replacement_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let failure = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement, small(2))
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        let (_, replacement, value) = failure.into_parts();
+        assert_eq!(store.external_lease_observation().unwrap().lease_count, 1);
+        assert!(replacement_probe.upgrade().is_some());
+        drop((replacement, value));
+        assert!(replacement_probe.upgrade().is_none());
+
+        let (replacement, replacement_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes.clone())),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let updated = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement, small(3))
+            .unwrap();
+        let PersistentMapMutation {
+            store: updated_store,
+            previous,
+            unused,
+            ..
+        } = updated;
+        assert!(previous.is_some());
+        assert!(unused.is_none());
+        drop((store, previous));
+        assert!(key_probe.upgrade().is_some());
+        drop(retained);
+        assert!(key_probe.upgrade().is_none());
+
+        let (query, query_probe) = domains.leased_binary(
+            BinaryStorage::ordinary(Arc::from(bytes)),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let removed = updated_store
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&query)
+            .unwrap();
+        assert!(removed.report.removed);
+        let PersistentMapMutation {
+            store: empty,
+            removed,
+            ..
+        } = removed;
+        assert!(empty.is_empty());
+        drop((query, updated_store));
+        assert!(query_probe.upgrade().is_none());
+        assert!(replacement_probe.upgrade().is_some());
+        drop(removed);
+        assert!(replacement_probe.upgrade().is_none());
+        drop(empty);
     }
 
     #[test]

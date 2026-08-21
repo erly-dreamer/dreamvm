@@ -804,12 +804,13 @@ One private semantic-source seam exposes a root, borrowed object-header
 metadata, and indexed value projection. Its reusable fallible workspace
 supplies exact equality, ordering, and a private equality-consistent routing
 hash without assuming Fragment-contiguous fields. `PersistentRoot` is its only
-production adapter. Selected finite-float, canonical-bignum, and same-VM local
-identity roots, joined local MagicRef shells, and descendants use the same
-Fragment cohort. Their
+production adapter. Selected finite-float, canonical-bignum, same-VM local
+identity, joined local MagicRef, Resource, Binary, and BitBinary roots and
+descendants use the same Fragment cohort. Their
 allocation-free semantic views preserve exact float bits, project one
 canonical sign plus little-endian `u64` limb stream across Fragment and
-`NumBigInt` sources, or project one validated identity numeric shell. Local
+`NumBigInt` sources, project one validated identity numeric shell, or expose
+only significant binary chunks and length. Local
 references normalize trailing zero words and compare high to low, ports compare
 by id, and pids compare serial then id. Test-only exact-VM current `Term` and
 independent arena adapters cover the admitted scalar, tuple, cons,
@@ -888,30 +889,29 @@ unavailable, so the ceiling is neither an RSS nor a total-allocation claim.
 Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
 `RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
 snapshot. The private `0x8b` `HamtDescriptor` now owns one
-`Arc<PersistentMapStore>` and no mutable execution children. Stopped relocation
-clones that exact store edge once per descriptor, while repeated descriptors
-preserve store aliases and Fragment manifests remain detached ownership rather
-than collector word slots. Record locus, owner, scope, slot generation,
-initialized-prefix rollback, and source/candidate terminal laws use the same B5
-checks as every other cold descriptor. The B5 family table continues to reject
-broad HAMT admission until the remaining semantic adapters land.
+`Arc<PersistentMapStore>`, one owner-local binary-lease generation, and no
+mutable execution children. Fresh descriptors start Young. Stopped relocation
+and collection clone that exact store edge once per descriptor and preserve
+its generation, while repeated descriptors preserve store aliases and
+Fragment manifests remain detached ownership rather than collector word
+slots. Record locus, owner, scope, slot generation, initialized-prefix
+rollback, and source/candidate terminal laws use the same B5 checks as every
+other cold descriptor. The B5 family table continues to reject broad HAMT
+admission until the remaining semantic adapters land.
 
 The physical join keeps detached HAMT inputs separate from resident descriptor
-inputs and validates input order and exact VM provenance before clocks or raw
-allocation. Its current admitted immediate, tuple, cons, finite-float,
-canonical-bignum, same-VM `Ref`/`Port`/`Pid`, and self-describing NativeRecord
-HAMT roots cannot own a binary lease, so the binary-vheap scanner records zero
-for a reachable HAMT descriptor. Local identity semantics retain only the
-validated numeric shell and add no per-identity external-incarnation or
-manifest edge beyond existing Store and backing VM-domain retention. They
-remain stable across distribution activation and terminalization. A
-NativeRecord value that reaches a deferred family rejects the whole candidate.
-The zero-lease
-result is a closed-universe result: a future root admission that reports any
-external lease fails with a typed closure requirement until the scanner can
-enumerate and deduplicate exact qualified lease identities. Raw B5 requested
-bytes remain separate from the descriptor's one store allocation and `Arc`
-edge.
+inputs and validates input order, exact VM provenance, and the Store's neutral
+binary-lease census before publication-marker clock advancement or raw B5
+allocation. Binary and BitBinary roots use one manifest-joined bit-only
+semantic view. The Store census includes all
+leases retained by each complete Fragment manifest, even when the selected
+root is another admitted family, and sums per-lease retained words before
+aggregation. It carries no generation policy. Traversal-bound validation calls
+the same fallible census but contributes no charge; the reachable trace folds
+the neutral totals once under the descriptor's Young or Old generation. One
+reachable descriptor alias charges once, while distinct descriptors over the
+same Store charge separately. Raw B5 requested bytes remain separate from the
+descriptor's one store allocation and `Arc` edge.
 
 HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
@@ -2350,11 +2350,12 @@ work.
   Full `SegmentId` plus `WordOffset` identity governs that family-neutral
   backing carrier. It grants no identity projection or materialization
   authority. Selected finite-float, canonical-bignum, same-VM local identity,
-  and self-describing NativeRecord roots and descendants now project through
-  the private allocation-free `PersistentRoot` semantic adapter while
-  retaining that same Fragment cohort. The identity projection retains only
-  numeric fields. The record projection exposes only canonical metadata and
-  indexed values from the sealed backing; neither creates an owner or cache.
+  self-describing NativeRecord, Binary, and BitBinary roots and descendants now
+  project through the private allocation-free `PersistentRoot` semantic
+  adapter while retaining that same Fragment cohort. The identity projection
+  retains only numeric fields. The record projection exposes only canonical
+  metadata and indexed values; the binary projection exposes only significant
+  chunks and length. None creates an owner or cache.
   Production holders, complete typed scan, descriptor trace, retirement, and
   reuse remain blocking for 5b. Mailbox attachment remains a separate possible
   5c opening.
@@ -2363,9 +2364,10 @@ work.
   evidence, not production descriptors. The private B5 precursor now proves
   resident flat-map and native-record child layouts plus the detached-only
   `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
-  shells, joined local MagicRef shells, joined legacy Resource identities, and
-  NativeRecord with pinned OTP semantics and recursively rejects a deferred
-  descendant. Local MagicRefs reuse ordinary-reference semantics and retain
+  shells, joined local MagicRef shells, joined legacy Resource identities,
+  Binary, BitBinary, and NativeRecord with pinned OTP semantics and recursively
+  rejects a deferred descendant. Local MagicRefs reuse ordinary-reference
+  semantics and retain
   their payload only through the Fragment manifest; the Store invokes no save
   or recovery. Resource equality uses exact Arc allocation identity and its
   private routing hash uses the strict-provenance address without retaining

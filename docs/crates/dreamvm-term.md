@@ -670,31 +670,34 @@ typed unavailable; this packet makes no RSS claim. Fault, property, optimized,
 strict-provenance Miri, UI, pinned-OTP vector, and lifecycle evidence cover the
 private precursor.
 
-The private B5 join stores one HAMT `Arc` in an exact eight-byte record and
-keeps detached inputs in a separate inventory from resident descriptors. Build
-validates exact VM provenance and input order before advancing term-domain
-clocks or allocating. Qualified projection revalidates owner generation, scope
-epoch, slot generation, kind, record locus, and VM. Stopped relocation clones
-each descriptor edge, so repeated slots over one store preserve their alias
-identity while candidate rollback restores the source strong count. Raw B5
-requested bytes exclude the detached store allocation; descriptor observation
-reports the one known 24-byte store payload and one `Arc` edge separately while
-leaving the `Arc` header, allocator header, and RSS typed unavailable.
+The private B5 join stores one HAMT `Arc` and one owner-local binary-lease
+generation in an exact 16-byte record. Fresh descriptors start Young, while
+stopped relocation and collection preserve the recorded generation. Build
+validates exact VM provenance, input order, and the Store's fallible neutral
+binary-lease census before publication-marker clock advancement or any raw B5
+allocation attempt.
+Qualified projection revalidates owner generation, scope epoch, slot
+generation, kind, record locus, and VM. Raw B5 requested bytes exclude the
+detached store allocation; descriptor observation reports the one known
+24-byte store payload, one `Arc` edge, generation, and neutral lease totals
+separately while leaving the `Arc` header, allocator header, and RSS typed
+unavailable.
 
-The current closed root universe contains portable immediates and tuple, cons,
-finite-float, canonical-bignum, same-VM `Ref`/`Port`/`Pid`, or self-describing
-NativeRecord Fragment cohorts. A record contributes only its value range to
-graph traversal; its canonical atom metadata stays outside the child
-inventory. Local identities contribute only validated numeric shells and add
-no per-identity external-incarnation or manifest edge beyond the existing
-Store and backing VM-domain retention. None of these roots carries a binary
-lease or exposes an execution-word child. That zero result is a current
-admission proof, not a promise about future root families. The B5
-scanner returns a typed closure requirement if the store reports a nonzero
-external lease before complete qualified lease enumeration lands. Build and
-relocation fault matrices, strict-provenance Miri, randomized alias schedules,
-Fragment final-drop probes, optimized tests, and UI evidence cover this
-physical join.
+The current closed root universe also admits validated Binary and BitBinary
+windows. Its bit-only semantic view exposes kind, significant length, and
+indexed chunks without exposing a binary owner, storage, lease identity,
+recovery, or materialization capability. Equality, ordering, and private
+routing hash are independent of inline versus leased representation, offset,
+and retained backing shape. A neutral Store census visits every complete
+retained Fragment manifest, including unselected binary siblings, and sums
+each distinct manifest lease using the B5 per-lease word-floor law. The HAMT
+descriptor alone owns Young or Old generation policy. Fresh build preflights
+the fallible census; traversal-bound validation checks it without charging;
+the reachable trace folds it once per reachable descriptor. Alias roots reach
+one descriptor and charge once, while two descriptor slots over one Store
+charge twice. Build, relocation, and collection fault matrices,
+strict-provenance Miri, randomized alias schedules, Fragment final-drop probes,
+optimized tests, and UI evidence cover this physical join.
 No `ProcessHeap`, mailbox, 5c attachment, public constructor, current-`Term`
 production adapter, or unrestricted HAMT family consumes it.
 
@@ -708,7 +711,8 @@ no production adapter and weakens none of the new store's provenance coverage.
 The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
 bignums, exact finite-float bits, canonical atoms, same-VM local identities,
-legacy resources, nil, tuples, native records, and cons cells. It uses typed
+legacy resources, binaries, bit binaries, nil, tuples, native records, and cons
+cells. It uses typed
 root, borrowed object-header metadata, and indexed value projection rather
 than assuming contiguous Fragment fields. A manifest-aware opaque resource
 projection exposes only pointer equality and address. The Store neither clones
@@ -723,9 +727,11 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 
 `PersistentRoot` is the sole production adapter. It projects selected finite
 floats, canonical bignums, same-VM local identity shells, joined local MagicRef
-shells, and joined legacy resource identities, including admitted descendants
-anywhere in the selected Fragment DAG, without allocating or creating a second
-owner. The bignum view
+shells, joined legacy resource identities, and validated binary windows,
+including admitted descendants anywhere in the selected Fragment DAG, without
+allocating or creating a second owner. The binary view supplies only kind,
+significant length, and indexed chunks; it grants no owner or storage
+capability. The bignum view
 revalidates one sign
 and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
 sources before equality or routing. Local references normalize trailing zero
@@ -1684,6 +1690,7 @@ for test_name in \
   execution_word::persistent_map_store::tests::persistent_map_local_identity_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_local_magic_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_resource_miri_fault_and_version_retirement_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_binary_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix \
   execution_word::persistent_map_store::tests::persistent_map_exact_compare_miri_fault_and_retirement_matrix
 do

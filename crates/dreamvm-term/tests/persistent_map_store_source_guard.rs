@@ -18,6 +18,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("persistent root source");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
+    let b5 = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
+        .expect("B5 storage source");
     let vm_identity =
         fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
     let kernel =
@@ -44,6 +46,9 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "value_root_clone_operations: usize_u64(value_clones)?",
         "SemanticResourceIdentity::Fragment(resource)",
         "owner.joined_resource_identity(resolved)",
+        "SemanticBinary::Fragment(view)",
+        "owner.joined_binary_semantic_view(resolved)",
+        "fn external_lease_observation(",
     ] {
         assert!(
             production.contains(required),
@@ -93,10 +98,45 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(production.contains(
         "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
     ));
+    assert!(production.contains(
+        "PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {\n            PersistentMapFamilyAdmission::FragmentScalar"
+    ));
     assert!(!production.contains("NativeRecordSemanticKernel"));
     assert!(!production.contains("IdentityLease"));
     assert!(!production.contains("ResourceManifest"));
     assert!(!production.contains("MagicManifest"));
+    assert!(!production.contains("BinarySemanticKernel"));
+    assert!(!production.contains("BinaryOwnerLease"));
+    assert!(!production.contains("BinaryStorage"));
+
+    let binary_view = lifecycle
+        .split_once("pub(super) struct JoinedFragmentBinarySemanticView")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(super) struct FragmentBinaryLeaseObservation"))
+        .map(|(view, _)| view)
+        .expect("one opaque joined binary semantic view");
+    for required in ["fn kind(", "fn bit_len(", "fn chunk_bits("] {
+        assert!(
+            binary_view.contains(required),
+            "binary view retains {required}"
+        );
+    }
+    for forbidden in [
+        "pub(super) storage",
+        "BinaryOwnerLease>",
+        "fn owner(",
+        "clone_exact",
+        "into_fragment_source_storage",
+        "materialize",
+        "recover",
+        "lease_id",
+        "cache",
+    ] {
+        assert!(
+            !binary_view.contains(forbidden),
+            "opaque joined binary semantics must not expose {forbidden}"
+        );
+    }
 
     assert!(lifecycle.contains("struct JoinedFragmentResourceIdentity<'backing>"));
     assert!(lifecycle.contains("fn joined_resource_identity("));
@@ -248,6 +288,12 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             .count(),
         1
     );
+    assert_eq!(
+        fragment_projection
+            .matches(".joined_binary_semantic_view(resolved)")
+            .count(),
+        1
+    );
     for forbidden in [
         ".joined_magic_projection(",
         "JoinedFragmentMagicProjection",
@@ -261,6 +307,70 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         );
     }
     assert!(!fragment_projection.contains(".materialize("));
+
+    let lease_census = production
+        .split_once("fn external_lease_observation(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("struct PersistentMapScope"))
+        .map(|(census, _)| census)
+        .expect("one complete persistent Store binary-lease census");
+    for required in [
+        "let mut cursor = self.cursor()?;",
+        "for root in [key, value]",
+        "root.retained_binary_lease_observation()",
+        ".checked_add(current.retained_words)",
+        ".checked_add(current.lease_count)",
+    ] {
+        assert!(
+            lease_census.contains(required),
+            "lease census retains {required}"
+        );
+    }
+    assert_eq!(
+        production.matches("fn external_lease_observation(").count(),
+        1
+    );
+    assert_eq!(
+        b5.matches(".external_lease_observation()").count(),
+        4,
+        "descriptor observation, fresh preflight, tracing, and traversal validation share one census"
+    );
+    let descriptor_observe = b5
+        .split_once("fn observe(&self) -> Result<HamtDescriptorObservation")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("enum HamtDescriptorRejection"))
+        .map(|(body, _)| body)
+        .expect("HAMT descriptor observation body");
+    assert!(descriptor_observe.contains("binary_leases: self.store.external_lease_observation()?"));
+    let fresh_validation = b5
+        .split_once("fn validate_external_domains(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("struct DescriptorRecordPlan"))
+        .map(|(body, _)| body)
+        .expect("fresh external-domain validation body");
+    assert!(fresh_validation.contains(".external_lease_observation()"));
+    assert!(fresh_validation.contains("B5BuildRejection::PersistentMapStore"));
+    let reachable_trace = b5
+        .split_once("fn trace_b5_reachability(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn b5_trace_traversal_bound("))
+        .map(|(body, _)| body)
+        .expect("reachable B5 trace body");
+    assert!(reachable_trace.contains(".external_lease_observation()"));
+    assert!(reachable_trace.contains("fold_binary_lease_charge("));
+    let traversal_bound = b5
+        .split_once("fn b5_trace_traversal_bound(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn zeroed_trace_marks("))
+        .map(|(body, _)| body)
+        .expect("B5 traversal-bound validation body");
+    assert!(traversal_bound.contains(".external_lease_observation()"));
+    assert!(!traversal_bound.contains("fold_binary_lease_charge("));
+    assert!(b5.contains("fn fresh(store: Arc<PersistentMapStore>) -> Self"));
+    assert!(b5.contains("generation: BinaryLeaseGeneration::Young"));
+    assert!(b5.contains("fn relocated(store: Arc<PersistentMapStore>, generation:"));
+    assert!(b5.contains("source_descriptor.generation,"));
+    assert!(!b5.contains("PersistentMapExternalLeaseClosureRequired"));
 
     let local_magic_projection = vm_identity
         .split_once("pub(crate) fn from_same_vm_reference(")

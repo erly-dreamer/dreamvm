@@ -727,6 +727,68 @@ pub(super) enum JoinedFragmentBinaryProjection<'backing> {
     },
 }
 
+#[derive(Clone, Copy)]
+enum JoinedFragmentBinarySemanticStorage<'backing> {
+    Inline(&'backing [super::FragmentStorageWord]),
+    Leased {
+        bit_start: u64,
+        owner: &'backing BinaryOwnerLease,
+    },
+}
+
+/// Manifest-joined bit-only view for the private persistent semantic kernel.
+///
+/// This view exposes no owner, storage, lease identity, clone, recovery, or
+/// materialization capability. Bits are indexed MSB-first in BEAM order.
+#[derive(Clone, Copy)]
+pub(super) struct JoinedFragmentBinarySemanticView<'backing> {
+    kind: ObjectKind,
+    bit_len: u64,
+    storage: JoinedFragmentBinarySemanticStorage<'backing>,
+}
+
+impl JoinedFragmentBinarySemanticView<'_> {
+    pub(super) const fn kind(self) -> ObjectKind {
+        self.kind
+    }
+
+    pub(super) const fn bit_len(self) -> u64 {
+        self.bit_len
+    }
+
+    pub(super) fn chunk_bits(self, start: u64) -> Option<(u64, u8)> {
+        if start >= self.bit_len {
+            return None;
+        }
+        let width = u8::try_from((self.bit_len - start).min(64)).ok()?;
+        let mut chunk = 0_u64;
+        for offset in 0..u64::from(width) {
+            let index = start.checked_add(offset)?;
+            let bit = match self.storage {
+                JoinedFragmentBinarySemanticStorage::Inline(words) => {
+                    let word = words.get(usize::try_from(index / 64).ok()?)?;
+                    (word.scalar_payload_bits() >> (63 - (index % 64))) & 1
+                }
+                JoinedFragmentBinarySemanticStorage::Leased { bit_start, owner } => {
+                    let absolute = bit_start.checked_add(index)?;
+                    let byte = *owner
+                        .accessible_bytes()
+                        .get(usize::try_from(absolute / 8).ok()?)?;
+                    u64::from((byte >> (7 - (absolute % 8))) & 1)
+                }
+            };
+            chunk |= bit << (63 - offset);
+        }
+        Some((chunk, width))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FragmentBinaryLeaseObservation {
+    pub(super) retained_words: usize,
+    pub(super) lease_count: usize,
+}
+
 pub(super) struct JoinedFragmentResourceProjection<'backing> {
     pub(super) owner: &'backing ResourceRef,
 }
@@ -2065,6 +2127,63 @@ impl SealedFragmentBacking {
         })
     }
 
+    pub(super) fn joined_binary_semantic_view(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        Ok(match self.joined_binary_projection(resolved)? {
+            JoinedFragmentBinaryProjection::Inline {
+                kind,
+                bit_len,
+                data,
+            } => JoinedFragmentBinarySemanticView {
+                kind,
+                bit_len,
+                storage: JoinedFragmentBinarySemanticStorage::Inline(data),
+            },
+            JoinedFragmentBinaryProjection::Leased {
+                kind,
+                bit_len,
+                bit_start,
+                owner,
+            } => JoinedFragmentBinarySemanticView {
+                kind,
+                bit_len,
+                storage: JoinedFragmentBinarySemanticStorage::Leased { bit_start, owner },
+            },
+        })
+    }
+
+    pub(super) fn retained_binary_lease_observation(
+        &self,
+    ) -> Result<FragmentBinaryLeaseObservation, FragmentBuildRejection> {
+        let manifest = self
+            .manifest
+            .as_ref()
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        manifest.inner.leases().try_fold(
+            FragmentBinaryLeaseObservation::default(),
+            |mut observation, lease| {
+                let Some(owner) = lease.carrier().owner.binary_owner() else {
+                    return Ok(observation);
+                };
+                owner
+                    .validate()
+                    .map_err(|_| FragmentBuildRejection::ManifestMetadata)?;
+                let words = owner.retained_byte_charge() / core::mem::size_of::<u64>();
+                observation.retained_words = observation
+                    .retained_words
+                    .checked_add(words)
+                    .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                observation.lease_count = observation
+                    .lease_count
+                    .checked_add(1)
+                    .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                Ok(observation)
+            },
+        )
+    }
+
     pub(super) fn joined_resource_projection(
         &self,
         resolved: ResolvedFragmentRoot,
@@ -2542,6 +2661,19 @@ impl SharedFragmentRoot {
             .map(|projection| JoinedFragmentResourceIdentity {
                 owner: projection.owner,
             })
+    }
+
+    pub(super) fn joined_binary_semantic_view(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        self.fragment.backing.joined_binary_semantic_view(resolved)
+    }
+
+    pub(super) fn retained_binary_lease_observation(
+        &self,
+    ) -> Result<FragmentBinaryLeaseObservation, FragmentBuildRejection> {
+        self.fragment.backing.retained_binary_lease_observation()
     }
 
     /// Project one manifest-joined local MagicRef as a copied numeric shell.

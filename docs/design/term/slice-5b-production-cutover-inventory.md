@@ -244,8 +244,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. The private
   `PersistentMapStore` now admits local identity numeric shells, joined local
-  MagicRef shells, joined legacy Resource identities, and NativeRecord through
-  sealed projections. Ordinary and MagicRef reference words normalize trailing
+  MagicRef shells, joined legacy Resource identities, NativeRecord, and
+  Binary/BitBinary through sealed projections. Ordinary and MagicRef reference
+  words normalize trailing
   zeros and compare high to low, ports compare by id, and pids compare serial
   then id. The identity order stays stable across distribution activation and
   terminalization. The MagicRef projection retains its opaque payload only
@@ -257,9 +258,11 @@ Slice 4 and Slice 5a are necessary but insufficient:
   Arc allocation identity through an opaque pointer-only projection; the Store
   creates no owner edge or close authority. External ordinary identity
   provenance remains unrepresentable, external MagicRef provenance rejects,
-  foreign-VM roots reject before semantic work, and Binary and BitBinary remain
-  rejected by PersistentRoot until their representation-neutral semantic
-  kernels close.
+  and foreign-VM roots reject before semantic work. Binary semantics expose
+  only significant bits and length, independent of inline or leased
+  representation, offset, or retained backing. The Store's neutral
+  full-manifest lease census feeds the generation-bearing B5 HAMT descriptor
+  without exposing binary owner or materialization authority.
   A VM-bound scope can now borrow the immutable entries, stably sort indices
   with one semantic workspace, and publish caller-owned ordered root pairs only
   after all buffers and comparisons succeed. It clones each key and value once,
@@ -314,7 +317,7 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, and private scope-bound exact whole-Store comparison |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, private scope-bound exact whole-Store comparison, and neutral full-manifest binary-lease census carried under an owner-local B5 generation |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 

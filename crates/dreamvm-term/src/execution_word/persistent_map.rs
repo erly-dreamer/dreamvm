@@ -24,9 +24,9 @@ use std::cell::Cell;
 use erly_symbols::Atom;
 
 use super::fragment_lifecycle::{
-    FragmentBuildRejection, JoinedFragmentLocalMagicIdentity,
-    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
-    RootResolutionRejection,
+    FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinarySemanticView,
+    JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
+    JoinedFragmentResourceIdentity, RootResolutionRejection,
 };
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
@@ -425,6 +425,25 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_resource_identity(resolved)),
+        }
+    }
+
+    pub(super) fn joined_binary_semantic_view(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Option<Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection>> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.joined_binary_semantic_view(resolved)),
+        }
+    }
+
+    pub(super) fn retained_binary_lease_observation(
+        &self,
+    ) -> Result<FragmentBinaryLeaseObservation, FragmentBuildRejection> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => Ok(FragmentBinaryLeaseObservation::default()),
+            PersistentRootRepr::Fragment(root) => root.retained_binary_lease_observation(),
         }
     }
 

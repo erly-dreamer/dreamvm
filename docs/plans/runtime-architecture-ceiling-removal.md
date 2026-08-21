@@ -366,12 +366,15 @@ RegionSet convergence uses these review boundaries:
   production `PersistentRoot` adapter and test-only current-`Term` and
   independent adapters for small, canonical boxed-bignum, exact finite-float,
   atom, same-VM `Ref`/`Port`/`Pid`, joined local MagicRef identity, joined
-  legacy Resource identity, nil, tuple, NativeRecord, and cons semantics.
+  legacy Resource identity, Binary, BitBinary, nil, tuple, NativeRecord, and
+  cons semantics.
   Resource identity uses an opaque joined pointer-only projection with no new
   owner edge or close authority. Local MagicRef identity uses a copied
   numeric-only projection and retains its payload only through the existing
   Fragment manifest; the Store receives no `Ref` or payload and invokes no save
-  or recovery. Ordinary and MagicRef references normalize trailing zeros and
+  or recovery. Binary semantics expose only significant chunks and length,
+  independent of inline or leased representation, offset, and retained backing
+  shape. Ordinary and MagicRef references normalize trailing zeros and
   compare high to
   low, ports compare by id, and pids compare serial then id; those numeric
   shells remain stable across distribution activation and terminalization.
@@ -403,15 +406,19 @@ RegionSet convergence uses these review boundaries:
   hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
-  `0x8b` `HamtDescriptor`. Its eight-byte record owns one store `Arc`, exposes
-  no execution-word child, preserves repeated store aliases across stopped
-  relocation, and drops candidate and source edges exactly once. Build rejects
-  malformed inventory and foreign-VM stores before clocks and allocation.
+  `0x8b` `HamtDescriptor`. Its 16-byte record owns one store `Arc` plus one
+  owner-local binary-lease generation, exposes no execution-word child,
+  preserves repeated store aliases and generation across stopped relocation
+  and collection, and drops candidate and source edges exactly once. Fresh
+  build rejects malformed inventory, foreign-VM stores, and fallible Store
+  lease-census failures before publication-marker clock advancement and before
+  any raw B5 allocation attempt.
   Qualified projection checks owner generation, scope epoch, slot generation,
-  record kind and locus, and VM provenance. Current admitted roots retain no
-  binary lease; the scanner
-  treats that as a closed-universe result and rejects future nonzero lease
-  reports until qualified enumeration exists. Broad HAMT family admission,
+  record kind and locus, and VM provenance. Binary and BitBinary roots expose a
+  bit-only semantic view. A neutral complete-manifest census includes retained
+  binary siblings and uses per-lease word flooring. Traversal-bound validation
+  checks that census without charging it; reachable tracing folds it once under
+  the descriptor's Young or Old generation. Broad HAMT family admission,
   production adapters, `ProcessHeap`, mailbox, and 5c usage remain open.
 - [x] Add the private stopped full-reachability B5 collection transaction over
   the already admitted physical universe. One bounded nonrecursive trace now

@@ -67,7 +67,12 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
 use super::super::persistent_map_store::{
-    PersistentMapObservation, PersistentMapRejection, PersistentMapStore,
+    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
+    PersistentMapStore,
+};
+#[cfg(test)]
+use super::super::persistent_map_store::{
+    PersistentMapFault, arm_fault as arm_persistent_map_fault,
 };
 use super::super::structural_fragment::ResolvedFragmentRoot;
 #[cfg(test)]
@@ -560,15 +565,33 @@ impl ResidentNativeRecordDescriptor {
 ///
 /// The raw B5 record owns exactly one strong edge to the already-validated
 /// store. It has no resident execution-word children and relocation clones
-/// only this edge, never the store value or its HAMT nodes.
-#[repr(transparent)]
+/// only this edge, never the store value or its HAMT nodes. Fresh descriptors
+/// start Young; stopped relocation and collection preserve the owner-local
+/// binary-lease generation carried by the record.
+#[repr(C)]
 struct HamtDescriptor {
     store: Arc<PersistentMapStore>,
+    generation: BinaryLeaseGeneration,
 }
 
 impl HamtDescriptor {
-    fn new(store: Arc<PersistentMapStore>) -> Self {
-        Self { store }
+    fn fresh(store: Arc<PersistentMapStore>) -> Self {
+        Self {
+            store,
+            generation: BinaryLeaseGeneration::Young,
+        }
+    }
+
+    fn relocated(store: Arc<PersistentMapStore>, generation: BinaryLeaseGeneration) -> Self {
+        Self { store, generation }
+    }
+
+    #[cfg(test)]
+    fn with_generation_for_test(
+        store: Arc<PersistentMapStore>,
+        generation: BinaryLeaseGeneration,
+    ) -> Self {
+        Self::relocated(store, generation)
     }
 
     fn validate_vm(&self, marker: &PublicationTargetMarker) -> Result<(), HamtDescriptorRejection> {
@@ -582,6 +605,7 @@ impl HamtDescriptor {
     fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
         Ok(HamtDescriptorObservation {
             descriptor_record_bytes: size_of::<Self>(),
+            binary_lease_generation: self.generation,
             store_arc_edges: 1,
             store_allocations: 1,
             known_store_payload_bytes: size_of::<PersistentMapStore>(),
@@ -589,6 +613,7 @@ impl HamtDescriptor {
             allocator_header_bytes_unavailable: true,
             rss_unavailable: true,
             store: self.store.observe()?,
+            binary_leases: self.store.external_lease_observation()?,
         })
     }
 }
@@ -601,6 +626,7 @@ enum HamtDescriptorRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HamtDescriptorObservation {
     descriptor_record_bytes: usize,
+    binary_lease_generation: BinaryLeaseGeneration,
     store_arc_edges: usize,
     store_allocations: usize,
     known_store_payload_bytes: usize,
@@ -608,6 +634,7 @@ struct HamtDescriptorObservation {
     allocator_header_bytes_unavailable: bool,
     rss_unavailable: bool,
     store: PersistentMapObservation,
+    binary_leases: PersistentMapExternalLeaseObservation,
 }
 
 /// Preparation-only carrier for separately typed resident records.
@@ -910,7 +937,7 @@ const _: () = {
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
-    assert!(size_of::<HamtDescriptor>() == 8);
+    assert!(size_of::<HamtDescriptor>() == 16);
     assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 32);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
@@ -1483,6 +1510,13 @@ impl FreshB5Input {
                     if !lease.belongs_to_vm(descriptor.store.vm_domain()) {
                         return Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot });
                     }
+                    descriptor
+                        .store
+                        .external_lease_observation()
+                        .map_err(|error| B5BuildRejection::PersistentMapStore {
+                            one_based_slot,
+                            error,
+                        })?;
                 }
             }
         }
@@ -2763,6 +2797,10 @@ enum B5BuildRejection {
     ForeignPersistentMapStore {
         one_based_slot: usize,
     },
+    PersistentMapStore {
+        one_based_slot: usize,
+        error: PersistentMapRejection,
+    },
     ForeignInternalMagicRef {
         one_based_slot: usize,
     },
@@ -2868,7 +2906,7 @@ enum B5RelocationRejection {
     BinaryVHeapAccountingOverflow {
         generation: BinaryLeaseGeneration,
     },
-    PersistentMapExternalLeaseClosureRequired,
+    PersistentMap(PersistentMapRejection),
     DescriptorSlotGenerationExhausted {
         source_slot: usize,
         destination_slot: usize,
@@ -3007,7 +3045,7 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
         | B5RelocationRejection::TraversalAllocationFailure
         | B5RelocationRejection::TraversalBoundExceeded
         | B5RelocationRejection::BinaryVHeapAccountingOverflow { .. }
-        | B5RelocationRejection::PersistentMapExternalLeaseClosureRequired
+        | B5RelocationRejection::PersistentMap(_)
         | B5RelocationRejection::DescriptorSlotGenerationExhausted { .. }
         | B5RelocationRejection::ReachableDirectObjectMissingFromCollection { .. }
         | B5RelocationRejection::ReachableDescriptorMissingFromCollection { .. }
@@ -5132,6 +5170,7 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::ColdLengthExceedsCapacity { .. }
         | B5BuildRejection::ColdSlotLimitExceeded(_)
         | B5BuildRejection::ForeignPersistentMapStore { .. }
+        | B5BuildRejection::PersistentMapStore { .. }
         | B5BuildRejection::ForeignInternalMagicRef { .. }
         | B5BuildRejection::HamtDescriptorSlotOutOfBounds { .. }
         | B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing { .. }
@@ -5994,7 +6033,10 @@ fn initialize_relocated_descriptors(
             source_descriptor
                 .validate_vm(source.marker())
                 .map_err(DescriptorPayloadRejection::HamtMap)?;
-            let record = HamtDescriptor::new(Arc::clone(&source_descriptor.store));
+            let record = HamtDescriptor::relocated(
+                Arc::clone(&source_descriptor.store),
+                source_descriptor.generation,
+            );
             faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
                 destination_index + 1,
             ))?;
@@ -7132,11 +7174,16 @@ fn trace_b5_reachability(
                         descriptor
                             .validate_vm(source.marker())
                             .map_err(DescriptorPayloadRejection::HamtMap)?;
-                        if descriptor.store.external_lease_observation() != Default::default() {
-                            return Err(
-                                B5RelocationRejection::PersistentMapExternalLeaseClosureRequired,
-                            );
-                        }
+                        let observation = descriptor
+                            .store
+                            .external_lease_observation()
+                            .map_err(B5RelocationRejection::PersistentMap)?;
+                        fold_binary_lease_charge(
+                            descriptor.generation,
+                            observation.retained_words,
+                            observation.lease_count,
+                            &mut reachability.binary_vheap,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         unreachable!("support-only leases are rejected before visitation")
@@ -7506,9 +7553,12 @@ fn b5_trace_traversal_bound(
                 descriptor
                     .validate_vm(source.marker())
                     .map_err(DescriptorPayloadRejection::HamtMap)?;
-                if descriptor.store.external_lease_observation() != Default::default() {
-                    return Err(B5RelocationRejection::PersistentMapExternalLeaseClosureRequired);
-                }
+                descriptor
+                    .store
+                    .external_lease_observation()
+                    .map_err(B5RelocationRejection::PersistentMap)?;
+                // This bound pass validates the same immutable neutral census
+                // but contributes no charge. The reachable trace folds it once.
                 0
             }
             DescriptorRecordKind::ResidentBinaryLease => {
@@ -7572,32 +7622,37 @@ fn mark_reachable_binary_lease(
     if std::mem::replace(visited, 1) != 0 {
         return Ok(());
     }
-    match lease.generation {
+    fold_binary_lease_charge(lease.generation, lease.retained_words, 1, report)
+}
+
+fn fold_binary_lease_charge(
+    generation: BinaryLeaseGeneration,
+    retained_words: usize,
+    lease_count: usize,
+    report: &mut B5BinaryVHeapScan,
+) -> Result<(), B5RelocationRejection> {
+    match generation {
         BinaryLeaseGeneration::Young => {
-            let words = report.young_words.checked_add(lease.retained_words).ok_or(
-                B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
-                },
-            )?;
-            let leases = report.young_leases.checked_add(1).ok_or(
-                B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
-                },
-            )?;
+            let words = report
+                .young_words
+                .checked_add(retained_words)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow { generation })?;
+            let leases = report
+                .young_leases
+                .checked_add(lease_count)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow { generation })?;
             report.young_words = words;
             report.young_leases = leases;
         }
         BinaryLeaseGeneration::Old => {
-            let words = report.old_words.checked_add(lease.retained_words).ok_or(
-                B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
-                },
-            )?;
-            let leases = report.old_leases.checked_add(1).ok_or(
-                B5RelocationRejection::BinaryVHeapAccountingOverflow {
-                    generation: lease.generation,
-                },
-            )?;
+            let words = report
+                .old_words
+                .checked_add(retained_words)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow { generation })?;
+            let leases = report
+                .old_leases
+                .checked_add(lease_count)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow { generation })?;
             report.old_words = words;
             report.old_leases = leases;
         }
@@ -8440,6 +8495,61 @@ mod tests {
             drop(shared);
             let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
             (root, weak)
+        }
+
+        fn leased_binary_root(
+            &self,
+            storage: BinaryStorage,
+            kind: ObjectKind,
+            bit_len: u64,
+            bit_start: u64,
+        ) -> PersistentRoot {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let shape = match kind {
+                ObjectKind::Binary => FragmentObjectShape::Binary,
+                ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                _ => panic!("leased binary fixture needs a binary family"),
+            };
+            let source = self
+                .fragment_domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("fixture binary owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire(&source, segment, WordOffset::new(4).unwrap())
+                .unwrap();
+            drop(source);
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(5).unwrap(),
+                vec![
+                    proof.fragment_header(kind, 4).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                    proof.fragment_bigint_limb(bit_len),
+                    proof.fragment_bigint_limb(bit_start),
+                    proof.fragment_bigint_limb(u64::from(id.get().get())),
+                ],
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let shared = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            PersistentRoot::from_fragment_group(group, 0).unwrap()
         }
 
         fn sealed_tuple(&self, values: &[i64]) -> (SealedUniqueFragment, Weak<()>) {
@@ -14702,7 +14812,21 @@ mod tests {
     ) -> FreshHamtDescriptorInput {
         FreshHamtDescriptorInput {
             slot_index,
-            descriptor: Some(HamtDescriptor::new(Arc::clone(store))),
+            descriptor: Some(HamtDescriptor::fresh(Arc::clone(store))),
+        }
+    }
+
+    fn hamt_descriptor_for_store_generation(
+        store: &Arc<PersistentMapStore>,
+        slot_index: usize,
+        generation: BinaryLeaseGeneration,
+    ) -> FreshHamtDescriptorInput {
+        FreshHamtDescriptorInput {
+            slot_index,
+            descriptor: Some(HamtDescriptor::with_generation_for_test(
+                Arc::clone(store),
+                generation,
+            )),
         }
     }
 
@@ -16851,6 +16975,37 @@ mod tests {
         assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
         assert_eq!(test_lifecycle().allocation_attempts, 0);
 
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let binary = fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![0x3c; 65])),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let binary_store = Arc::new(
+            PersistentMapStore::from_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(binary, persistent_small(1))],
+            )
+            .unwrap(),
+        );
+        reset_test_lifecycle();
+        arm_persistent_map_fault(PersistentMapFault::BeforeExternalLeaseObservation);
+        assert!(matches!(
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&binary_store, 1, 1))
+                .err()
+                .unwrap(),
+            B5BuildRejection::PersistentMapStore {
+                one_based_slot: 1,
+                error: PersistentMapRejection::FaultInjected(
+                    PersistentMapFault::BeforeExternalLeaseObservation
+                ),
+            }
+        ));
+        assert_eq!(Arc::strong_count(&binary_store), 1);
+        assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+
         let mut duplicate = hamt_only_input(&store, 2, 2);
         duplicate.hamt_descriptors[1].slot_index = 0;
         reset_test_lifecycle();
@@ -16897,7 +17052,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
 
         assert_send_sync::<HamtDescriptor>();
-        assert_eq!(size_of::<HamtDescriptor>(), 8);
+        assert_eq!(size_of::<HamtDescriptor>(), 16);
         assert_eq!(align_of::<HamtDescriptor>(), 8);
 
         let domain = Domain::new();
@@ -16911,7 +17066,7 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == DescriptorRecordKind::HamtMap)
         );
-        assert_eq!(plan.records[1].offset - plan.records[0].offset, 8);
+        assert_eq!(plan.records[1].offset - plan.records[0].offset, 16);
 
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
@@ -16939,7 +17094,8 @@ mod tests {
             assert_eq!(
                 descriptor.observe().unwrap(),
                 HamtDescriptorObservation {
-                    descriptor_record_bytes: 8,
+                    descriptor_record_bytes: 16,
+                    binary_lease_generation: BinaryLeaseGeneration::Young,
                     store_arc_edges: 1,
                     store_allocations: 1,
                     known_store_payload_bytes: 24,
@@ -16947,6 +17103,7 @@ mod tests {
                     allocator_header_bytes_unavailable: true,
                     rss_unavailable: true,
                     store: expected_store_observation,
+                    binary_leases: PersistentMapExternalLeaseObservation::default(),
                 }
             );
         }
@@ -16995,6 +17152,95 @@ mod tests {
         assert_eq!(Arc::strong_count(&store), 3);
         owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[test]
+    fn b5_hamt_descriptor_nonzero_store_lease_observation_scans_by_generation() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let binary = fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let store = Arc::new(
+            PersistentMapStore::from_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(binary, persistent_small(1))],
+            )
+            .unwrap(),
+        );
+        let input = FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: vec![
+                hamt_descriptor_for_store_generation(&store, 0, BinaryLeaseGeneration::Young),
+                hamt_descriptor_for_store_generation(&store, 1, BinaryLeaseGeneration::Old),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 3,
+        };
+        let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+        let roots = vec![external_word(1), external_word(2), external_word(1)].into_boxed_slice();
+        let scan = owner
+            .scan_binary_vheap(&roots)
+            .expect("HAMT Store leases must fold into the owner-local generation");
+        assert_eq!(scan.young_words, 65 / BEAM_WORD_BYTES);
+        assert_eq!(scan.young_leases, 1);
+        assert_eq!(scan.old_words, 65 / BEAM_WORD_BYTES);
+        assert_eq!(scan.old_leases, 1);
+        assert_eq!(
+            owner
+                .scan_binary_vheap(&[external_word(1), external_word(1)])
+                .unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 65 / BEAM_WORD_BYTES,
+                young_leases: 1,
+                old_words: 0,
+                old_leases: 0,
+            }
+        );
+
+        let grown = match owner.grow_stopped(
+            roots,
+            B5Growth {
+                young_capacity: 0,
+                old_capacity: 0,
+                cold_capacity: 4,
+            },
+        ) {
+            Ok(grown) => grown,
+            Err(failure) => panic!(
+                "mixed-generation HAMT descriptors relocate: {:?}",
+                failure.rejection
+            ),
+        };
+        assert_eq!(grown.owner.scan_binary_vheap(&grown.roots).unwrap(), scan);
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("mixed-generation HAMT descriptors collect");
+        assert_eq!(
+            collected.owner.scan_binary_vheap(&collected.roots).unwrap(),
+            scan
+        );
+        assert_eq!(
+            collected
+                .owner
+                .project_hamt_descriptor(
+                    collected
+                        .owner
+                        .descriptor_reference(NonZeroU32::new(2).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+                .generation,
+            BinaryLeaseGeneration::Old
+        );
+        collected.owner.close();
     }
 
     #[test]
