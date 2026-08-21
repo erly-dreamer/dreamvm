@@ -661,11 +661,14 @@ reports the one known 24-byte store payload and one `Arc` edge separately while
 leaving the `Arc` header, allocator header, and RSS typed unavailable.
 
 The current closed root universe contains portable immediates and tuple, cons,
-finite-float, canonical-bignum, or self-describing NativeRecord Fragment
-cohorts. A record contributes only its value range to graph traversal; its
-canonical atom metadata stays outside the child inventory. None of these roots
-carries a binary lease or exposes an execution-word child. That zero result is
-a current admission proof, not a promise about future root families. The B5
+finite-float, canonical-bignum, same-VM `Ref`/`Port`/`Pid`, or self-describing
+NativeRecord Fragment cohorts. A record contributes only its value range to
+graph traversal; its canonical atom metadata stays outside the child
+inventory. Local identities contribute only validated numeric shells and add
+no per-identity external-incarnation or manifest edge beyond the existing
+Store and backing VM-domain retention. None of these roots carries a binary
+lease or exposes an execution-word child. That zero result is a current
+admission proof, not a promise about future root families. The B5
 scanner returns a typed closure requirement if the store reports a nonzero
 external lease before complete qualified lease enumeration lands. Build and
 relocation fault matrices, strict-provenance Miri, randomized alias schedules,
@@ -683,9 +686,10 @@ no production adapter and weakens none of the new store's provenance coverage.
 
 The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
-bignums, exact finite-float bits, canonical atoms, nil, tuples, native records,
-and cons cells. It uses typed root, borrowed object-header metadata, and
-indexed value projection rather than assuming contiguous Fragment fields.
+bignums, exact finite-float bits, canonical atoms, same-VM local identities,
+nil, tuples, native records, and cons cells. It uses typed root, borrowed
+object-header metadata, and indexed value projection rather than assuming
+contiguous Fragment fields.
 Record metadata compares lexically by canonical atom name in definition order,
 not by packed atom index, and all field names precede all values. A small arm
 outside i61, a boxed bignum whose value fits the i61 arm, every nonfinite float,
@@ -694,17 +698,21 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 `phash2`, whose portable float hash intentionally canonicalizes signed zero.
 
 `PersistentRoot` is the sole production adapter. It projects selected finite
-floats and canonical bignums, including numeric descendants anywhere in the
-selected Fragment DAG, without allocating or creating a second owner. The
-bignum view revalidates one sign and a little-endian `u64` limb stream across
-both Fragment and `NumBigInt` sources before equality or routing. A test-only
-current-`Term` adapter and an independent typed oracle prove the production
-workspace is representation-neutral over the implemented scalar and compound
-families, including independently owned records, nested records, and shared or
-duplicated record-value DAGs. The
-production current-`Term` and scoped-execution adapters, identities, nested
-maps, public and production observable ordering, public hashes, and cross-VM
-rebuilding remain open.
+floats, canonical bignums, and same-VM local identity shells, including
+admitted descendants anywhere in the selected Fragment DAG, without
+allocating or creating a second owner. The bignum view revalidates one sign
+and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
+sources before equality or routing. Local references normalize trailing zero
+words and compare the remaining words from high to low; ports compare by id,
+and pids compare serial then id. Test-only exact-VM current-`Term` and
+independent typed adapters prove the production workspace is
+representation-neutral over the implemented scalar and compound families,
+including retained local identities after VM terminalization, independently
+owned records, nested records, and shared or duplicated record-value DAGs.
+External identity provenance remains unrepresentable, and foreign-VM Fragment
+roots reject before semantic work. The production current-`Term` and
+scoped-execution adapters, nested maps, public and production observable
+ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 
@@ -1521,6 +1529,8 @@ This paragraph describes the current owning-`Term` representation only. The
 selected `PersistentMapStore` uses the shared private 16-way HAMT kernel. Its
 owning fixed-depth cursor reserves no heap storage and permits caller-owned
 ordered materialization whose retained state contains only roots or positions.
+The private store orders same-VM identity shells by their lifecycle-stable
+numeric fields, independent of distribution activation or terminalization.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin
@@ -1632,6 +1642,7 @@ for test_name in \
   execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal \
   execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix \
   execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact \
+  execution_word::persistent_map_store::tests::persistent_map_local_identity_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix
 do
   MIRIFLAGS=-Zmiri-strict-provenance \

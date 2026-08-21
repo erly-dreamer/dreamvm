@@ -3,9 +3,9 @@
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
-//! floats, and canonical bignums from one exact VM. Immutable HAMT nodes
-//! path-copy across versions while each semantic key and value remains one
-//! independently retireable Fragment cohort.
+//! floats, canonical bignums, and VM-local identity shells from one exact VM.
+//! Immutable HAMT nodes path-copy across versions while each semantic key and
+//! value remains one independently retireable Fragment cohort.
 
 use core::cmp::Ordering;
 use core::convert::Infallible;
@@ -28,6 +28,7 @@ use crate::otp_hamt::{
     MapKeyHasher64, OtpHamtCursor, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, PreplannedRow,
     ValueIdentity,
 };
+use crate::vm_identity::ValidatedLocalIdentityPayload;
 
 use super::fragment_lifecycle::RootResolutionRejection;
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
@@ -38,6 +39,9 @@ use super::structural_fragment::{
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWordError, SMALL_MAX, SMALL_MIN,
 };
+
+#[cfg(test)]
+use super::BINARY_WINDOW_INLINE;
 
 #[derive(Clone, Copy, Default)]
 struct FixedMapKeyState;
@@ -112,7 +116,6 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    IdentityLease,
     MagicManifest,
     CallableLease,
     ResourceManifest,
@@ -139,9 +142,7 @@ const fn persistent_map_family_admission(
         }
         PersistentMapTermFamily::Ref
         | PersistentMapTermFamily::Port
-        | PersistentMapTermFamily::Pid => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::IdentityLease)
-        }
+        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
         PersistentMapTermFamily::MagicRef => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)
         }
@@ -655,11 +656,121 @@ impl ExactFiniteFloat {
     }
 }
 
+/// One same-VM identity leaf after the sealed Fragment validated its shell.
+///
+/// Store admission separately proves that every root belongs to one exact VM.
+/// Keeping only the numeric shell here makes routing stable across that VM's
+/// distribution lifecycle and grants no identity, wire, owner, or lease
+/// authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticLocalIdentity {
+    Ref {
+        words: [u32; erly_symbols::REF_MAX_IDS],
+        len: u8,
+    },
+    Port {
+        id: u64,
+    },
+    Pid {
+        id: u32,
+        serial: u32,
+    },
+}
+
+impl SemanticLocalIdentity {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Ref { .. } => 3,
+            Self::Port { .. } => 5,
+            Self::Pid { .. } => 6,
+        }
+    }
+
+    fn from_validated(payload: ValidatedLocalIdentityPayload) -> Self {
+        match payload {
+            ValidatedLocalIdentityPayload::Reference { words, len } => Self::Ref { words, len },
+            ValidatedLocalIdentityPayload::Port { id } => Self::Port { id },
+            ValidatedLocalIdentityPayload::Pid { id, serial } => Self::Pid { id, serial },
+        }
+    }
+
+    #[cfg(test)]
+    fn reference(words: &[u32]) -> Result<Self, PersistentMapRejection> {
+        if words.is_empty() || words.len() > erly_symbols::REF_MAX_IDS {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let mut stored = [0; erly_symbols::REF_MAX_IDS];
+        stored[..words.len()].copy_from_slice(words);
+        Ok(Self::Ref {
+            words: stored,
+            len: u8::try_from(words.len())
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+        })
+    }
+
+    fn normalized_reference_words(&self) -> Option<&[u32]> {
+        let Self::Ref { words, len } = self else {
+            return None;
+        };
+        let words = &words[..usize::from(*len)];
+        let normalized = words
+            .iter()
+            .rposition(|word| *word != 0)
+            .map_or(0, |index| index + 1);
+        Some(&words[..normalized])
+    }
+
+    fn compare_same_family(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Ref { .. }, Self::Ref { .. }) => {
+                let left = self
+                    .normalized_reference_words()
+                    .expect("Ref exposes normalized words");
+                let right = other
+                    .normalized_reference_words()
+                    .expect("Ref exposes normalized words");
+                left.len()
+                    .cmp(&right.len())
+                    .then_with(|| left.iter().rev().cmp(right.iter().rev()))
+            }
+            (Self::Port { id: left }, Self::Port { id: right }) => left.cmp(right),
+            (
+                Self::Pid {
+                    id: left_id,
+                    serial: left_serial,
+                },
+                Self::Pid {
+                    id: right_id,
+                    serial: right_serial,
+                },
+            ) => left_serial
+                .cmp(right_serial)
+                .then_with(|| left_id.cmp(right_id)),
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn hash_numeric_shell<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Ref { .. } => self
+                .normalized_reference_words()
+                .expect("Ref exposes normalized words")
+                .hash(state),
+            Self::Port { id } => id.hash(state),
+            Self::Pid { id, serial } => {
+                serial.hash(state);
+                id.hash(state);
+            }
+        }
+    }
+}
+
 enum SemanticScalar<'source> {
     Small(CanonicalSmall),
     BigInt(CanonicalBigInt<'source>),
     Float(ExactFiniteFloat),
     Atom(&'source str),
+    LocalIdentity(SemanticLocalIdentity),
     Nil,
 }
 
@@ -694,9 +805,9 @@ impl SemanticObjectHeader<'_> {
 
     const fn rank(self) -> u8 {
         match self {
-            Self::Tuple { .. } => 3,
-            Self::NativeRecord { .. } => 4,
-            Self::Cons => 6,
+            Self::Tuple { .. } => 7,
+            Self::NativeRecord { .. } => 8,
+            Self::Cons => 11,
         }
     }
 }
@@ -808,10 +919,14 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     )),
                 }
             }
-            FragmentObjectShape::Ref
-            | FragmentObjectShape::Port
-            | FragmentObjectShape::Pid
-            | FragmentObjectShape::Binary
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+                Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
+                    SemanticLocalIdentity::from_validated(
+                        self.backing()?.identity_projection(resolved)?,
+                    ),
+                )))
+            }
+            FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
             | FragmentObjectShape::MagicRef => {
@@ -917,6 +1032,9 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
         (SemanticScalar::BigInt(left), SemanticScalar::BigInt(right)) => left == right,
         (SemanticScalar::Float(left), SemanticScalar::Float(right)) => left == right,
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left == right,
+        (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
+            left.rank() == right.rank() && left.compare_same_family(right) == Ordering::Equal
+        }
         (SemanticScalar::Nil, SemanticScalar::Nil) => true,
         _ => false,
     }
@@ -1047,6 +1165,15 @@ fn hash_scalar(
         SemanticScalar::Atom(name) => {
             3_u8.hash(&mut hasher);
             name.hash(&mut hasher);
+        }
+        SemanticScalar::LocalIdentity(identity) => {
+            match identity {
+                SemanticLocalIdentity::Ref { .. } => 5_u8,
+                SemanticLocalIdentity::Port { .. } => 6_u8,
+                SemanticLocalIdentity::Pid { .. } => 7_u8,
+            }
+            .hash(&mut hasher);
+            identity.hash_numeric_shell(&mut hasher);
         }
         SemanticScalar::Nil => 4_u8.hash(&mut hasher),
     }
@@ -1476,7 +1603,8 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::Small(_) | SemanticScalar::BigInt(_) => 0,
         SemanticScalar::Float(_) => 1,
         SemanticScalar::Atom(_) => 2,
-        SemanticScalar::Nil => 5,
+        SemanticScalar::LocalIdentity(identity) => identity.rank(),
+        SemanticScalar::Nil => 10,
     }
 }
 
@@ -1508,6 +1636,9 @@ fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ord
             f64::from_bits(left.0).total_cmp(&f64::from_bits(right.0))
         }
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left.cmp(right),
+        (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
+            left.compare_same_family(right)
+        }
         (SemanticScalar::Nil, SemanticScalar::Nil) => Ordering::Equal,
         _ => Ordering::Equal,
     }
@@ -3682,7 +3813,9 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-    use crate::{NativeRecord, ReprView, Term};
+    use crate::{
+        NativeRecord, NodeIdentityReservation, NodeName, ReprView, Term, VmIdentityRuntimeOwner,
+    };
 
     use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
     use super::super::{
@@ -3698,6 +3831,7 @@ mod tests {
         BigInt(NumBigInt),
         Float(f64),
         Atom(Atom),
+        LocalIdentity(SemanticLocalIdentity),
         Nil,
         Tuple(Vec<usize>),
         NativeRecord {
@@ -3740,6 +3874,9 @@ mod tests {
                 IndependentNode::Atom(atom) => {
                     Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
                 }
+                IndependentNode::LocalIdentity(identity) => Ok(SemanticValue::Scalar(
+                    SemanticScalar::LocalIdentity(*identity),
+                )),
                 IndependentNode::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
                 IndependentNode::Tuple(_)
                 | IndependentNode::NativeRecord { .. }
@@ -3950,6 +4087,99 @@ mod tests {
         }
     }
 
+    /// Test-only adapter that opens VM-local identity leaves for one exact VM.
+    ///
+    /// External and foreign identities remain rejected. This mirrors the
+    /// production store boundary, where every Fragment root is validated
+    /// against the store scope before semantic work begins.
+    struct SameVmCurrentTermSemanticSource<'term, 'vm> {
+        current: CurrentTermSemanticSource<'term>,
+        vm: &'vm VmIdentityDomain,
+    }
+
+    impl<'term, 'vm> SameVmCurrentTermSemanticSource<'term, 'vm> {
+        fn new(root: &'term Term, vm: &'vm VmIdentityDomain) -> Self {
+            Self {
+                current: CurrentTermSemanticSource { root },
+                vm,
+            }
+        }
+
+        fn value(
+            &self,
+            term: &'term Term,
+        ) -> Result<SemanticValue<'term, BorrowedTermObject<'term>>, PersistentMapRejection>
+        {
+            let identity = match term.view() {
+                ReprView::Ref(reference) => {
+                    let same_vm = reference
+                        .internal_domain()
+                        .is_some_and(|owner| owner.same_vm(self.vm));
+                    same_vm
+                        .then(|| SemanticLocalIdentity::reference(reference.ids()))
+                        .transpose()?
+                }
+                ReprView::Port(port) => port
+                    .internal_domain()
+                    .is_some_and(|owner| owner.same_vm(self.vm))
+                    .then_some(SemanticLocalIdentity::Port { id: port.id() }),
+                ReprView::Pid(pid) => pid
+                    .internal_domain()
+                    .is_some_and(|owner| owner.same_vm(self.vm))
+                    .then_some(SemanticLocalIdentity::Pid {
+                        id: pid.id(),
+                        serial: pid.serial(),
+                    }),
+                _ => None,
+            };
+            match identity {
+                Some(identity) => Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
+                    identity,
+                ))),
+                None => self.current.value(term),
+            }
+        }
+    }
+
+    impl<'term, 'vm> ExactMapKeySemanticSource for SameVmCurrentTermSemanticSource<'term, 'vm> {
+        type Object = BorrowedTermObject<'term>;
+
+        fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+            self.value(self.current.root)
+        }
+
+        fn object_header(
+            &self,
+            object: Self::Object,
+        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+            self.current.object_header(object)
+        }
+
+        fn native_record_field_name(
+            &self,
+            object: Self::Object,
+            index: usize,
+        ) -> Result<&str, PersistentMapRejection> {
+            self.current.native_record_field_name(object, index)
+        }
+
+        fn object_field_value(
+            &self,
+            object: Self::Object,
+            index: usize,
+        ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+            let field = match object.0.view() {
+                ReprView::Tuple(fields) => fields.get(index),
+                ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
+                ReprView::Cons(head, _) if index == 0 => Some(head),
+                ReprView::Cons(_, tail) if index == 1 => Some(tail),
+                _ => None,
+            }
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            self.value(field)
+        }
+    }
+
     struct TestDomains {
         vm: VmIdentityDomain,
         _manifest_owner: ExternalManifestVmOwner,
@@ -4070,6 +4300,166 @@ mod tests {
                     WordOffset::new(0).unwrap(),
                     FragmentObjectShape::BigInt,
                 )],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn local_ref(&self, words: &[u32]) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let payload: Vec<_> = words
+                .iter()
+                .copied()
+                .map(|word| proof.fragment_bigint_limb(u64::from(word)))
+                .collect();
+            let mut encoded = vec![
+                proof
+                    .fragment_header(ObjectKind::Ref, u64::try_from(payload.len()).unwrap())
+                    .unwrap(),
+            ];
+            encoded.extend(payload);
+            self.root(
+                encoded,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Ref,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn local_port(&self, id: u64) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::Port, 1).unwrap(),
+                    proof.fragment_bigint_limb(id),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Port,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn local_pid(&self, id: u32, serial: u32) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                    proof.fragment_bigint_limb(u64::from(id)),
+                    proof.fragment_bigint_limb(u64::from(serial)),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Pid,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn tuple_with_local_ref(&self, words: &[u32]) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut encoded = vec![
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(2).unwrap(),
+                ),
+                proof
+                    .fragment_header(ObjectKind::Ref, u64::try_from(words.len()).unwrap())
+                    .unwrap(),
+            ];
+            encoded.extend(
+                words
+                    .iter()
+                    .copied()
+                    .map(|word| proof.fragment_bigint_limb(u64::from(word))),
+            );
+            self.root(
+                encoded,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Ref,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn cons_with_local_port(&self, id: u64) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.root(
+                vec![
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_nil(),
+                    proof.fragment_header(ObjectKind::Port, 1).unwrap(),
+                    proof.fragment_bigint_limb(id),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Cons,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::Port,
+                    ),
+                ],
+                FragmentRootShape::Cons,
+            )
+        }
+
+        fn native_record_with_local_pid(&self, id: u32, serial: u32) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("identity_record_module"));
+            let name = atom_registry::intern_atom(&Atom::known("identity_record"));
+            let field = atom_registry::intern_atom(&Atom::known("pid"));
+            self.root(
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(name.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_atom(field.index()).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(6).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                    proof.fragment_bigint_limb(u64::from(id)),
+                    proof.fragment_bigint_limb(u64::from(serial)),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::Pid,
+                    ),
+                ],
                 FragmentRootShape::Boxed,
             )
         }
@@ -4265,12 +4655,12 @@ mod tests {
             self.root(words, starts, FragmentRootShape::Boxed)
         }
 
-        fn native_record_with_ref_value(&self) -> (PersistentRoot, Weak<()>) {
+        fn native_record_with_binary_value(&self) -> (PersistentRoot, Weak<()>) {
             let proof = execution_word_proof();
             let segment = SegmentId::new(1).unwrap();
-            let module = atom_registry::intern_atom(&Atom::known("record_ref_module"));
-            let name = atom_registry::intern_atom(&Atom::known("record_ref_name"));
-            let field = atom_registry::intern_atom(&Atom::known("identity"));
+            let module = atom_registry::intern_atom(&Atom::known("record_binary_module"));
+            let name = atom_registry::intern_atom(&Atom::known("record_binary_name"));
+            let field = atom_registry::intern_atom(&Atom::known("payload"));
             self.root(
                 vec![
                     proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
@@ -4283,10 +4673,9 @@ mod tests {
                         segment,
                         WordOffset::new(6).unwrap(),
                     ),
-                    proof.fragment_header(ObjectKind::Ref, 3).unwrap(),
-                    proof.fragment_bigint_limb(7),
-                    proof.fragment_bigint_limb(1 << 16),
-                    proof.fragment_bigint_limb(3),
+                    proof.fragment_header(ObjectKind::Binary, 2).unwrap(),
+                    proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+                    proof.fragment_bigint_limb(0),
                 ],
                 vec![
                     proof.fragment_object_start(
@@ -4295,7 +4684,7 @@ mod tests {
                     ),
                     proof.fragment_object_start(
                         WordOffset::new(6).unwrap(),
-                        FragmentObjectShape::Ref,
+                        FragmentObjectShape::Binary,
                     ),
                 ],
                 FragmentRootShape::Boxed,
@@ -4481,6 +4870,26 @@ mod tests {
         );
     }
 
+    fn assert_root_matches_same_vm_current_term(
+        root: &PersistentRoot,
+        term: &Term,
+        vm: &VmIdentityDomain,
+    ) {
+        let persistent = PersistentRootSemanticSource::new(root).unwrap();
+        let current = SameVmCurrentTermSemanticSource::new(term, vm);
+        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare(&persistent, &current).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &persistent)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
+        );
+    }
+
     fn physical_small_values(store: &PersistentMapStore) -> Vec<i64> {
         let mut cursor = store.cursor().unwrap();
         let mut values = Vec::with_capacity(store.len());
@@ -4515,7 +4924,7 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentScalar
                 ))
                 .count(),
-            2
+            5
         );
         assert_eq!(
             admitted
@@ -4532,7 +4941,7 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            12
+            9
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -4560,6 +4969,9 @@ mod tests {
                 PersistentMapTermFamily::Cons,
                 PersistentMapTermFamily::BigInt,
                 PersistentMapTermFamily::Float,
+                PersistentMapTermFamily::Ref,
+                PersistentMapTermFamily::Port,
+                PersistentMapTermFamily::Pid,
                 PersistentMapTermFamily::Tuple,
                 PersistentMapTermFamily::NativeRecord,
             ]
@@ -5224,6 +5636,31 @@ mod tests {
         );
     }
 
+    fn assert_production_workspace_matches_sources<Left, Right>(
+        left_root: &PersistentRoot,
+        right_root: &PersistentRoot,
+        left_source: &Left,
+        right_source: &Right,
+    ) where
+        Left: ExactMapKeySemanticSource,
+        Right: ExactMapKeySemanticSource,
+    {
+        let routing = FixedMapKeyState;
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(
+            workspace.hash_root(&routing, left_root).unwrap(),
+            exact_semantic_hash(&routing, left_source).unwrap().0
+        );
+        assert_eq!(
+            workspace.hash_root(&routing, right_root).unwrap(),
+            exact_semantic_hash(&routing, right_source).unwrap().0
+        );
+        assert_eq!(
+            workspace.compare_roots(left_root, right_root).unwrap(),
+            exact_semantic_compare(left_source, right_source).unwrap().0
+        );
+    }
+
     #[test]
     fn production_workspace_matches_independent_oracle_across_admitted_axes() {
         let domains = TestDomains::new();
@@ -5260,6 +5697,77 @@ mod tests {
             assert_production_workspace_matches_oracle(right, left);
         }
         assert_production_workspace_matches_oracle(&roots[10], &roots[11]);
+
+        let (reference, _) = domains.local_ref(&[41, 43, 47, 0]);
+        let (pid, _) = domains.local_pid(53, 59);
+        let reference_oracle = IndependentSemanticSource {
+            nodes: vec![IndependentNode::LocalIdentity(
+                SemanticLocalIdentity::reference(&[41, 43, 47]).unwrap(),
+            )],
+            root: 0,
+        };
+        let pid_oracle = IndependentSemanticSource {
+            nodes: vec![IndependentNode::LocalIdentity(SemanticLocalIdentity::Pid {
+                id: 53,
+                serial: 59,
+            })],
+            root: 0,
+        };
+        assert_production_workspace_matches_sources(
+            &reference,
+            &pid,
+            &reference_oracle,
+            &pid_oracle,
+        );
+
+        let reference_term = Term::from(domains.vm.mint_ref_words(&[41, 43, 47]).unwrap());
+        let pid_term = Term::from(domains.vm.mint_pid(53, 59).unwrap());
+        let reference_current = SameVmCurrentTermSemanticSource::new(&reference_term, &domains.vm);
+        let pid_current = SameVmCurrentTermSemanticSource::new(&pid_term, &domains.vm);
+        assert_production_workspace_matches_sources(
+            &reference,
+            &pid,
+            &reference_current,
+            &pid_current,
+        );
+
+        let (nested_reference, _) = domains.tuple_with_local_ref(&[61, 67]);
+        let nested_reference_oracle = IndependentSemanticSource {
+            nodes: vec![
+                IndependentNode::LocalIdentity(
+                    SemanticLocalIdentity::reference(&[61, 67]).unwrap(),
+                ),
+                IndependentNode::Tuple(vec![0]),
+            ],
+            root: 1,
+        };
+        assert_production_workspace_matches_sources(
+            &nested_reference,
+            &nested_reference,
+            &nested_reference_oracle,
+            &nested_reference_oracle,
+        );
+
+        let (nested_pid, _) = domains.native_record_with_local_pid(71, 73);
+        let nested_pid_oracle = IndependentSemanticSource {
+            nodes: vec![
+                IndependentNode::LocalIdentity(SemanticLocalIdentity::Pid { id: 71, serial: 73 }),
+                IndependentNode::NativeRecord {
+                    module: Atom::known("identity_record_module"),
+                    name: Atom::known("identity_record"),
+                    is_exported: true,
+                    field_names: vec![Atom::known("pid")],
+                    values: vec![0],
+                },
+            ],
+            root: 1,
+        };
+        assert_production_workspace_matches_sources(
+            &nested_pid,
+            &nested_pid,
+            &nested_pid_oracle,
+            &nested_pid_oracle,
+        );
 
         let left = domains.tuple_of_smalls(&[1]).0;
         let right = domains.tuple_of_smalls(&[1, 2]).0;
@@ -5584,6 +6092,7 @@ mod tests {
                 IndependentNode::Nil => nil(),
                 IndependentNode::BigInt(_)
                 | IndependentNode::Float(_)
+                | IndependentNode::LocalIdentity(_)
                 | IndependentNode::Tuple(_)
                 | IndependentNode::NativeRecord { .. }
                 | IndependentNode::Cons(_) => unreachable!(),
@@ -5881,12 +6390,12 @@ mod tests {
     #[test]
     fn native_record_rejects_deferred_descendants_and_retires_exact_source() {
         let domains = TestDomains::new();
-        let (record, record_probe) = domains.native_record_with_ref_value();
+        let (record, record_probe) = domains.native_record_with_binary_value();
         let error = match PersistentMapStore::from_pairs_last_wins(
             domains.vm.clone(),
             vec![(record, small(1))],
         ) {
-            Ok(_) => panic!("record with deferred Ref descendant must reject"),
+            Ok(_) => panic!("record with deferred Binary descendant must reject"),
             Err(error) => error,
         };
         assert_eq!(
@@ -5899,6 +6408,588 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         drop(pairs);
         assert!(record_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn vm_local_identity_roots_match_current_term_and_drive_store_versions() {
+        let domains = TestDomains::new();
+        let ordinary_words = [7, 11, 3];
+        let (ordinary, ordinary_probe) = domains.local_ref(&ordinary_words);
+        let ordinary_term = Term::from(domains.vm.mint_ref_words(&ordinary_words).unwrap());
+        assert_root_matches_same_vm_current_term(&ordinary, &ordinary_term, &domains.vm);
+
+        let independent = IndependentSemanticSource {
+            nodes: vec![IndependentNode::LocalIdentity(
+                SemanticLocalIdentity::reference(&ordinary_words).unwrap(),
+            )],
+            root: 0,
+        };
+        let ordinary_source = PersistentRootSemanticSource::new(&ordinary).unwrap();
+        assert!(
+            exact_semantic_equal(&ordinary_source, &independent)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &ordinary_source)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &independent)
+                .unwrap()
+                .0
+        );
+
+        let (port, port_probe) = domains.local_port((1 << 60) - 1);
+        let port_term = Term::from(domains.vm.mint_port((1 << 60) - 1).unwrap());
+        assert_root_matches_same_vm_current_term(&port, &port_term, &domains.vm);
+        let (pid, pid_probe) = domains.local_pid((1 << 28) - 1, u32::MAX);
+        let pid_term = Term::from(domains.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap());
+        assert_root_matches_same_vm_current_term(&pid, &pid_term, &domains.vm);
+
+        let (tuple_identity, tuple_probe) = domains.tuple_with_local_ref(&ordinary_words);
+        let tuple_term = Term::tuple(vec![ordinary_term.clone()]);
+        assert_root_matches_same_vm_current_term(&tuple_identity, &tuple_term, &domains.vm);
+        let (cons_identity, cons_probe) = domains.cons_with_local_port(17);
+        let cons_term = Term::cons(Term::from(domains.vm.mint_port(17).unwrap()), Term::nil());
+        assert_root_matches_same_vm_current_term(&cons_identity, &cons_term, &domains.vm);
+        let (record_identity, record_probe) = domains.native_record_with_local_pid(19, 23);
+        let record_term = Term::native_record(NativeRecord {
+            module: atom_registry::intern_atom(&Atom::known("identity_record_module")),
+            name: atom_registry::intern_atom(&Atom::known("identity_record")),
+            is_exported: true,
+            fields: vec![(
+                atom_registry::intern_atom(&Atom::known("pid")),
+                Term::from(domains.vm.mint_pid(19, 23).unwrap()),
+            )],
+        });
+        assert_root_matches_same_vm_current_term(&record_identity, &record_term, &domains.vm);
+
+        let (float, _) = domains.boxed_float(-0.0);
+        let (tuple, _) = domains.tuple_of_smalls(&[]);
+        let (record, _) = domains.native_record_of_smalls(
+            "rank_identity_module",
+            "rank_identity_record",
+            false,
+            &[],
+        );
+        let (cons, _) = domains.proper_list(&[1]);
+        let rank_rows = [
+            (small(0), Term::int(0)),
+            (float, Term::float(-0.0)),
+            (
+                atom("identity_rank_atom"),
+                Term::atom(Atom::known("identity_rank_atom")),
+            ),
+            (ordinary.clone(), ordinary_term.clone()),
+            (port.clone(), port_term.clone()),
+            (pid.clone(), pid_term.clone()),
+            (tuple, Term::tuple(vec![])),
+            (
+                record,
+                Term::native_record(NativeRecord {
+                    module: atom_registry::intern_atom(&Atom::known("rank_identity_module")),
+                    name: atom_registry::intern_atom(&Atom::known("rank_identity_record")),
+                    is_exported: false,
+                    fields: vec![],
+                }),
+            ),
+            (nil(), Term::nil()),
+            (cons, Term::cons(Term::int(1), Term::nil())),
+        ];
+        for pair in rank_rows.windows(2) {
+            assert_eq!(
+                semantic_compare(&pair[0].0, &pair[1].0).unwrap().0,
+                Ordering::Less
+            );
+            assert_eq!(pair[0].1.cmp(&pair[1].1), Ordering::Less);
+        }
+        assert_eq!(SemanticLocalIdentity::reference(&[1]).unwrap().rank(), 3);
+        assert_eq!(SemanticLocalIdentity::Port { id: 1 }.rank(), 5);
+        assert_eq!(SemanticLocalIdentity::Pid { id: 1, serial: 1 }.rank(), 6);
+        assert_eq!(SemanticObjectHeader::Tuple { arity: 0 }.rank(), 7);
+        assert_eq!(
+            SemanticObjectHeader::NativeRecord {
+                module: "m",
+                name: "r",
+                is_exported: false,
+                field_count: 0,
+            }
+            .rank(),
+            8
+        );
+        assert_eq!(scalar_rank(&SemanticScalar::Nil), 10);
+        assert_eq!(SemanticObjectHeader::Cons.rank(), 11);
+        drop(rank_rows);
+
+        let (stored_key, stored_key_probe) = domains.local_ref(&[7, 11, 3, 0]);
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, small(1))],
+        )
+        .unwrap();
+        assert_eq!(store.len(), 1);
+        let (lookup_key, lookup_probe) = domains.local_ref(&ordinary_words);
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&lookup_key)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        let (replacement_key, replacement_key_probe) = domains.local_ref(&ordinary_words);
+        let replacement = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement_key, small(2))
+            .unwrap();
+        assert!(replacement.report.replaced);
+        assert_small(
+            replacement
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&lookup_key)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            2,
+        );
+        let removed = replacement
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&lookup_key)
+            .unwrap();
+        assert!(removed.report.removed);
+        assert!(
+            removed
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&lookup_key)
+                .unwrap()
+                .0
+                .is_none()
+        );
+
+        let ordered = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(pid, small(10)), (port, small(20)), (ordinary, small(30))],
+        )
+        .unwrap();
+        assert_eq!(
+            ordered.external_lease_observation(),
+            PersistentMapExternalLeaseObservation::default()
+        );
+        let (materialization, _) = ordered
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        let values: Vec<_> = materialization
+            .rows()
+            .iter()
+            .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
+            .collect();
+        assert_eq!(values, vec![30, 20, 10]);
+
+        drop((tuple_identity, cons_identity, record_identity));
+        assert!(tuple_probe.upgrade().is_none());
+        assert!(cons_probe.upgrade().is_none());
+        assert!(record_probe.upgrade().is_none());
+        assert!(replacement_key_probe.upgrade().is_some());
+        drop((lookup_key, store, replacement, removed));
+        assert!(lookup_probe.upgrade().is_none());
+        assert!(stored_key_probe.upgrade().is_none());
+        assert!(replacement_key_probe.upgrade().is_none());
+        drop((materialization, ordered));
+        assert!(ordinary_probe.upgrade().is_none());
+        assert!(port_probe.upgrade().is_none());
+        assert!(pid_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn vm_local_reference_shells_normalize_and_follow_pinned_otp_order() {
+        let domains = TestDomains::new();
+        let cases: &[&[u32]] = &[
+            &[0],
+            &[7],
+            &[7, 0],
+            &[7, 11, 3],
+            &[7, 1 << 16, 3],
+            &[7, 1 << 17, 3],
+            &[7, (1 << 16) | (1 << 17), 3],
+            &[7, 11, 3, 5],
+            &[1, 1 << 16, 3, 0x43, 0],
+            &[(1 << 18) - 1, 11, 3, 5, 9],
+        ];
+        for words in cases {
+            let (fragment, probe) = domains.local_ref(words);
+            let current = Term::from(crate::Ref::from_internal(domains.vm.clone(), words));
+            assert_root_matches_same_vm_current_term(&fragment, &current, &domains.vm);
+            let (rebuilt, rebuilt_probe) = domains.local_ref(words);
+            assert!(semantic_equal(&fragment, &rebuilt).unwrap().0);
+            assert_eq!(
+                semantic_hash(&FixedMapKeyState, &fragment).unwrap().0,
+                semantic_hash(&FixedMapKeyState, &rebuilt).unwrap().0
+            );
+            drop((fragment, rebuilt));
+            assert!(probe.upgrade().is_none());
+            assert!(rebuilt_probe.upgrade().is_none());
+        }
+
+        let (short, short_probe) = domains.local_ref(&[7, 11, 3]);
+        let (trailing, trailing_probe) = domains.local_ref(&[7, 11, 3, 0, 0]);
+        assert!(semantic_equal(&short, &trailing).unwrap().0);
+        assert_eq!(
+            semantic_compare(&short, &trailing).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            Term::from(crate::Ref::from_internal(domains.vm.clone(), &[7, 11, 3])).cmp(
+                &Term::from(crate::Ref::from_internal(
+                    domains.vm.clone(),
+                    &[7, 11, 3, 0, 0]
+                ))
+            ),
+            Ordering::Equal
+        );
+
+        let (low_first_high_second, first_probe) = domains.local_ref(&[1, 2]);
+        let (high_first_low_second, second_probe) = domains.local_ref(&[2, 1]);
+        assert_eq!(
+            semantic_compare(&low_first_high_second, &high_first_low_second)
+                .unwrap()
+                .0,
+            Ordering::Greater,
+            "OTP compares normalized Ref words from the highest index down"
+        );
+        assert_eq!(
+            Term::from(crate::Ref::from_internal(domains.vm.clone(), &[1, 2])).cmp(&Term::from(
+                crate::Ref::from_internal(domains.vm.clone(), &[2, 1])
+            )),
+            Ordering::Greater
+        );
+
+        let (low_port, low_port_probe) = domains.local_port(13);
+        let (high_port, high_port_probe) = domains.local_port(17);
+        assert_eq!(
+            semantic_compare(&low_port, &high_port).unwrap().0,
+            Ordering::Less
+        );
+        assert_eq!(
+            Term::from(domains.vm.mint_port(13).unwrap())
+                .cmp(&Term::from(domains.vm.mint_port(17).unwrap())),
+            Ordering::Less
+        );
+
+        let (low_serial_high_id, low_pid_probe) = domains.local_pid(23, 19);
+        let (high_serial_low_id, high_pid_probe) = domains.local_pid(17, 29);
+        assert_eq!(
+            semantic_compare(&low_serial_high_id, &high_serial_low_id)
+                .unwrap()
+                .0,
+            Ordering::Less
+        );
+        assert_eq!(
+            Term::from(domains.vm.mint_pid(23, 19).unwrap())
+                .cmp(&Term::from(domains.vm.mint_pid(17, 29).unwrap())),
+            Ordering::Less
+        );
+        let (low_id, low_id_probe) = domains.local_pid(31, 37);
+        let (high_id, high_id_probe) = domains.local_pid(41, 37);
+        assert_eq!(
+            semantic_compare(&low_id, &high_id).unwrap().0,
+            Ordering::Less
+        );
+        assert_eq!(
+            Term::from(domains.vm.mint_pid(31, 37).unwrap())
+                .cmp(&Term::from(domains.vm.mint_pid(41, 37).unwrap())),
+            Ordering::Less
+        );
+        drop((
+            short,
+            trailing,
+            low_first_high_second,
+            high_first_low_second,
+            low_port,
+            high_port,
+            low_serial_high_id,
+            high_serial_low_id,
+            low_id,
+            high_id,
+        ));
+        for probe in [
+            short_probe,
+            trailing_probe,
+            first_probe,
+            second_probe,
+            low_port_probe,
+            high_port_probe,
+            low_pid_probe,
+            high_pid_probe,
+            low_id_probe,
+            high_id_probe,
+        ] {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn vm_local_identity_store_is_stable_across_distribution_activation() {
+        let domains = TestDomains::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(domains.vm.clone());
+        let (key, key_probe) = domains.local_ref(&[31, 17, 9]);
+        let (port, port_probe) = domains.local_port(41);
+        let (pid, pid_probe) = domains.local_pid(43, 47);
+        let before_hash = semantic_hash(&FixedMapKeyState, &key).unwrap().0;
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(pid, small(3)), (port, small(2)), (key, small(1))],
+        )
+        .unwrap();
+        let before = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+
+        let token = domains.vm.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
+            NodeName::parse("persistent-identity@activation.test").unwrap(),
+            23,
+        );
+        domains
+            .vm
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+
+        let (query, query_probe) = domains.local_ref(&[31, 17, 9]);
+        let query_term = Term::from(domains.vm.mint_ref_words(&[31, 17, 9]).unwrap());
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &query).unwrap().0,
+            before_hash
+        );
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        let after = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        for (left, right) in before.rows().iter().zip(after.rows()) {
+            assert!(semantic_equal(&left.0, &right.0).unwrap().0);
+            assert!(semantic_equal(&left.1, &right.1).unwrap().0);
+        }
+
+        drop(runtime_owner);
+        assert_root_matches_same_vm_current_term(&query, &query_term, &domains.vm);
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        let terminal = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        for (left, right) in after.rows().iter().zip(terminal.rows()) {
+            assert!(semantic_equal(&left.0, &right.0).unwrap().0);
+            assert!(semantic_equal(&left.1, &right.1).unwrap().0);
+        }
+        drop((query, query_term, before, after, terminal, store, token));
+        for probe in [key_probe, port_probe, pid_probe, query_probe] {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn vm_local_identity_foreign_fault_collision_and_retirement_are_exact() {
+        let domains = TestDomains::new();
+        let foreign = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let (foreign_key, foreign_probe) = foreign.local_pid(1, 2);
+        arm_semantic_reserve_fault(0);
+        let error = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&foreign_key)
+            .err()
+            .unwrap();
+        assert_eq!(error, PersistentMapRejection::ForeignFragmentRoot);
+        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
+        drop(foreign_key);
+        assert!(foreign_probe.upgrade().is_none());
+
+        let foreign_term = Term::from(foreign.vm.mint_pid(1, 2).unwrap());
+        let foreign_source = SameVmCurrentTermSemanticSource::new(&foreign_term, &domains.vm);
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &foreign_source).unwrap_err(),
+            PersistentMapRejection::InvalidFragmentProjection
+        );
+        let external_pid = crate::Pid::external(domains.vm.mint_pid(1, 2).unwrap().to_erly());
+        let external_term = Term::from(external_pid);
+        let external_source = SameVmCurrentTermSemanticSource::new(&external_term, &domains.vm);
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &external_source).unwrap_err(),
+            PersistentMapRejection::InvalidFragmentProjection
+        );
+
+        let (bulk_key, bulk_key_probe) = domains.tuple_with_local_ref(&[2, 3, 5]);
+        let (bulk_value, bulk_value_probe) = domains.cons_with_local_port(7);
+        let pairs = vec![(bulk_key, bulk_value)];
+        let source_ptr = pairs.as_ptr();
+        let source_capacity = pairs.capacity();
+        arm_semantic_reserve_fault(0);
+        let error = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs)
+            .err()
+            .unwrap();
+        let (cause, pairs) = error.into_parts();
+        assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
+        assert_eq!(pairs.as_ptr(), source_ptr);
+        assert_eq!(pairs.capacity(), source_capacity);
+        assert!(bulk_key_probe.upgrade().is_some());
+        assert!(bulk_value_probe.upgrade().is_some());
+        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
+        drop(pairs);
+        assert!(bulk_key_probe.upgrade().is_none());
+        assert!(bulk_value_probe.upgrade().is_none());
+
+        let (fault_key, fault_key_probe) = domains.tuple_with_local_ref(&[3, 5, 7]);
+        let (fault_value, fault_value_probe) = domains.native_record_with_local_pid(11, 13);
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let error = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(fault_key, fault_value)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        let (_, fault_key, fault_value) = error.into_parts();
+        assert!(fault_key_probe.upgrade().is_some());
+        assert!(fault_value_probe.upgrade().is_some());
+        drop((fault_key, fault_value));
+        assert!(fault_key_probe.upgrade().is_none());
+        assert!(fault_value_probe.upgrade().is_none());
+        assert!(empty.is_empty());
+
+        let (ref_key, ref_probe) = domains.local_ref(&[1, 2, 3]);
+        let (port_key, port_probe) = domains.local_port(4);
+        let (pid_key, pid_probe) = domains.local_pid(5, 6);
+        let rows = vec![
+            PreplannedRow::new(MapKeyHash64::from_raw(29), ref_key, small(10)),
+            PreplannedRow::new(MapKeyHash64::from_raw(29), port_key, small(20)),
+            PreplannedRow::new(MapKeyHash64::from_raw(29), pid_key, small(30)),
+        ];
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
+            Ok(map) => map,
+            Err(_) => panic!("forced identity collision store must build"),
+        };
+        let collision_store = PersistentMapStore {
+            vm: domains.vm.clone(),
+            map,
+        };
+        assert_eq!(
+            collision_store.observe().unwrap().maximum_collision_width,
+            3
+        );
+        let materialization = collision_store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert_eq!(
+            materialization
+                .rows()
+                .iter()
+                .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        drop((materialization, collision_store));
+        for probe in [ref_probe, port_probe, pid_probe] {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn persistent_map_local_identity_miri_fault_and_retirement_matrix() {
+        let domains = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let (fault_key, fault_key_probe) = domains.tuple_with_local_ref(&[89, 97]);
+        let (fault_value, fault_value_probe) = domains.native_record_with_local_pid(101, 103);
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let fault = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(fault_key, fault_value)
+            .err()
+            .unwrap();
+        assert_eq!(
+            fault.cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        let (_, fault_key, fault_value) = fault.into_parts();
+        assert!(empty.is_empty());
+        assert!(fault_key_probe.upgrade().is_some());
+        assert!(fault_value_probe.upgrade().is_some());
+        drop((fault_key, fault_value));
+        assert!(fault_key_probe.upgrade().is_none());
+        assert!(fault_value_probe.upgrade().is_none());
+
+        let (key, key_probe) = domains.native_record_with_local_pid(101, 103);
+        let (value, value_probe) = domains.cons_with_local_port(107);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+                .unwrap();
+        let (query, query_probe) = domains.native_record_with_local_pid(101, 103);
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        let removed = store.scope(&domains.vm).unwrap().remove(&query).unwrap();
+        assert!(removed.report.removed);
+        assert!(removed.store.is_empty());
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+        drop((query, removed, store));
+        assert!(query_probe.upgrade().is_none());
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
     }
 
     /// Pinned OTP 29.0.5 uses raw float bits for exact equality and its private
@@ -7195,6 +8286,63 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn property_vm_local_identity_shells_match_same_vm_sources(
+            first in 0_u32..(1_u32 << 18),
+            tail in prop::collection::vec(any::<u32>(), 0..erly_symbols::REF_MAX_IDS),
+            port_id in 0_u64..(1_u64 << 60),
+            pid_id in 0_u32..(1_u32 << 28),
+            pid_serial in any::<u32>(),
+        ) {
+            let domains = TestDomains::new();
+            let mut words = Vec::with_capacity(tail.len() + 1);
+            words.push(first);
+            words.extend(tail);
+            if let Some(marker) = words.get_mut(1) {
+                *marker &= !((1_u32 << 16) | (1_u32 << 17));
+            }
+            let (reference, reference_probe) = domains.local_ref(&words);
+            let reference_term = Term::from(domains.vm.mint_ref_words(&words).unwrap());
+            let reference_current =
+                SameVmCurrentTermSemanticSource::new(&reference_term, &domains.vm);
+            let reference_oracle = IndependentSemanticSource {
+                nodes: vec![IndependentNode::LocalIdentity(
+                    SemanticLocalIdentity::reference(&words).unwrap(),
+                )],
+                root: 0,
+            };
+            let reference_source = PersistentRootSemanticSource::new(&reference).unwrap();
+            prop_assert!(exact_semantic_equal(&reference_source, &reference_current).unwrap().0);
+            prop_assert!(exact_semantic_equal(&reference_source, &reference_oracle).unwrap().0);
+            prop_assert_eq!(
+                exact_semantic_hash(&FixedMapKeyState, &reference_source).unwrap().0,
+                exact_semantic_hash(&FixedMapKeyState, &reference_oracle).unwrap().0
+            );
+
+            let (port, port_probe) = domains.local_port(port_id);
+            let (pid, pid_probe) = domains.local_pid(pid_id, pid_serial);
+            let store = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(pid, small(3)), (port, small(2)), (reference, small(1))],
+            ).unwrap();
+            let (query, query_probe) = domains.local_ref(&words);
+            prop_assert_eq!(
+                store.scope(&domains.vm).unwrap().get(&query).unwrap().0
+                    .unwrap().value().as_inline().unwrap().as_small(),
+                Some(1)
+            );
+            let materialization = store.scope(&domains.vm).unwrap()
+                .materialize_beam_key_order().unwrap().0;
+            let values: Vec<_> = materialization.rows().iter().map(|(_, value)| {
+                value.as_inline().unwrap().as_small().unwrap()
+            }).collect();
+            prop_assert_eq!(values, vec![1, 2, 3]);
+            drop((query, materialization, store));
+            for probe in [reference_probe, port_probe, pid_probe, query_probe] {
+                prop_assert!(probe.upgrade().is_none());
+            }
+        }
+
         #[test]
         fn property_ordered_materialization_matches_last_wins_btree_order(
             pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..128)

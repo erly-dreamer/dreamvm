@@ -677,8 +677,10 @@ fn valid_pid_ref_payload(words: &[u32; 5]) -> bool {
 
 /// A VM-local identity shell in a structural Fragment was malformed.
 ///
-/// This vocabulary stays private to the inactive Fragment-to-B5 copy kernel.
-/// It validates scalar storage only and grants no identity-domain authority.
+/// This vocabulary stays private to structural Fragment validation shared by
+/// the inactive Fragment-to-B5 copy kernel and the private persistent-map
+/// semantic projection. It validates scalar storage only and grants no
+/// identity-domain authority.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalIdentityPayloadRejection {
@@ -698,8 +700,10 @@ pub(crate) enum LocalIdentityPayloadRejection {
 /// One validated numeric shell for an exact VM-local identity.
 ///
 /// The payload deliberately retains no node, creation, or VM handle. The
-/// Fragment backing carries the exact source VM, and the same-VM heap-copy
-/// admission supplies that domain only when the shell is materialized.
+/// Fragment backing carries the exact source VM. The same-VM heap-copy
+/// admission supplies that domain only when the shell is materialized. The
+/// private persistent-map semantic projection reads only this numeric shell
+/// and gains no materialization or domain authority.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValidatedLocalIdentityPayload {

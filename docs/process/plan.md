@@ -231,8 +231,11 @@ invoking save or recovery. It has no production consumer
 or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
 admission, one private typed semantic-source walker, immutable path-copy nodes,
 and an O(depth) owning cursor. Its production adapter admits small integers,
-canonical atoms, nil, finite floats, canonical bignums, tuples, self-describing
-NativeRecords, and cons cells. A NativeRecord whose value reaches a deferred
+canonical atoms, nil, finite floats, canonical bignums, same-VM local
+references, ports, pids, tuples, self-describing NativeRecords, and cons cells.
+Local identity semantics retain only lifecycle-stable numeric fields. External
+identity provenance remains unrepresentable, and foreign-VM Fragment roots
+reject before semantic work. A NativeRecord whose value reaches a deferred
 family rejects before publication. Its VM-bound scope can also produce one
 caller-owned BEAM-key-ordered root-pair sequence without changing the store or
 default cursor; no public or production observable-order consumer exists yet.

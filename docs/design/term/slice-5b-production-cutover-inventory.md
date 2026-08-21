@@ -243,11 +243,16 @@ Slice 4 and Slice 5a are necessary but insufficient:
   and `Pid` identities remain open.
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. The private
-  `PersistentMapStore` now admits NativeRecord through one sealed O(1)
-  projection and matches pinned OTP 29 module, name, export, arity, all-names,
-  then all-values ordering. Only values enter iterative DAG tasks, and a
-  deferred descendant rejects atomically. Binary and BitBinary remain rejected
-  by PersistentRoot until their representation-neutral semantic kernel closes.
+  `PersistentMapStore` now admits local identity numeric shells and
+  NativeRecord through sealed projections. Reference words normalize trailing
+  zeros and compare high to low, ports compare by id, and pids compare serial
+  then id. The identity order stays stable across distribution activation and
+  terminalization. Records match pinned OTP 29 module, name, export, arity,
+  all-names, then all-values ordering. Only values enter iterative DAG tasks,
+  and a deferred descendant rejects atomically. External identity provenance
+  remains unrepresentable, foreign-VM roots reject before semantic work, and
+  Binary and BitBinary remain rejected by PersistentRoot until their
+  representation-neutral semantic kernels close.
   A VM-bound scope can now borrow the immutable entries, stably sort indices
   with one semantic workspace, and publish caller-owned ordered root pairs only
   after all buffers and comparisons succeed. It clones each key and value once,
@@ -293,7 +298,7 @@ The descriptor closure is:
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
 | HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, and VM-scoped caller-owned BEAM-order root-pair materialization |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
-| Binary, bit binary, match context, resource, magic reference, identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
+| Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 
 No descriptor may contain `Term`, `OffHeapTerm`, `Any`, a callback owner, or a
 raw process pointer. A descriptor without a complete scanner blocks the entire

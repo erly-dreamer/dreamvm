@@ -226,7 +226,12 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert_eq!(
         planner.matches(".identity_projection(").count(),
         2,
-        "the sole planner validates and materializes each identity leaf"
+        "the full-copy planner validates and materializes each identity leaf"
+    );
+    assert_eq!(
+        persistent_map.matches(".identity_projection(").count(),
+        1,
+        "the semantic store projects each same-VM identity leaf once"
     );
     assert_eq!(
         planner.matches(".materialize(source.vm())").count(),
@@ -236,7 +241,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert_eq!(
         structural.matches(".identity_projection(").count(),
         1,
-        "the only non-planner projection call is its in-module test"
+        "the structural module retains one in-module projection test"
     );
     let identity_production = identities
         .split("#[cfg(test)]\nmod tests")
@@ -245,7 +250,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert_eq!(
         identity_production.matches(".materialize(").count(),
         0,
-        "the scalar payload has no production consumer outside the planner"
+        "the payload implementation contains no hidden materialization call"
     );
     assert!(
         identities.contains("pub(crate) enum ValidatedLocalIdentityPayload"),
@@ -454,6 +459,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         if source_path != manifest.join("src/execution_word/structural_fragment.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
         {
             assert!(
                 !source.contains(".identity_projection("),

@@ -79,7 +79,56 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(production.contains(
         "| PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound"
     ));
+    assert!(production.contains(
+        "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
+    ));
     assert!(!production.contains("NativeRecordSemanticKernel"));
+    assert!(!production.contains("IdentityLease"));
+
+    let identity_kernel = production
+        .split_once("enum SemanticLocalIdentity")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("enum SemanticScalar"))
+        .map(|(kernel, _)| kernel)
+        .expect("one private VM-local identity semantic kernel");
+    for required in [
+        "ValidatedLocalIdentityPayload",
+        "normalized_reference_words",
+        "left.iter().rev().cmp(right.iter().rev())",
+        "serial: left_serial",
+        ".then_with(|| left_id.cmp(right_id))",
+    ] {
+        assert!(
+            identity_kernel.contains(required),
+            "VM-local identity semantics must retain {required}"
+        );
+    }
+    for forbidden in [
+        "ExternalNodeLease",
+        "wire_identity",
+        ".materialize(",
+        "cache",
+        "::external(",
+        "from_internal(",
+        "mint_",
+        "to_erly(",
+    ] {
+        assert!(
+            !identity_kernel.contains(forbidden),
+            "VM-local identity semantics must not acquire {forbidden}"
+        );
+    }
+    let fragment_projection = production
+        .split_once("fn fragment_value(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("impl ExactMapKeySemanticSource"))
+        .map(|(projection, _)| projection)
+        .expect("persistent Fragment scalar projection");
+    assert_eq!(
+        fragment_projection.matches(".identity_projection(").count(),
+        1
+    );
+    assert!(!fragment_projection.contains(".materialize("));
 
     let ordered_result = production
         .split_once("struct PersistentMapOrderedMaterialization")

@@ -789,23 +789,27 @@ cursors retain entries through ordinary `Arc` edges and release them exactly
 when their final handle drops.
 
 One private semantic-source seam exposes a root, borrowed object-header
-metadata, and indexed value projection. Its reusable fallible workspace supplies exact
-equality, ordering, and a private equality-consistent routing hash without
-assuming Fragment-contiguous fields. `PersistentRoot` is its only production
-adapter. Selected finite-float
-and canonical-bignum roots and descendants use the same Fragment cohort. Their
-allocation-free semantic views preserve exact float bits and project one
+metadata, and indexed value projection. Its reusable fallible workspace
+supplies exact equality, ordering, and a private equality-consistent routing
+hash without assuming Fragment-contiguous fields. `PersistentRoot` is its only
+production adapter. Selected finite-float, canonical-bignum, and same-VM local
+identity roots and descendants use the same Fragment cohort. Their
+allocation-free semantic views preserve exact float bits, project one
 canonical sign plus little-endian `u64` limb stream across Fragment and
-`NumBigInt` sources. Test-only current `Term` and independent arena adapters
-cover the admitted scalar, tuple, cons, native-record, proper-list,
-improper-list, and DAG shapes. NativeRecord compares module, name, export,
+`NumBigInt` sources, or project one validated identity numeric shell. Local
+references normalize trailing zero words and compare high to low, ports compare
+by id, and pids compare serial then id. Test-only exact-VM current `Term` and
+independent arena adapters cover the admitted scalar, tuple, cons,
+native-record, proper-list, improper-list, and DAG shapes. NativeRecord compares
+module, name, export,
 arity, every canonical field-name atom in definition order, then every value,
 matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
 indexed metadata and value access stays O(1) without a cache or another owner.
-The current-`Term` and scoped-execution production adapters and the remaining
-deferred families remain open, so this does not close the complete
-representation-neutral semantic-kernel row. The routing seed and node layout
-are private and rebuildable.
+External identity provenance, the current-`Term` and scoped-execution
+production adapters, and the remaining deferred families remain open;
+foreign-VM Fragment roots reject before semantic work. This does not close the
+complete representation-neutral semantic-kernel row. The routing seed and
+node layout are private and rebuildable.
 
 One VM-bound `PersistentMapScope` now provides the corresponding private
 caller-owned ordered materialization. It collects borrowed entry references,
@@ -824,8 +828,8 @@ Faults at every reserve, semantic workspace growth, and every partial root
 clone leave the immutable store and its owners unchanged. Materialized roots
 outlive replacement, removal, and source-store retirement, then retire when
 the caller drops the result. This closes no public ordered-map surface,
-identity family, nested-map family, deterministic ETF path, or production
-holder.
+external-identity family, nested-map family, deterministic ETF path, or
+production holder.
 
 The 64-bit store evidence pins 72-byte direct-root entries, 16-byte children,
 a 24-byte store, and a 584-byte owning cursor. Observations split
@@ -864,12 +868,14 @@ broad HAMT admission until the remaining semantic adapters land.
 The physical join keeps detached HAMT inputs separate from resident descriptor
 inputs and validates input order and exact VM provenance before clocks or raw
 allocation. Its current admitted immediate, tuple, cons, finite-float,
-canonical-bignum, and self-describing NativeRecord HAMT roots cannot own a
-binary lease, so the binary-vheap scanner records zero for a reachable HAMT
-descriptor. VM-local `Ref`/`Port`/`Pid` belong only to the broader private
-Fragment-copy cohort, and the HAMT adapter still rejects them for
-`IdentityLease`. A NativeRecord value that reaches a deferred family rejects
-the whole candidate. The zero-lease
+canonical-bignum, same-VM `Ref`/`Port`/`Pid`, and self-describing NativeRecord
+HAMT roots cannot own a binary lease, so the binary-vheap scanner records zero
+for a reachable HAMT descriptor. Local identity semantics retain only the
+validated numeric shell and add no per-identity external-incarnation or
+manifest edge beyond existing Store and backing VM-domain retention. They
+remain stable across distribution activation and terminalization. A
+NativeRecord value that reaches a deferred family rejects the whole candidate.
+The zero-lease
 result is a closed-universe result: a future root admission that reports any
 external lease fails with a typed closure requirement until the scanner can
 enumerate and deduplicate exact qualified lease identities. Raw B5 requested
@@ -2309,11 +2315,12 @@ work.
   transactional shared-root publication, and final-owner shared retirement.
   Full `SegmentId` plus `WordOffset` identity governs that family-neutral
   backing carrier. It grants no identity projection or materialization
-  authority. Selected finite-float, canonical-bignum, and self-describing
-  NativeRecord roots and descendants now project through the private
-  allocation-free `PersistentRoot` semantic adapter while retaining that same
-  Fragment cohort. The record projection exposes only canonical metadata and
-  indexed values from the sealed backing; it creates no owner or cache.
+  authority. Selected finite-float, canonical-bignum, same-VM local identity,
+  and self-describing NativeRecord roots and descendants now project through
+  the private allocation-free `PersistentRoot` semantic adapter while
+  retaining that same Fragment cohort. The identity projection retains only
+  numeric fields. The record projection exposes only canonical metadata and
+  indexed values from the sealed backing; neither creates an owner or cache.
   Production holders, complete typed scan, descriptor trace, retirement, and
   reuse remain blocking for 5b. Mailbox attachment remains a separate possible
   5c opening.
@@ -2321,10 +2328,11 @@ work.
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The private B5 precursor now proves
   resident flat-map and native-record child layouts plus the detached-only
-  `PersistentMapStore` HAMT bridge. The store now admits NativeRecord with
-  pinned OTP metadata-before-values semantics and recursively rejects a
-  deferred descendant, but the fun code lease and remaining HAMT semantic
-  adapters must exist before arbitrary nested values can cross.
+  `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
+  shells and NativeRecord with pinned OTP semantics and recursively rejects a
+  deferred descendant. External identities, the fun code lease, and the
+  remaining HAMT semantic adapters must exist before arbitrary nested values
+  can cross.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
