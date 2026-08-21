@@ -24,7 +24,9 @@ use std::cell::Cell;
 use erly_symbols::Atom;
 
 use super::fragment_lifecycle::{
-    FragmentBuildRejection, JoinedFragmentResourceIdentity, RootResolutionRejection,
+    FragmentBuildRejection, JoinedFragmentLocalMagicIdentity,
+    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
+    RootResolutionRejection,
 };
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
@@ -423,6 +425,21 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_resource_identity(resolved)),
+        }
+    }
+
+    /// Project one joined local MagicRef through this root's exact owner.
+    ///
+    /// The result contains only a copied numeric reference shell. No reference,
+    /// payload, manifest, domain, owner, or lease handle escapes.
+    pub(super) fn joined_local_magic_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Option<Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection>>
+    {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.joined_local_magic_identity(resolved)),
         }
     }
 

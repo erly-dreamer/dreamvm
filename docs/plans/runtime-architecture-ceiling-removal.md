@@ -365,10 +365,14 @@ RegionSet convergence uses these review boundaries:
   One borrowed-header and indexed-value semantic-source seam serves the
   production `PersistentRoot` adapter and test-only current-`Term` and
   independent adapters for small, canonical boxed-bignum, exact finite-float,
-  atom, same-VM `Ref`/`Port`/`Pid`, joined legacy Resource identity, nil, tuple,
-  NativeRecord, and cons semantics. Resource identity uses an opaque joined
-  pointer-only projection with no new owner edge or close authority. Local
-  references normalize trailing zeros and compare high to
+  atom, same-VM `Ref`/`Port`/`Pid`, joined local MagicRef identity, joined
+  legacy Resource identity, nil, tuple, NativeRecord, and cons semantics.
+  Resource identity uses an opaque joined pointer-only projection with no new
+  owner edge or close authority. Local MagicRef identity uses a copied
+  numeric-only projection and retains its payload only through the existing
+  Fragment manifest; the Store receives no `Ref` or payload and invokes no save
+  or recovery. Ordinary and MagicRef references normalize trailing zeros and
+  compare high to
   low, ports compare by id, and pids compare serial then id; those numeric
   shells remain stable across distribution activation and terminalization.
   Records follow pinned OTP 29 module, name, export, arity, all-field-names,
@@ -376,9 +380,10 @@ RegionSet convergence uses these review boundaries:
   foreign-VM Fragment roots, non-i61 values exposed
   through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
   floats, and a deferred record descendant before equality or publication.
-  External identity provenance remains unrepresentable. The Resource Fragment
-  source remains test-only and inactive; production Resource holders and root
-  integration remain open.
+  Ordinary external identity provenance remains unrepresentable, and external
+  MagicRef provenance rejects before semantic work. The Resource and MagicRef
+  Fragment sources remain test-only and inactive; production Resource and
+  MagicRef holders and root integration remain open.
   Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
   sequence. Four fallible buffer reserves and the complete stable semantic sort
   precede the single key and value clone per row; the store retains no schedule

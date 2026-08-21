@@ -437,8 +437,47 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "the prepared MagicRef cache has one deterministic terminal seam"
     );
     assert!(persistent_map.contains(
-        "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"
+        "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
     ));
+    assert!(!persistent_map.contains("MagicManifest"));
+    assert_eq!(
+        lifecycle.matches("fn joined_local_magic_identity(").count(),
+        2,
+        "one manifest join and one shared-root forwarding seam admit local Magic identity"
+    );
+    assert_eq!(
+        persistent_roots
+            .matches("fn joined_local_magic_identity(")
+            .count(),
+        1,
+        "PersistentRoot forwards one restricted local Magic identity view"
+    );
+    assert_eq!(
+        persistent_map
+            .matches(".joined_local_magic_identity(resolved)")
+            .count(),
+        1,
+        "the Store semantic projection has one restricted local Magic consumer"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("pub(super) fn begin_magic_source(")
+            .count(),
+        1,
+        "one legacy MagicRef Fragment source constructor remains"
+    );
+    let magic_source = lifecycle
+        .find("pub(super) fn begin_magic_source(")
+        .expect("legacy MagicRef Fragment source constructor");
+    let preceding = lifecycle[..magic_source]
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty());
+    assert_eq!(
+        preceding.map(str::trim),
+        Some("#[cfg(test)]"),
+        "legacy MagicRef Fragment construction must remain test-only"
+    );
     for deleted_attachment in [
         "transition_for_fragment_attachment",
         "into_transit(",
@@ -558,6 +597,16 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
                     source_path.display()
                 );
             }
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+        {
+            assert!(
+                !source.contains(".joined_local_magic_identity("),
+                "restricted local Magic identity consumer escaped into {}",
+                source_path.display()
+            );
         }
         if source_path != manifest.join("src/execution_word/structural_fragment.rs")
             && source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")

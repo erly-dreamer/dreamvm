@@ -739,7 +739,14 @@ currently constructible `Ref` shell and the complete opaque payload, including
 an optional save hook. Internal references must match the B5 VM and External
 references retain their exact provenance. B5 never invokes save or recovery.
 The private MagicRef Fragment manifest carrier and copy join preserve exact
-locus identity and the full payload shell. Production consumers remain open.
+locus identity and the full payload shell. A separate restricted join now
+admits exact same-VM Internal MagicRef numeric shells to the private
+`PersistentMapStore`, where they share ordinary-reference equality, order, and
+hash. The Store never receives the `Ref` or payload, adds no direct or
+additional per-Magic payload owner edge beyond the existing retained Fragment
+manifest, and invokes no save or recovery. External MagicRef provenance rejects
+before semantic work. The legacy Fragment source remains test-only, and
+production MagicRef holders, roots, and copy consumers remain open.
 The private resource family now has an exact `0x87` resident descriptor
 retaining one `ResourceRef` Arc identity. Build, relocation, collection,
 rollback, receiver loss, and terminal retirement preserve that identity and
@@ -798,7 +805,8 @@ metadata, and indexed value projection. Its reusable fallible workspace
 supplies exact equality, ordering, and a private equality-consistent routing
 hash without assuming Fragment-contiguous fields. `PersistentRoot` is its only
 production adapter. Selected finite-float, canonical-bignum, and same-VM local
-identity roots and descendants use the same Fragment cohort. Their
+identity roots, joined local MagicRef shells, and descendants use the same
+Fragment cohort. Their
 allocation-free semantic views preserve exact float bits, project one
 canonical sign plus little-endian `u64` limb stream across Fragment and
 `NumBigInt` sources, or project one validated identity numeric shell. Local
@@ -810,11 +818,12 @@ module, name, export,
 arity, every canonical field-name atom in definition order, then every value,
 matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
 indexed metadata and value access stays O(1) without a cache or another owner.
-External identity provenance, the current-`Term` and scoped-execution
-production adapters, and the remaining deferred families remain open;
-foreign-VM Fragment roots reject before semantic work. This does not close the
-complete representation-neutral semantic-kernel row. The routing seed and
-node layout are private and rebuildable.
+Ordinary external identity provenance remains unrepresentable, external
+MagicRef provenance rejects, and foreign-VM Fragment roots reject before
+semantic work. The current-`Term` and scoped-execution production adapters and
+the remaining deferred families remain open. This does not close the complete
+representation-neutral semantic-kernel row. The routing seed and node layout
+are private and rebuildable.
 
 One VM-bound `PersistentMapScope` now provides the corresponding private
 caller-owned ordered materialization. It collects borrowed entry references,
@@ -1634,7 +1643,8 @@ The
 now consumes that proof for the closed local scanner families. It joins exact
 VM identity, a VM-wide nonwrapping owner generation, and a real validated
 external manifest, then implements consuming `Building` and `SealedUnique`
-ownership. A nonempty manifest containing Binary and/or Resource entries may
+ownership. A nonempty manifest containing Binary, Resource, and/or MagicRef
+entries may
 enter shared ownership or the
 private heap-copy transit. The historical empty-manifest attachment branch,
 its destination admission, its pre-install candidate, and Slice 4's guarded
@@ -2353,11 +2363,14 @@ work.
   evidence, not production descriptors. The private B5 precursor now proves
   resident flat-map and native-record child layouts plus the detached-only
   `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
-  shells, joined legacy Resource identities, and NativeRecord with pinned OTP
-  semantics and recursively rejects a deferred descendant. Resource equality
-  uses exact Arc allocation identity and its private routing hash uses the
-  strict-provenance address without retaining another edge. External
-  identities, the fun code lease, and the
+  shells, joined local MagicRef shells, joined legacy Resource identities, and
+  NativeRecord with pinned OTP semantics and recursively rejects a deferred
+  descendant. Local MagicRefs reuse ordinary-reference semantics and retain
+  their payload only through the Fragment manifest; the Store invokes no save
+  or recovery. Resource equality uses exact Arc allocation identity and its
+  private routing hash uses the strict-provenance address without retaining
+  another edge. External identities and external MagicRef provenance, the fun
+  code lease, and the
   remaining HAMT semantic adapters must exist before arbitrary nested values
   can cross.
   Persistent keys and independently replaceable
@@ -2371,9 +2384,9 @@ work.
   Private immutable owners now cover Ordinary, NativeResource, frozen
   Writable, and Repacked binary storage, with windows, match contexts, and
   qualified lease accounting. Cross-owner
-  destination-lease minting, production usage, magic, identity,
-  literal, and other deferred-family adapters still have not joined Fragment
-  storage and the consuming manifest nucleus.
+  destination-lease minting, production usage, remaining magic, identity,
+  literal, and other holder or cross-owner adapters still have not joined
+  Fragment storage and the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same 5b holder slice.

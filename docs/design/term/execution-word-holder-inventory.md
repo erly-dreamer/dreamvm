@@ -107,7 +107,12 @@ descriptor. It retains the complete constructible `Ref` provenance and
 nor recovery. The private MagicRef Fragment carrier and copy join preserve the
 same shell and locus law. A central `MagicPayload` terminal firewall protects
 the final opaque-program owner edge; B5 and Fragment add no separate
-Magic-specific incident attribution. This record has no production consumer.
+Magic-specific incident attribution. A restricted manifest join also lets the
+private Store copy only a same-VM Internal MagicRef numeric shell into ordinary
+reference semantics. It adds no direct or additional per-Magic payload edge
+beyond the existing retained Fragment manifest and invokes no save or recovery.
+External MagicRef provenance rejects before semantic work. This record has no
+production holder consumer.
 The inactive Binary/Resource/MagicRef Fragment copy builds a complete
 replacement B5 allocation and rewrites only the explicitly supplied
 destination and exported roots. That proves full-locus alias preservation,
@@ -116,10 +121,11 @@ identity for this closed family cohort. The evidence does not prove that
 `RootInventory` supplied every runtime root and has no process, mailbox,
 holder, or other production consumer.
 The atomic holder conversion and exhaustive root join therefore remain open.
-PersistentRoot now admits same-VM local identity shells and NativeRecord
-through its private representation-neutral semantic kernel. It retains only
-identity numeric fields, mints no identity or map authority, leaves external
-identity provenance unrepresentable, rejects foreign-VM roots, and rejects a
+PersistentRoot now admits same-VM local identity shells, joined local MagicRef
+shells, and NativeRecord through its private representation-neutral semantic
+kernel. It retains only identity numeric fields, mints no identity or map
+authority, leaves ordinary external identity provenance unrepresentable,
+rejects external MagicRef provenance and foreign-VM roots, and rejects a
 deferred record descendant.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
@@ -130,9 +136,13 @@ the range with another owner or recover it globally. No descriptor payload may
 contain `Term`, `OffHeapTerm`, `Any`, or a direct process pointer. HAMT maps use
 a detached-only `PersistentMapStore` whose keys and values retain portable
 immediates or independently retireable sealed Fragment roots. Its semantic
-adapter admits joined legacy Resource identity through a pointer-only borrow,
-with no additional `ResourceRef` owner edge. The Resource Fragment source and
-production holder integration remain open. Default
+adapter admits joined legacy Resource identity through a pointer-only borrow
+and joined local MagicRef identity through a copied numeric-only view. It adds
+no additional `ResourceRef` edge or direct per-Magic payload edge; the Store
+retains each only through its existing Fragment backing and manifest. External
+MagicRef provenance rejects before semantic work. The Resource and MagicRef
+Fragment sources remain test-only, and production holder integration remains
+open. Default
 iteration uses a bounded cursor; caller-owned ordered materialization retains
 only roots or positions. Private whole-Store comparison borrows both sorted
 schedules through the same VM scope, clones no roots, and retains no schedule,

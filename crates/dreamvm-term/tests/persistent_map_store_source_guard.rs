@@ -18,6 +18,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("persistent root source");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
+    let vm_identity =
+        fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
     let kernel =
         fs::read_to_string(manifest.join("src/otp_hamt.rs")).expect("shared HAMT kernel source");
 
@@ -89,11 +91,12 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "| PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound"
     ));
     assert!(production.contains(
-        "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
+        "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
     ));
     assert!(!production.contains("NativeRecordSemanticKernel"));
     assert!(!production.contains("IdentityLease"));
     assert!(!production.contains("ResourceManifest"));
+    assert!(!production.contains("MagicManifest"));
 
     assert!(lifecycle.contains("struct JoinedFragmentResourceIdentity<'backing>"));
     assert!(lifecycle.contains("fn joined_resource_identity("));
@@ -124,6 +127,41 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         assert!(
             !joined_identity.contains(forbidden),
             "opaque joined Resource identity must not expose {forbidden}"
+        );
+    }
+
+    assert!(lifecycle.contains("struct JoinedFragmentLocalMagicIdentity"));
+    assert!(lifecycle.contains("fn joined_local_magic_identity("));
+    assert!(roots.contains("fn joined_local_magic_identity("));
+    let joined_local_magic = lifecycle
+        .split_once("pub(super) struct JoinedFragmentLocalMagicIdentity")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("pub(super) enum JoinedFragmentLocalMagicIdentityRejection")
+        })
+        .map(|(identity, _)| identity)
+        .expect("one opaque joined local Magic identity definition");
+    assert!(joined_local_magic.contains("payload: ValidatedLocalIdentityPayload"));
+    assert!(joined_local_magic.contains("fn into_payload("));
+    for forbidden in [
+        "pub(super) payload",
+        ": Ref",
+        "&Ref",
+        "-> Ref",
+        "MagicPayload",
+        "clone(",
+        "save",
+        "recover",
+        "manifest",
+        "domain",
+        "owner",
+        "lease",
+        "materialize",
+        "cache",
+    ] {
+        assert!(
+            !joined_local_magic.contains(forbidden),
+            "opaque joined local Magic identity must not expose {forbidden}"
         );
     }
     let resource_kernel = production
@@ -204,7 +242,70 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             .count(),
         1
     );
+    assert_eq!(
+        fragment_projection
+            .matches(".joined_local_magic_identity(resolved)")
+            .count(),
+        1
+    );
+    for forbidden in [
+        ".joined_magic_projection(",
+        "JoinedFragmentMagicProjection",
+        "MagicPayload",
+        ".save_reference(",
+        "recover_magic_reference(",
+    ] {
+        assert!(
+            !production.contains(forbidden),
+            "persistent semantic production must not acquire {forbidden}"
+        );
+    }
     assert!(!fragment_projection.contains(".materialize("));
+
+    let local_magic_projection = vm_identity
+        .split_once("pub(crate) fn from_same_vm_reference(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(crate) fn port("))
+        .map(|(projection, _)| projection)
+        .expect("one terminal-safe local Magic identity projection");
+    assert_eq!(
+        vm_identity
+            .matches("pub(crate) fn from_same_vm_reference(")
+            .count(),
+        1,
+        "one provenance-copy authority must exist"
+    );
+    assert_eq!(
+        lifecycle
+            .matches("ValidatedLocalIdentityPayload::from_same_vm_reference(")
+            .count(),
+        1,
+        "the exact manifest join is the sole provenance-copy consumer"
+    );
+    for required in [
+        "reference.internal_domain()",
+        "owner.same_vm(vm)",
+        "reference.ids()",
+        "LocalReferenceProjectionRejection::ExternalIdentityProvenance",
+        "LocalReferenceProjectionRejection::ForeignVm",
+    ] {
+        assert!(
+            local_magic_projection.contains(required),
+            "local Magic identity projection must retain {required}"
+        );
+    }
+    for forbidden in [
+        "local_parts(",
+        "wire_identity",
+        "to_erly(",
+        "materialize(",
+        "ExternalNodeLease",
+    ] {
+        assert!(
+            !local_magic_projection.contains(forbidden),
+            "local Magic identity projection must not acquire {forbidden}"
+        );
+    }
 
     let ordered_result = production
         .split_once("struct PersistentMapOrderedMaterialization")

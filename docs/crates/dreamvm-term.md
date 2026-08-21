@@ -440,9 +440,14 @@ shape. Growth, collection, rollback, and terminal retirement preserve the
 shell and payload without invoking save or recovery. Central `MagicPayload`
 retirement contains a hostile final opaque-program destructor, so B5's generic
 incident channels stay reserved for failures outside that payload. The private
-Fragment manifest and heap-copy transaction are the sole additional consumer.
-This opens no PersistentMap, new transfer, 5c, runtime, or public constructor
-authority.
+Fragment manifest and heap-copy transaction retain the complete owner. A
+second restricted join lets `PersistentMapStore` copy only the numeric shell
+of an exact same-VM Internal MagicRef into its existing reference semantics.
+The Store never receives `Ref` or `MagicPayload`, invokes no save or recovery,
+and retains the payload only through the existing Fragment manifest. External
+MagicRef provenance rejects before semantic work. The legacy Fragment source
+remains test-only, while production MagicRef holders and root integration stay
+open. This adds no new transfer, 5c, runtime, or public constructor authority.
 
 The NativeRecord Fragment shape stores the exact payload
 `[module, name, exported, field_names..., values...]`, with checked extent
@@ -717,9 +722,10 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 `phash2`, whose portable float hash intentionally canonicalizes signed zero.
 
 `PersistentRoot` is the sole production adapter. It projects selected finite
-floats, canonical bignums, same-VM local identity shells, and joined legacy
-resource identities, including admitted descendants anywhere in the selected
-Fragment DAG, without allocating or creating a second owner. The bignum view
+floats, canonical bignums, same-VM local identity shells, joined local MagicRef
+shells, and joined legacy resource identities, including admitted descendants
+anywhere in the selected Fragment DAG, without allocating or creating a second
+owner. The bignum view
 revalidates one sign
 and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
 sources before equality or routing. Local references normalize trailing zero
@@ -727,12 +733,13 @@ words and compare the remaining words from high to low; ports compare by id,
 and pids compare serial then id. Test-only exact-VM current-`Term` and
 independent typed adapters prove the production workspace is
 representation-neutral over the implemented scalar and compound families,
-including retained local identities after VM terminalization, independently
-owned records, nested records, and shared or duplicated record-value DAGs.
-External identity provenance remains unrepresentable, and foreign-VM Fragment
-roots reject before semantic work. Legacy resource Fragment construction
-remains test-only and inactive; production Resource holders and root
-integration remain open. The production current-`Term` and
+including retained local and MagicRef identities after VM terminalization,
+independently owned records, nested records, and shared or duplicated
+record-value DAGs. Ordinary external identity provenance remains
+unrepresentable, external MagicRef provenance rejects, and foreign-VM Fragment
+roots reject before semantic work. Legacy Resource and MagicRef Fragment
+construction remains test-only and inactive; production Resource and MagicRef
+holders and root integration remain open. The production current-`Term` and
 scoped-execution adapters, nested maps, public and production observable
 ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
@@ -1555,6 +1562,14 @@ Its scope-bound exact comparator reuses the same borrowed key-order authority,
 clones no roots, and returns only an ordering plus detached accounting.
 The private store orders same-VM identity shells by their lifecycle-stable
 numeric fields, independent of distribution activation or terminalization.
+Manifest-joined local MagicRefs use the same normalized reference shell, so
+they equal an ordinary local reference with the same words while their opaque
+payload remains outside equality, order, and hash. External MagicRef
+provenance rejects before semantic work. The Store invokes no save or recovery,
+creates no cache or materialized term, and adds no direct or additional
+per-Magic payload owner edge beyond the existing retained Fragment manifest.
+The legacy Fragment source and all production MagicRef holder integration
+remain open.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin
@@ -1667,6 +1682,7 @@ for test_name in \
   execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix \
   execution_word::persistent_map_store::tests::persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact \
   execution_word::persistent_map_store::tests::persistent_map_local_identity_miri_fault_and_retirement_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_local_magic_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_resource_miri_fault_and_version_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix \
   execution_word::persistent_map_store::tests::persistent_map_exact_compare_miri_fault_and_retirement_matrix

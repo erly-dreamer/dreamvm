@@ -720,6 +720,16 @@ pub(crate) enum ValidatedLocalIdentityPayload {
     },
 }
 
+/// Why an already-valid reference cannot project as one exact VM's local shell.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalReferenceProjectionRejection {
+    /// The reference carries external node/incarnation provenance.
+    ExternalIdentityProvenance,
+    /// The reference is internal to a different VM.
+    ForeignVm,
+}
+
 /// A validated scalar shell materialized against the Fragment's exact VM.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum LocalIdentityMaterialization {
@@ -776,6 +786,32 @@ impl ValidatedLocalIdentityPayload {
             words,
             len: u8::try_from(scalar_words.len())
                 .expect("REF_MAX_IDS fits in the scalar identity shell"),
+        })
+    }
+
+    /// Copy one already-valid internal reference shell for an exact VM.
+    ///
+    /// This projection deliberately consults provenance rather than current VM
+    /// liveness. A retained internal identity remains semantically stable after
+    /// its runtime owner terminalizes. No node, creation, domain, reference, or
+    /// lease authority enters the returned numeric shell.
+    pub(crate) fn from_same_vm_reference(
+        reference: &Ref,
+        vm: &VmIdentityDomain,
+    ) -> Result<Self, LocalReferenceProjectionRejection> {
+        let Some(owner) = reference.internal_domain() else {
+            return Err(LocalReferenceProjectionRejection::ExternalIdentityProvenance);
+        };
+        if !owner.same_vm(vm) {
+            return Err(LocalReferenceProjectionRejection::ForeignVm);
+        }
+        let ids = reference.ids();
+        let mut words = [0; erly_symbols::REF_MAX_IDS];
+        words[..ids.len()].copy_from_slice(ids);
+        Ok(Self::Reference {
+            words,
+            len: u8::try_from(ids.len())
+                .expect("an already-valid reference fits the canonical word bound"),
         })
     }
 

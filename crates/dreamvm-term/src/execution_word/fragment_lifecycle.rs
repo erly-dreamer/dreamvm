@@ -34,7 +34,9 @@ use crate::external_manifest::{
 use crate::external_manifest::{
     ManifestAcquireFailure, ManifestBuilder, ManifestLeaseMetadata, ManifestSegment,
 };
-use crate::vm_identity::FragmentGenerationMintError;
+use crate::vm_identity::{
+    FragmentGenerationMintError, LocalReferenceProjectionRejection, ValidatedLocalIdentityPayload,
+};
 use crate::{MagicPayload, Ref, ResourceRef, VmIdentityDomain};
 
 #[cfg(test)]
@@ -757,6 +759,30 @@ impl JoinedFragmentResourceIdentity<'_> {
 pub(super) struct JoinedFragmentMagicProjection<'backing> {
     pub(super) identity: &'backing Ref,
     pub(super) payload: &'backing MagicPayload,
+}
+
+/// Numeric-only result of joining one local MagicRef manifest locus.
+///
+/// The exact manifest join and VM provenance check happen before construction.
+/// This value carries no `Ref`, `MagicPayload`, domain, owner, lease, save,
+/// recovery, or materialization authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JoinedFragmentLocalMagicIdentity {
+    payload: ValidatedLocalIdentityPayload,
+}
+
+impl JoinedFragmentLocalMagicIdentity {
+    pub(super) fn into_payload(self) -> ValidatedLocalIdentityPayload {
+        self.payload
+    }
+}
+
+/// Why a joined MagicRef locus cannot become one local semantic shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinedFragmentLocalMagicIdentityRejection {
+    Manifest(FragmentBuildRejection),
+    ExternalIdentityProvenance,
+    ForeignVm,
 }
 
 fn validate_fragment_manifest(
@@ -2062,10 +2088,10 @@ impl SealedFragmentBacking {
         })
     }
 
-    pub(super) fn joined_magic_projection(
+    fn joined_magic_owner(
         &self,
         resolved: ResolvedFragmentRoot,
-    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+    ) -> Result<&FragmentMagicOwner, FragmentBuildRejection> {
         let projection = self
             .fragment_storage
             .magic_projection(resolved)
@@ -2077,14 +2103,41 @@ impl SealedFragmentBacking {
             .and_then(|manifest| manifest.inner.lease(id))
             .map(|lease| lease.carrier())
             .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
-        let owner = carrier
+        carrier
             .owner
             .magic_owner()
-            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+            .ok_or(FragmentBuildRejection::ManifestMetadata)
+    }
+
+    pub(super) fn joined_magic_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        let owner = self.joined_magic_owner(resolved)?;
         Ok(JoinedFragmentMagicProjection {
             identity: &owner.identity,
             payload: &owner.payload,
         })
+    }
+
+    fn joined_local_magic_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
+        let owner = self
+            .joined_magic_owner(resolved)
+            .map_err(JoinedFragmentLocalMagicIdentityRejection::Manifest)?;
+        let payload =
+            ValidatedLocalIdentityPayload::from_same_vm_reference(&owner.identity, self.vm())
+                .map_err(|rejection| match rejection {
+                    LocalReferenceProjectionRejection::ExternalIdentityProvenance => {
+                        JoinedFragmentLocalMagicIdentityRejection::ExternalIdentityProvenance
+                    }
+                    LocalReferenceProjectionRejection::ForeignVm => {
+                        JoinedFragmentLocalMagicIdentityRejection::ForeignVm
+                    }
+                })?;
+        Ok(JoinedFragmentLocalMagicIdentity { payload })
     }
 }
 
@@ -2489,6 +2542,14 @@ impl SharedFragmentRoot {
             .map(|projection| JoinedFragmentResourceIdentity {
                 owner: projection.owner,
             })
+    }
+
+    /// Project one manifest-joined local MagicRef as a copied numeric shell.
+    pub(super) fn joined_local_magic_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
+        self.fragment.backing.joined_local_magic_identity(resolved)
     }
 
     #[allow(

@@ -40,6 +40,13 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
     let persistent =
         fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
             .expect("persistent-map store source");
+    let persistent_production = persistent
+        .split("#[cfg(test)]\nmod tests")
+        .next()
+        .expect("persistent-map production prefix");
+    let persistent_roots =
+        fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
+            .expect("persistent-root source");
     let transfer = fs::read_to_string(manifest.join("src/transfer.rs")).expect("transfer source");
 
     for required in [
@@ -124,9 +131,40 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
         !lifecycle.contains("into_transit("),
         "the MagicRef manifest has no attachment transfer path to guard"
     );
-    assert!(persistent.contains(
-        "PersistentMapTermFamily::MagicRef => {\n            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)"
+    assert!(persistent_production.contains(
+        "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
     ));
+    assert!(!persistent_production.contains("MagicManifest"));
+    assert_eq!(
+        lifecycle.matches("fn joined_local_magic_identity(").count(),
+        2,
+        "one manifest join and one shared-root forwarding seam expose numeric local identity"
+    );
+    assert_eq!(
+        persistent_roots
+            .matches("fn joined_local_magic_identity(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        persistent_production
+            .matches(".joined_local_magic_identity(resolved)")
+            .count(),
+        1
+    );
+    for forbidden in [
+        "JoinedFragmentMagicProjection",
+        ".joined_magic_projection(",
+        "MagicPayload",
+        ".save_reference(",
+        "recover_magic_reference(",
+        "joined_magic_owner(",
+    ] {
+        assert!(
+            !persistent_production.contains(forbidden),
+            "persistent Store must not acquire full Magic authority through {forbidden}"
+        );
+    }
     assert_eq!(
         transfer
             .matches(".save_reference(&prepared.reference)")

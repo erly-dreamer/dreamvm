@@ -243,19 +243,23 @@ Slice 4 and Slice 5a are necessary but insufficient:
   and `Pid` identities remain open.
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. The private
-  `PersistentMapStore` now admits local identity numeric shells, joined legacy
-  Resource identities, and NativeRecord through sealed projections. Reference
-  words normalize trailing
+  `PersistentMapStore` now admits local identity numeric shells, joined local
+  MagicRef shells, joined legacy Resource identities, and NativeRecord through
+  sealed projections. Ordinary and MagicRef reference words normalize trailing
   zeros and compare high to low, ports compare by id, and pids compare serial
   then id. The identity order stays stable across distribution activation and
-  terminalization. Records match pinned OTP 29 module, name, export, arity,
+  terminalization. The MagicRef projection retains its opaque payload only
+  through the Fragment manifest and grants the Store no `Ref`, payload, save,
+  recovery, or materialization authority. Records match pinned OTP 29 module,
+  name, export, arity,
   all-names, then all-values ordering. Only values enter iterative DAG tasks,
   and a deferred descendant rejects atomically. Resource equality uses exact
   Arc allocation identity through an opaque pointer-only projection; the Store
-  creates no owner edge or close authority. External identity provenance
-  remains unrepresentable, foreign-VM roots reject before semantic work, and
-  Binary and BitBinary remain rejected by PersistentRoot until their
-  representation-neutral semantic kernels close.
+  creates no owner edge or close authority. External ordinary identity
+  provenance remains unrepresentable, external MagicRef provenance rejects,
+  foreign-VM roots reject before semantic work, and Binary and BitBinary remain
+  rejected by PersistentRoot until their representation-neutral semantic
+  kernels close.
   A VM-bound scope can now borrow the immutable entries, stably sort indices
   with one semantic workspace, and publish caller-owned ordered root pairs only
   after all buffers and comparisons succeed. It clones each key and value once,
@@ -281,8 +285,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   consumer. The private physical B5 table also admits one cold `0x84`
   MagicRef descriptor that preserves every constructible `Ref` shell and the
   complete payload without invoking save or recovery. Its private Fragment
-  carrier and copy join are closed; public term, 5c, and production consumers
-  remain closed. The remaining Fun
+  carrier and copy join are closed. The private Store consumes only its
+  restricted same-VM numeric identity projection; public term, 5c, and
+  production holder consumers remain closed. The remaining Fun
   owner and full map semantic adapters must close before arbitrary execution
   slots can switch to `ExecutionWord`.
 

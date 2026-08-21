@@ -3,8 +3,8 @@
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
-//! floats, canonical bignums, legacy resources, and VM-local identity shells
-//! from one exact VM.
+//! floats, canonical bignums, legacy resources, ordinary VM-local identities,
+//! and manifest-joined local MagicRef numeric shells from one exact VM.
 //! Immutable HAMT nodes path-copy across versions while each semantic key and
 //! value remains one independently retireable Fragment cohort.
 
@@ -33,7 +33,10 @@ use crate::otp_hamt::{
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
-use super::fragment_lifecycle::{JoinedFragmentResourceIdentity, RootResolutionRejection};
+use super::fragment_lifecycle::{
+    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
+    RootResolutionRejection,
+};
 use super::persistent_map::{PersistentRoot, PersistentRootProjection, PortableImmediate};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
@@ -59,6 +62,8 @@ impl FixedMapKeyState {
 ///
 /// This enum carries no term or owner. Its exhaustive match keeps the admitted
 /// universe explicit without depending on the temporary legacy family bridge.
+/// `MagicRef` names the real term family; the live manifest projection still
+/// rejects external identity provenance before semantic work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapTermFamily {
     Small,
@@ -119,7 +124,6 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    MagicManifest,
     CallableLease,
     NestedMapSemanticKernel,
     BinarySemanticKernel,
@@ -143,11 +147,9 @@ const fn persistent_map_family_admission(
         | PersistentMapTermFamily::Float
         | PersistentMapTermFamily::Resource => PersistentMapFamilyAdmission::FragmentScalar,
         PersistentMapTermFamily::Ref
+        | PersistentMapTermFamily::MagicRef
         | PersistentMapTermFamily::Port
         | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
-        PersistentMapTermFamily::MagicRef => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)
-        }
         PersistentMapTermFamily::Fun => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::CallableLease)
         }
@@ -172,6 +174,7 @@ const fn persistent_map_family_admission(
 pub(super) enum PersistentMapRejection {
     ForeignStoreScope,
     ForeignFragmentRoot,
+    ExternalIdentityProvenance,
     InvalidFragmentRoot,
     InvalidFragmentProjection,
     InvalidFragmentWord,
@@ -217,6 +220,9 @@ impl fmt::Display for PersistentMapRejection {
             }
             Self::ForeignFragmentRoot => {
                 formatter.write_str("persistent root belongs to another VM")
+            }
+            Self::ExternalIdentityProvenance => {
+                formatter.write_str("persistent MagicRef carries external identity provenance")
             }
             Self::InvalidFragmentRoot => {
                 formatter.write_str("persistent Fragment root no longer resolves")
@@ -989,9 +995,25 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     SemanticResourceIdentity::Fragment(resource),
                 )))
             }
-            FragmentObjectShape::Binary
-            | FragmentObjectShape::BitBinary
-            | FragmentObjectShape::MagicRef => {
+            FragmentObjectShape::MagicRef => {
+                let identity = self
+                    .owner
+                    .and_then(|owner| owner.joined_local_magic_identity(resolved))
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|rejection| match rejection {
+                        JoinedFragmentLocalMagicIdentityRejection::ExternalIdentityProvenance => {
+                            PersistentMapRejection::ExternalIdentityProvenance
+                        }
+                        JoinedFragmentLocalMagicIdentityRejection::Manifest(_)
+                        | JoinedFragmentLocalMagicIdentityRejection::ForeignVm => {
+                            PersistentMapRejection::InvalidFragmentProjection
+                        }
+                    })?;
+                Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
+                    SemanticLocalIdentity::from_validated(identity.into_payload()),
+                )))
+            }
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -4234,6 +4256,7 @@ impl PersistentMapObservation {
 mod tests {
     use core::mem::{align_of, size_of};
     use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Weak};
 
@@ -4242,10 +4265,11 @@ mod tests {
 
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        ErasedResource, NativeRecord, NodeIdentityReservation, NodeName, ReprView, ResourceRef,
-        Term, VmIdentityRuntimeOwner,
+        ErasedResource, MagicPayload, NativeRecord, NodeIdentityReservation, NodeName, ReprView,
+        ResourceRef, Term, VmIdentityRuntimeOwner,
     };
 
+    use super::super::fragment_lifecycle::FragmentMagicSourceRejection;
     use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
     use super::super::{
         FragmentObjectShape, FragmentObjectStart, FragmentReferenceKind, FragmentRootLocation,
@@ -4720,6 +4744,192 @@ mod tests {
                 )],
                 FragmentRootShape::Boxed,
                 1,
+            )
+        }
+
+        fn magic_ref(
+            &self,
+            identity: crate::Ref,
+            payload: MagicPayload,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            self.magic_graph(
+                identity,
+                payload,
+                vec![
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                )],
+                FragmentRootShape::Boxed,
+                1,
+            )
+        }
+
+        fn magic_graph(
+            &self,
+            identity: crate::Ref,
+            payload: MagicPayload,
+            mut words: Vec<FragmentStorageWord>,
+            starts: Vec<FragmentObjectStart>,
+            root_shape: FragmentRootShape,
+            magic_payload_offset: u64,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire_magic(
+                    &source,
+                    segment,
+                    WordOffset::new(magic_payload_offset).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            words[usize::try_from(magic_payload_offset).unwrap()] =
+                proof.fragment_magic_lease_id(id.get()).unwrap();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+                words,
+                starts,
+            );
+            let root =
+                proof.fragment_root_location(root_shape, segment, WordOffset::new(0).unwrap());
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let shared = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            (PersistentRoot::from_fragment_group(group, 0).unwrap(), weak)
+        }
+
+        fn tuple_with_magic_ref(
+            &self,
+            identity: crate::Ref,
+            payload: MagicPayload,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.magic_graph(
+                identity,
+                payload,
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+                3,
+            )
+        }
+
+        fn cons_with_magic_ref(
+            &self,
+            identity: crate::Ref,
+            payload: MagicPayload,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            self.magic_graph(
+                identity,
+                payload,
+                vec![
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(2).unwrap(),
+                    ),
+                    proof.fragment_nil(),
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Cons,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(2).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                ],
+                FragmentRootShape::Cons,
+                3,
+            )
+        }
+
+        fn native_record_with_magic_ref(
+            &self,
+            identity: crate::Ref,
+            payload: MagicPayload,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("magic_record_module"));
+            let name = atom_registry::intern_atom(&Atom::known("magic_record"));
+            let field = atom_registry::intern_atom(&Atom::known("magic"));
+            self.magic_graph(
+                identity,
+                payload,
+                vec![
+                    proof.fragment_header(ObjectKind::NativeRecord, 5).unwrap(),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(name.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_atom(field.index()).unwrap(),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(6).unwrap(),
+                    ),
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::NativeRecord,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(6).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+                7,
             )
         }
 
@@ -5482,6 +5692,50 @@ mod tests {
         )
     }
 
+    struct TrackedPersistentMapMagic {
+        drops: Arc<AtomicUsize>,
+        saves: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedPersistentMapMagic {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn track_persistent_map_magic_save(
+        opaque: &Arc<dyn Any + Send + Sync>,
+        _reference: &crate::Ref,
+    ) -> Result<(), crate::MagicReferenceSaveError> {
+        opaque
+            .downcast_ref::<TrackedPersistentMapMagic>()
+            .expect("persistent-map Magic save probe type")
+            .saves
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    fn tracked_magic_payload(
+        drops: Arc<AtomicUsize>,
+        saves: Arc<AtomicUsize>,
+    ) -> (MagicPayload, Weak<TrackedPersistentMapMagic>) {
+        let program = Arc::new(TrackedPersistentMapMagic { drops, saves });
+        let weak = Arc::downgrade(&program);
+        (
+            MagicPayload::with_save_hook(program, track_persistent_map_magic_save),
+            weak,
+        )
+    }
+
+    struct HostilePersistentMapMagic(Arc<AtomicUsize>);
+
+    impl Drop for HostilePersistentMapMagic {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, AtomicOrdering::Relaxed);
+            panic!("hostile persistent-map Magic destructor");
+        }
+    }
+
     struct HostilePersistentMapResource {
         drops: Arc<AtomicUsize>,
     }
@@ -5717,7 +5971,7 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentScalar
                 ))
                 .count(),
-            6
+            7
         );
         assert_eq!(
             admitted
@@ -5734,7 +5988,7 @@ mod tests {
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            8
+            7
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -5763,6 +6017,7 @@ mod tests {
                 PersistentMapTermFamily::BigInt,
                 PersistentMapTermFamily::Float,
                 PersistentMapTermFamily::Ref,
+                PersistentMapTermFamily::MagicRef,
                 PersistentMapTermFamily::Port,
                 PersistentMapTermFamily::Resource,
                 PersistentMapTermFamily::Pid,
@@ -5772,7 +6027,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::MagicRef),
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::MagicManifest)
+            PersistentMapFamilyAdmission::FragmentScalar
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Fun),
@@ -7069,6 +7324,627 @@ mod tests {
         assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
         drop((current_term, resource));
         assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_local_magic_refs_match_current_term_and_retain_payload_exactly() {
+        let domains = TestDomains::new();
+        let stored_drops = Arc::new(AtomicUsize::new(0));
+        let stored_saves = Arc::new(AtomicUsize::new(0));
+        let incoming_drops = Arc::new(AtomicUsize::new(0));
+        let incoming_saves = Arc::new(AtomicUsize::new(0));
+        let identity = domains.vm.mint_ref_words(&[7, 11, 13]).unwrap();
+        let (stored_payload, stored_program) =
+            tracked_magic_payload(Arc::clone(&stored_drops), Arc::clone(&stored_saves));
+        let (key, key_probe) = domains.magic_ref(identity.clone(), stored_payload);
+        assert_eq!(stored_program.strong_count(), 1);
+        let current_magic =
+            Term::magic_reference(identity.clone(), MagicPayload::new(Arc::new(0x84_u64)));
+        let current_ref = Term::from(identity.clone());
+        let (ordinary, ordinary_probe) = domains.local_ref(identity.ids());
+        let independent = IndependentSemanticSource {
+            nodes: vec![IndependentNode::LocalIdentity(
+                SemanticLocalIdentity::reference(identity.ids()).unwrap(),
+            )],
+            root: 0,
+        };
+        assert_root_matches_same_vm_current_term(&key, &current_magic, &domains.vm);
+        assert_root_matches_same_vm_current_term(&key, &current_ref, &domains.vm);
+        let key_source = PersistentRootSemanticSource::new(&key).unwrap();
+        assert!(exact_semantic_equal(&key_source, &independent).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare(&key_source, &independent).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &key_source)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &independent)
+                .unwrap()
+                .0
+        );
+        assert!(semantic_equal(&key, &ordinary).unwrap().0);
+        assert_eq!(
+            semantic_compare(&key, &ordinary).unwrap().0,
+            Ordering::Equal
+        );
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &key).unwrap().0,
+            semantic_hash(&FixedMapKeyState, &ordinary).unwrap().0
+        );
+
+        let first =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
+                .unwrap();
+        assert_small(
+            first
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&ordinary)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        let (incoming_payload, incoming_program) =
+            tracked_magic_payload(Arc::clone(&incoming_drops), Arc::clone(&incoming_saves));
+        let (incoming, incoming_probe) = domains.magic_ref(identity.clone(), incoming_payload);
+        assert_eq!(incoming_program.strong_count(), 1);
+        let replaced = first
+            .scope(&domains.vm)
+            .unwrap()
+            .put(incoming, small(2))
+            .unwrap();
+        assert!(replaced.report.replaced);
+        assert_small(
+            replaced
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&ordinary)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            2,
+        );
+        let ordered = replaced
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        let (peer_key, peer_probe) = domains.local_ref(identity.ids());
+        let peer = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(peer_key, small(2))],
+        )
+        .unwrap();
+        assert_eq!(
+            replaced
+                .store
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        let removed = replaced
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&ordinary)
+            .unwrap();
+        assert!(removed.report.removed);
+        assert!(removed.store.is_empty());
+        assert_eq!(stored_program.strong_count(), 1);
+        assert_eq!(incoming_program.strong_count(), 1);
+        assert_eq!(stored_saves.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(incoming_saves.load(AtomicOrdering::Relaxed), 0);
+
+        drop((first, replaced, removed, ordered, peer));
+        assert!(key_probe.upgrade().is_none());
+        assert!(incoming_probe.upgrade().is_none());
+        assert_eq!(stored_program.strong_count(), 0);
+        assert_eq!(incoming_program.strong_count(), 0);
+        assert_eq!(stored_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(incoming_drops.load(AtomicOrdering::Relaxed), 1);
+        drop((ordinary, current_magic, current_ref));
+        assert!(ordinary_probe.upgrade().is_none());
+        assert!(peer_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_local_magic_shells_order_nested_and_accounting_are_exact() {
+        let domains = TestDomains::new();
+        let cases: &[&[u32]] = &[
+            &[0],
+            &[7, 0],
+            &[7, 11, 3],
+            &[7, 1 << 16, 3],
+            &[7, 1 << 17, 3],
+            &[7, (1 << 16) | (1 << 17), 3],
+            &[7, 11, 3, 5],
+            &[1, 1 << 16, 3, 0x43, 0],
+            &[(1 << 18) - 1, 11, 3, 5, 9],
+        ];
+        for words in cases {
+            let identity = crate::Ref::from_internal(domains.vm.clone(), words);
+            let (magic, magic_probe) =
+                domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(words.len())));
+            let (ordinary, ordinary_probe) = domains.local_ref(words);
+            let current = Term::magic_reference(identity, MagicPayload::new(Arc::new(0x84_u8)));
+            assert_root_matches_same_vm_current_term(&magic, &current, &domains.vm);
+            assert!(semantic_equal(&magic, &ordinary).unwrap().0);
+            assert_eq!(
+                semantic_compare(&magic, &ordinary).unwrap().0,
+                Ordering::Equal
+            );
+            assert_eq!(
+                semantic_hash(&FixedMapKeyState, &magic).unwrap().0,
+                semantic_hash(&FixedMapKeyState, &ordinary).unwrap().0
+            );
+            drop((magic, ordinary, current));
+            assert!(magic_probe.upgrade().is_none());
+            assert!(ordinary_probe.upgrade().is_none());
+        }
+
+        let (short, short_probe) = domains.magic_ref(
+            crate::Ref::from_internal(domains.vm.clone(), &[7, 11, 3]),
+            MagicPayload::new(Arc::new(1_u8)),
+        );
+        let (trailing, trailing_probe) = domains.magic_ref(
+            crate::Ref::from_internal(domains.vm.clone(), &[7, 11, 3, 0, 0]),
+            MagicPayload::new(Arc::new(2_u8)),
+        );
+        assert!(semantic_equal(&short, &trailing).unwrap().0);
+        assert_eq!(
+            semantic_compare(&short, &trailing).unwrap().0,
+            Ordering::Equal
+        );
+        let (low_first_high_second, first_probe) = domains.magic_ref(
+            crate::Ref::from_internal(domains.vm.clone(), &[1, 2]),
+            MagicPayload::new(Arc::new(3_u8)),
+        );
+        let (high_first_low_second, second_probe) = domains.magic_ref(
+            crate::Ref::from_internal(domains.vm.clone(), &[2, 1]),
+            MagicPayload::new(Arc::new(4_u8)),
+        );
+        assert_eq!(
+            semantic_compare(&low_first_high_second, &high_first_low_second)
+                .unwrap()
+                .0,
+            Ordering::Greater,
+            "MagicRef inherits OTP's normalized high-word-first Ref order"
+        );
+        drop((
+            short,
+            trailing,
+            low_first_high_second,
+            high_first_low_second,
+        ));
+        for probe in [short_probe, trailing_probe, first_probe, second_probe] {
+            assert!(probe.upgrade().is_none());
+        }
+
+        let identity = domains.vm.mint_ref_words(&[41, 43, 47]).unwrap();
+        let (tuple, tuple_probe) =
+            domains.tuple_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(5_u8)));
+        let (cons, cons_probe) =
+            domains.cons_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(6_u8)));
+        let (record, record_probe) = domains
+            .native_record_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(7_u8)));
+        let (direct, direct_probe) =
+            domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(8_u8)));
+        let current_magic =
+            || Term::magic_reference(identity.clone(), MagicPayload::new(Arc::new(0x84_u8)));
+        assert_root_matches_same_vm_current_term(
+            &tuple,
+            &Term::tuple(vec![current_magic()]),
+            &domains.vm,
+        );
+        assert_root_matches_same_vm_current_term(
+            &cons,
+            &Term::cons(current_magic(), Term::nil()),
+            &domains.vm,
+        );
+        assert_root_matches_same_vm_current_term(
+            &record,
+            &Term::native_record(NativeRecord {
+                module: atom_registry::intern_atom(&Atom::known("magic_record_module")),
+                name: atom_registry::intern_atom(&Atom::known("magic_record")),
+                is_exported: true,
+                fields: vec![(
+                    atom_registry::intern_atom(&Atom::known("magic")),
+                    current_magic(),
+                )],
+            }),
+            &domains.vm,
+        );
+        let expected_bytes = [&tuple, &cons, &record, &direct]
+            .into_iter()
+            .map(|root| root.retained_fragment_requested_bytes())
+            .sum::<u64>();
+        let expected_allocations = [&tuple, &cons, &record, &direct]
+            .into_iter()
+            .map(|root| root.retained_fragment_requested_allocations())
+            .sum::<u64>();
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(tuple, cons), (record, direct)],
+        )
+        .unwrap();
+        let observation = store.observe().unwrap();
+        assert_eq!(observation.fragment_roots, 4);
+        assert_eq!(observation.fragment_requested_bytes, expected_bytes);
+        assert_eq!(
+            observation.fragment_requested_allocations,
+            expected_allocations
+        );
+        assert_eq!(
+            store.external_lease_observation(),
+            PersistentMapExternalLeaseObservation::default()
+        );
+        let (tuple_query, tuple_query_probe) =
+            domains.tuple_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(9_u8)));
+        let (record_query, record_query_probe) =
+            domains.native_record_with_magic_ref(identity, MagicPayload::new(Arc::new(10_u8)));
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&tuple_query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&record_query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        let ordered = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(ordered.0.rows().len(), 2);
+        assert_eq!(ordered.1.retained_fragment_root_edges, 4);
+        assert_eq!(ordered.1.retained_fragment_requested_bytes, expected_bytes);
+        drop((tuple_query, record_query, ordered, store));
+        for probe in [
+            tuple_probe,
+            cons_probe,
+            record_probe,
+            direct_probe,
+            tuple_query_probe,
+            record_query_probe,
+        ] {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn persistent_map_local_magic_is_stable_across_distribution_terminalization() {
+        let domains = TestDomains::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(domains.vm.clone());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let identity = domains.vm.mint_ref_words(&[53, 59, 61]).unwrap();
+        let (payload, program) = tracked_magic_payload(Arc::clone(&drops), Arc::clone(&saves));
+        let (key, key_probe) = domains.magic_ref(identity.clone(), payload);
+        let (query, query_probe) =
+            domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(0x84_u8)));
+        let (ordinary, ordinary_probe) = domains.local_ref(identity.ids());
+        let current = Term::magic_reference(identity, MagicPayload::new(Arc::new(0x99_u8)));
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
+                .unwrap();
+        let peer = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(ordinary, small(1))],
+        )
+        .unwrap();
+        let before_hash = semantic_hash(&FixedMapKeyState, &query).unwrap().0;
+
+        let token = domains.vm.begin_distribution_incarnation().unwrap();
+        let mut reservation = NodeIdentityReservation::select(
+            NodeName::parse("persistent-magic@activation.test").unwrap(),
+            29,
+        );
+        domains
+            .vm
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &query).unwrap().0,
+            before_hash
+        );
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        assert_eq!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+
+        drop(runtime_owner);
+        assert_root_matches_same_vm_current_term(&query, &current, &domains.vm);
+        assert_small(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap()
+                .value(),
+            1,
+        );
+        assert_eq!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        assert_eq!(program.strong_count(), 1);
+        assert_eq!(saves.load(AtomicOrdering::Relaxed), 0);
+        drop((query, current, store, peer, token));
+        assert!(key_probe.upgrade().is_none());
+        assert!(query_probe.upgrade().is_none());
+        assert!(ordinary_probe.upgrade().is_none());
+        assert_eq!(program.strong_count(), 0);
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_local_magic_external_foreign_and_collision_boundaries_are_exact() {
+        let domains = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let external_drops = Arc::new(AtomicUsize::new(0));
+        let external_saves = Arc::new(AtomicUsize::new(0));
+        let (external_payload, external_program) =
+            tracked_magic_payload(Arc::clone(&external_drops), Arc::clone(&external_saves));
+        let external_identity =
+            crate::Ref::external(domains.vm.mint_ref_words(&[67, 71, 73]).unwrap().to_erly());
+        let (external, external_probe) = domains.magic_ref(external_identity, external_payload);
+        arm_semantic_reserve_fault(0);
+        let failure = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(external, small(1))
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.cause(),
+            &PersistentMapRejection::ExternalIdentityProvenance
+        );
+        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
+        let (_, external, value) = failure.into_parts();
+        assert!(empty.is_empty());
+        assert_eq!(external_program.strong_count(), 1);
+        assert_eq!(external_saves.load(AtomicOrdering::Relaxed), 0);
+        drop((external, value));
+        assert!(external_probe.upgrade().is_none());
+        assert_eq!(external_program.strong_count(), 0);
+        assert_eq!(external_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let foreign = TestDomains::new();
+        let foreign_drops = Arc::new(AtomicUsize::new(0));
+        let foreign_saves = Arc::new(AtomicUsize::new(0));
+        let (foreign_payload, foreign_program) =
+            tracked_magic_payload(Arc::clone(&foreign_drops), Arc::clone(&foreign_saves));
+        let failure = domains
+            .fragment_domain
+            .begin_magic_source(
+                foreign.vm.mint_ref_words(&[79, 83, 89]).unwrap(),
+                foreign_payload,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.rejection,
+            FragmentMagicSourceRejection::ForeignInternal
+        );
+        let (foreign_identity, foreign_payload) = failure.into_parts();
+        assert_eq!(foreign_program.strong_count(), 1);
+        assert_eq!(foreign_saves.load(AtomicOrdering::Relaxed), 0);
+        drop((foreign_identity, foreign_payload));
+        assert_eq!(foreign_program.strong_count(), 0);
+        assert_eq!(foreign_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let deferred_drops = Arc::new(AtomicUsize::new(0));
+        let deferred_saves = Arc::new(AtomicUsize::new(0));
+        let (deferred_payload, deferred_program) =
+            tracked_magic_payload(Arc::clone(&deferred_drops), Arc::clone(&deferred_saves));
+        let (deferred_key, deferred_key_probe) = domains.magic_ref(
+            domains.vm.mint_ref_words(&[97, 101]).unwrap(),
+            deferred_payload,
+        );
+        let (deferred_value, deferred_value_probe) = domains.native_record_with_binary_value();
+        let failure = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(deferred_key, deferred_value)],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure.cause(),
+            &PersistentMapRejection::InvalidFragmentProjection
+        );
+        let (_, rows) = failure.into_parts();
+        assert_eq!(deferred_program.strong_count(), 1);
+        assert_eq!(deferred_saves.load(AtomicOrdering::Relaxed), 0);
+        assert!(deferred_key_probe.upgrade().is_some());
+        assert!(deferred_value_probe.upgrade().is_some());
+        drop(rows);
+        assert!(deferred_key_probe.upgrade().is_none());
+        assert!(deferred_value_probe.upgrade().is_none());
+        assert_eq!(deferred_program.strong_count(), 0);
+        assert_eq!(deferred_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let mut collision_probes = Vec::new();
+        let mut rows = Vec::new();
+        for (index, word) in [1_u32, 2, 3].into_iter().enumerate() {
+            let (root, probe) = domains.magic_ref(
+                domains.vm.mint_ref_words(&[word]).unwrap(),
+                MagicPayload::new(Arc::new(index)),
+            );
+            collision_probes.push(probe);
+            rows.push(PreplannedRow::new(
+                MapKeyHash64::from_raw(37),
+                root,
+                small(i64::try_from((index + 1) * 10).unwrap()),
+            ));
+        }
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace)
+            .unwrap_or_else(|_| panic!("forced MagicRef collision store must build"));
+        let collision = PersistentMapStore {
+            vm: domains.vm.clone(),
+            map,
+        };
+        assert_eq!(collision.observe().unwrap().maximum_collision_width, 3);
+        let ordered = collision
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert_eq!(
+            ordered
+                .rows()
+                .iter()
+                .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        drop((ordered, collision));
+        for probe in collision_probes {
+            assert!(probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn persistent_map_local_magic_miri_fault_and_retirement_matrix() {
+        let domains = TestDomains::new();
+        let empty = PersistentMapStore::new(domains.vm.clone());
+        let key_drops = Arc::new(AtomicUsize::new(0));
+        let key_saves = Arc::new(AtomicUsize::new(0));
+        let value_drops = Arc::new(AtomicUsize::new(0));
+        let value_saves = Arc::new(AtomicUsize::new(0));
+        let (key_payload, key_program) =
+            tracked_magic_payload(Arc::clone(&key_drops), Arc::clone(&key_saves));
+        let (value_payload, value_program) =
+            tracked_magic_payload(Arc::clone(&value_drops), Arc::clone(&value_saves));
+        let (fault_key, fault_key_probe) =
+            domains.magic_ref(domains.vm.mint_ref_words(&[103, 107]).unwrap(), key_payload);
+        let (fault_value, fault_value_probe) = domains.native_record_with_magic_ref(
+            domains.vm.mint_ref_words(&[109, 113]).unwrap(),
+            value_payload,
+        );
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let failure = empty
+            .scope(&domains.vm)
+            .unwrap()
+            .put(fault_key, fault_value)
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.cause(),
+            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        let (_, fault_key, fault_value) = failure.into_parts();
+        assert!(empty.is_empty());
+        assert!(fault_key_probe.upgrade().is_some());
+        assert!(fault_value_probe.upgrade().is_some());
+        assert_eq!(key_program.strong_count(), 1);
+        assert_eq!(value_program.strong_count(), 1);
+        assert_eq!(key_saves.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(value_saves.load(AtomicOrdering::Relaxed), 0);
+        drop((fault_key, fault_value));
+        assert!(fault_key_probe.upgrade().is_none());
+        assert!(fault_value_probe.upgrade().is_none());
+        assert_eq!(key_program.strong_count(), 0);
+        assert_eq!(value_program.strong_count(), 0);
+        assert_eq!(key_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(value_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let retained_drops = Arc::new(AtomicUsize::new(0));
+        let retained_saves = Arc::new(AtomicUsize::new(0));
+        let (retained_payload, retained_program) =
+            tracked_magic_payload(Arc::clone(&retained_drops), Arc::clone(&retained_saves));
+        let identity = domains.vm.mint_ref_words(&[127, 131, 137]).unwrap();
+        let (key, key_probe) = domains.magic_ref(identity, retained_payload);
+        let store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
+                .unwrap();
+        let retained = store.clone();
+        let cursor = store.cursor().unwrap();
+        let materialization = store
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        let (query, query_probe) = domains.local_ref(&[127, 131, 137]);
+        let removed = store.scope(&domains.vm).unwrap().remove(&query).unwrap();
+        assert!(removed.report.removed);
+        assert!(removed.store.is_empty());
+        assert_eq!(retained_program.strong_count(), 1);
+        assert_eq!(retained_saves.load(AtomicOrdering::Relaxed), 0);
+        drop((store, retained, removed, query));
+        assert!(query_probe.upgrade().is_none());
+        assert!(key_probe.upgrade().is_some());
+        drop(cursor);
+        assert!(key_probe.upgrade().is_some());
+        drop(materialization);
+        assert!(key_probe.upgrade().is_none());
+        assert_eq!(retained_program.strong_count(), 0);
+        assert_eq!(retained_drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_local_magic_hostile_payload_retirement_is_contained() {
+        let domains = TestDomains::new();
+        let hostile_drops = Arc::new(AtomicUsize::new(0));
+        let (hostile, hostile_probe) = domains.magic_ref(
+            domains.vm.mint_ref_words(&[139]).unwrap(),
+            MagicPayload::new(Arc::new(HostilePersistentMapMagic(Arc::clone(
+                &hostile_drops,
+            )))),
+        );
+        let hostile_store =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(hostile, small(1))])
+                .unwrap();
+        let outcome = catch_unwind(AssertUnwindSafe(|| drop(hostile_store)));
+        assert!(outcome.is_ok());
+        assert!(hostile_probe.upgrade().is_none());
+        assert_eq!(hostile_drops.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
@@ -9697,6 +10573,73 @@ mod tests {
             prop_assert_eq!(values, vec![1, 2, 3]);
             drop((query, materialization, store));
             for probe in [reference_probe, port_probe, pid_probe, query_probe] {
+                prop_assert!(probe.upgrade().is_none());
+            }
+        }
+
+        #[test]
+        fn property_local_magic_shells_match_ordinary_refs_and_store_versions(
+            first in 0_u32..(1_u32 << 18),
+            tail in prop::collection::vec(any::<u32>(), 0..erly_symbols::REF_MAX_IDS),
+        ) {
+            let domains = TestDomains::new();
+            let mut words = Vec::with_capacity(tail.len() + 1);
+            words.push(first);
+            words.extend(tail);
+            if let Some(marker) = words.get_mut(1) {
+                *marker &= !((1_u32 << 16) | (1_u32 << 17));
+            }
+
+            let (magic, magic_probe) = domains.magic_ref(
+                domains.vm.mint_ref_words(&words).unwrap(),
+                MagicPayload::new(Arc::new(())),
+            );
+            let (ordinary, ordinary_probe) = domains.local_ref(&words);
+            let magic_source = PersistentRootSemanticSource::new(&magic).unwrap();
+            let ordinary_source = PersistentRootSemanticSource::new(&ordinary).unwrap();
+            prop_assert!(exact_semantic_equal(&magic_source, &ordinary_source).unwrap().0);
+            prop_assert_eq!(
+                exact_semantic_compare(&magic_source, &ordinary_source).unwrap().0,
+                Ordering::Equal
+            );
+            prop_assert_eq!(
+                exact_semantic_hash(&FixedMapKeyState, &magic_source).unwrap().0,
+                exact_semantic_hash(&FixedMapKeyState, &ordinary_source).unwrap().0
+            );
+
+            let current = Term::magic_reference(
+                domains.vm.mint_ref_words(&words).unwrap(),
+                MagicPayload::new(Arc::new(())),
+            );
+            let current_source = SameVmCurrentTermSemanticSource::new(&current, &domains.vm);
+            prop_assert!(exact_semantic_equal(&magic_source, &current_source).unwrap().0);
+            prop_assert_eq!(
+                exact_semantic_hash(&FixedMapKeyState, &magic_source).unwrap().0,
+                exact_semantic_hash(&FixedMapKeyState, &current_source).unwrap().0
+            );
+
+            let store = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(magic, small(1)), (ordinary, small(2))],
+            ).unwrap();
+            prop_assert_eq!(store.len(), 1);
+            let (query, query_probe) = domains.magic_ref(
+                domains.vm.mint_ref_words(&words).unwrap(),
+                MagicPayload::new(Arc::new(())),
+            );
+            prop_assert_eq!(
+                store.scope(&domains.vm).unwrap().get(&query).unwrap().0
+                    .unwrap().value().as_inline().unwrap().as_small(),
+                Some(2)
+            );
+            let materialization = store.scope(&domains.vm).unwrap()
+                .materialize_beam_key_order().unwrap().0;
+            prop_assert_eq!(
+                materialization.rows()[0].1.as_inline().unwrap().as_small(),
+                Some(2)
+            );
+            drop((current, query, materialization, store));
+            for probe in [magic_probe, ordinary_probe, query_probe] {
                 prop_assert!(probe.upgrade().is_none());
             }
         }
