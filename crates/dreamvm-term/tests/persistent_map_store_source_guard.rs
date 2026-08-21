@@ -5,6 +5,22 @@
 use std::fs;
 use std::path::Path;
 
+fn collect_production_rust(directory: &Path, output: &mut String) {
+    for entry in fs::read_dir(directory).expect("Rust source directory") {
+        let path = entry.expect("Rust source entry").path();
+        if path.is_dir() {
+            collect_production_rust(&path, output);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            let source = fs::read_to_string(&path).expect("Rust source file");
+            let production = source
+                .split_once("#[cfg(test)]\nmod tests")
+                .map_or(source.as_str(), |(production, _)| production);
+            output.push_str(production);
+            output.push('\n');
+        }
+    }
+}
+
 #[test]
 fn persistent_map_store_has_one_shared_hamt_authority() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -16,14 +32,24 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("final persistent-map tests boundary");
     let roots = fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
         .expect("persistent root source");
+    let roots_production = roots
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("final persistent-root tests boundary");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
     let b5 = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
         .expect("B5 storage source");
+    let b5_production = b5
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("final B5 tests boundary");
     let vm_identity =
         fs::read_to_string(manifest.join("src/vm_identity.rs")).expect("VM identity source");
     let kernel =
         fs::read_to_string(manifest.join("src/otp_hamt.rs")).expect("shared HAMT kernel source");
+    let mut crate_production = String::new();
+    collect_production_rust(&manifest.join("src"), &mut crate_production);
 
     for required in [
         "map: OtpHamtMap<PersistentRoot, PersistentRoot>",
@@ -48,7 +74,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "owner.joined_resource_identity(resolved)",
         "SemanticBinary::Fragment(view)",
         "owner.joined_binary_semantic_view(resolved)",
-        "fn external_lease_observation(",
+        "fn external_lease_census(",
+        "struct PersistentNestedStoreEdge(Arc<PersistentMapStore>);",
+        "fn prepare_nested_maps(",
+        "OtpHamtConsumingVisitor",
     ] {
         assert!(
             production.contains(required),
@@ -309,17 +338,16 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(!fragment_projection.contains(".materialize("));
 
     let lease_census = production
-        .split_once("fn external_lease_observation(")
+        .split_once("pub(super) fn external_lease_census(")
         .map(|(_, tail)| tail)
-        .and_then(|tail| tail.split_once("struct PersistentMapScope"))
+        .and_then(|tail| tail.split_once("impl Drop for PersistentMapStore"))
         .map(|(census, _)| census)
-        .expect("one complete persistent Store binary-lease census");
+        .expect("one complete transitive Store census projection");
     for required in [
-        "let mut cursor = self.cursor()?;",
-        "for root in [key, value]",
-        "root.retained_binary_lease_observation()",
-        ".checked_add(current.retained_words)",
-        ".checked_add(current.lease_count)",
+        "let physical = PersistentMapObservation::measure(self)?;",
+        "retained_words: physical.binary_lease_retained_words",
+        "lease_count: physical.binary_lease_count",
+        "scratch: physical.census_scratch_report()",
     ] {
         assert!(
             lease_census.contains(required),
@@ -327,11 +355,13 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         );
     }
     assert_eq!(
-        production.matches("fn external_lease_observation(").count(),
+        production
+            .matches("pub(super) fn external_lease_census(")
+            .count(),
         1
     );
     assert_eq!(
-        b5.matches(".external_lease_observation()").count(),
+        b5_production.matches(".external_lease_census()").count(),
         4,
         "descriptor observation, fresh preflight, tracing, and traversal validation share one census"
     );
@@ -341,14 +371,17 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .and_then(|tail| tail.split_once("enum HamtDescriptorRejection"))
         .map(|(body, _)| body)
         .expect("HAMT descriptor observation body");
-    assert!(descriptor_observe.contains("binary_leases: self.store.external_lease_observation()?"));
+    assert!(descriptor_observe.contains("let census = self.store.external_lease_census()?;"));
+    assert!(descriptor_observe.contains("store: census.physical"));
+    assert!(descriptor_observe.contains("binary_leases: census.observation"));
+    assert!(descriptor_observe.contains("binary_lease_census_scratch: census.scratch"));
     let fresh_validation = b5
         .split_once("fn validate_external_domains(")
         .map(|(_, tail)| tail)
         .and_then(|tail| tail.split_once("struct DescriptorRecordPlan"))
         .map(|(body, _)| body)
         .expect("fresh external-domain validation body");
-    assert!(fresh_validation.contains(".external_lease_observation()"));
+    assert!(fresh_validation.contains(".external_lease_census()"));
     assert!(fresh_validation.contains("B5BuildRejection::PersistentMapStore"));
     let reachable_trace = b5
         .split_once("fn trace_b5_reachability(")
@@ -356,7 +389,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .and_then(|tail| tail.split_once("fn b5_trace_traversal_bound("))
         .map(|(body, _)| body)
         .expect("reachable B5 trace body");
-    assert!(reachable_trace.contains(".external_lease_observation()"));
+    assert!(reachable_trace.contains(".external_lease_census()"));
     assert!(reachable_trace.contains("fold_binary_lease_charge("));
     let traversal_bound = b5
         .split_once("fn b5_trace_traversal_bound(")
@@ -364,13 +397,285 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .and_then(|tail| tail.split_once("fn zeroed_trace_marks("))
         .map(|(body, _)| body)
         .expect("B5 traversal-bound validation body");
-    assert!(traversal_bound.contains(".external_lease_observation()"));
+    assert!(traversal_bound.contains(".external_lease_census()"));
     assert!(!traversal_bound.contains("fold_binary_lease_charge("));
     assert!(b5.contains("fn fresh(store: Arc<PersistentMapStore>) -> Self"));
     assert!(b5.contains("generation: BinaryLeaseGeneration::Young"));
     assert!(b5.contains("fn relocated(store: Arc<PersistentMapStore>, generation:"));
     assert!(b5.contains("source_descriptor.generation,"));
     assert!(!b5.contains("PersistentMapExternalLeaseClosureRequired"));
+
+    let nested_edge = production
+        .split_once("pub(super) struct PersistentNestedStoreEdge")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("/// One private immutable HAMT"))
+        .map(|(edge, _)| edge)
+        .expect("one opaque nested Store edge");
+    for required in [
+        "struct PersistentNestedStoreIdentity(usize);",
+        "fn clone_for_semantic_operation(&self) -> Self",
+        "fn into_unique_store(self) -> Option<PersistentMapStore>",
+        "Arc::into_inner(self.0)",
+        "pub(super) fn clone_for_root(&self) -> Self",
+        "pub(super) fn same_store(&self, other: &Self) -> bool",
+        "pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool",
+    ] {
+        assert!(
+            nested_edge.contains(required),
+            "nested edge retains {required}"
+        );
+    }
+    for forbidden in [
+        "pub(super) fn store(",
+        "pub(super) fn clone_for_semantic_operation(",
+        "Arc::try_unwrap",
+        "Arc::new_cyclic",
+        "Weak<",
+        "RefCell",
+        "Mutex<",
+        "RwLock<",
+        "unsafe",
+        "cache",
+    ] {
+        assert!(
+            !nested_edge.contains(forbidden),
+            "nested edge must not expose or acquire {forbidden}"
+        );
+    }
+    assert_eq!(
+        production
+            .matches("PersistentNestedStoreEdge::new(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        production.matches("clone_for_semantic_operation()").count(),
+        3
+    );
+    assert_eq!(production.matches("into_unique_store()").count(), 1);
+    assert_eq!(production.matches(".nested_store_edge()").count(), 5);
+    assert_eq!(
+        production
+            .matches("PersistentRoot::from_nested_store_edge(")
+            .count(),
+        1
+    );
+    assert_eq!(roots_production.matches(".clone_for_root()").count(), 1);
+    assert_eq!(
+        roots_production.matches("from_nested_store_edge(").count(),
+        1
+    );
+    assert_eq!(
+        roots_production.matches("into_nested_store_edge(").count(),
+        1
+    );
+    assert_eq!(roots_production.matches(".nested_store_edge()").count(), 0);
+    assert!(roots_production.contains("NestedMap,"));
+    assert!(!roots_production.contains("NestedMap(&'root"));
+    assert!(!roots_production.contains("Arc<PersistentMapStore>"));
+    assert!(!roots_production.contains("&PersistentMapStore"));
+    for forbidden in [
+        "Arc::new_cyclic",
+        "Weak<",
+        "RefCell",
+        "Mutex<",
+        "RwLock<",
+        "unsafe",
+    ] {
+        assert!(
+            !roots_production.contains(forbidden),
+            "safe immutable roots keep nested cycles unconstructible: {forbidden}"
+        );
+    }
+    assert!(
+        production
+            .contains("#[cfg_attr(test, derive(Clone))]\npub(super) struct PersistentMapStore")
+    );
+    assert!(!production.contains("impl Clone for PersistentMapStore"));
+    assert!(!production.contains("Weak<PersistentMapStore>"));
+    assert!(!production.contains("Arc::downgrade(&self.0)"));
+    assert!(!production.contains("from_arc"));
+    assert!(!nested_edge.contains("impl Clone for PersistentNestedStoreEdge"));
+    assert!(!nested_edge.contains("derive(Clone)"));
+    for (token, expected) in [
+        (".clone_for_root()", 1),
+        (".nested_store_edge()", 5),
+        (".into_nested_store_edge()", 1),
+        ("PersistentRoot::from_nested_store_edge(", 1),
+        (".is_nested_map()", 4),
+        (".clone_for_semantic_operation()", 3),
+        (".into_unique_store()", 1),
+        ("OtpHamtConsumingVisitor::new(", 1),
+        ("visitor.push_map(", 1),
+        ("visitor.drain(", 1),
+        ("PersistentMapRejection::CyclicNestedMapGraph", 3),
+        (".entry_from_checkpoint(", 1),
+        (".physical_events()", 1),
+        ("events.skip_current_container()", 3),
+        ("event.allocation_identity()", 1),
+    ] {
+        assert_eq!(
+            crate_production.matches(token).count(),
+            expected,
+            "crate-wide nested capability consumer census changed for {token}"
+        );
+    }
+
+    let nested_semantics = production
+        .split_once("impl PersistentSemanticWorkspace")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("struct PersistentSemantics"))
+        .map(|(semantics, _)| semantics)
+        .expect("one iterative nested semantic workspace");
+    for required in [
+        "fn prepare_nested_maps(",
+        "fn finish_nested_operation(",
+        "fn clear_nested_operation(",
+        "self.prepare_nested_maps(&[left, right])?;",
+        "let result = self.hash_root_inner(routing, root);",
+        "let nested_finish = self.finish_nested_operation();",
+        "self.clear_nested_operation();",
+        "PersistentMapRejection::CyclicNestedMapGraph",
+        "entry_from_checkpoint(location.checkpoint)",
+    ] {
+        assert!(
+            nested_semantics.contains(required),
+            "nested semantic workspace retains {required}"
+        );
+    }
+    for forbidden in [
+        "compare_store_exact(",
+        "materialize_beam_key_order(",
+        "external_lease_census(",
+        "cursor_from_checkpoint(",
+        "Arc::new_cyclic",
+        "Weak<",
+        "unsafe",
+        "cache",
+    ] {
+        assert!(
+            !nested_semantics.contains(forbidden),
+            "nested semantic workspace must not acquire {forbidden}"
+        );
+    }
+    assert_eq!(
+        production
+            .matches("PersistentMapRejection::CyclicNestedMapGraph")
+            .count(),
+        3
+    );
+
+    let census_core = production
+        .split_once("impl PersistentMapObservation")
+        .map(|(_, tail)| tail)
+        .expect("one shared transitive Store census core");
+    for required in [
+        "fn measure(store: &PersistentMapStore)",
+        "fn measure_nested_roots<'root>(",
+        "fn measure_store<'store>(",
+        "fn measure_root<'store>(",
+        "HashSet::<PersistentNestedStoreIdentity>::new()",
+        "HashSet::<super::UniqueFragmentIdentity>::new()",
+        "HashSet::<OtpHamtAllocationIdentity>::new()",
+        "Vec::<&PersistentMapStore>::new()",
+        "events.skip_current_container();",
+        "root.retained_binary_lease_observation()",
+        "census_control_inline_bytes",
+        "physical_event_walker_inline_bytes",
+    ] {
+        assert!(
+            census_core.contains(required),
+            "census core retains {required}"
+        );
+    }
+    assert_eq!(census_core.matches("fn measure_store<'store>(").count(), 1);
+    assert_eq!(census_core.matches("fn measure_root<'store>(").count(), 1);
+    assert_eq!(
+        census_core
+            .matches("events.skip_current_container();")
+            .count(),
+        3
+    );
+    assert!(!census_core.contains("Arc::clone"));
+    assert!(!census_core.contains("clone_for_semantic_operation"));
+    assert!(!census_core.contains("cache"));
+
+    let checkpoint = kernel
+        .split_once("pub(crate) fn entry_from_checkpoint(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(crate) fn physical_events("))
+        .map(|(resolver, _)| resolver)
+        .expect("one borrow-only checkpoint resolver");
+    assert!(!checkpoint.contains("Arc::clone"));
+    assert!(!checkpoint.contains("unsafe"));
+    assert_eq!(production.matches(".entry_from_checkpoint(").count(), 1);
+
+    let physical = kernel
+        .split_once("pub(crate) struct OtpHamtAllocationIdentity")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("const _: () = {"))
+        .map(|(walker, _)| walker)
+        .expect("one borrow-only physical HAMT walker");
+    assert_eq!(
+        physical
+            .matches("pub(crate) fn skip_current_container(")
+            .count(),
+        1
+    );
+    assert!(!physical.contains("Arc::clone"));
+    assert!(!physical.contains("unsafe"));
+    assert_eq!(production.matches(".physical_events()").count(), 1);
+    assert_eq!(
+        production
+            .matches("events.skip_current_container()")
+            .count(),
+        3
+    );
+
+    let terminal_visitor = kernel
+        .split_once("enum OtpHamtConsumingItem")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(crate) struct OtpHamtMutation"))
+        .map(|(visitor, _)| visitor)
+        .expect("one private consuming HAMT visitor");
+    assert_eq!(terminal_visitor.matches("Arc::into_inner(").count(), 4);
+    for required in [
+        "SmallVec<[OtpHamtConsumingItem<K, V>; 32]>",
+        "pub(crate) fn push_map(",
+        "pub(crate) fn drain(",
+        "spill_known_payload_bytes",
+        "allocator_header_bytes: None",
+        "rss_bytes: None",
+    ] {
+        assert!(
+            terminal_visitor.contains(required),
+            "terminal visitor retains {required}"
+        );
+    }
+    for forbidden in ["Arc::try_unwrap", "unsafe", "thread_local!", "static mut"] {
+        assert!(
+            !terminal_visitor.contains(forbidden),
+            "terminal visitor must not acquire {forbidden}"
+        );
+    }
+    assert_eq!(
+        production.matches("OtpHamtConsumingVisitor::new(").count(),
+        1
+    );
+    assert_eq!(production.matches("visitor.drain(").count(), 1);
+    assert_eq!(production.matches("visitor.push_map(").count(), 1);
+    let store_drop = production
+        .split_once("impl Drop for PersistentMapStore")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn insert_hamt_allocation_identity("))
+        .map(|(drop, _)| drop)
+        .expect("one contained Store terminal");
+    assert!(store_drop.contains("catch_unwind(AssertUnwindSafe(|| drop(root)))"));
+    assert!(store_drop.contains("core::mem::forget(payload);"));
+    assert!(!store_drop.contains("resume_unwind"));
+    assert!(!terminal_visitor.contains("impl Clone for OtpHamtConsumingVisitor"));
+    assert!(!terminal_visitor.contains("pub(crate) fn entry("));
+    assert!(!terminal_visitor.contains("pub(crate) fn node("));
 
     let local_magic_projection = vm_identity
         .split_once("pub(crate) fn from_same_vm_reference(")

@@ -788,17 +788,24 @@ cohort across private persistent versions. Checked validation, deterministic
 faults, property schedules, strict-provenance Miri, UI boundaries, and exact
 64-bit layout guards cover that precursor.
 
+A separate root-only constructor consumes one same-VM Store into an opaque
+nested-map owner edge. The sibling root module may clone only that opaque edge
+for root ownership and test its VM and storage identity; only the Store module
+may borrow the Store through that edge or mint accounted semantic-operation
+clones. The detached B5 descriptor's own Store `Arc` is separate. Fragment
+FlatMap and HamtMap objects remain a distinct carrier gap.
+
 The closed admitted-universe store is now implemented beside it. One exact VM
 owns an immutable map built by the shared private 16-way OTP-shaped HAMT
 kernel and fixed DREAM-local semantic hash stream. Nodes path-copy, collisions
 exact-compare, changed-value replacement installs the whole incoming key and
 value pair, and values retire independently. The owning cursor uses a fixed
-17-frame stack and reserves no heap storage. Absent-key publication requires
-sole Fragment-backing ownership and distinct backing identity across key and
-value. Since no backing `Weak` or clone seam escapes, observing a strong count
-of one while consuming the root cannot race upward. Old versions, lookups, and
-cursors retain entries through ordinary `Arc` edges and release them exactly
-when their final handle drops.
+17-frame stack and reserves no heap storage. For Fragment roots, absent-key
+publication requires sole backing ownership and distinct backing identity
+across key and value. Since no backing `Weak` or clone seam escapes, observing
+a strong count of one while consuming a Fragment root cannot race upward. Old
+versions, lookups, and cursors retain entries through ordinary `Arc` edges and
+release them exactly when their final handle drops.
 
 One private semantic-source seam exposes a root, borrowed object-header
 metadata, and indexed value projection. Its reusable fallible workspace
@@ -819,8 +826,15 @@ module, name, export,
 arity, every canonical field-name atom in definition order, then every value,
 matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
 indexed metadata and value access stays O(1) without a cache or another owner.
+Direct nested Stores use map rank, representation-independent hash and exact
+equality, then size, every sorted key, and every corresponding value order.
+One operation-scoped iterative engine discovers the immutable Store DAG,
+prepares every key schedule once, and never recursively calls whole-Store hash
+or comparison. It reports and unconditionally clears every transient Store
+edge and workspace buffer. Bulk preparation reserves the complete two-key
+nested graph union before disabling semantic growth.
 Ordinary external identity provenance remains unrepresentable, external
-MagicRef provenance rejects, and foreign-VM Fragment roots reject before
+MagicRef provenance rejects, and foreign-VM roots reject before
 semantic work. The current-`Term` and scoped-execution production adapters and
 the remaining deferred families remain open. This does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
@@ -833,18 +847,20 @@ clones every sorted key and value root exactly once after all four vector
 reserves and the complete sort succeed. The result contains only root pairs;
 the store retains no order schedule or cache and its bounded default cursor is
 unchanged. Its report names retained row length and capacity, the 24-byte
-vector control, 64-byte row payload, root and Fragment or portable-atom edges,
+vector control, 80-byte row payload, root and Fragment, nested-Store, or
+portable-atom edges,
 requested Fragment bytes, the two root-clone operations per row, semantic
 comparisons and work, and the transient reference, index, merge-scratch, and
 workspace peaks. Clone operations split exactly into one key and one value per
-row, then into Fragment, portable-atom, and inert-immediate edges. Allocator
+row, then into Fragment, nested-Store, portable-atom, and inert-immediate edges.
+Allocator
 headers, hash-table bucket storage, and RSS stay explicitly unavailable.
 Faults at every reserve, semantic workspace growth, and every partial root
 clone leave the immutable store and its owners unchanged. Materialized roots
 outlive replacement, removal, and source-store retirement, then retire when
 the caller drops the result. This closes no public ordered-map surface,
-external-identity family, nested-map family, deterministic ETF path, or
-production holder.
+external-identity family, Fragment-contained map carrier, deterministic ETF
+path, or production holder.
 
 The same borrowed-order authority also serves one private VM-scoped exact
 whole-Store comparator. A foreign right Store rejects before length
@@ -860,10 +876,11 @@ unavailable.
 This implements DREAM's exact admitted-universe map total order under the
 pinned OTP 29 size, sorted-keys, then values operator law. It does not expose a
 public comparator or reproduce OTP exact-mode `cmp_term/2`'s flat-map
-atom-index shortcut, and it closes no nested-map, arithmetic-order, ETF,
-formatting, public-hash, or cross-VM boundary.
+atom-index shortcut, and it closes no Fragment-contained map, arithmetic-order,
+ETF, formatting, public-hash, or cross-VM boundary.
 
-The 64-bit store evidence pins 72-byte direct-root entries, 16-byte children,
+The 64-bit store evidence pins 40-byte roots, 88-byte direct-root entries,
+16-byte children,
 a 24-byte store, and a 584-byte owning cursor. Observations split
 HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
 reports visit counts, peak task, digest, memo, equality-stack and equality-set
@@ -879,9 +896,11 @@ Fresh bulk construction computes an explicit comparison bound from selected
 keys only. Fewer than two selected keys require no pair workspace. Otherwise,
 for distinct selected keys i and j with object counts Ni and Nj and maximum
 object arities Ai and Aj, it takes the maximum Ni times Nj pair visits and one
-plus the maximum Ni times Nj times min(Ai, Aj) task slots. Values and duplicate
-losers are excluded. A 64 MiB ceiling covers only the known payload of those
-pair-visit and task workspaces; exceeding it returns typed
+plus the maximum Ni times Nj times min(Ai, Aj) task slots. Direct nested-map
+signatures additionally bound the complete two-key union of Store, entry,
+dependency, ordered-index, hash, and pair workspace before growth is disabled.
+Values and duplicate losers are excluded. A 64 MiB ceiling covers only the
+known payload of those prepared workspaces; exceeding it returns typed
 `SemanticWorkspaceLimit` before candidate owner allocation. Hash-table
 buckets, control bytes, allocator headers, and spare capacity remain
 unavailable, so the ceiling is neither an RSS nor a total-allocation claim.
@@ -906,9 +925,15 @@ allocation. Binary and BitBinary roots use one manifest-joined bit-only
 semantic view. The Store census includes all
 leases retained by each complete Fragment manifest, even when the selected
 root is another admitted family, and sums per-lease retained words before
-aggregation. It carries no generation policy. Traversal-bound validation calls
-the same fallible census but contributes no charge; the reachable trace folds
-the neutral totals once under the descriptor's Young or Old generation. One
+aggregation. One iterative authority deduplicates Store identity, physical HAMT
+allocation identity, and Fragment backing identity across the nested Store DAG,
+while independent manifests over one payload remain distinct leases. Its
+detached report separates three identity-table controls, the borrowed Store
+worklist control, capacity-backed payload, and the physical walker. Hash-table
+bucket and control allocation, allocator headers, and RSS remain unavailable.
+The census carries no generation policy. Traversal-bound validation calls the
+same fallible census but contributes no charge; the reachable trace folds the
+neutral totals once under the descriptor's Young or Old generation. One
 reachable descriptor alias charges once, while distinct descriptors over the
 same Store charge separately. Raw B5 requested bytes remain separate from the
 descriptor's one store allocation and `Arc` edge.
@@ -923,10 +948,13 @@ contain direct roots of these forms:
 ```text
 PersistentRoot::Inline(PortableImmediate)
 PersistentRoot::FragmentRoot(SharedFragmentRoot)
+PersistentRoot::NestedMap(PersistentNestedStoreEdge)
 ```
 
-Only portable small integers, atoms, and nil use `Inline`; the interpreter
-non-value and every compound or boxed value use a Fragment root. A key and its
+Only portable small integers, atoms, and nil use `Inline`; admitted compound or
+boxed Fragment objects use a Fragment root, while a direct nested Store uses
+the opaque `NestedMap` arm. Fragment-contained FlatMap and HamtMap objects still
+lack a carrier. A key and its
 independently replaceable value cannot share one Fragment backing: retaining
 the key after an update must not retain
 the old value graph or its manifest. A multi-root Fragment is permitted only
@@ -944,8 +972,10 @@ tests. `exact map-key equality` is its
 named key operation and always means `=:=`. Numeric types remain distinct,
 positive and negative float zero remain distinct by bits, compound keys recurse
 exactly, and nonfinite floats fail store admission. Nested map equality, hash,
-and ordering do not depend on flat-map versus HAMT representation or insertion
-order. Valid DAG sharing remains valid; malformed cycles are rejected.
+and ordering do not depend on HAMT topology or insertion order. Valid DAG
+sharing remains valid. Safe immutable consuming construction cannot form a
+cycle; the private iterative engine rejects a synthetic or corrupt `Visiting`
+state instead of recursing.
 
 The internal routing hash is local to the VM or store. Exact-equal keys hash
 equally, numeric type and signed-zero bits participate, nested map hashing is
@@ -1988,7 +2018,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, Store-retained order schedules, snapshots and caches, and recursive detachment when exact map-key equality, private admitted-universe whole-Store ordering, routing, public hashes, duplicate policies, updates, reads, cursors, nested maps, and cross-VM rebuilding pass |
+| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with immediate, Fragment, or direct same-VM nested-Store roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, snapshots, caches, and recursive detachment when the Fragment-contained map carrier, public hashes and ordering, duplicate policies, attached reads, production holders, and cross-VM rebuilding pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
@@ -2199,7 +2229,7 @@ packet reruns applicable rows against this safe production oracle.
 | RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5; the rejected implementation and tournament scaffolding are deleted. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
-| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
+| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, Fragment-contained map rejection, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store-edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, any 5c-selected attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |

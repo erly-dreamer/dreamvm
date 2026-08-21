@@ -5,17 +5,21 @@
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
 //! floats, canonical bignums, legacy resources, ordinary VM-local identities,
 //! manifest-joined local MagicRef numeric shells, and validated binary or bit
-//! binary windows from one exact VM.
-//! Immutable HAMT nodes path-copy across versions while each semantic key and
-//! value remains one independently retireable Fragment cohort.
+//! binary windows from one exact VM. A consuming same-VM constructor also
+//! admits a direct nested Store root; Fragment-contained map objects remain a
+//! typed carrier gap.
+//! Immutable HAMT nodes path-copy across versions while each compound key or
+//! value retains an independently retireable Fragment cohort or nested Store
+//! edge.
 
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::hash::{Hash, Hasher};
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, size_of, size_of_val};
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -29,7 +33,8 @@ use crate::VmIdentityDomain;
 use crate::atom_registry;
 use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
-    MapKeyHasher64, OtpHamtCursor, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, PreplannedRow,
+    MapKeyHasher64, OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursor,
+    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, PreplannedRow,
     ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
@@ -65,7 +70,9 @@ impl FixedMapKeyState {
 /// This enum carries no term or owner. Its exhaustive match keeps the admitted
 /// universe explicit without depending on the temporary legacy family bridge.
 /// `MagicRef` names the real term family; the live manifest projection still
-/// rejects external identity provenance before semantic work.
+/// rejects external identity provenance before semantic work. FlatMap and
+/// HamtMap here describe Fragment-contained term objects, not the separately
+/// admitted direct nested Store root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapTermFamily {
     Small,
@@ -127,7 +134,7 @@ enum PersistentMapFamilyAdmission {
 enum PersistentMapDeferredFamily {
     InternalSentinel,
     CallableLease,
-    NestedMapSemanticKernel,
+    FragmentMapCarrier,
     MatchCursorLease,
 }
 
@@ -155,9 +162,7 @@ const fn persistent_map_family_admission(
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::CallableLease)
         }
         PersistentMapTermFamily::FlatMap | PersistentMapTermFamily::HamtMap => {
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::NestedMapSemanticKernel,
-            )
+            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::FragmentMapCarrier)
         }
         PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {
             PersistentMapFamilyAdmission::FragmentScalar
@@ -172,7 +177,7 @@ const fn persistent_map_family_admission(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapRejection {
     ForeignStoreScope,
-    ForeignFragmentRoot,
+    ForeignRoot,
     ExternalIdentityProvenance,
     InvalidFragmentRoot,
     InvalidFragmentProjection,
@@ -184,6 +189,7 @@ pub(super) enum PersistentMapRejection {
         index: u32,
     },
     CyclicFragmentGraph,
+    CyclicNestedMapGraph,
     SharedFragmentCohort {
         strong_count: usize,
     },
@@ -197,6 +203,11 @@ pub(super) enum PersistentMapRejection {
     SemanticWorkspaceLimit {
         required_pair_visits: usize,
         required_task_slots: usize,
+        required_nested_store_slots: usize,
+        required_nested_entry_slots: usize,
+        required_nested_dependency_slots: usize,
+        required_nested_pair_visits: usize,
+        required_nested_task_slots: usize,
         required_known_payload_bytes: usize,
         configured_known_payload_bytes: usize,
     },
@@ -217,9 +228,7 @@ impl fmt::Display for PersistentMapRejection {
             Self::ForeignStoreScope => {
                 formatter.write_str("persistent map scope belongs to another VM")
             }
-            Self::ForeignFragmentRoot => {
-                formatter.write_str("persistent root belongs to another VM")
-            }
+            Self::ForeignRoot => formatter.write_str("persistent root belongs to another VM"),
             Self::ExternalIdentityProvenance => {
                 formatter.write_str("persistent MagicRef carries external identity provenance")
             }
@@ -244,6 +253,9 @@ impl fmt::Display for PersistentMapRejection {
                 "Fragment atom index {index} is absent from the canonical registry"
             ),
             Self::CyclicFragmentGraph => formatter.write_str("persistent Fragment graph is cyclic"),
+            Self::CyclicNestedMapGraph => {
+                formatter.write_str("persistent nested Store graph is cyclic")
+            }
             Self::SharedFragmentCohort { strong_count } => write!(
                 formatter,
                 "persistent Fragment cohort has {strong_count} strong owners"
@@ -263,13 +275,23 @@ impl fmt::Display for PersistentMapRejection {
             Self::SemanticWorkspaceLimit {
                 required_pair_visits,
                 required_task_slots,
+                required_nested_store_slots,
+                required_nested_entry_slots,
+                required_nested_dependency_slots,
+                required_nested_pair_visits,
+                required_nested_task_slots,
                 required_known_payload_bytes,
                 configured_known_payload_bytes,
             } => write!(
                 formatter,
                 "persistent map semantic workspace requires {required_pair_visits} pair visits, \
-                 {required_task_slots} task slots, and {required_known_payload_bytes} known payload \
-                 bytes, above the {configured_known_payload_bytes}-byte limit"
+                 {required_task_slots} task slots, {required_nested_store_slots} nested Store \
+                 slots, {required_nested_entry_slots} nested entry slots, \
+                 {required_nested_dependency_slots} nested dependency slots, \
+                 {required_nested_pair_visits} nested pair visits, \
+                 {required_nested_task_slots} nested task slots, and \
+                 {required_known_payload_bytes} known payload bytes, above the \
+                 {configured_known_payload_bytes}-byte limit"
             ),
             Self::SemanticContract { message } => {
                 write!(
@@ -313,6 +335,9 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapFault {
     BeforeExternalLeaseObservation,
+    BeforeTransitiveCensusReserve {
+        ordinal: usize,
+    },
     BeforeKernelMutation,
     BeforeOrderedMaterializationReserve {
         ordinal: usize,
@@ -447,6 +472,25 @@ struct SemanticWork {
     equality_stack_capacity: u64,
     equality_seen_peak_len: u64,
     equality_seen_capacity: u64,
+    nested_store_edge_clone_operations: u64,
+    nested_store_edge_peak: u64,
+    nested_store_edge_capacity: u64,
+    nested_store_index_capacity: u64,
+    nested_order_capacity: u64,
+    nested_dependency_range_capacity: u64,
+    nested_dependency_capacity: u64,
+    nested_visit_state_capacity: u64,
+    nested_dfs_stack_capacity: u64,
+    nested_postorder_capacity: u64,
+    nested_entry_checkpoint_capacity: u64,
+    nested_order_index_capacity: u64,
+    nested_current_order_capacity: u64,
+    nested_sort_scratch_capacity: u64,
+    nested_hash_task_capacity: u64,
+    nested_hash_digest_capacity: u64,
+    nested_hash_memo_capacity: u64,
+    nested_pair_task_capacity: u64,
+    nested_pair_seen_capacity: u64,
     scratch_peak_known_payload_bytes: u64,
     hash_table_bucket_layout_unavailable: bool,
     allocator_header_bytes_unavailable: bool,
@@ -489,6 +533,62 @@ impl SemanticWork {
             equality_seen_capacity: self
                 .equality_seen_capacity
                 .max(other.equality_seen_capacity),
+            nested_store_edge_clone_operations: self
+                .nested_store_edge_clone_operations
+                .checked_add(other.nested_store_edge_clone_operations)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            nested_store_edge_peak: self
+                .nested_store_edge_peak
+                .max(other.nested_store_edge_peak),
+            nested_store_edge_capacity: self
+                .nested_store_edge_capacity
+                .max(other.nested_store_edge_capacity),
+            nested_store_index_capacity: self
+                .nested_store_index_capacity
+                .max(other.nested_store_index_capacity),
+            nested_order_capacity: self.nested_order_capacity.max(other.nested_order_capacity),
+            nested_dependency_range_capacity: self
+                .nested_dependency_range_capacity
+                .max(other.nested_dependency_range_capacity),
+            nested_dependency_capacity: self
+                .nested_dependency_capacity
+                .max(other.nested_dependency_capacity),
+            nested_visit_state_capacity: self
+                .nested_visit_state_capacity
+                .max(other.nested_visit_state_capacity),
+            nested_dfs_stack_capacity: self
+                .nested_dfs_stack_capacity
+                .max(other.nested_dfs_stack_capacity),
+            nested_postorder_capacity: self
+                .nested_postorder_capacity
+                .max(other.nested_postorder_capacity),
+            nested_entry_checkpoint_capacity: self
+                .nested_entry_checkpoint_capacity
+                .max(other.nested_entry_checkpoint_capacity),
+            nested_order_index_capacity: self
+                .nested_order_index_capacity
+                .max(other.nested_order_index_capacity),
+            nested_current_order_capacity: self
+                .nested_current_order_capacity
+                .max(other.nested_current_order_capacity),
+            nested_sort_scratch_capacity: self
+                .nested_sort_scratch_capacity
+                .max(other.nested_sort_scratch_capacity),
+            nested_hash_task_capacity: self
+                .nested_hash_task_capacity
+                .max(other.nested_hash_task_capacity),
+            nested_hash_digest_capacity: self
+                .nested_hash_digest_capacity
+                .max(other.nested_hash_digest_capacity),
+            nested_hash_memo_capacity: self
+                .nested_hash_memo_capacity
+                .max(other.nested_hash_memo_capacity),
+            nested_pair_task_capacity: self
+                .nested_pair_task_capacity
+                .max(other.nested_pair_task_capacity),
+            nested_pair_seen_capacity: self
+                .nested_pair_seen_capacity
+                .max(other.nested_pair_seen_capacity),
             scratch_peak_known_payload_bytes: self
                 .scratch_peak_known_payload_bytes
                 .max(other.scratch_peak_known_payload_bytes),
@@ -1005,6 +1105,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     backing,
                     root: resolved,
                 }
+            }
+            PersistentRootProjection::NestedMap => {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
         };
         Ok(Self {
@@ -1986,12 +2089,102 @@ enum PersistentPairTask {
     Finish(ResolvedFragmentRoot, ResolvedFragmentRoot),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NestedRootSide {
+    Key,
+    Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NestedRootLocation {
+    store: usize,
+    checkpoint: OtpHamtCursorCheckpoint,
+    side: NestedRootSide,
+}
+
+#[derive(Clone, Copy)]
+struct NestedMapOrder {
+    checkpoint_start: usize,
+    order_start: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct NestedDependencyRange {
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedVisitState {
+    Unseen,
+    Visiting,
+    Done,
+}
+
+#[derive(Clone, Copy)]
+struct NestedDfsFrame {
+    store: usize,
+    next_dependency: usize,
+}
+
+#[derive(Clone, Copy)]
+enum NestedHashTask {
+    Root(NestedRootLocation),
+    Map(usize),
+    Finish {
+        store: usize,
+        first_digest: usize,
+        child_count: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum NestedPairTask {
+    Roots(NestedRootLocation, NestedRootLocation),
+    Maps(usize, usize),
+    Pairs {
+        left: usize,
+        right: usize,
+        index: usize,
+        values: bool,
+    },
+    Finish(usize, usize),
+}
+
+enum NestedRootComparison {
+    Ordering(Ordering),
+    Maps(usize, usize),
+}
+
 struct PersistentSemanticWorkspace {
     hash_tasks: Vec<HashTask<ResolvedFragmentRoot>>,
     hash_digests: Vec<u64>,
     hash_memo: SemanticTable<ResolvedFragmentRoot, HashMemo>,
     pair_tasks: Vec<PersistentPairTask>,
     pair_seen: SemanticTable<(ResolvedFragmentRoot, ResolvedFragmentRoot), EqualityVisit>,
+    nested_stores: Vec<PersistentNestedStoreEdge>,
+    nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
+    nested_orders: Vec<Option<NestedMapOrder>>,
+    nested_dependency_ranges: Vec<NestedDependencyRange>,
+    nested_dependencies: Vec<usize>,
+    nested_visit_states: Vec<NestedVisitState>,
+    nested_dfs_stack: Vec<NestedDfsFrame>,
+    nested_postorder: Vec<usize>,
+    nested_entry_checkpoints: Vec<OtpHamtCursorCheckpoint>,
+    nested_order_indices: Vec<usize>,
+    nested_current_order: Vec<usize>,
+    nested_sort_scratch: Vec<usize>,
+    nested_hash_tasks: Vec<NestedHashTask>,
+    nested_hash_digests: Vec<u64>,
+    nested_hash_memo: SemanticTable<usize, HashMemo>,
+    nested_pair_tasks: Vec<NestedPairTask>,
+    nested_pair_seen: SemanticTable<(usize, usize), EqualityVisit>,
+    nested_store_edge_clone_operations: u64,
+    nested_store_edge_peak: usize,
+    nested_operation_active: bool,
+    nested_operation_child_scratch_peak: u64,
+    non_nested_scratch_peak: u64,
     accumulated: SemanticWork,
     allow_growth: bool,
 }
@@ -2000,6 +2193,20 @@ struct PersistentSemanticWorkspace {
 struct SemanticRootSignature {
     object_count: usize,
     max_object_arity: usize,
+    nested_store_count: usize,
+    nested_entry_count: usize,
+    nested_dependency_count: usize,
+    max_nested_map_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NestedSemanticBounds {
+    store_count: usize,
+    entry_count: usize,
+    dependency_count: usize,
+    max_map_len: usize,
+    pair_task_count: usize,
+    pair_seen_count: usize,
 }
 
 impl Default for PersistentSemanticWorkspace {
@@ -2010,6 +2217,28 @@ impl Default for PersistentSemanticWorkspace {
             hash_memo: SemanticTable::default(),
             pair_tasks: Vec::new(),
             pair_seen: SemanticTable::default(),
+            nested_stores: Vec::new(),
+            nested_store_indices: SemanticTable::default(),
+            nested_orders: Vec::new(),
+            nested_dependency_ranges: Vec::new(),
+            nested_dependencies: Vec::new(),
+            nested_visit_states: Vec::new(),
+            nested_dfs_stack: Vec::new(),
+            nested_postorder: Vec::new(),
+            nested_entry_checkpoints: Vec::new(),
+            nested_order_indices: Vec::new(),
+            nested_current_order: Vec::new(),
+            nested_sort_scratch: Vec::new(),
+            nested_hash_tasks: Vec::new(),
+            nested_hash_digests: Vec::new(),
+            nested_hash_memo: SemanticTable::default(),
+            nested_pair_tasks: Vec::new(),
+            nested_pair_seen: SemanticTable::default(),
+            nested_store_edge_clone_operations: 0,
+            nested_store_edge_peak: 0,
+            nested_operation_active: false,
+            nested_operation_child_scratch_peak: 0,
+            non_nested_scratch_peak: 0,
             accumulated: SemanticWork::default(),
             allow_growth: true,
         }
@@ -2031,9 +2260,7 @@ impl PersistentSemanticWorkspace {
             return Ok(());
         }
         if !allow_growth {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "bulk semantic vector workspace was underprepared",
-            });
+            return Err(PersistentMapRejection::SemanticContract { message: stage });
         }
         semantic_reserve_attempt(stage)?;
         values
@@ -2055,9 +2282,7 @@ impl PersistentSemanticWorkspace {
             return Ok(());
         }
         if !allow_growth {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "bulk semantic table workspace was underprepared",
-            });
+            return Err(PersistentMapRejection::SemanticContract { message: stage });
         }
         semantic_reserve_attempt(stage)?;
         table
@@ -2066,6 +2291,15 @@ impl PersistentSemanticWorkspace {
     }
 
     fn record(&mut self, work: SemanticWork) -> Result<(), PersistentMapRejection> {
+        if self.nested_operation_active {
+            self.nested_operation_child_scratch_peak = self
+                .nested_operation_child_scratch_peak
+                .max(work.scratch_peak_known_payload_bytes);
+        } else {
+            self.non_nested_scratch_peak = self
+                .non_nested_scratch_peak
+                .max(work.scratch_peak_known_payload_bytes);
+        }
         self.accumulated = self.accumulated.checked_add(work)?;
         Ok(())
     }
@@ -2074,10 +2308,81 @@ impl PersistentSemanticWorkspace {
         self.accumulated
     }
 
+    fn bulk_latched_known_payload_bytes(&self) -> Result<usize, PersistentMapRejection> {
+        let mut bytes = 0_usize;
+        for (capacity, element_bytes) in [
+            (
+                self.pair_seen.capacity(),
+                size_of::<((ResolvedFragmentRoot, ResolvedFragmentRoot), EqualityVisit)>(),
+            ),
+            (self.pair_tasks.capacity(), size_of::<PersistentPairTask>()),
+            (
+                self.nested_stores.capacity(),
+                size_of::<PersistentNestedStoreEdge>(),
+            ),
+            (
+                self.nested_store_indices.capacity(),
+                size_of::<(PersistentNestedStoreIdentity, usize)>(),
+            ),
+            (
+                self.nested_orders.capacity(),
+                size_of::<Option<NestedMapOrder>>(),
+            ),
+            (
+                self.nested_dependency_ranges.capacity(),
+                size_of::<NestedDependencyRange>(),
+            ),
+            (self.nested_dependencies.capacity(), size_of::<usize>()),
+            (
+                self.nested_visit_states.capacity(),
+                size_of::<NestedVisitState>(),
+            ),
+            (
+                self.nested_dfs_stack.capacity(),
+                size_of::<NestedDfsFrame>(),
+            ),
+            (self.nested_postorder.capacity(), size_of::<usize>()),
+            (
+                self.nested_entry_checkpoints.capacity(),
+                size_of::<OtpHamtCursorCheckpoint>(),
+            ),
+            (self.nested_order_indices.capacity(), size_of::<usize>()),
+            (self.nested_current_order.capacity(), size_of::<usize>()),
+            (self.nested_sort_scratch.capacity(), size_of::<usize>()),
+            (
+                self.nested_hash_tasks.capacity(),
+                size_of::<NestedHashTask>(),
+            ),
+            (self.nested_hash_digests.capacity(), size_of::<u64>()),
+            (
+                self.nested_hash_memo.capacity(),
+                size_of::<(usize, HashMemo)>(),
+            ),
+            (
+                self.nested_pair_tasks.capacity(),
+                size_of::<NestedPairTask>(),
+            ),
+            (
+                self.nested_pair_seen.capacity(),
+                size_of::<((usize, usize), EqualityVisit)>(),
+            ),
+        ] {
+            bytes = bytes
+                .checked_add(
+                    capacity
+                        .checked_mul(element_bytes)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        }
+        Ok(bytes)
+    }
+
     fn finish_bulk_preparation(
         &mut self,
         pair_seen_bound: usize,
         pair_task_bound: usize,
+        nested: NestedSemanticBounds,
         configured_known_payload_bytes: usize,
     ) -> Result<(), PersistentMapRejection> {
         if !self.hash_tasks.is_empty()
@@ -2085,6 +2390,23 @@ impl PersistentSemanticWorkspace {
             || !self.hash_memo.is_empty()
             || !self.pair_tasks.is_empty()
             || !self.pair_seen.is_empty()
+            || !self.nested_stores.is_empty()
+            || !self.nested_store_indices.is_empty()
+            || !self.nested_orders.is_empty()
+            || !self.nested_dependency_ranges.is_empty()
+            || !self.nested_dependencies.is_empty()
+            || !self.nested_visit_states.is_empty()
+            || !self.nested_dfs_stack.is_empty()
+            || !self.nested_postorder.is_empty()
+            || !self.nested_entry_checkpoints.is_empty()
+            || !self.nested_order_indices.is_empty()
+            || !self.nested_current_order.is_empty()
+            || !self.nested_sort_scratch.is_empty()
+            || !self.nested_hash_tasks.is_empty()
+            || !self.nested_hash_digests.is_empty()
+            || !self.nested_hash_memo.is_empty()
+            || !self.nested_pair_tasks.is_empty()
+            || !self.nested_pair_seen.is_empty()
         {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "bulk semantic workspace was not reset before latching",
@@ -2095,21 +2417,161 @@ impl PersistentSemanticWorkspace {
         self.hash_memo.clear();
         self.pair_tasks.clear();
         self.pair_seen.clear();
-        let required_known_payload_bytes = pair_seen_bound
+        self.clear_nested_operation();
+
+        let nested_hash_task_bound = if nested.store_count == 0 {
+            0
+        } else {
+            nested
+                .entry_count
+                .checked_mul(2)
+                .and_then(|count| count.checked_add(nested.store_count))
+                .and_then(|count| count.checked_add(1))
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        };
+        let nested_hash_digest_bound = if nested.store_count == 0 {
+            0
+        } else {
+            nested
+                .entry_count
+                .checked_mul(2)
+                .and_then(|count| count.checked_add(1))
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        };
+        let retained_pair_seen_slots = pair_seen_bound.max(self.pair_seen.capacity());
+        let retained_pair_task_slots = pair_task_bound.max(self.pair_tasks.capacity());
+        let retained_nested_store_slots = nested.store_count.max(
+            self.nested_stores
+                .capacity()
+                .max(self.nested_store_indices.capacity())
+                .max(self.nested_orders.capacity())
+                .max(self.nested_dependency_ranges.capacity())
+                .max(self.nested_visit_states.capacity())
+                .max(self.nested_dfs_stack.capacity())
+                .max(self.nested_postorder.capacity())
+                .max(self.nested_hash_memo.capacity()),
+        );
+        let retained_nested_entry_slots = nested.entry_count.max(
+            self.nested_entry_checkpoints
+                .capacity()
+                .max(self.nested_order_indices.capacity()),
+        );
+        let retained_nested_dependency_slots = nested
+            .dependency_count
+            .max(self.nested_dependencies.capacity());
+        let retained_nested_pair_visits =
+            nested.pair_seen_count.max(self.nested_pair_seen.capacity());
+        let retained_nested_task_slots = nested
+            .pair_task_count
+            .max(nested_hash_task_bound)
+            .max(self.nested_pair_tasks.capacity())
+            .max(self.nested_hash_tasks.capacity());
+        let mut required_known_payload_bytes = retained_pair_seen_slots
             .checked_mul(size_of::<(
                 (ResolvedFragmentRoot, ResolvedFragmentRoot),
                 EqualityVisit,
             )>())
             .and_then(|bytes| {
-                pair_task_bound
+                retained_pair_task_slots
                     .checked_mul(size_of::<PersistentPairTask>())
                     .and_then(|tasks| bytes.checked_add(tasks))
             })
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        for (count, element_bytes) in [
+            (
+                nested.store_count.max(self.nested_stores.capacity()),
+                size_of::<PersistentNestedStoreEdge>(),
+            ),
+            (
+                nested.store_count.max(self.nested_store_indices.capacity()),
+                size_of::<(PersistentNestedStoreIdentity, usize)>(),
+            ),
+            (
+                nested.store_count.max(self.nested_orders.capacity()),
+                size_of::<Option<NestedMapOrder>>(),
+            ),
+            (
+                nested
+                    .store_count
+                    .max(self.nested_dependency_ranges.capacity()),
+                size_of::<NestedDependencyRange>(),
+            ),
+            (
+                nested
+                    .dependency_count
+                    .max(self.nested_dependencies.capacity()),
+                size_of::<usize>(),
+            ),
+            (
+                nested.store_count.max(self.nested_visit_states.capacity()),
+                size_of::<NestedVisitState>(),
+            ),
+            (
+                nested.store_count.max(self.nested_dfs_stack.capacity()),
+                size_of::<NestedDfsFrame>(),
+            ),
+            (
+                nested.store_count.max(self.nested_postorder.capacity()),
+                size_of::<usize>(),
+            ),
+            (
+                nested
+                    .entry_count
+                    .max(self.nested_entry_checkpoints.capacity()),
+                size_of::<OtpHamtCursorCheckpoint>(),
+            ),
+            (
+                nested.entry_count.max(self.nested_order_indices.capacity()),
+                size_of::<usize>(),
+            ),
+            (
+                nested.max_map_len.max(self.nested_current_order.capacity()),
+                size_of::<usize>(),
+            ),
+            (
+                nested.max_map_len.max(self.nested_sort_scratch.capacity()),
+                size_of::<usize>(),
+            ),
+            (
+                nested_hash_task_bound.max(self.nested_hash_tasks.capacity()),
+                size_of::<NestedHashTask>(),
+            ),
+            (
+                nested_hash_digest_bound.max(self.nested_hash_digests.capacity()),
+                size_of::<u64>(),
+            ),
+            (
+                nested.store_count.max(self.nested_hash_memo.capacity()),
+                size_of::<(usize, HashMemo)>(),
+            ),
+            (
+                nested
+                    .pair_task_count
+                    .max(self.nested_pair_tasks.capacity()),
+                size_of::<NestedPairTask>(),
+            ),
+            (
+                nested.pair_seen_count.max(self.nested_pair_seen.capacity()),
+                size_of::<((usize, usize), EqualityVisit)>(),
+            ),
+        ] {
+            required_known_payload_bytes = required_known_payload_bytes
+                .checked_add(
+                    count
+                        .checked_mul(element_bytes)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        }
         if required_known_payload_bytes > configured_known_payload_bytes {
             return Err(PersistentMapRejection::SemanticWorkspaceLimit {
-                required_pair_visits: pair_seen_bound,
-                required_task_slots: pair_task_bound,
+                required_pair_visits: retained_pair_seen_slots,
+                required_task_slots: retained_pair_task_slots,
+                required_nested_store_slots: retained_nested_store_slots,
+                required_nested_entry_slots: retained_nested_entry_slots,
+                required_nested_dependency_slots: retained_nested_dependency_slots,
+                required_nested_pair_visits: retained_nested_pair_visits,
+                required_nested_task_slots: retained_nested_task_slots,
                 required_known_payload_bytes,
                 configured_known_payload_bytes,
             });
@@ -2134,6 +2596,137 @@ impl PersistentSemanticWorkspace {
             true,
             "persistent bulk semantic pair visits",
         )?;
+        Self::reserve_vec(
+            &mut self.nested_stores,
+            nested.store_count,
+            true,
+            "persistent nested semantic Store edges",
+        )?;
+        Self::reserve_table(
+            &mut self.nested_store_indices,
+            nested.store_count,
+            true,
+            "persistent nested semantic Store identity index",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_orders,
+            nested.store_count,
+            true,
+            "persistent nested semantic map plans",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_dependency_ranges,
+            nested.store_count,
+            true,
+            "persistent nested semantic dependency ranges",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_dependencies,
+            nested.dependency_count,
+            true,
+            "persistent nested semantic dependencies",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_visit_states,
+            nested.store_count,
+            true,
+            "persistent nested semantic visit states",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_dfs_stack,
+            nested.store_count,
+            true,
+            "persistent nested semantic DFS stack",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_postorder,
+            nested.store_count,
+            true,
+            "persistent nested semantic postorder",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_entry_checkpoints,
+            nested.entry_count,
+            true,
+            "persistent nested semantic entry checkpoints",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_order_indices,
+            nested.entry_count,
+            true,
+            "persistent nested semantic ordered indices",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_current_order,
+            nested.max_map_len,
+            true,
+            "persistent nested semantic current order",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_sort_scratch,
+            nested.max_map_len,
+            true,
+            "persistent nested semantic sort scratch",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_hash_tasks,
+            nested_hash_task_bound,
+            true,
+            "persistent nested semantic hash tasks",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_hash_digests,
+            nested_hash_digest_bound,
+            true,
+            "persistent nested semantic hash digests",
+        )?;
+        Self::reserve_table(
+            &mut self.nested_hash_memo,
+            nested.store_count,
+            true,
+            "persistent nested semantic hash memo",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_pair_tasks,
+            nested.pair_task_count,
+            true,
+            "persistent nested semantic compare tasks",
+        )?;
+        Self::reserve_table(
+            &mut self.nested_pair_seen,
+            nested.pair_seen_count,
+            true,
+            "persistent nested semantic compare visits",
+        )?;
+        let actual_known_payload_bytes = self.bulk_latched_known_payload_bytes()?;
+        if actual_known_payload_bytes > configured_known_payload_bytes {
+            return Err(PersistentMapRejection::SemanticWorkspaceLimit {
+                required_pair_visits: self.pair_seen.capacity(),
+                required_task_slots: self.pair_tasks.capacity(),
+                required_nested_store_slots: self
+                    .nested_stores
+                    .capacity()
+                    .max(self.nested_store_indices.capacity())
+                    .max(self.nested_orders.capacity())
+                    .max(self.nested_dependency_ranges.capacity())
+                    .max(self.nested_visit_states.capacity())
+                    .max(self.nested_dfs_stack.capacity())
+                    .max(self.nested_postorder.capacity())
+                    .max(self.nested_hash_memo.capacity()),
+                required_nested_entry_slots: self
+                    .nested_entry_checkpoints
+                    .capacity()
+                    .max(self.nested_order_indices.capacity()),
+                required_nested_dependency_slots: self.nested_dependencies.capacity(),
+                required_nested_pair_visits: self.nested_pair_seen.capacity(),
+                required_nested_task_slots: self
+                    .nested_pair_tasks
+                    .capacity()
+                    .max(self.nested_hash_tasks.capacity()),
+                required_known_payload_bytes: actual_known_payload_bytes,
+                configured_known_payload_bytes,
+            });
+        }
         self.allow_growth = false;
         Ok(())
     }
@@ -2148,6 +2741,907 @@ impl PersistentSemanticWorkspace {
                 source.object_field_value(object, index)
             }
         }
+    }
+
+    fn clear_nested_operation(&mut self) {
+        self.nested_stores.clear();
+        self.nested_store_indices.clear();
+        self.nested_orders.clear();
+        self.nested_dependency_ranges.clear();
+        self.nested_dependencies.clear();
+        self.nested_visit_states.clear();
+        self.nested_dfs_stack.clear();
+        self.nested_postorder.clear();
+        self.nested_entry_checkpoints.clear();
+        self.nested_order_indices.clear();
+        self.nested_current_order.clear();
+        self.nested_sort_scratch.clear();
+        self.nested_hash_tasks.clear();
+        self.nested_hash_digests.clear();
+        self.nested_hash_memo.clear();
+        self.nested_pair_tasks.clear();
+        self.nested_pair_seen.clear();
+        self.nested_store_edge_clone_operations = 0;
+        self.nested_store_edge_peak = 0;
+        self.nested_operation_active = false;
+        self.nested_operation_child_scratch_peak = 0;
+    }
+
+    fn record_nested_edge_clone(
+        &mut self,
+        simultaneous_edges: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.nested_store_edge_clone_operations = self
+            .nested_store_edge_clone_operations
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.nested_store_edge_peak = self.nested_store_edge_peak.max(simultaneous_edges);
+        Ok(())
+    }
+
+    fn clone_registered_edge(
+        &mut self,
+        index: usize,
+        already_live_operation_edges: usize,
+    ) -> Result<PersistentNestedStoreEdge, PersistentMapRejection> {
+        let edge = self
+            .nested_stores
+            .get(index)
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic Store index is outside the registry",
+            })?
+            .clone_for_semantic_operation();
+        let simultaneous = self
+            .nested_stores
+            .len()
+            .checked_add(already_live_operation_edges)
+            .and_then(|count| count.checked_add(1))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.record_nested_edge_clone(simultaneous)?;
+        Ok(edge)
+    }
+
+    fn register_nested_edge(
+        &mut self,
+        edge: PersistentNestedStoreEdge,
+    ) -> Result<usize, PersistentMapRejection> {
+        let identity = edge.identity();
+        if let Some(index) = self.nested_store_indices.get(&identity).copied() {
+            return Ok(index);
+        }
+        Self::reserve_vec(
+            &mut self.nested_stores,
+            1,
+            self.allow_growth,
+            "persistent nested semantic Store edges",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_orders,
+            1,
+            self.allow_growth,
+            "persistent nested semantic map plans",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_visit_states,
+            1,
+            self.allow_growth,
+            "persistent nested semantic visit states",
+        )?;
+        Self::reserve_table(
+            &mut self.nested_store_indices,
+            1,
+            self.allow_growth,
+            "persistent nested semantic Store identity index",
+        )?;
+        let index = self.nested_stores.len();
+        self.nested_stores.push(edge);
+        self.nested_orders.push(None);
+        self.nested_visit_states.push(NestedVisitState::Unseen);
+        self.nested_store_indices.insert(identity, index);
+        self.nested_store_edge_peak = self.nested_store_edge_peak.max(self.nested_stores.len());
+        Ok(index)
+    }
+
+    fn register_nested_root(
+        &mut self,
+        root: &PersistentRoot,
+    ) -> Result<Option<usize>, PersistentMapRejection> {
+        let Some(source) = root.nested_store_edge() else {
+            return Ok(None);
+        };
+        self.nested_operation_active = true;
+        let edge = source.clone_for_semantic_operation();
+        let simultaneous = self
+            .nested_stores
+            .len()
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.record_nested_edge_clone(simultaneous)?;
+        self.register_nested_edge(edge).map(Some)
+    }
+
+    fn nested_store_index(
+        &mut self,
+        root: &PersistentRoot,
+    ) -> Result<Option<usize>, PersistentMapRejection> {
+        let Some(edge) = root.nested_store_edge() else {
+            return Ok(None);
+        };
+        let identity = edge.identity();
+        self.nested_store_indices
+            .get(&identity)
+            .copied()
+            .map(Some)
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic root is absent from the operation registry",
+            })
+    }
+
+    fn entry_at_nested_location(
+        edge: &PersistentNestedStoreEdge,
+        location: NestedRootLocation,
+    ) -> Result<&OtpHamtEntry<PersistentRoot, PersistentRoot>, PersistentMapRejection> {
+        edge.store()
+            .map
+            .entry_from_checkpoint(location.checkpoint)
+            .map_err(|_| PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic entry checkpoint is invalid",
+            })
+    }
+
+    fn ordered_nested_location(
+        &self,
+        store: usize,
+        index: usize,
+        side: NestedRootSide,
+    ) -> Result<NestedRootLocation, PersistentMapRejection> {
+        let plan = self.nested_orders.get(store).and_then(|plan| *plan).ok_or(
+            PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic map order is not prepared",
+            },
+        )?;
+        let physical_entry = *self
+            .nested_order_indices
+            .get(
+                plan.order_start
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic ordered entry is absent",
+            })?;
+        let checkpoint = *self
+            .nested_entry_checkpoints
+            .get(
+                plan.checkpoint_start
+                    .checked_add(physical_entry)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic entry checkpoint is absent",
+            })?;
+        Ok(NestedRootLocation {
+            store,
+            checkpoint,
+            side,
+        })
+    }
+
+    fn prepare_nested_maps(
+        &mut self,
+        roots: &[&PersistentRoot],
+    ) -> Result<(), PersistentMapRejection> {
+        for root in roots {
+            self.register_nested_root(root)?;
+        }
+        let mut scan = 0_usize;
+        while scan < self.nested_stores.len() {
+            let edge = self.clone_registered_edge(scan, 0)?;
+            Self::reserve_vec(
+                &mut self.nested_dependency_ranges,
+                1,
+                self.allow_growth,
+                "persistent nested semantic dependency ranges",
+            )?;
+            let start = self.nested_dependencies.len();
+            for entry in edge.store().map.iter() {
+                for root in [entry.key(), entry.value()] {
+                    if let Some(source) = root.nested_store_edge() {
+                        Self::reserve_vec(
+                            &mut self.nested_dependencies,
+                            1,
+                            self.allow_growth,
+                            "persistent nested semantic dependencies",
+                        )?;
+                        let child = source.clone_for_semantic_operation();
+                        let simultaneous = self
+                            .nested_stores
+                            .len()
+                            .checked_add(2)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.record_nested_edge_clone(simultaneous)?;
+                        let child = self.register_nested_edge(child)?;
+                        self.nested_dependencies.push(child);
+                    }
+                }
+            }
+            drop(edge);
+            self.nested_dependency_ranges.push(NestedDependencyRange {
+                start,
+                len: self.nested_dependencies.len() - start,
+            });
+            scan += 1;
+        }
+
+        let store_count = self.nested_stores.len();
+        Self::reserve_vec(
+            &mut self.nested_dfs_stack,
+            store_count,
+            self.allow_growth,
+            "persistent nested semantic DFS stack",
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_postorder,
+            store_count,
+            self.allow_growth,
+            "persistent nested semantic postorder",
+        )?;
+        for start in 0..store_count {
+            if self.nested_visit_states[start] != NestedVisitState::Unseen {
+                continue;
+            }
+            self.nested_visit_states[start] = NestedVisitState::Visiting;
+            self.nested_dfs_stack.push(NestedDfsFrame {
+                store: start,
+                next_dependency: 0,
+            });
+            while let Some(frame_index) = self.nested_dfs_stack.len().checked_sub(1) {
+                let frame = self.nested_dfs_stack[frame_index];
+                let range = self.nested_dependency_ranges[frame.store];
+                if frame.next_dependency < range.len {
+                    self.nested_dfs_stack[frame_index].next_dependency += 1;
+                    let child = self.nested_dependencies[range.start + frame.next_dependency];
+                    match self.nested_visit_states[child] {
+                        NestedVisitState::Unseen => {
+                            self.nested_visit_states[child] = NestedVisitState::Visiting;
+                            self.nested_dfs_stack.push(NestedDfsFrame {
+                                store: child,
+                                next_dependency: 0,
+                            });
+                        }
+                        NestedVisitState::Visiting => {
+                            return Err(PersistentMapRejection::CyclicNestedMapGraph);
+                        }
+                        NestedVisitState::Done => {}
+                    }
+                    continue;
+                }
+                self.nested_dfs_stack.pop();
+                self.nested_visit_states[frame.store] = NestedVisitState::Done;
+                self.nested_postorder.push(frame.store);
+            }
+        }
+
+        for postorder_index in 0..self.nested_postorder.len() {
+            let store_index = self.nested_postorder[postorder_index];
+            let edge = self.clone_registered_edge(store_index, 0)?;
+            let len = edge.store().len();
+            Self::reserve_vec(
+                &mut self.nested_entry_checkpoints,
+                len,
+                self.allow_growth,
+                "persistent nested semantic entry checkpoints",
+            )?;
+            let checkpoint_start = self.nested_entry_checkpoints.len();
+            let mut cursor = edge.store().map.cursor().map_err(map_cursor_error)?;
+            while cursor.current().is_some() {
+                let checkpoint =
+                    cursor
+                        .checkpoint()
+                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "nested semantic cursor lost its current checkpoint",
+                        })?;
+                self.nested_entry_checkpoints.push(checkpoint);
+                cursor.advance().map_err(map_cursor_error)?;
+            }
+            if self.nested_entry_checkpoints.len()
+                != checkpoint_start
+                    .checked_add(len)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?
+            {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "nested semantic checkpoint count differs from Store length",
+                });
+            }
+            self.nested_current_order.clear();
+            Self::reserve_vec(
+                &mut self.nested_current_order,
+                len,
+                self.allow_growth,
+                "persistent nested semantic current order",
+            )?;
+            self.nested_current_order.extend(0..len);
+            let mut current_order = core::mem::take(&mut self.nested_current_order);
+            let mut scratch = core::mem::take(&mut self.nested_sort_scratch);
+            let reserve = Self::reserve_vec(
+                &mut scratch,
+                len,
+                self.allow_growth,
+                "persistent nested semantic sort scratch",
+            );
+            if let Err(error) = reserve {
+                self.nested_current_order = current_order;
+                self.nested_sort_scratch = scratch;
+                return Err(error);
+            }
+            scratch.resize(len, 0);
+            let sort = stable_sort_indices(
+                &mut current_order[..len],
+                &mut scratch[..len],
+                |left, right| {
+                    let left_checkpoint = self.nested_entry_checkpoints[checkpoint_start + left];
+                    let right_checkpoint = self.nested_entry_checkpoints[checkpoint_start + right];
+                    self.compare_nested_locations(
+                        NestedRootLocation {
+                            store: store_index,
+                            checkpoint: left_checkpoint,
+                            side: NestedRootSide::Key,
+                        },
+                        NestedRootLocation {
+                            store: store_index,
+                            checkpoint: right_checkpoint,
+                            side: NestedRootSide::Key,
+                        },
+                    )
+                },
+            );
+            self.nested_current_order = current_order;
+            self.nested_sort_scratch = scratch;
+            sort?;
+            Self::reserve_vec(
+                &mut self.nested_order_indices,
+                len,
+                self.allow_growth,
+                "persistent nested semantic ordered indices",
+            )?;
+            let order_start = self.nested_order_indices.len();
+            self.nested_order_indices
+                .extend(self.nested_current_order.iter().copied());
+            self.nested_orders[store_index] = Some(NestedMapOrder {
+                checkpoint_start,
+                order_start,
+                len,
+            });
+        }
+        Ok(())
+    }
+
+    fn nonmap_root_rank(root: &PersistentRoot) -> Result<u8, PersistentMapRejection> {
+        let source = PersistentRootSemanticSource::new(root)?;
+        match source.root_value()? {
+            SemanticValue::Scalar(scalar) => Ok(scalar_rank(&scalar)),
+            SemanticValue::Object(object) => Ok(source.object_header(object)?.rank()),
+        }
+    }
+
+    fn compare_nested_locations(
+        &mut self,
+        left: NestedRootLocation,
+        right: NestedRootLocation,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        let left_edge = self.clone_registered_edge(left.store, 0)?;
+        let right_edge = self.clone_registered_edge(right.store, 1)?;
+        let left_entry = Self::entry_at_nested_location(&left_edge, left)?;
+        let right_entry = Self::entry_at_nested_location(&right_edge, right)?;
+        let left_root = match left.side {
+            NestedRootSide::Key => left_entry.key(),
+            NestedRootSide::Value => left_entry.value(),
+        };
+        let right_root = match right.side {
+            NestedRootSide::Key => right_entry.key(),
+            NestedRootSide::Value => right_entry.value(),
+        };
+        self.compare_prepared_roots(left_root, right_root)
+    }
+
+    fn compare_prepared_roots(
+        &mut self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        match self.compare_prepared_roots_shallow(left, right)? {
+            NestedRootComparison::Ordering(ordering) => Ok(ordering),
+            NestedRootComparison::Maps(left, right) => self.compare_prepared_maps(left, right),
+        }
+    }
+
+    fn compare_prepared_roots_shallow(
+        &mut self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+    ) -> Result<NestedRootComparison, PersistentMapRejection> {
+        match (
+            self.nested_store_index(left)?,
+            self.nested_store_index(right)?,
+        ) {
+            (Some(left), Some(right)) => Ok(NestedRootComparison::Maps(left, right)),
+            (Some(_), None) => Ok(NestedRootComparison::Ordering(
+                9_u8.cmp(&Self::nonmap_root_rank(right)?),
+            )),
+            (None, Some(_)) => Ok(NestedRootComparison::Ordering(
+                Self::nonmap_root_rank(left)?.cmp(&9_u8),
+            )),
+            (None, None) => self
+                .compare_nonmap_roots_inner(left, right)
+                .map(NestedRootComparison::Ordering),
+        }
+    }
+
+    fn compare_prepared_maps(
+        &mut self,
+        left: usize,
+        right: usize,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        self.nested_pair_tasks.clear();
+        self.nested_pair_seen.clear();
+        Self::reserve_vec(
+            &mut self.nested_pair_tasks,
+            1,
+            self.allow_growth,
+            "persistent nested semantic compare tasks",
+        )?;
+        self.nested_pair_tasks
+            .push(NestedPairTask::Maps(left, right));
+        let mut work = SemanticWork::default();
+        while let Some(task) = self.nested_pair_tasks.pop() {
+            match task {
+                NestedPairTask::Roots(left, right) => {
+                    let left_edge = self.clone_registered_edge(left.store, 0)?;
+                    let right_edge = self.clone_registered_edge(right.store, 1)?;
+                    let left_entry = Self::entry_at_nested_location(&left_edge, left)?;
+                    let right_entry = Self::entry_at_nested_location(&right_edge, right)?;
+                    let left_root = match left.side {
+                        NestedRootSide::Key => left_entry.key(),
+                        NestedRootSide::Value => left_entry.value(),
+                    };
+                    let right_root = match right.side {
+                        NestedRootSide::Key => right_entry.key(),
+                        NestedRootSide::Value => right_entry.value(),
+                    };
+                    match self.compare_prepared_roots_shallow(left_root, right_root)? {
+                        NestedRootComparison::Ordering(ordering) => {
+                            if ordering != Ordering::Equal {
+                                self.record(work)?;
+                                return Ok(ordering);
+                            }
+                        }
+                        NestedRootComparison::Maps(left, right) => {
+                            Self::reserve_vec(
+                                &mut self.nested_pair_tasks,
+                                1,
+                                self.allow_growth,
+                                "persistent nested semantic compare tasks",
+                            )?;
+                            self.nested_pair_tasks
+                                .push(NestedPairTask::Maps(left, right));
+                        }
+                    }
+                }
+                NestedPairTask::Maps(left, right) => {
+                    work.exact_comparisons = work
+                        .exact_comparisons
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let left_len = self.nested_stores[left].store().len();
+                    let right_len = self.nested_stores[right].store().len();
+                    let size = left_len.cmp(&right_len);
+                    if size != Ordering::Equal {
+                        self.record(work)?;
+                        return Ok(size);
+                    }
+                    match self.nested_pair_seen.get(&(left, right)).copied() {
+                        Some(EqualityVisit::Visiting) => {
+                            return Err(PersistentMapRejection::CyclicNestedMapGraph);
+                        }
+                        Some(EqualityVisit::Done) => continue,
+                        None => {
+                            Self::reserve_table(
+                                &mut self.nested_pair_seen,
+                                1,
+                                self.allow_growth,
+                                "persistent nested semantic compare visits",
+                            )?;
+                            self.nested_pair_seen
+                                .insert((left, right), EqualityVisit::Visiting);
+                        }
+                    }
+                    Self::reserve_vec(
+                        &mut self.nested_pair_tasks,
+                        2,
+                        self.allow_growth,
+                        "persistent nested semantic compare tasks",
+                    )?;
+                    self.nested_pair_tasks
+                        .push(NestedPairTask::Finish(left, right));
+                    self.nested_pair_tasks.push(NestedPairTask::Pairs {
+                        left,
+                        right,
+                        index: 0,
+                        values: false,
+                    });
+                    work.object_visits = work
+                        .object_visits
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    work.field_visits = work
+                        .field_visits
+                        .checked_add(
+                            usize_u64(left_len)?
+                                .checked_mul(4)
+                                .ok_or(PersistentMapRejection::CounterOverflow)?,
+                        )
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                NestedPairTask::Pairs {
+                    left,
+                    right,
+                    index,
+                    values,
+                } => {
+                    let len = self.nested_stores[left].store().len();
+                    if index == len {
+                        if !values {
+                            Self::reserve_vec(
+                                &mut self.nested_pair_tasks,
+                                1,
+                                self.allow_growth,
+                                "persistent nested semantic compare tasks",
+                            )?;
+                            self.nested_pair_tasks.push(NestedPairTask::Pairs {
+                                left,
+                                right,
+                                index: 0,
+                                values: true,
+                            });
+                        }
+                        continue;
+                    }
+                    let next = index
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let side = if values {
+                        NestedRootSide::Value
+                    } else {
+                        NestedRootSide::Key
+                    };
+                    let left_root = self.ordered_nested_location(left, index, side)?;
+                    let right_root = self.ordered_nested_location(right, index, side)?;
+                    Self::reserve_vec(
+                        &mut self.nested_pair_tasks,
+                        2,
+                        self.allow_growth,
+                        "persistent nested semantic compare tasks",
+                    )?;
+                    self.nested_pair_tasks.push(NestedPairTask::Pairs {
+                        left,
+                        right,
+                        index: next,
+                        values,
+                    });
+                    self.nested_pair_tasks
+                        .push(NestedPairTask::Roots(left_root, right_root));
+                }
+                NestedPairTask::Finish(left, right) => {
+                    self.nested_pair_seen
+                        .insert((left, right), EqualityVisit::Done);
+                }
+            }
+        }
+        self.record(work)?;
+        Ok(Ordering::Equal)
+    }
+
+    fn hash_prepared_map(
+        &mut self,
+        routing: &FixedMapKeyState,
+        root_store: usize,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        self.nested_hash_tasks.clear();
+        self.nested_hash_digests.clear();
+        self.nested_hash_memo.clear();
+        Self::reserve_vec(
+            &mut self.nested_hash_tasks,
+            1,
+            self.allow_growth,
+            "persistent nested semantic hash tasks",
+        )?;
+        self.nested_hash_tasks.push(NestedHashTask::Map(root_store));
+        let mut work = SemanticWork::default();
+        let mut signature = SemanticRootSignature::default();
+        while let Some(task) = self.nested_hash_tasks.pop() {
+            match task {
+                NestedHashTask::Root(location) => {
+                    let edge = self.clone_registered_edge(location.store, 0)?;
+                    let entry = Self::entry_at_nested_location(&edge, location)?;
+                    let root = match location.side {
+                        NestedRootSide::Key => entry.key(),
+                        NestedRootSide::Value => entry.value(),
+                    };
+                    if let Some(store) = self.nested_store_index(root)? {
+                        Self::reserve_vec(
+                            &mut self.nested_hash_tasks,
+                            1,
+                            self.allow_growth,
+                            "persistent nested semantic hash tasks",
+                        )?;
+                        self.nested_hash_tasks.push(NestedHashTask::Map(store));
+                    } else {
+                        let (digest, child_signature) =
+                            self.hash_nonmap_root_inner(routing, root)?;
+                        signature.object_count = signature
+                            .object_count
+                            .checked_add(child_signature.object_count)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        signature.max_object_arity = signature
+                            .max_object_arity
+                            .max(child_signature.max_object_arity);
+                        Self::reserve_vec(
+                            &mut self.nested_hash_digests,
+                            1,
+                            self.allow_growth,
+                            "persistent nested semantic hash digests",
+                        )?;
+                        self.nested_hash_digests.push(digest);
+                    }
+                }
+                NestedHashTask::Map(store) => {
+                    match self.nested_hash_memo.get(&store).copied() {
+                        Some(HashMemo::Visiting) => {
+                            return Err(PersistentMapRejection::CyclicNestedMapGraph);
+                        }
+                        Some(HashMemo::Done(digest)) => {
+                            Self::reserve_vec(
+                                &mut self.nested_hash_digests,
+                                1,
+                                self.allow_growth,
+                                "persistent nested semantic hash digests",
+                            )?;
+                            self.nested_hash_digests.push(digest);
+                            continue;
+                        }
+                        None => {}
+                    }
+                    Self::reserve_table(
+                        &mut self.nested_hash_memo,
+                        1,
+                        self.allow_growth,
+                        "persistent nested semantic hash memo",
+                    )?;
+                    self.nested_hash_memo.insert(store, HashMemo::Visiting);
+                    let len = self.nested_stores[store].store().len();
+                    let child_count = len
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let task_count = child_count
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    Self::reserve_vec(
+                        &mut self.nested_hash_tasks,
+                        task_count,
+                        self.allow_growth,
+                        "persistent nested semantic hash tasks",
+                    )?;
+                    let first_digest = self.nested_hash_digests.len();
+                    self.nested_hash_tasks.push(NestedHashTask::Finish {
+                        store,
+                        first_digest,
+                        child_count,
+                    });
+                    for index in (0..len).rev() {
+                        self.nested_hash_tasks.push(NestedHashTask::Root(
+                            self.ordered_nested_location(store, index, NestedRootSide::Value)?,
+                        ));
+                        self.nested_hash_tasks.push(NestedHashTask::Root(
+                            self.ordered_nested_location(store, index, NestedRootSide::Key)?,
+                        ));
+                    }
+                    work.object_visits = work
+                        .object_visits
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    work.field_visits = work
+                        .field_visits
+                        .checked_add(usize_u64(child_count)?)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    signature.object_count = signature
+                        .object_count
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    signature.max_object_arity = signature.max_object_arity.max(child_count);
+                }
+                NestedHashTask::Finish {
+                    store,
+                    first_digest,
+                    child_count,
+                } => {
+                    if self.nested_hash_digests.len()
+                        != first_digest
+                            .checked_add(child_count)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?
+                    {
+                        return Err(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "nested semantic map hash child count is inconsistent",
+                        });
+                    }
+                    let mut hasher = routing.build_hasher();
+                    10_u8.hash(&mut hasher);
+                    self.nested_stores[store].store().len().hash(&mut hasher);
+                    for digest in &self.nested_hash_digests[first_digest..] {
+                        digest.hash(&mut hasher);
+                    }
+                    let digest = hasher.finish();
+                    self.nested_hash_digests.truncate(first_digest);
+                    Self::reserve_vec(
+                        &mut self.nested_hash_digests,
+                        1,
+                        self.allow_growth,
+                        "persistent nested semantic hash digests",
+                    )?;
+                    self.nested_hash_digests.push(digest);
+                    self.nested_hash_memo.insert(store, HashMemo::Done(digest));
+                    work.mixer_finishes = work
+                        .mixer_finishes
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+            }
+        }
+        if self.nested_hash_digests.len() != 1 {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "nested semantic map hash did not produce one digest",
+            });
+        }
+        signature.nested_store_count = self.nested_stores.len();
+        signature.nested_entry_count = self.nested_entry_checkpoints.len();
+        signature.nested_dependency_count = self.nested_dependencies.len();
+        signature.max_nested_map_len = self
+            .nested_orders
+            .iter()
+            .filter_map(|order| order.map(|order| order.len))
+            .max()
+            .unwrap_or(0);
+        self.record(work)?;
+        Ok((self.nested_hash_digests[0], signature))
+    }
+
+    fn finish_nested_operation(&mut self) -> Result<(), PersistentMapRejection> {
+        if !self.nested_operation_active {
+            self.clear_nested_operation();
+            return Ok(());
+        }
+        let result = (|| {
+            let mut nested_payload = 0_u64;
+            for (capacity, element_bytes) in [
+                (
+                    self.nested_stores.capacity(),
+                    size_of::<PersistentNestedStoreEdge>(),
+                ),
+                (
+                    self.nested_store_indices.capacity(),
+                    size_of::<(PersistentNestedStoreIdentity, usize)>(),
+                ),
+                (
+                    self.nested_orders.capacity(),
+                    size_of::<Option<NestedMapOrder>>(),
+                ),
+                (
+                    self.nested_dependency_ranges.capacity(),
+                    size_of::<NestedDependencyRange>(),
+                ),
+                (self.nested_dependencies.capacity(), size_of::<usize>()),
+                (
+                    self.nested_visit_states.capacity(),
+                    size_of::<NestedVisitState>(),
+                ),
+                (
+                    self.nested_dfs_stack.capacity(),
+                    size_of::<NestedDfsFrame>(),
+                ),
+                (self.nested_postorder.capacity(), size_of::<usize>()),
+                (
+                    self.nested_entry_checkpoints.capacity(),
+                    size_of::<OtpHamtCursorCheckpoint>(),
+                ),
+                (self.nested_order_indices.capacity(), size_of::<usize>()),
+                (self.nested_current_order.capacity(), size_of::<usize>()),
+                (self.nested_sort_scratch.capacity(), size_of::<usize>()),
+                (
+                    self.nested_hash_tasks.capacity(),
+                    size_of::<NestedHashTask>(),
+                ),
+                (self.nested_hash_digests.capacity(), size_of::<u64>()),
+                (
+                    self.nested_hash_memo.capacity(),
+                    size_of::<(usize, HashMemo)>(),
+                ),
+                (
+                    self.nested_pair_tasks.capacity(),
+                    size_of::<NestedPairTask>(),
+                ),
+                (
+                    self.nested_pair_seen.capacity(),
+                    size_of::<((usize, usize), EqualityVisit)>(),
+                ),
+            ] {
+                nested_payload = nested_payload
+                    .checked_add(payload_bytes(capacity, element_bytes)?)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+            let mut work = SemanticWork {
+                nested_store_edge_clone_operations: self.nested_store_edge_clone_operations,
+                nested_store_edge_peak: usize_u64(self.nested_store_edge_peak)?,
+                nested_store_edge_capacity: usize_u64(self.nested_stores.capacity())?,
+                nested_store_index_capacity: usize_u64(self.nested_store_indices.capacity())?,
+                nested_order_capacity: usize_u64(self.nested_orders.capacity())?,
+                nested_dependency_range_capacity: usize_u64(
+                    self.nested_dependency_ranges.capacity(),
+                )?,
+                nested_dependency_capacity: usize_u64(self.nested_dependencies.capacity())?,
+                nested_visit_state_capacity: usize_u64(self.nested_visit_states.capacity())?,
+                nested_dfs_stack_capacity: usize_u64(self.nested_dfs_stack.capacity())?,
+                nested_postorder_capacity: usize_u64(self.nested_postorder.capacity())?,
+                nested_entry_checkpoint_capacity: usize_u64(
+                    self.nested_entry_checkpoints.capacity(),
+                )?,
+                nested_order_index_capacity: usize_u64(self.nested_order_indices.capacity())?,
+                nested_current_order_capacity: usize_u64(self.nested_current_order.capacity())?,
+                nested_sort_scratch_capacity: usize_u64(self.nested_sort_scratch.capacity())?,
+                nested_hash_task_capacity: usize_u64(self.nested_hash_tasks.capacity())?,
+                nested_hash_digest_capacity: usize_u64(self.nested_hash_digests.capacity())?,
+                nested_hash_memo_capacity: usize_u64(self.nested_hash_memo.capacity())?,
+                nested_pair_task_capacity: usize_u64(self.nested_pair_tasks.capacity())?,
+                nested_pair_seen_capacity: usize_u64(self.nested_pair_seen.capacity())?,
+                hash_table_bucket_layout_unavailable: true,
+                allocator_header_bytes_unavailable: true,
+                ..SemanticWork::default()
+            };
+            work.scratch_peak_known_payload_bytes = self
+                .non_nested_scratch_peak
+                .max(self.nested_operation_child_scratch_peak)
+                .checked_add(nested_payload)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Ok::<_, PersistentMapRejection>(work)
+        })();
+        self.clear_nested_operation();
+        self.accumulated = self.accumulated.checked_add(result?)?;
+        Ok(())
+    }
+
+    fn hash_root_inner(
+        &mut self,
+        routing: &FixedMapKeyState,
+        root: &PersistentRoot,
+    ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
+        if !root.is_nested_map() {
+            return self.hash_nonmap_root_inner(routing, root);
+        }
+        self.prepare_nested_maps(&[root])?;
+        let store = self
+            .nested_store_index(root)?
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        self.hash_prepared_map(routing, store)
+    }
+
+    fn compare_roots_inner(
+        &mut self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+    ) -> Result<Ordering, PersistentMapRejection> {
+        if !left.is_nested_map() && !right.is_nested_map() {
+            return self.compare_nonmap_roots_inner(left, right);
+        }
+        self.prepare_nested_maps(&[left, right])?;
+        self.compare_prepared_roots(left, right)
     }
 
     fn hash_root(
@@ -2168,10 +3662,14 @@ impl PersistentSemanticWorkspace {
         self.hash_tasks.clear();
         self.hash_digests.clear();
         self.hash_memo.clear();
-        result
+        let nested_finish = self.finish_nested_operation();
+        match result {
+            Err(error) => Err(error),
+            Ok(result) => nested_finish.map(|()| result),
+        }
     }
 
-    fn hash_root_inner(
+    fn hash_nonmap_root_inner(
         &mut self,
         routing: &FixedMapKeyState,
         root: &PersistentRoot,
@@ -2401,6 +3899,7 @@ impl PersistentSemanticWorkspace {
             SemanticRootSignature {
                 object_count: memo_peak_len,
                 max_object_arity: maximum_arity,
+                ..SemanticRootSignature::default()
             },
         ))
     }
@@ -2413,10 +3912,14 @@ impl PersistentSemanticWorkspace {
         let result = self.compare_roots_inner(left, right);
         self.pair_tasks.clear();
         self.pair_seen.clear();
-        result
+        let nested_finish = self.finish_nested_operation();
+        match result {
+            Err(error) => Err(error),
+            Ok(result) => nested_finish.map(|()| result),
+        }
     }
 
-    fn compare_roots_inner(
+    fn compare_nonmap_roots_inner(
         &mut self,
         left: &PersistentRoot,
         right: &PersistentRoot,
@@ -2678,7 +4181,7 @@ fn ensure_vm_and_exclusive(
     root: &PersistentRoot,
 ) -> Result<(), PersistentMapRejection> {
     if !root.belongs_to_vm(vm) {
-        return Err(PersistentMapRejection::ForeignFragmentRoot);
+        return Err(PersistentMapRejection::ForeignRoot);
     }
     if !root.has_exclusive_fragment_backing() {
         return Err(PersistentMapRejection::SharedFragmentCohort {
@@ -2757,6 +4260,7 @@ struct PersistentMapMaterializationReport {
     materialization_inline_bytes: usize,
     retained_root_slots: usize,
     retained_fragment_root_edges: usize,
+    retained_nested_store_root_edges: usize,
     retained_portable_atom_edges: usize,
     retained_fragment_requested_bytes: u64,
     retained_fragment_requested_allocations: u64,
@@ -2771,8 +4275,23 @@ struct PersistentMapMaterializationReport {
     key_root_clone_operations: u64,
     value_root_clone_operations: u64,
     fragment_root_clone_operations: u64,
+    nested_store_root_clone_operations: u64,
     portable_atom_clone_operations: u64,
     inert_immediate_clone_operations: u64,
+    transitive_nested_store_count: usize,
+    transitive_nested_entry_count: usize,
+    transitive_nested_hamt_arc_edges: usize,
+    transitive_nested_store_arc_edges: usize,
+    transitive_nested_unique_fragment_backings: usize,
+    transitive_nested_fragment_requested_bytes: u64,
+    transitive_nested_fragment_requested_allocations: u64,
+    transitive_nested_known_payload_bytes: u64,
+    transitive_nested_physical_walker_inline_bytes: usize,
+    transitive_nested_census_control_inline_bytes: usize,
+    transitive_nested_store_identity_capacity: usize,
+    transitive_nested_fragment_identity_capacity: usize,
+    transitive_nested_hamt_identity_capacity: usize,
+    transitive_nested_store_worklist_capacity: usize,
     known_simultaneous_peak_payload_bytes: u64,
     allocator_header_bytes: Option<u64>,
     hash_table_bucket_bytes: Option<u64>,
@@ -2829,6 +4348,15 @@ impl PersistentMapMaterializationReport {
                     .checked_add(1)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
             }
+        } else if root.is_nested_map() {
+            self.retained_nested_store_root_edges = self
+                .retained_nested_store_root_edges
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.nested_store_root_clone_operations = self
+                .nested_store_root_clone_operations
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
         } else {
             self.retained_fragment_root_edges = self
                 .retained_fragment_root_edges
@@ -3148,6 +4676,61 @@ fn prepare_semantic_pair_bounds(
     Ok((maximum_pair_seen, pair_task_bound))
 }
 
+fn prepare_nested_semantic_bounds(
+    selected: &[(usize, usize)],
+    signatures: &[SemanticRootSignature],
+) -> Result<NestedSemanticBounds, PersistentMapRejection> {
+    if selected.len() < 2 {
+        return Ok(NestedSemanticBounds::default());
+    }
+    let mut maximum = SemanticRootSignature::default();
+    for &(key_locus, _) in selected {
+        let signature =
+            signatures
+                .get(key_locus)
+                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "bulk selected nested signature locus is outside source",
+                })?;
+        maximum.nested_store_count = maximum.nested_store_count.max(signature.nested_store_count);
+        maximum.nested_entry_count = maximum.nested_entry_count.max(signature.nested_entry_count);
+        maximum.nested_dependency_count = maximum
+            .nested_dependency_count
+            .max(signature.nested_dependency_count);
+        maximum.max_nested_map_len = maximum.max_nested_map_len.max(signature.max_nested_map_len);
+    }
+    if maximum.nested_store_count == 0 {
+        return Ok(NestedSemanticBounds::default());
+    }
+    let store_count = maximum
+        .nested_store_count
+        .checked_mul(2)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let entry_count = maximum
+        .nested_entry_count
+        .checked_mul(2)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let dependency_count = maximum
+        .nested_dependency_count
+        .checked_mul(2)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let pair_seen_count = maximum
+        .nested_store_count
+        .checked_mul(maximum.nested_store_count)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let pair_task_count = pair_seen_count
+        .checked_mul(3)
+        .and_then(|count| count.checked_add(1))
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    Ok(NestedSemanticBounds {
+        store_count,
+        entry_count,
+        dependency_count,
+        max_map_len: maximum.max_nested_map_len,
+        pair_task_count,
+        pair_seen_count,
+    })
+}
+
 impl PartialEq<PersistentMapRejection> for PersistentMapMutationError {
     fn eq(&self, other: &PersistentMapRejection) -> bool {
         self.cause == *other
@@ -3164,15 +4747,82 @@ impl PersistentMapMutationError {
     }
 }
 
-/// One private immutable HAMT over closed portable roots.
-#[derive(Clone)]
+/// One move-only nested Store edge.
+///
+/// Only this module can borrow the Store or mint semantic-operation clones. The
+/// root sibling may clone the opaque edge solely for `PersistentRoot::Clone`
+/// and may test VM or storage identity through the restricted predicates
+/// below, but it cannot borrow the Store or its `Arc`.
+pub(super) struct PersistentNestedStoreEdge(Arc<PersistentMapStore>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PersistentNestedStoreIdentity(usize);
+
+impl PersistentNestedStoreIdentity {
+    fn from_store(store: &PersistentMapStore) -> Self {
+        Self((store as *const PersistentMapStore).addr())
+    }
+}
+
+impl PersistentNestedStoreEdge {
+    fn new(store: PersistentMapStore) -> Self {
+        Self(Arc::new(store))
+    }
+
+    fn store(&self) -> &PersistentMapStore {
+        &self.0
+    }
+
+    fn clone_for_semantic_operation(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    fn into_unique_store(self) -> Option<PersistentMapStore> {
+        Arc::into_inner(self.0)
+    }
+
+    fn identity(&self) -> PersistentNestedStoreIdentity {
+        PersistentNestedStoreIdentity::from_store(&self.0)
+    }
+
+    pub(super) fn clone_for_root(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    pub(super) fn same_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.0.belongs_to_vm(vm)
+    }
+}
+
+/// One private immutable HAMT over closed same-VM persistent roots.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct PersistentMapStore {
     vm: VmIdentityDomain,
     map: OtpHamtMap<PersistentRoot, PersistentRoot>,
 }
 
+struct PersistentMapNestedRootError {
+    store: PersistentMapStore,
+}
+
+impl fmt::Debug for PersistentMapNestedRootError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PersistentMapNestedRootError::ForeignStoreScope")
+    }
+}
+
+impl PersistentMapNestedRootError {
+    fn into_store(self) -> PersistentMapStore {
+        self.store
+    }
+}
+
 const _: () = {
-    assert!(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 72);
+    assert!(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 88);
     assert!(align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 8);
     assert!(size_of::<PersistentMapStore>() == 24);
     assert!(align_of::<PersistentMapStore>() == 8);
@@ -3184,6 +4834,18 @@ impl PersistentMapStore {
             vm,
             map: OtpHamtMap::new(),
         }
+    }
+
+    fn into_nested_root(
+        self,
+        vm: &VmIdentityDomain,
+    ) -> Result<PersistentRoot, PersistentMapNestedRootError> {
+        if !self.belongs_to_vm(vm) {
+            return Err(PersistentMapNestedRootError { store: self });
+        }
+        Ok(PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::new(self),
+        ))
     }
 
     pub(super) fn from_pairs_last_wins(
@@ -3226,7 +4888,7 @@ impl PersistentMapStore {
             })?;
             for (key, value) in &pairs {
                 if !key.belongs_to_vm(&vm) || !value.belongs_to_vm(&vm) {
-                    return Err(PersistentMapRejection::ForeignFragmentRoot);
+                    return Err(PersistentMapRejection::ForeignRoot);
                 }
                 for root in [key, value] {
                     if let Some(identity) = root.fragment_storage_identity()
@@ -3307,15 +4969,25 @@ impl PersistentMapStore {
                 &mut strict,
                 &mut scratch,
             )?;
-            Ok((selected, key_hashes, semantic_pair_bounds, scratch))
+            let nested_semantic_bounds =
+                prepare_nested_semantic_bounds(&selected, &key_signatures)?;
+            Ok((
+                selected,
+                key_hashes,
+                semantic_pair_bounds,
+                nested_semantic_bounds,
+                scratch,
+            ))
         })();
-        let (selected, key_hashes, semantic_pair_bounds, mut scratch) = match prepare {
-            Ok(prepared) => prepared,
-            Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
-        };
+        let (selected, key_hashes, semantic_pair_bounds, nested_semantic_bounds, mut scratch) =
+            match prepare {
+                Ok(prepared) => prepared,
+                Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
+            };
         if let Err(cause) = workspace.finish_bulk_preparation(
             semantic_pair_bounds.0,
             semantic_pair_bounds.1,
+            nested_semantic_bounds,
             semantic_workspace_limit.unwrap_or(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
         ) {
             return Err(PersistentMapBulkError { cause, pairs });
@@ -3451,45 +5123,144 @@ impl PersistentMapStore {
         PersistentMapObservation::measure(self)
     }
 
-    /// Neutral binary-owner leases retained by all Store root cohorts.
-    ///
-    /// The census walks each distinct sealed Fragment backing retained by the
-    /// immutable Store and includes every binary owner in its complete
-    /// manifest, even when the selected semantic root is not a binary. It
-    /// reports retained words using the same per-lease floor law as the B5
-    /// binary-vheap scanner, but owns no Young or Old generation policy.
-    pub(super) fn external_lease_observation(
+    /// Test-only lease-total convenience over the full production census.
+    #[cfg(test)]
+    fn external_lease_observation(
         &self,
     ) -> Result<PersistentMapExternalLeaseObservation, PersistentMapRejection> {
+        let census = self.external_lease_census()?;
+        assert!(census.scratch.physical_event_walker_inline_bytes > 0);
+        assert!(census.scratch.census_control_inline_bytes > 0);
+        assert!(census.scratch.store_identity_capacity >= 1);
+        assert!(census.scratch.known_payload_bytes > 0);
+        assert!(census.scratch.hash_table_bucket_bytes.is_none());
+        assert!(census.scratch.allocator_header_bytes.is_none());
+        assert!(census.scratch.rss_bytes.is_none());
+        Ok(census.observation)
+    }
+
+    /// Observe the complete transitive Store graph and neutral binary leases.
+    ///
+    /// The iterative walk deduplicates Store identity, physical HAMT
+    /// allocations, and sealed Fragment backing identity. Independent
+    /// manifests remain distinct even when they retain the same binary payload,
+    /// and every lease uses the B5 per-lease word-floor law before aggregation.
+    /// The detached scratch report separates three identity tables, the
+    /// borrowed Store worklist, and the physical walker inline control. Hash
+    /// buckets and controls, allocator headers, and RSS remain typed
+    /// unavailable. The result owns no Store, root, manifest, or generation
+    /// policy.
+    pub(super) fn external_lease_census(
+        &self,
+    ) -> Result<PersistentMapExternalLeaseCensus, PersistentMapRejection> {
         #[cfg(test)]
         inject_fault(PersistentMapFault::BeforeExternalLeaseObservation)?;
-        let mut observation = PersistentMapExternalLeaseObservation::default();
-        let mut cursor = self.cursor()?;
-        while let Some((key, value)) = cursor.current() {
-            for root in [key, value] {
-                let current =
-                    root.retained_binary_lease_observation()
-                        .map_err(|error| {
-                            match error {
-                        super::fragment_lifecycle::FragmentBuildRejection::AccountingOverflow => {
-                            PersistentMapRejection::CounterOverflow
-                        }
-                        _ => PersistentMapRejection::InvalidFragmentProjection,
-                    }
-                        })?;
-                observation.retained_words = observation
-                    .retained_words
-                    .checked_add(current.retained_words)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                observation.lease_count = observation
-                    .lease_count
-                    .checked_add(current.lease_count)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-            }
-            cursor.advance()?;
-        }
-        Ok(observation)
+        let physical = PersistentMapObservation::measure(self)?;
+        Ok(PersistentMapExternalLeaseCensus {
+            observation: PersistentMapExternalLeaseObservation {
+                retained_words: physical.binary_lease_retained_words,
+                lease_count: physical.binary_lease_count,
+            },
+            scratch: physical.census_scratch_report(),
+            physical,
+        })
     }
+}
+
+impl Drop for PersistentMapStore {
+    fn drop(&mut self) {
+        if self.map.is_empty() {
+            return;
+        }
+        let map = core::mem::take(&mut self.map);
+        let mut visitor = OtpHamtConsumingVisitor::new(map);
+        let terminal = visitor.drain(|key, value, visitor| {
+            consume_persistent_root_for_terminal(key, visitor);
+            consume_persistent_root_for_terminal(value, visitor);
+        });
+        debug_assert_eq!(terminal.inline_frontier_capacity, 32);
+        debug_assert!(
+            terminal.frontier_peak <= terminal.inline_frontier_capacity + terminal.spill_capacity
+        );
+        debug_assert_eq!(
+            terminal.spill_capacity == 0,
+            terminal.spill_known_payload_bytes == 0
+        );
+        debug_assert!(terminal.visitor_inline_bytes > 0);
+        debug_assert!(terminal.allocator_header_bytes.is_none());
+        debug_assert!(terminal.rss_bytes.is_none());
+    }
+}
+
+fn consume_persistent_root_for_terminal(
+    root: PersistentRoot,
+    visitor: &mut OtpHamtConsumingVisitor<PersistentRoot, PersistentRoot>,
+) {
+    match root.into_nested_store_edge() {
+        Ok(edge) => {
+            let Some(mut store) = edge.into_unique_store() else {
+                return;
+            };
+            let map = core::mem::take(&mut store.map);
+            visitor.push_map(map);
+            drop(store);
+        }
+        Err(root) => {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(root))) {
+                core::mem::forget(payload);
+            }
+        }
+    }
+}
+
+fn insert_hamt_allocation_identity(
+    report: &mut PersistentMapObservation,
+    seen: &mut HashSet<OtpHamtAllocationIdentity>,
+    identity: OtpHamtAllocationIdentity,
+    stage: &'static str,
+) -> Result<bool, PersistentMapRejection> {
+    if seen.contains(&identity) {
+        return Ok(false);
+    }
+    report.before_census_reserve()?;
+    seen.try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage { stage })?;
+    seen.insert(identity);
+    Ok(true)
+}
+
+fn transitive_census_known_payload_bytes(
+    stores: &HashSet<PersistentNestedStoreIdentity>,
+    fragments: &HashSet<super::UniqueFragmentIdentity>,
+    hamt: &HashSet<OtpHamtAllocationIdentity>,
+    pending: &Vec<&PersistentMapStore>,
+) -> Result<u64, PersistentMapRejection> {
+    payload_bytes(
+        stores.capacity(),
+        size_of::<PersistentNestedStoreIdentity>(),
+    )?
+    .checked_add(payload_bytes(
+        fragments.capacity(),
+        size_of::<super::UniqueFragmentIdentity>(),
+    )?)
+    .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(hamt.capacity(), size_of::<OtpHamtAllocationIdentity>()).ok()?,
+        )
+    })
+    .and_then(|bytes| {
+        bytes.checked_add(payload_bytes(pending.capacity(), size_of::<&PersistentMapStore>()).ok()?)
+    })
+    .ok_or(PersistentMapRejection::CounterOverflow)
+}
+
+fn check_transitive_census_payload_accounting(
+    stores: &HashSet<PersistentNestedStoreIdentity>,
+    fragments: &HashSet<super::UniqueFragmentIdentity>,
+    hamt: &HashSet<OtpHamtAllocationIdentity>,
+    pending: &Vec<&PersistentMapStore>,
+) -> Result<u64, PersistentMapRejection> {
+    transitive_census_known_payload_bytes(stores, fragments, hamt, pending)
 }
 
 struct PersistentMapScope<'store, 'vm> {
@@ -3718,7 +5489,7 @@ impl PersistentMapScope<'_, '_> {
     ) -> Result<(Option<PersistentMapLookup>, PersistentMapOperationReport), PersistentMapRejection>
     {
         if !key.belongs_to_vm(self.vm) {
-            return Err(PersistentMapRejection::ForeignFragmentRoot);
+            return Err(PersistentMapRejection::ForeignRoot);
         }
         let mut workspace = PersistentSemanticWorkspace::default();
         let hash = workspace.hash_root(&FixedMapKeyState, key)?;
@@ -3743,6 +5514,10 @@ impl PersistentMapScope<'_, '_> {
         ))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns both exact 40-byte candidate roots without boxing"
+    )]
     fn put(
         &self,
         key: PersistentRoot,
@@ -3751,6 +5526,10 @@ impl PersistentMapScope<'_, '_> {
         self.put_with_policy(key, value, PutPolicy::LastWins)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns both exact 40-byte candidate roots without boxing"
+    )]
     fn put_reject_duplicate(
         &self,
         key: PersistentRoot,
@@ -3759,6 +5538,10 @@ impl PersistentMapScope<'_, '_> {
         self.put_with_policy(key, value, PutPolicy::RejectDuplicate)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns both exact 40-byte candidate roots without boxing"
+    )]
     fn update_existing(
         &self,
         key: PersistentRoot,
@@ -3767,6 +5550,10 @@ impl PersistentMapScope<'_, '_> {
         self.put_with_policy(key, value, PutPolicy::UpdateExisting)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns both exact 40-byte candidate roots without boxing"
+    )]
     fn put_with_policy(
         &self,
         key: PersistentRoot,
@@ -3776,7 +5563,7 @@ impl PersistentMapScope<'_, '_> {
         let mut workspace = PersistentSemanticWorkspace::default();
         let preflight = (|| {
             if !key.belongs_to_vm(self.vm) || !value.belongs_to_vm(self.vm) {
-                return Err(PersistentMapRejection::ForeignFragmentRoot);
+                return Err(PersistentMapRejection::ForeignRoot);
             }
             let hash = workspace.hash_root(&FixedMapKeyState, &key)?;
             let lookup = self
@@ -3900,7 +5687,7 @@ impl PersistentMapScope<'_, '_> {
         key: &PersistentRoot,
     ) -> Result<PersistentMapMutation, PersistentMapRejection> {
         if !key.belongs_to_vm(self.vm) {
-            return Err(PersistentMapRejection::ForeignFragmentRoot);
+            return Err(PersistentMapRejection::ForeignRoot);
         }
         let mut workspace = PersistentSemanticWorkspace::default();
         let hash = workspace.hash_root(&FixedMapKeyState, key)?;
@@ -4081,6 +5868,12 @@ impl PersistentMapScope<'_, '_> {
 
         let mut workspace = PersistentSemanticWorkspace::default();
         let key_comparisons = borrowed.sort(&mut scratch, &mut workspace)?;
+        let nested = PersistentMapObservation::measure_nested_roots(
+            borrowed
+                .entries
+                .iter()
+                .flat_map(|entry| [entry.key(), entry.value()]),
+        )?;
 
         let mut cloned = 0_usize;
         let mut key_clones = 0_usize;
@@ -4123,6 +5916,7 @@ impl PersistentMapScope<'_, '_> {
             .checked_add(order_bytes)
             .and_then(|bytes| bytes.checked_add(scratch_bytes))
             .and_then(|bytes| bytes.checked_add(semantic_work.scratch_peak_known_payload_bytes))
+            .and_then(|bytes| bytes.checked_add(nested.transient_known_payload_bytes))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         let known_simultaneous_peak_payload_bytes = retained_known_payload_bytes
             .checked_add(transient_known_payload_bytes)
@@ -4151,6 +5945,39 @@ impl PersistentMapScope<'_, '_> {
             report.record_root(key)?;
             report.record_root(value)?;
         }
+        report.transitive_nested_store_count = nested.store_count;
+        report.transitive_nested_entry_count = nested.entry_allocations;
+        report.transitive_nested_hamt_arc_edges = nested.hamt_arc_edges;
+        report.transitive_nested_store_arc_edges = nested.nested_store_arc_edges;
+        report.transitive_nested_unique_fragment_backings = nested.unique_fragment_backings;
+        report.transitive_nested_fragment_requested_bytes = nested.fragment_requested_bytes;
+        report.transitive_nested_fragment_requested_allocations =
+            nested.fragment_requested_allocations;
+        report.transitive_nested_physical_walker_inline_bytes =
+            nested.physical_event_walker_inline_bytes;
+        report.transitive_nested_census_control_inline_bytes = nested.census_control_inline_bytes;
+        report.transitive_nested_store_identity_capacity = nested.transient_store_identity_capacity;
+        report.transitive_nested_fragment_identity_capacity =
+            nested.transient_fragment_identity_capacity;
+        report.transitive_nested_hamt_identity_capacity = nested.transient_hamt_identity_capacity;
+        report.transitive_nested_store_worklist_capacity = nested.transient_store_worklist_capacity;
+        report.transitive_nested_known_payload_bytes = usize_u64(
+            nested
+                .store_count
+                .checked_mul(size_of::<PersistentMapStore>())
+                .and_then(|bytes| {
+                    nested
+                        .entry_allocations
+                        .checked_mul(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>())
+                        .and_then(|entries| bytes.checked_add(entries))
+                })
+                .and_then(|bytes| bytes.checked_add(nested.node_inline_bytes))
+                .and_then(|bytes| bytes.checked_add(nested.child_slice_bytes))
+                .and_then(|bytes| bytes.checked_add(nested.collision_slice_bytes))
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+        )?
+        .checked_add(nested.fragment_requested_bytes)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
         debug_assert_eq!(report.retained_root_slots, cloned);
         debug_assert_eq!(report.key_root_clone_operations, usize_u64(report.len)?);
         debug_assert_eq!(report.value_root_clone_operations, usize_u64(report.len)?);
@@ -4161,6 +5988,7 @@ impl PersistentMapScope<'_, '_> {
         debug_assert_eq!(
             report.root_clone_operations,
             report.fragment_root_clone_operations
+                + report.nested_store_root_clone_operations
                 + report.portable_atom_clone_operations
                 + report.inert_immediate_clone_operations
         );
@@ -4225,23 +6053,42 @@ impl PersistentMapCursor {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PersistentMapObservation {
+    store_count: usize,
     entries: usize,
     node_allocations: usize,
     entry_allocations: usize,
+    node_inline_bytes: usize,
     child_slice_bytes: usize,
     collision_slice_bytes: usize,
     hamt_arc_edges: usize,
     vm_domain_arc_edges: usize,
     fragment_backing_arc_edges: usize,
+    unique_fragment_backings: usize,
+    nested_store_arc_edges: usize,
     portable_atom_arc_edges: usize,
     maximum_path_depth: usize,
     maximum_collision_width: usize,
     inline_roots: usize,
     fragment_roots: usize,
+    nested_roots: usize,
     fragment_requested_bytes: u64,
     fragment_requested_allocations: u64,
+    binary_lease_retained_words: usize,
+    binary_lease_count: usize,
     cursor_heap_reserved_bytes: usize,
     cursor_inline_bytes: usize,
+    physical_event_walker_inline_bytes: usize,
+    census_control_inline_bytes: usize,
+    physical_event_visits: usize,
+    skipped_hamt_containers: usize,
+    transient_store_identity_capacity: usize,
+    transient_fragment_identity_capacity: usize,
+    transient_hamt_identity_capacity: usize,
+    transient_store_worklist_capacity: usize,
+    transient_reserve_attempts: usize,
+    transient_known_payload_bytes: u64,
+    hash_table_bucket_bytes: Option<u64>,
+    allocator_header_bytes: Option<u64>,
 }
 
 /// Closed external-lease result for one immutable persistent store.
@@ -4251,85 +6098,374 @@ pub(super) struct PersistentMapExternalLeaseObservation {
     pub(super) lease_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PersistentMapCensusScratchReport {
+    pub(super) physical_event_walker_inline_bytes: usize,
+    pub(super) census_control_inline_bytes: usize,
+    pub(super) physical_event_visits: usize,
+    pub(super) skipped_hamt_containers: usize,
+    pub(super) store_identity_capacity: usize,
+    pub(super) fragment_identity_capacity: usize,
+    pub(super) hamt_identity_capacity: usize,
+    pub(super) store_worklist_capacity: usize,
+    pub(super) reserve_attempts: usize,
+    pub(super) known_payload_bytes: u64,
+    pub(super) hash_table_bucket_bytes: Option<u64>,
+    pub(super) allocator_header_bytes: Option<u64>,
+    pub(super) rss_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PersistentMapExternalLeaseCensus {
+    pub(super) physical: PersistentMapObservation,
+    pub(super) observation: PersistentMapExternalLeaseObservation,
+    pub(super) scratch: PersistentMapCensusScratchReport,
+}
+
 impl PersistentMapObservation {
+    fn before_census_reserve(&mut self) -> Result<(), PersistentMapRejection> {
+        let ordinal = self.transient_reserve_attempts;
+        #[cfg(test)]
+        inject_fault(PersistentMapFault::BeforeTransitiveCensusReserve { ordinal })?;
+        self.transient_reserve_attempts = ordinal
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        Ok(())
+    }
+
+    fn census_scratch_report(&self) -> PersistentMapCensusScratchReport {
+        PersistentMapCensusScratchReport {
+            physical_event_walker_inline_bytes: self.physical_event_walker_inline_bytes,
+            census_control_inline_bytes: self.census_control_inline_bytes,
+            physical_event_visits: self.physical_event_visits,
+            skipped_hamt_containers: self.skipped_hamt_containers,
+            store_identity_capacity: self.transient_store_identity_capacity,
+            fragment_identity_capacity: self.transient_fragment_identity_capacity,
+            hamt_identity_capacity: self.transient_hamt_identity_capacity,
+            store_worklist_capacity: self.transient_store_worklist_capacity,
+            reserve_attempts: self.transient_reserve_attempts,
+            known_payload_bytes: self.transient_known_payload_bytes,
+            hash_table_bucket_bytes: self.hash_table_bucket_bytes,
+            allocator_header_bytes: self.allocator_header_bytes,
+            rss_bytes: None,
+        }
+    }
+
     fn measure(store: &PersistentMapStore) -> Result<Self, PersistentMapRejection> {
         let mut report = Self {
-            entries: store.len(),
-            vm_domain_arc_edges: 1,
             cursor_heap_reserved_bytes: 0,
             cursor_inline_bytes: size_of::<PersistentMapCursor>(),
             ..Self::default()
         };
+        let mut seen_stores = HashSet::<PersistentNestedStoreIdentity>::new();
+        let mut seen_fragments = HashSet::<super::UniqueFragmentIdentity>::new();
+        let mut seen_hamt_allocations = HashSet::<OtpHamtAllocationIdentity>::new();
+        let mut pending = Vec::<&PersistentMapStore>::new();
+        report.census_control_inline_bytes = size_of_val(&seen_stores)
+            .checked_add(size_of_val(&seen_fragments))
+            .and_then(|bytes| bytes.checked_add(size_of_val(&seen_hamt_allocations)))
+            .and_then(|bytes| bytes.checked_add(size_of_val(&pending)))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        report.before_census_reserve()?;
+        seen_stores
+            .try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "persistent observation Store identities",
+            })?;
+        check_transitive_census_payload_accounting(
+            &seen_stores,
+            &seen_fragments,
+            &seen_hamt_allocations,
+            &pending,
+        )?;
+        seen_stores.insert(PersistentNestedStoreIdentity::from_store(store));
+        report.measure_store(
+            store,
+            &mut seen_stores,
+            &mut seen_fragments,
+            &mut seen_hamt_allocations,
+            &mut pending,
+        )?;
+        while let Some(store) = pending.pop() {
+            report.measure_store(
+                store,
+                &mut seen_stores,
+                &mut seen_fragments,
+                &mut seen_hamt_allocations,
+                &mut pending,
+            )?;
+        }
+        report.finish_transient_accounting(
+            &seen_stores,
+            &seen_fragments,
+            &seen_hamt_allocations,
+            &pending,
+        )?;
+        Ok(report)
+    }
+
+    fn measure_nested_roots<'root>(
+        roots: impl IntoIterator<Item = &'root PersistentRoot>,
+    ) -> Result<Self, PersistentMapRejection> {
+        let mut report = Self::default();
+        let mut seen_stores = HashSet::<PersistentNestedStoreIdentity>::new();
+        let mut seen_fragments = HashSet::<super::UniqueFragmentIdentity>::new();
+        let mut seen_hamt_allocations = HashSet::<OtpHamtAllocationIdentity>::new();
+        let mut pending = Vec::<&PersistentMapStore>::new();
+        report.census_control_inline_bytes = size_of_val(&seen_stores)
+            .checked_add(size_of_val(&seen_fragments))
+            .and_then(|bytes| bytes.checked_add(size_of_val(&seen_hamt_allocations)))
+            .and_then(|bytes| bytes.checked_add(size_of_val(&pending)))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        for root in roots {
+            let Some(edge) = root.nested_store_edge() else {
+                continue;
+            };
+            let identity = edge.identity();
+            if seen_stores.contains(&identity) {
+                continue;
+            }
+            report.before_census_reserve()?;
+            seen_stores
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent materialization Store identities",
+                })?;
+            check_transitive_census_payload_accounting(
+                &seen_stores,
+                &seen_fragments,
+                &seen_hamt_allocations,
+                &pending,
+            )?;
+            report.before_census_reserve()?;
+            pending
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent materialization Store worklist",
+                })?;
+            check_transitive_census_payload_accounting(
+                &seen_stores,
+                &seen_fragments,
+                &seen_hamt_allocations,
+                &pending,
+            )?;
+            seen_stores.insert(identity);
+            pending.push(edge.store());
+        }
+        while let Some(store) = pending.pop() {
+            report.measure_store(
+                store,
+                &mut seen_stores,
+                &mut seen_fragments,
+                &mut seen_hamt_allocations,
+                &mut pending,
+            )?;
+        }
+        report.finish_transient_accounting(
+            &seen_stores,
+            &seen_fragments,
+            &seen_hamt_allocations,
+            &pending,
+        )?;
+        Ok(report)
+    }
+
+    fn finish_transient_accounting(
+        &mut self,
+        stores: &HashSet<PersistentNestedStoreIdentity>,
+        fragments: &HashSet<super::UniqueFragmentIdentity>,
+        hamt: &HashSet<OtpHamtAllocationIdentity>,
+        pending: &Vec<&PersistentMapStore>,
+    ) -> Result<(), PersistentMapRejection> {
+        self.transient_store_identity_capacity = stores.capacity();
+        self.transient_fragment_identity_capacity = fragments.capacity();
+        self.transient_hamt_identity_capacity = hamt.capacity();
+        self.transient_store_worklist_capacity = pending.capacity();
+        self.transient_known_payload_bytes =
+            check_transitive_census_payload_accounting(stores, fragments, hamt, pending)?;
+        self.hash_table_bucket_bytes = None;
+        self.allocator_header_bytes = None;
+        Ok(())
+    }
+
+    fn measure_store<'store>(
+        &mut self,
+        store: &'store PersistentMapStore,
+        seen_stores: &mut HashSet<PersistentNestedStoreIdentity>,
+        seen_fragments: &mut HashSet<super::UniqueFragmentIdentity>,
+        seen_hamt_allocations: &mut HashSet<OtpHamtAllocationIdentity>,
+        pending: &mut Vec<&'store PersistentMapStore>,
+    ) -> Result<(), PersistentMapRejection> {
+        self.store_count = self
+            .store_count
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.entries = self
+            .entries
+            .checked_add(store.len())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.vm_domain_arc_edges = self
+            .vm_domain_arc_edges
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         let mut depth = 0_usize;
-        for event in store.map.physical_events() {
+        let mut events = store.map.physical_events();
+        self.physical_event_walker_inline_bytes = self
+            .physical_event_walker_inline_bytes
+            .max(size_of_val(&events));
+        while let Some(event) = events.next() {
+            self.physical_event_visits = self
+                .physical_event_visits
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let allocation_identity = event.allocation_identity();
             match event {
                 OtpHamtPhysicalEvent::Empty => {}
-                OtpHamtPhysicalEvent::HeadBitmapStart { child_bytes, .. }
-                | OtpHamtPhysicalEvent::HeadArray16Start { child_bytes } => {
-                    report.node_allocations = report
-                        .node_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.hamt_arc_edges = report
+                OtpHamtPhysicalEvent::HeadBitmapStart {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                }
+                | OtpHamtPhysicalEvent::HeadArray16Start {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    self.hamt_arc_edges = self
                         .hamt_arc_edges
                         .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.child_slice_bytes = report
-                        .child_slice_bytes
-                        .checked_add(child_bytes)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let identity = allocation_identity.expect("node start has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.node_allocations = self
+                            .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.child_slice_bytes = self
+                            .child_slice_bytes
+                            .checked_add(child_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_inline_bytes = self
+                            .node_inline_bytes
+                            .checked_add(node_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.hamt_arc_edges = self
+                            .hamt_arc_edges
+                            .checked_add(child_count)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    } else {
+                        self.skipped_hamt_containers = self
+                            .skipped_hamt_containers
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        events.skip_current_container();
+                    }
                     depth = 1;
-                    report.maximum_path_depth = report.maximum_path_depth.max(depth);
+                    self.maximum_path_depth = self.maximum_path_depth.max(depth);
                 }
-                OtpHamtPhysicalEvent::BitmapStart { child_bytes, .. } => {
-                    report.node_allocations = report
-                        .node_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.child_slice_bytes = report
-                        .child_slice_bytes
-                        .checked_add(child_bytes)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                OtpHamtPhysicalEvent::BitmapStart {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    let identity = allocation_identity.expect("node start has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.node_allocations = self
+                            .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.child_slice_bytes = self
+                            .child_slice_bytes
+                            .checked_add(child_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_inline_bytes = self
+                            .node_inline_bytes
+                            .checked_add(node_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.hamt_arc_edges = self
+                            .hamt_arc_edges
+                            .checked_add(child_count)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    } else {
+                        self.skipped_hamt_containers = self
+                            .skipped_hamt_containers
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        events.skip_current_container();
+                    }
                     depth = depth
                         .checked_add(1)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.maximum_path_depth = report.maximum_path_depth.max(depth);
-                    report.hamt_arc_edges = report
-                        .hamt_arc_edges
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    self.maximum_path_depth = self.maximum_path_depth.max(depth);
                 }
-                OtpHamtPhysicalEvent::CollisionStart { len, .. } => {
-                    report.node_allocations = report
-                        .node_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.maximum_collision_width = report.maximum_collision_width.max(len);
-                    report.hamt_arc_edges = report
-                        .hamt_arc_edges
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.collision_slice_bytes = report
-                        .collision_slice_bytes
-                        .checked_add(
-                            len.checked_mul(size_of::<
-                                Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
-                            >())
-                            .ok_or(PersistentMapRejection::CounterOverflow)?,
-                        )
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                OtpHamtPhysicalEvent::CollisionStart {
+                    len, node_bytes, ..
+                } => {
+                    self.maximum_collision_width = self.maximum_collision_width.max(len);
+                    let identity = allocation_identity.expect("node start has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.node_allocations = self
+                            .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_inline_bytes = self
+                            .node_inline_bytes
+                            .checked_add(node_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.hamt_arc_edges = self
+                            .hamt_arc_edges
+                            .checked_add(len)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.collision_slice_bytes = self
+                            .collision_slice_bytes
+                            .checked_add(
+                                len.checked_mul(size_of::<
+                                    Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
+                                >())
+                                .ok_or(PersistentMapRejection::CounterOverflow)?,
+                            )
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    } else {
+                        self.skipped_hamt_containers = self
+                            .skipped_hamt_containers
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        events.skip_current_container();
+                    }
                 }
                 OtpHamtPhysicalEvent::Entry(entry) => {
-                    report.entry_allocations = report
-                        .entry_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.hamt_arc_edges = report
-                        .hamt_arc_edges
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    report.measure_root(entry.key())?;
-                    report.measure_root(entry.value())?;
+                    let identity = allocation_identity.expect("entry has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.entry_allocations = self
+                            .entry_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.measure_root(entry.key(), seen_stores, seen_fragments, pending)?;
+                        self.measure_root(entry.value(), seen_stores, seen_fragments, pending)?;
+                    }
                 }
                 OtpHamtPhysicalEvent::HeadEnd => depth = 0,
                 OtpHamtPhysicalEvent::BitmapEnd => {
@@ -4342,10 +6478,16 @@ impl PersistentMapObservation {
                 OtpHamtPhysicalEvent::CollisionEnd => {}
             }
         }
-        Ok(report)
+        Ok(())
     }
 
-    fn measure_root(&mut self, root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
+    fn measure_root<'store>(
+        &mut self,
+        root: &'store PersistentRoot,
+        seen_stores: &mut HashSet<PersistentNestedStoreIdentity>,
+        seen_fragments: &mut HashSet<super::UniqueFragmentIdentity>,
+        pending: &mut Vec<&'store PersistentMapStore>,
+    ) -> Result<(), PersistentMapRejection> {
         if root.as_inline().is_some() {
             self.inline_roots = self
                 .inline_roots
@@ -4360,6 +6502,32 @@ impl PersistentMapObservation {
                     .checked_add(1)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
             }
+        } else if let Some(edge) = root.nested_store_edge() {
+            self.nested_roots = self
+                .nested_roots
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.nested_store_arc_edges = self
+                .nested_store_arc_edges
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let identity = edge.identity();
+            if !seen_stores.contains(&identity) {
+                self.before_census_reserve()?;
+                seen_stores
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "persistent observation Store identities",
+                    })?;
+                self.before_census_reserve()?;
+                pending
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "persistent observation Store worklist",
+                    })?;
+                seen_stores.insert(identity);
+                pending.push(edge.store());
+            }
         } else {
             self.fragment_roots = self
                 .fragment_roots
@@ -4369,14 +6537,48 @@ impl PersistentMapObservation {
                 .fragment_backing_arc_edges
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
-            self.fragment_requested_bytes = self
-                .fragment_requested_bytes
-                .checked_add(root.retained_fragment_requested_bytes())
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            self.fragment_requested_allocations = self
-                .fragment_requested_allocations
-                .checked_add(root.retained_fragment_requested_allocations())
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let identity = root
+                .fragment_storage_identity()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if !seen_fragments.contains(&identity) {
+                self.before_census_reserve()?;
+                seen_fragments
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "persistent observation Fragment identities",
+                    })?;
+                seen_fragments.insert(identity);
+                self.unique_fragment_backings = self
+                    .unique_fragment_backings
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.fragment_requested_bytes = self
+                    .fragment_requested_bytes
+                    .checked_add(root.retained_fragment_requested_bytes())
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.fragment_requested_allocations = self
+                    .fragment_requested_allocations
+                    .checked_add(root.retained_fragment_requested_allocations())
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let binary =
+                    root.retained_binary_lease_observation()
+                        .map_err(|error| {
+                            match error {
+                        super::fragment_lifecycle::FragmentBuildRejection::AccountingOverflow => {
+                            PersistentMapRejection::CounterOverflow
+                        }
+                        _ => PersistentMapRejection::InvalidFragmentProjection,
+                    }
+                        })?;
+                self.binary_lease_retained_words = self
+                    .binary_lease_retained_words
+                    .checked_add(binary.retained_words)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.binary_lease_count = self
+                    .binary_lease_count
+                    .checked_add(binary.lease_count)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
         }
         Ok(())
     }
@@ -4388,7 +6590,7 @@ mod tests {
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::{Arc, Weak};
+    use std::sync::{Arc, Barrier, Weak};
 
     use erly_symbols::Atom;
     use proptest::prelude::*;
@@ -6174,6 +8376,73 @@ mod tests {
         PersistentRoot::inline(PortableImmediate::small(value).unwrap())
     }
 
+    fn terminal_store_with_value(
+        vm: &VmIdentityDomain,
+        value: PersistentRoot,
+    ) -> PersistentMapStore {
+        let key = small(0);
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let hash = workspace.hash_root(&FixedMapKeyState, &key).unwrap();
+        let map = match OtpHamtMap::build_preplanned(
+            vec![PreplannedRow::new(MapKeyHash64::from_raw(hash), key, value)],
+            &PersistentSemantics,
+            &mut workspace,
+        ) {
+            Ok(map) => map,
+            Err(_) => panic!("single terminal Store row must build"),
+        };
+        PersistentMapStore {
+            vm: vm.clone(),
+            map,
+        }
+    }
+
+    fn terminal_store_with_sorted_pair(
+        vm: &VmIdentityDomain,
+        nested_value: PersistentRoot,
+    ) -> PersistentMapStore {
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let mut rows = vec![(small(0), nested_value), (small(1), small(-1))]
+            .into_iter()
+            .map(|(key, value)| {
+                let hash = workspace.hash_root(&FixedMapKeyState, &key).unwrap();
+                (hash, key, value)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(hash, _, _)| *hash);
+        let rows = rows
+            .into_iter()
+            .map(|(hash, key, value)| PreplannedRow::new(MapKeyHash64::from_raw(hash), key, value))
+            .collect();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
+            Ok(map) => map,
+            Err(_) => panic!("two-row terminal Store must build"),
+        };
+        PersistentMapStore {
+            vm: vm.clone(),
+            map,
+        }
+    }
+
+    fn forced_collision_store(
+        vm: &VmIdentityDomain,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+    ) -> PersistentMapStore {
+        let rows = pairs
+            .into_iter()
+            .map(|(key, value)| PreplannedRow::new(MapKeyHash64::from_raw(37), key, value))
+            .collect();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
+            Ok(map) => map,
+            Err(_) => panic!("sorted forced-collision rows must build"),
+        };
+        PersistentMapStore {
+            vm: vm.clone(),
+            map,
+        }
+    }
+
     fn nil() -> PersistentRoot {
         PersistentRoot::inline(PortableImmediate::nil())
     }
@@ -6445,9 +8714,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::HamtMap),
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::NestedMapSemanticKernel
-            )
+            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::FragmentMapCarrier)
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::NativeRecord),
@@ -6468,7 +8735,7 @@ mod tests {
     fn layouts_pin_compact_nodes_entries_and_cursor_state() {
         assert_eq!(
             size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
-            72
+            88
         );
         assert_eq!(
             align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
@@ -7522,6 +9789,8 @@ mod tests {
             .finish_bulk_preparation(
                 bounds.0,
                 bounds.1,
+                prepare_nested_semantic_bounds(&[(0, 0), (1, 1), (2, 2), (3, 3)], &signatures)
+                    .unwrap(),
                 MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
             )
             .unwrap();
@@ -7558,6 +9827,7 @@ mod tests {
             .finish_bulk_preparation(
                 wide_bounds.0,
                 wide_bounds.1,
+                prepare_nested_semantic_bounds(&[(0, 0), (1, 1)], &wide_signatures).unwrap(),
                 MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
             )
             .unwrap();
@@ -7614,10 +9884,12 @@ mod tests {
                     SemanticRootSignature {
                         object_count: 1,
                         max_object_arity: 2,
+                        ..SemanticRootSignature::default()
                     },
                     SemanticRootSignature {
                         object_count: usize::MAX,
                         max_object_arity: usize::MAX,
+                        ..SemanticRootSignature::default()
                     },
                 ],
                 &mut loser_bound_indices,
@@ -7635,10 +9907,12 @@ mod tests {
                     SemanticRootSignature {
                         object_count: usize::MAX,
                         max_object_arity: 1,
+                        ..SemanticRootSignature::default()
                     },
                     SemanticRootSignature {
                         object_count: 2,
                         max_object_arity: 1,
+                        ..SemanticRootSignature::default()
                     },
                 ],
                 &mut overflow_bound_indices,
@@ -7646,6 +9920,163 @@ mod tests {
             )
             .unwrap_err(),
             PersistentMapRejection::CounterOverflow
+        );
+    }
+
+    #[test]
+    fn nested_workspace_latch_and_peak_accounting_are_exact() {
+        let mut empty = PersistentSemanticWorkspace::default();
+        arm_semantic_reserve_fault(0);
+        empty
+            .finish_bulk_preparation(
+                0,
+                0,
+                NestedSemanticBounds::default(),
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            )
+            .unwrap();
+        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
+        assert_eq!(empty.nested_stores.capacity(), 0);
+        assert_eq!(empty.nested_hash_tasks.capacity(), 0);
+        assert_eq!(empty.nested_hash_digests.capacity(), 0);
+        assert_eq!(empty.nested_pair_tasks.capacity(), 0);
+        assert_eq!(empty.nested_pair_seen.capacity(), 0);
+
+        let domains = TestDomains::new();
+        let inner = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(10)), (small(2), small(20))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        workspace.hash_root(&FixedMapKeyState, &inner).unwrap();
+        let first_peak = workspace.work().scratch_peak_known_payload_bytes;
+        let first_edge_peak = workspace.work().nested_store_edge_peak;
+        assert!(first_peak > 0);
+        workspace.hash_root(&FixedMapKeyState, &inner).unwrap();
+        assert_eq!(
+            workspace.work().scratch_peak_known_payload_bytes,
+            first_peak
+        );
+        assert_eq!(workspace.work().nested_store_edge_peak, first_edge_peak);
+
+        let nested_key = |seed: i64| {
+            let leaf = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(seed), small(seed * 10))],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap();
+            PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(0), leaf), (small(1), small(seed))],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap()
+        };
+        let keys = (2_i64..10).map(&nested_key).collect::<Vec<_>>();
+        let mut bulk_workspace = PersistentSemanticWorkspace::default();
+        let mut hashes = Vec::new();
+        let mut signatures = Vec::new();
+        for key in &keys {
+            let (hash, signature) = bulk_workspace
+                .hash_root_with_signature(&FixedMapKeyState, key)
+                .unwrap();
+            hashes.push(hash);
+            signatures.push(signature);
+        }
+        let selected = (0..keys.len())
+            .map(|index| (index, index))
+            .collect::<Vec<_>>();
+        let mut indices = Vec::with_capacity(keys.len());
+        let mut scratch = vec![0; keys.len()];
+        let pair_bounds =
+            prepare_semantic_pair_bounds(&selected, &signatures, &mut indices, &mut scratch)
+                .unwrap();
+        let nested_bounds = prepare_nested_semantic_bounds(&selected, &signatures).unwrap();
+        let maximum_stores = signatures
+            .iter()
+            .map(|signature| signature.nested_store_count)
+            .max()
+            .unwrap();
+        assert_eq!(nested_bounds.store_count, maximum_stores * 2);
+        assert_eq!(nested_bounds.store_count, 4);
+        bulk_workspace
+            .finish_bulk_preparation(
+                pair_bounds.0,
+                pair_bounds.1,
+                nested_bounds,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            )
+            .unwrap();
+        let mut route_order = (0..keys.len()).collect::<Vec<_>>();
+        route_order.sort_by_key(|index| hashes[*index]);
+        assert_ne!(route_order, (0..keys.len()).collect::<Vec<_>>());
+        arm_semantic_reserve_fault(0);
+        for pair in keys.windows(2) {
+            assert_eq!(
+                bulk_workspace.compare_roots(&pair[0], &pair[1]).unwrap(),
+                Ordering::Less
+            );
+        }
+        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            keys.into_iter()
+                .enumerate()
+                .map(|(index, key)| (key, small(i64::try_from(index).unwrap())))
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(store.len(), 8);
+
+        let rejected_pairs = (20_i64..24)
+            .enumerate()
+            .map(|(index, seed)| (nested_key(seed), small(i64::try_from(index).unwrap())))
+            .collect::<Vec<_>>();
+        let source_ptr = rejected_pairs.as_ptr();
+        let source_capacity = rejected_pairs.capacity();
+        let source_identities = rejected_pairs
+            .iter()
+            .map(|(key, _)| {
+                key.nested_store_edge()
+                    .expect("bulk source key is nested")
+                    .identity()
+            })
+            .collect::<Vec<_>>();
+        let failure = PersistentMapStore::from_pairs_with_semantic_workspace_limit(
+            domains.vm.clone(),
+            rejected_pairs,
+            0,
+        )
+        .err()
+        .expect("disjoint nested bulk must exceed a zero workspace limit");
+        let (cause, returned) = failure.into_parts();
+        assert!(matches!(
+            cause,
+            PersistentMapRejection::SemanticWorkspaceLimit {
+                required_nested_store_slots,
+                required_nested_entry_slots,
+                configured_known_payload_bytes: 0,
+                ..
+            } if required_nested_store_slots > 0 && required_nested_entry_slots > 0
+        ));
+        assert_eq!(returned.as_ptr(), source_ptr);
+        assert_eq!(returned.capacity(), source_capacity);
+        assert!(
+            returned
+                .iter()
+                .map(|(key, _)| {
+                    key.nested_store_edge()
+                        .expect("returned bulk source key stays nested")
+                        .identity()
+                })
+                .collect::<Vec<_>>()
+                == source_identities
         );
     }
 
@@ -7665,15 +10096,23 @@ mod tests {
         .err()
         .unwrap();
         let (inline_cause, inline_pairs) = inline_error.into_parts();
+        let display = inline_cause.to_string();
         assert!(matches!(
             inline_cause,
             PersistentMapRejection::SemanticWorkspaceLimit {
                 required_pair_visits: 0,
                 required_task_slots: 1,
+                required_nested_store_slots: 0,
+                required_nested_entry_slots: 0,
+                required_nested_dependency_slots: 0,
+                required_nested_pair_visits: 0,
+                required_nested_task_slots: 0,
                 configured_known_payload_bytes: 0,
                 ..
             }
         ));
+        assert!(display.contains("nested Store slots"));
+        assert!(display.contains("nested dependency slots"));
         assert_eq!(inline_pairs.as_ptr(), inline_ptr);
         assert_eq!(inline_pairs.capacity(), inline_capacity);
         assert_eq!(clear_pair_latch_reserve_attempts(), 0);
@@ -7694,15 +10133,24 @@ mod tests {
         .err()
         .unwrap();
         let (cause, pairs) = error.into_parts();
-        assert!(matches!(
-            cause,
-            PersistentMapRejection::SemanticWorkspaceLimit {
-                required_pair_visits: 1,
-                required_task_slots: 2,
-                required_known_payload_bytes,
-                configured_known_payload_bytes: 0,
-            } if required_known_payload_bytes > 0
-        ));
+        assert!(
+            matches!(
+                &cause,
+                PersistentMapRejection::SemanticWorkspaceLimit {
+                    required_pair_visits: 3,
+                    required_task_slots: 2,
+                    required_nested_store_slots: 0,
+                    required_nested_entry_slots: 0,
+                    required_nested_dependency_slots: 0,
+                    required_nested_pair_visits: 0,
+                    required_nested_task_slots: 0,
+                    required_known_payload_bytes,
+                    configured_known_payload_bytes: 0,
+                    ..
+                } if *required_known_payload_bytes > 0
+            ),
+            "unexpected semantic workspace rejection: {cause:?}"
+        );
         assert_eq!(pairs.as_ptr(), source_ptr);
         assert_eq!(pairs.capacity(), source_capacity);
         assert_eq!(pairs[0].0.fragment_backing_strong_count(), Some(1));
@@ -8791,7 +11239,7 @@ mod tests {
                 .get(&foreign_root)
                 .err()
                 .unwrap(),
-            PersistentMapRejection::ForeignFragmentRoot
+            PersistentMapRejection::ForeignRoot
         );
         assert_eq!(clear_semantic_reserve_fault(), (true, 0));
         drop(foreign_root);
@@ -9682,7 +12130,7 @@ mod tests {
             .get(&foreign_key)
             .err()
             .unwrap();
-        assert_eq!(error, PersistentMapRejection::ForeignFragmentRoot);
+        assert_eq!(error, PersistentMapRejection::ForeignRoot);
         assert_eq!(clear_semantic_reserve_fault(), (true, 0));
         drop(foreign_key);
         assert!(foreign_probe.upgrade().is_none());
@@ -10319,7 +12767,7 @@ mod tests {
                 .put(foreign_key, small(1))
                 .err()
                 .unwrap(),
-            PersistentMapRejection::ForeignFragmentRoot
+            PersistentMapRejection::ForeignRoot
         );
         assert_eq!(
             empty.scope(&foreign.vm).err().unwrap(),
@@ -10560,7 +13008,7 @@ mod tests {
             assert_eq!(pair[0].0.cmp(&pair[1].0), Ordering::Less);
         }
 
-        assert_eq!(size_of::<(PersistentRoot, PersistentRoot)>(), 64);
+        assert_eq!(size_of::<(PersistentRoot, PersistentRoot)>(), 80);
         assert_eq!(report.len, expected.len());
         assert_eq!(report.row_capacity, materialization.rows.capacity());
         assert_eq!(report.materialization_inline_bytes, 24);
@@ -10612,7 +13060,7 @@ mod tests {
         );
         assert_eq!(
             report.retained_known_payload_bytes,
-            u64::try_from(64 * report.row_capacity).unwrap()
+            u64::try_from(80 * report.row_capacity).unwrap()
         );
         let expected_fragment_bytes = materialization
             .rows()
@@ -11128,6 +13576,51 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn property_nested_store_order_matches_current_term(
+            left_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
+            right_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
+        ) {
+            let vm = VmIdentityDomain::new();
+            let left = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                left_pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            ).unwrap().into_nested_root(&vm).unwrap();
+            let right = PersistentMapStore::from_pairs_last_wins(
+                vm.clone(),
+                right_pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            ).unwrap().into_nested_root(&vm).unwrap();
+            let current_left = Term::map_from_pairs(
+                left_pairs.into_iter().map(|(key, value)| {
+                    (Term::int(key), Term::int(value))
+                }).collect(),
+            );
+            let current_right = Term::map_from_pairs(
+                right_pairs.into_iter().map(|(key, value)| {
+                    (Term::int(key), Term::int(value))
+                }).collect(),
+            );
+            let mut workspace = PersistentSemanticWorkspace::default();
+            let actual = workspace.compare_roots(&left, &right).unwrap();
+            prop_assert_eq!(actual, current_left.cmp(&current_right));
+            prop_assert_eq!(
+                workspace.compare_roots(&right, &left).unwrap(),
+                actual.reverse()
+            );
+            if actual == Ordering::Equal {
+                prop_assert_eq!(
+                    workspace.hash_root(&FixedMapKeyState, &left).unwrap(),
+                    workspace.hash_root(&FixedMapKeyState, &right).unwrap()
+                );
+            }
+        }
+
         #[test]
         fn property_binary_significant_bits_match_current_term_and_store_lookup(
             bytes in any::<[u8; 16]>(),
@@ -12285,5 +14778,762 @@ mod tests {
         drop(second);
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_nested_store_roots_match_current_term_and_drive_store_versions() {
+        let domains = TestDomains::new();
+        let make_chain = || {
+            let key_leaf = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(2), small(20)), (small(1), small(10))],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap();
+            let value_leaf = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(1), small(10)), (small(2), small(20))],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap();
+            let middle = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(key_leaf, small(30)), (small(0), value_leaf)],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap();
+            let outer_value = PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(1), small(10)), (small(2), small(20))],
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap();
+            (middle, outer_value)
+        };
+        let leaf_term = Term::map_from_pairs(vec![
+            (Term::int(1), Term::int(10)),
+            (Term::int(2), Term::int(20)),
+        ]);
+        let middle_term = Term::map_from_pairs(vec![
+            (leaf_term.clone(), Term::int(30)),
+            (Term::int(0), leaf_term.clone()),
+        ]);
+        let current = Term::map_from_pairs(vec![(middle_term.clone(), leaf_term.clone())]);
+
+        let (stored_key, stored_value) = make_chain();
+        let base = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, stored_value)],
+        )
+        .unwrap();
+        let (query, query_value) = make_chain();
+        let found = base
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&query)
+            .unwrap()
+            .0
+            .unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(
+            workspace.compare_roots(found.key(), &query).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace
+                .compare_roots(found.value(), &query_value)
+                .unwrap(),
+            Ordering::Equal
+        );
+
+        let (peer_key, peer_value) = make_chain();
+        let peer = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(peer_key, peer_value)],
+        )
+        .unwrap();
+        assert_eq!(
+            base.scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&peer)
+                .unwrap()
+                .0,
+            current.cmp(&current)
+        );
+
+        let replacement_value = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(11))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let replacement_key_probe = query.clone();
+        let updated = base
+            .scope(&domains.vm)
+            .unwrap()
+            .put(query, replacement_value)
+            .unwrap()
+            .store;
+        let updated_entry = updated
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&replacement_key_probe)
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(updated_entry.key().same_storage(&replacement_key_probe));
+        let replacement_term = Term::map_from_pairs(vec![(Term::int(1), Term::int(11))]);
+        let updated_current = Term::map_from_pairs(vec![(middle_term, replacement_term)]);
+        assert_eq!(
+            updated
+                .scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&base)
+                .unwrap()
+                .0,
+            updated_current.cmp(&current)
+        );
+        assert_eq!(
+            workspace
+                .compare_roots(
+                    base.scope(&domains.vm)
+                        .unwrap()
+                        .get(&replacement_key_probe)
+                        .unwrap()
+                        .0
+                        .unwrap()
+                        .value(),
+                    &query_value,
+                )
+                .unwrap(),
+            Ordering::Equal
+        );
+
+        let (materialized, report) = updated
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(report.retained_nested_store_root_edges, 2);
+        assert!(report.transitive_nested_store_count >= 3);
+        assert!(report.transitive_nested_entry_count >= 4);
+        assert!(report.transitive_nested_known_payload_bytes > 0);
+
+        let removed = updated
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&replacement_key_probe)
+            .unwrap();
+        assert!(removed.store.is_empty());
+        assert!(removed.removed.is_some());
+        assert_eq!(base.len(), 1);
+    }
+
+    #[test]
+    fn persistent_map_nested_store_constructor_accepts_empty_and_returns_foreign_store() {
+        let local = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let empty = PersistentMapStore::new(local.clone())
+            .into_nested_root(&local)
+            .unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let peer = PersistentMapStore::new(local.clone())
+            .into_nested_root(&local)
+            .unwrap();
+        assert_eq!(
+            workspace.compare_roots(&empty, &peer).unwrap(),
+            Ordering::Equal
+        );
+
+        let store =
+            PersistentMapStore::from_pairs_last_wins(local.clone(), vec![(small(1), small(10))])
+                .unwrap();
+        let before = store.observe().unwrap();
+        let error = match store.into_nested_root(&foreign) {
+            Ok(_) => panic!("foreign nested root construction must reject"),
+            Err(error) => error,
+        };
+        let returned = error.into_store();
+        assert_eq!(returned.observe().unwrap(), before);
+        assert_eq!(returned.len(), 1);
+        assert!(returned.into_nested_root(&local).is_ok());
+    }
+
+    #[test]
+    fn persistent_map_nested_store_order_and_representation_match_current_term() {
+        let domains = TestDomains::new();
+        let nested = |pairs: &[(i64, i64)]| {
+            PersistentMapStore::from_pairs_last_wins(
+                domains.vm.clone(),
+                pairs
+                    .iter()
+                    .map(|(key, value)| (small(*key), small(*value)))
+                    .collect(),
+            )
+            .unwrap()
+            .into_nested_root(&domains.vm)
+            .unwrap()
+        };
+        let current = |pairs: &[(i64, i64)]| {
+            Term::map_from_pairs(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
+                    .collect(),
+            )
+        };
+        let mut workspace = PersistentSemanticWorkspace::default();
+
+        let empty = nested(&[]);
+        let one = nested(&[(1, 10)]);
+        assert_eq!(
+            workspace.compare_roots(&empty, &one).unwrap(),
+            current(&[]).cmp(&current(&[(1, 10)]))
+        );
+
+        let keys_left = nested(&[(1, 100), (3, -100)]);
+        let keys_right = nested(&[(1, -100), (4, 100)]);
+        assert_eq!(
+            workspace.compare_roots(&keys_left, &keys_right).unwrap(),
+            current(&[(1, 100), (3, -100)]).cmp(&current(&[(1, -100), (4, 100)]))
+        );
+        assert_eq!(
+            workspace.compare_roots(&keys_left, &keys_right).unwrap(),
+            Ordering::Less
+        );
+
+        let values_left = nested(&[(1, 10), (2, 99)]);
+        let values_right = nested(&[(1, 11), (2, -99)]);
+        assert_eq!(
+            workspace
+                .compare_roots(&values_left, &values_right)
+                .unwrap(),
+            current(&[(1, 10), (2, 99)]).cmp(&current(&[(1, 11), (2, -99)]))
+        );
+        assert_eq!(
+            workspace
+                .compare_roots(&values_left, &values_right)
+                .unwrap(),
+            Ordering::Less
+        );
+
+        let normal = nested(&[(3, 30), (1, 10), (2, 20)]);
+        let collision = forced_collision_store(
+            &domains.vm,
+            vec![
+                (small(1), small(10)),
+                (small(2), small(20)),
+                (small(3), small(30)),
+            ],
+        )
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        assert_eq!(
+            workspace.compare_roots(&normal, &collision).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace.hash_root(&FixedMapKeyState, &normal).unwrap(),
+            workspace.hash_root(&FixedMapKeyState, &collision).unwrap()
+        );
+
+        let shared_leaf = nested(&[(7, 70)]);
+        let shared = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), shared_leaf.clone()), (small(2), shared_leaf)],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let duplicated = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![
+                (small(1), nested(&[(7, 70)])),
+                (small(2), nested(&[(7, 70)])),
+            ],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        assert_eq!(
+            workspace.compare_roots(&shared, &duplicated).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace.hash_root(&FixedMapKeyState, &shared).unwrap(),
+            workspace.hash_root(&FixedMapKeyState, &duplicated).unwrap()
+        );
+
+        let map_rank = nested(&[(1, 10)]);
+        let (record, record_probe) = domains.native_record_of_smalls(
+            "nested_rank_module",
+            "nested_rank_record",
+            true,
+            &[("field", 1)],
+        );
+        let current_record = native_record_term(
+            "nested_rank_module",
+            "nested_rank_record",
+            true,
+            &[("field", 1)],
+        );
+        assert_eq!(
+            workspace.compare_roots(&record, &map_rank).unwrap(),
+            current_record.cmp(&current(&[(1, 10)]))
+        );
+        assert_eq!(
+            workspace.compare_roots(&map_rank, &nil()).unwrap(),
+            current(&[(1, 10)]).cmp(&Term::nil())
+        );
+        drop(record);
+        assert!(record_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_nested_store_census_dedupes_aliases_and_shared_hamt_allocations() {
+        let domains = TestDomains::new();
+        let alias = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(10))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let aliases = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), alias.clone()), (small(2), alias)],
+        )
+        .unwrap();
+        let alias_observation = aliases.observe().unwrap();
+        assert_eq!(alias_observation.store_count, 2);
+        assert_eq!(alias_observation.nested_store_arc_edges, 2);
+        assert_eq!(alias_observation.entry_allocations, 3);
+        drop(aliases);
+
+        let shared_payload = Arc::<[u8]>::from(vec![0x11; 65]);
+        let first_storage = BinaryStorage::ordinary(Arc::clone(&shared_payload));
+        let second_storage = BinaryStorage::ordinary(Arc::clone(&shared_payload));
+        let (first_binary, first_probe) =
+            domains.leased_binary(first_storage, ObjectKind::Binary, 520, 0);
+        let (second_binary, second_probe) =
+            domains.leased_binary(second_storage, ObjectKind::Binary, 520, 0);
+        drop(shared_payload);
+        let mut base_pairs = Vec::new();
+        base_pairs.push((small(0), first_binary));
+        base_pairs.extend((1_i64..64).map(|value| (small(value), small(value * 10))));
+        let base =
+            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), base_pairs).unwrap();
+        let base_physical_event_visits = base.map.physical_events().count();
+        let changed = base
+            .scope(&domains.vm)
+            .unwrap()
+            .put(small(64), second_binary)
+            .unwrap()
+            .store;
+        let changed_physical_event_visits = changed.map.physical_events().count();
+        let base_root = base.into_nested_root(&domains.vm).unwrap();
+        let changed_root = changed.into_nested_root(&domains.vm).unwrap();
+        let outer = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), base_root), (small(2), changed_root)],
+        )
+        .unwrap();
+        let outer_physical_event_visits = outer.map.physical_events().count();
+        let census = outer.external_lease_census().unwrap();
+        assert_eq!(census.physical.store_count, 3);
+        assert_eq!(census.physical.nested_store_arc_edges, 2);
+        assert_eq!(census.physical.unique_fragment_backings, 2);
+        assert_eq!(census.physical.entries, 131);
+        assert_eq!(census.physical.entry_allocations, 67);
+        assert!(census.physical.skipped_hamt_containers > 0);
+        assert_eq!(
+            census.physical.physical_event_visits,
+            census.scratch.physical_event_visits
+        );
+        assert_eq!(
+            census.physical.skipped_hamt_containers,
+            census.scratch.skipped_hamt_containers
+        );
+        assert!(
+            census.physical.physical_event_visits
+                < base_physical_event_visits
+                    + changed_physical_event_visits
+                    + outer_physical_event_visits,
+            "shared HAMT containers must be skipped rather than retraversed"
+        );
+        assert_eq!(census.observation.lease_count, 2);
+        assert_eq!(
+            census.observation.retained_words,
+            (65 / size_of::<u64>()) * 2
+        );
+        assert_eq!(census.scratch, census.physical.census_scratch_report());
+        assert_eq!(census.scratch.physical_event_walker_inline_bytes, 832);
+        assert_eq!(
+            census.scratch.census_control_inline_bytes,
+            size_of::<HashSet<PersistentNestedStoreIdentity>>()
+                + size_of::<HashSet<super::super::UniqueFragmentIdentity>>()
+                + size_of::<HashSet<OtpHamtAllocationIdentity>>()
+                + size_of::<Vec<&'static PersistentMapStore>>()
+        );
+        let expected_payload = payload_bytes(
+            census.scratch.store_identity_capacity,
+            size_of::<PersistentNestedStoreIdentity>(),
+        )
+        .unwrap()
+        .checked_add(
+            payload_bytes(
+                census.scratch.fragment_identity_capacity,
+                size_of::<super::super::UniqueFragmentIdentity>(),
+            )
+            .unwrap(),
+        )
+        .and_then(|bytes| {
+            bytes.checked_add(
+                payload_bytes(
+                    census.scratch.hamt_identity_capacity,
+                    size_of::<OtpHamtAllocationIdentity>(),
+                )
+                .ok()?,
+            )
+        })
+        .and_then(|bytes| {
+            bytes.checked_add(
+                payload_bytes(
+                    census.scratch.store_worklist_capacity,
+                    size_of::<&PersistentMapStore>(),
+                )
+                .ok()?,
+            )
+        })
+        .unwrap();
+        assert_eq!(census.scratch.known_payload_bytes, expected_payload);
+        assert_eq!(census.scratch.hash_table_bucket_bytes, None);
+        assert_eq!(census.scratch.allocator_header_bytes, None);
+        assert_eq!(census.scratch.rss_bytes, None);
+        drop(outer);
+        assert!(first_probe.upgrade().is_none());
+        assert!(second_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_nested_store_miri_fault_census_and_retirement_matrix() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let (leaf, leaf_probe) = domains.resource(resource.clone());
+        let stored_key = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), leaf), (small(2), small(20))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, small(90))],
+        )
+        .unwrap();
+        let (query_leaf, query_probe) = domains.resource(resource.clone());
+        let query = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), query_leaf), (small(2), small(20))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let (mutation_leaf, mutation_key_probe) = domains.resource(resource.clone());
+        let mutation_key = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), mutation_leaf), (small(2), small(20))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let mutation_key_identity = mutation_key
+            .nested_store_edge()
+            .expect("mutation key is a nested Store")
+            .identity();
+        let (candidate_leaf, candidate_probe) = domains.tuple_of_smalls(&[7, 8, 9]);
+        let candidate = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(7), candidate_leaf)],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let candidate_identity = candidate
+            .nested_store_edge()
+            .expect("mutation value is a nested Store")
+            .identity();
+        drop(resource);
+        let before = store.observe().unwrap();
+        let baseline_census = store.external_lease_census().unwrap();
+        assert!(baseline_census.scratch.reserve_attempts > 0);
+
+        for ordinal in 0..baseline_census.scratch.reserve_attempts {
+            let fault = PersistentMapFault::BeforeTransitiveCensusReserve { ordinal };
+            arm_fault(fault);
+            assert_eq!(
+                store.external_lease_census().unwrap_err(),
+                PersistentMapRejection::FaultInjected(fault)
+            );
+            assert_eq!(store.observe().unwrap(), before);
+            assert!(leaf_probe.upgrade().is_some());
+            assert!(query_probe.upgrade().is_some());
+        }
+
+        arm_semantic_reserve_fault(usize::MAX);
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        let (still_armed, semantic_attempts) = clear_semantic_reserve_fault();
+        assert!(still_armed);
+        assert!(semantic_attempts > 0);
+        for ordinal in 0..semantic_attempts {
+            arm_semantic_reserve_fault(ordinal);
+            assert!(matches!(
+                store.scope(&domains.vm).unwrap().get(&query),
+                Err(PersistentMapRejection::Storage { .. })
+            ));
+            assert!(!clear_semantic_reserve_fault().0);
+            assert_eq!(store.observe().unwrap(), before);
+            assert!(leaf_probe.upgrade().is_some());
+            assert!(query_probe.upgrade().is_some());
+        }
+
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let error = store
+            .scope(&domains.vm)
+            .unwrap()
+            .put(mutation_key, candidate)
+            .err()
+            .expect("faulted nested mutation must return its roots");
+        let (cause, returned_key, returned_value) = error.into_parts();
+        assert_eq!(
+            cause,
+            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        );
+        assert_eq!(store.observe().unwrap(), before);
+        assert!(
+            returned_key
+                .nested_store_edge()
+                .expect("returned mutation key stays nested")
+                .identity()
+                == mutation_key_identity
+        );
+        assert!(
+            returned_value
+                .nested_store_edge()
+                .expect("returned mutation value stays nested")
+                .identity()
+                == candidate_identity
+        );
+        assert!(mutation_key_probe.upgrade().is_some());
+        assert!(candidate_probe.upgrade().is_some());
+        drop((returned_key, returned_value));
+        assert!(mutation_key_probe.upgrade().is_none());
+        assert!(candidate_probe.upgrade().is_none());
+        assert_eq!(store.observe().unwrap(), before);
+
+        assert!(
+            store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        drop((query, store));
+        assert!(leaf_probe.upgrade().is_none());
+        assert!(query_probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_nested_store_terminal_is_stack_bounded_and_dag_safe() {
+        const DEPTH: usize = 10_000;
+
+        let domains = TestDomains::new();
+        let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(91_u8);
+        let (leaf, leaf_probe) = domains.boxed_bigint(&integer);
+        let mut chain = terminal_store_with_value(&domains.vm, leaf);
+        for _ in 0..DEPTH {
+            let nested = chain.into_nested_root(&domains.vm).unwrap();
+            chain = terminal_store_with_value(&domains.vm, nested);
+        }
+        std::thread::Builder::new()
+            .name("persistent-map-nested-terminal".into())
+            .stack_size(64 * 1024)
+            .spawn(move || drop(chain))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(leaf_probe.upgrade().is_none());
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let (leaf, probe) = domains.resource(resource.clone());
+        let nested = terminal_store_with_value(&domains.vm, leaf)
+            .into_nested_root(&domains.vm)
+            .unwrap();
+        let shared = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), nested.clone()), (small(2), nested)],
+        )
+        .unwrap();
+        let old = shared.clone();
+        let new = shared
+            .scope(&domains.vm)
+            .unwrap()
+            .put(small(3), small(30))
+            .unwrap()
+            .store;
+        drop(resource);
+        drop(shared);
+        assert!(probe.upgrade().is_some());
+        drop(old);
+        assert!(probe.upgrade().is_some());
+        drop(new);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_nested_store_semantics_are_stack_bounded_at_ten_thousand_maps() {
+        const DEPTH: usize = 10_000;
+
+        let domains = TestDomains::new();
+        let mut left = terminal_store_with_sorted_pair(&domains.vm, small(91));
+        let mut right = terminal_store_with_sorted_pair(&domains.vm, small(91));
+        for _ in 0..DEPTH {
+            left = terminal_store_with_sorted_pair(
+                &domains.vm,
+                left.into_nested_root(&domains.vm).unwrap(),
+            );
+            right = terminal_store_with_sorted_pair(
+                &domains.vm,
+                right.into_nested_root(&domains.vm).unwrap(),
+            );
+        }
+        let vm = domains.vm.clone();
+        std::thread::Builder::new()
+            .name("persistent-map-nested-semantics".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let left = left.into_nested_root(&vm).unwrap();
+                let right = right.into_nested_root(&vm).unwrap();
+                let mut workspace = PersistentSemanticWorkspace::default();
+                let left_hash = workspace.hash_root(&FixedMapKeyState, &left).unwrap();
+                let right_hash = workspace.hash_root(&FixedMapKeyState, &right).unwrap();
+                assert_eq!(left_hash, right_hash);
+                assert_eq!(
+                    workspace.compare_roots(&left, &right).unwrap(),
+                    Ordering::Equal
+                );
+                let work = workspace.work();
+                assert!(
+                    work.exact_comparisons >= u64::try_from(DEPTH).unwrap(),
+                    "every two-entry nested map must enter the iterative key sort"
+                );
+                assert!(work.nested_store_edge_capacity >= u64::try_from(DEPTH).unwrap());
+                assert!(work.nested_entry_checkpoint_capacity >= u64::try_from(DEPTH * 2).unwrap());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn persistent_map_nested_store_concurrent_final_edges_retire_once() {
+        let domains = TestDomains::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(Arc::clone(&drops));
+        let (leaf, probe) = domains.resource(resource.clone());
+        let nested = terminal_store_with_value(&domains.vm, leaf)
+            .into_nested_root(&domains.vm)
+            .unwrap();
+        let left = terminal_store_with_value(&domains.vm, nested.clone());
+        let right = terminal_store_with_value(&domains.vm, nested);
+        drop(resource);
+
+        let barrier = Arc::new(Barrier::new(3));
+        let left_barrier = Arc::clone(&barrier);
+        let left = std::thread::spawn(move || {
+            left_barrier.wait();
+            drop(left);
+        });
+        let right_barrier = Arc::clone(&barrier);
+        let right = std::thread::spawn(move || {
+            right_barrier.wait();
+            drop(right);
+        });
+        barrier.wait();
+        left.join().unwrap();
+        right.join().unwrap();
+        assert!(probe.upgrade().is_none());
+        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_nested_store_contains_hostile_retirement_during_drop_and_unwind() {
+        struct DropStore(Option<PersistentMapStore>);
+
+        impl Drop for DropStore {
+            fn drop(&mut self) {
+                drop(self.0.take());
+            }
+        }
+
+        let normal_domains = TestDomains::new();
+        let normal_hostile_drops = Arc::new(AtomicUsize::new(0));
+        let normal_sibling_drops = Arc::new(AtomicUsize::new(0));
+        let hostile = hostile_resource(Arc::clone(&normal_hostile_drops));
+        let sibling = counted_resource(Arc::clone(&normal_sibling_drops));
+        let (hostile_root, hostile_probe) = normal_domains.resource(hostile.clone());
+        let (sibling_root, sibling_probe) = normal_domains.resource(sibling.clone());
+        let inner = PersistentMapStore::from_pairs_last_wins(
+            normal_domains.vm.clone(),
+            vec![(small(1), hostile_root), (small(2), sibling_root)],
+        )
+        .unwrap()
+        .into_nested_root(&normal_domains.vm)
+        .unwrap();
+        let outer = terminal_store_with_value(&normal_domains.vm, inner);
+        drop((hostile, sibling));
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(outer))).is_ok());
+        assert!(hostile_probe.upgrade().is_none());
+        assert!(sibling_probe.upgrade().is_none());
+        assert_eq!(normal_hostile_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(normal_sibling_drops.load(AtomicOrdering::Relaxed), 1);
+
+        let unwind_domains = TestDomains::new();
+        let unwind_hostile_drops = Arc::new(AtomicUsize::new(0));
+        let hostile = hostile_resource(Arc::clone(&unwind_hostile_drops));
+        let (hostile_root, hostile_probe) = unwind_domains.resource(hostile.clone());
+        let nested = terminal_store_with_value(&unwind_domains.vm, hostile_root)
+            .into_nested_root(&unwind_domains.vm)
+            .unwrap();
+        let outer = terminal_store_with_value(&unwind_domains.vm, nested);
+        drop(hostile);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _drop_store = DropStore(Some(outer));
+            panic!("outer unwind sentinel");
+        }));
+        assert!(result.is_err());
+        assert!(hostile_probe.upgrade().is_none());
+        assert_eq!(unwind_hostile_drops.load(AtomicOrdering::Relaxed), 1);
     }
 }

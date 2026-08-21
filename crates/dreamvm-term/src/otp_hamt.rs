@@ -18,6 +18,8 @@ use core::mem::{align_of, size_of, size_of_val};
 use std::collections::TryReserveError;
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 #[cfg(test)]
 std::thread_local! {
     static CURSOR_COLLISION_VALIDATION_VISITS: std::cell::Cell<usize> = const {
@@ -819,6 +821,80 @@ impl<K, V> OtpHamtMap<K, V> {
         OtpHamtResumedCursor::new(self, checkpoint)
     }
 
+    /// Resolve one opaque physical checkpoint without cloning node or entry owners.
+    pub(crate) fn entry_from_checkpoint(
+        &self,
+        checkpoint: OtpHamtCursorCheckpoint,
+    ) -> Result<&Entry<K, V>, OtpHamtResumeError> {
+        let checkpoint = checkpoint.decode()?;
+        if self.len != checkpoint.expected_len {
+            return Err(OtpHamtResumeError::InvalidCheckpoint(
+                "checkpoint map length does not match the supplied map",
+            ));
+        }
+        let root = self
+            .root
+            .as_deref()
+            .ok_or(OtpHamtResumeError::InvalidCheckpoint(
+                "checkpoint cannot resolve in an empty map",
+            ))?;
+        let mut container = CursorContainerRef::Head(root);
+        let mut internal_depth = 0_usize;
+        for level in 0..checkpoint.route_depth {
+            let ordinal = ((checkpoint.packed_path >> (level * BITS_PER_LEVEL as usize))
+                & (FANOUT as u64 - 1)) as usize;
+            let step = cursor_transition(container, ordinal, internal_depth, checkpoint.direction)
+                .map_err(CursorCoreError::resumed)?;
+            let final_route_level = level + 1 == checkpoint.route_depth;
+            if !final_route_level {
+                match step {
+                    CursorTransitionRef::Bitmap(node, depth) => {
+                        container = CursorContainerRef::Bitmap(node);
+                        internal_depth = depth;
+                    }
+                    CursorTransitionRef::Entry(_)
+                    | CursorTransitionRef::Collision(_)
+                    | CursorTransitionRef::Exhausted => {
+                        return Err(OtpHamtResumeError::InvalidCheckpoint(
+                            "checkpoint path ends before its declared route depth",
+                        ));
+                    }
+                }
+                continue;
+            }
+            return match (checkpoint.kind, step) {
+                (CursorCheckpointKind::Direct, CursorTransitionRef::Entry(entry)) => Ok(entry),
+                (CursorCheckpointKind::Collision, CursorTransitionRef::Collision(collision)) => {
+                    match cursor_transition(
+                        CursorContainerRef::Collision(collision),
+                        checkpoint.collision_ordinal,
+                        internal_depth,
+                        checkpoint.direction,
+                    )
+                    .map_err(CursorCoreError::resumed)?
+                    {
+                        CursorTransitionRef::Entry(entry) => Ok(entry),
+                        CursorTransitionRef::Bitmap(_, _)
+                        | CursorTransitionRef::Collision(_)
+                        | CursorTransitionRef::Exhausted => {
+                            Err(OtpHamtResumeError::InvalidCheckpoint(
+                                "checkpoint collision ordinal is absent",
+                            ))
+                        }
+                    }
+                }
+                (CursorCheckpointKind::Direct, _) | (CursorCheckpointKind::Collision, _) => {
+                    Err(OtpHamtResumeError::InvalidCheckpoint(
+                        "checkpoint kind does not match its physical coordinate",
+                    ))
+                }
+            };
+        }
+        Err(OtpHamtResumeError::InvalidCheckpoint(
+            "checkpoint has no physical route",
+        ))
+    }
+
     pub(crate) fn physical_events(&self) -> OtpHamtPhysicalEvents<'_, K, V> {
         OtpHamtPhysicalEvents::new(self.root.as_deref())
     }
@@ -826,6 +902,145 @@ impl<K, V> OtpHamtMap<K, V> {
     #[cfg(test)]
     pub(crate) fn head_is_array(&self) -> bool {
         matches!(self.root.as_deref(), Some(HeadNode::Array16(_)))
+    }
+}
+
+enum OtpHamtConsumingItem<K, V> {
+    Head(Arc<HeadNode<K, V>>),
+    Bitmap(Arc<BitmapNode<K, V>>),
+    Collision(Arc<CollisionNode<K, V>>),
+    Entry(Arc<Entry<K, V>>),
+}
+
+/// Detached scratch accounting for one successful consuming traversal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OtpHamtConsumingReport {
+    pub(crate) visitor_inline_bytes: usize,
+    pub(crate) inline_frontier_capacity: usize,
+    pub(crate) frontier_peak: usize,
+    pub(crate) spill_capacity: usize,
+    pub(crate) spill_known_payload_bytes: usize,
+    pub(crate) allocator_header_bytes: Option<usize>,
+    pub(crate) rss_bytes: Option<usize>,
+}
+
+/// Safe consuming visitor used only by the persistent Store terminal.
+///
+/// Shared allocations release one owner edge. Uniquely owned containers are
+/// opened with [`Arc::into_inner`] and appended to one explicit caller-owned
+/// worklist. The visitor invokes its callback only for a uniquely owned entry,
+/// after all structural owner decisions are complete. It exposes no borrowed
+/// traversal, node, entry, or mutation capability. The inline frontier is
+/// fixed. A wider frontier may allocate through `SmallVec`; allocation failure
+/// therefore aborts outside Rust unwind containment. The callback must contain
+/// every user destructor panic so no unwind can leave owned work pending.
+pub(crate) struct OtpHamtConsumingVisitor<K, V> {
+    work: SmallVec<[OtpHamtConsumingItem<K, V>; 32]>,
+    frontier_peak: usize,
+}
+
+impl<K, V> OtpHamtConsumingVisitor<K, V> {
+    pub(crate) fn new(map: OtpHamtMap<K, V>) -> Self {
+        let OtpHamtMap { root, len: _ } = map;
+        let mut work = SmallVec::new();
+        if let Some(root) = root {
+            work.push(OtpHamtConsumingItem::Head(root));
+        }
+        let frontier_peak = work.len();
+        Self {
+            work,
+            frontier_peak,
+        }
+    }
+
+    pub(crate) fn push_map(&mut self, map: OtpHamtMap<K, V>) {
+        let OtpHamtMap { root, len: _ } = map;
+        if let Some(root) = root {
+            self.work.push(OtpHamtConsumingItem::Head(root));
+            self.observe_frontier();
+        }
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        mut consume_entry: impl FnMut(K, V, &mut Self),
+    ) -> OtpHamtConsumingReport {
+        while let Some(item) = self.work.pop() {
+            match item {
+                OtpHamtConsumingItem::Head(owner) => {
+                    let Some(head) = Arc::into_inner(owner) else {
+                        continue;
+                    };
+                    match head {
+                        HeadNode::Bitmap(node) => self.push_children(node.children),
+                        HeadNode::Array16(children) => self.push_children(children),
+                    }
+                }
+                OtpHamtConsumingItem::Bitmap(owner) => {
+                    let Some(node) = Arc::into_inner(owner) else {
+                        continue;
+                    };
+                    self.push_children(node.children);
+                }
+                OtpHamtConsumingItem::Collision(owner) => {
+                    let Some(node) = Arc::into_inner(owner) else {
+                        continue;
+                    };
+                    self.work.extend(
+                        node.entries
+                            .into_vec()
+                            .into_iter()
+                            .map(OtpHamtConsumingItem::Entry),
+                    );
+                    self.observe_frontier();
+                }
+                OtpHamtConsumingItem::Entry(owner) => {
+                    let Some(entry) = Arc::into_inner(owner) else {
+                        continue;
+                    };
+                    let Entry {
+                        hash: _,
+                        key,
+                        value,
+                    } = entry;
+                    consume_entry(key, value, self);
+                }
+            }
+        }
+        self.report()
+    }
+
+    fn push_children(&mut self, children: Box<[Child<K, V>]>) {
+        self.work
+            .extend(children.into_vec().into_iter().map(|child| match child {
+                Child::Entry(entry) => OtpHamtConsumingItem::Entry(entry),
+                Child::Node(node) => OtpHamtConsumingItem::Bitmap(node),
+                Child::Collision(collision) => OtpHamtConsumingItem::Collision(collision),
+            }));
+        self.observe_frontier();
+    }
+
+    fn observe_frontier(&mut self) {
+        self.frontier_peak = self.frontier_peak.max(self.work.len());
+    }
+
+    fn report(&self) -> OtpHamtConsumingReport {
+        let spill_capacity = if self.work.spilled() {
+            self.work.capacity()
+        } else {
+            0
+        };
+        OtpHamtConsumingReport {
+            visitor_inline_bytes: size_of::<Self>(),
+            inline_frontier_capacity: 32,
+            frontier_peak: self.frontier_peak,
+            spill_capacity,
+            spill_known_payload_bytes: spill_capacity
+                .checked_mul(size_of::<OtpHamtConsumingItem<K, V>>())
+                .expect("consuming frontier byte count fits usize"),
+            allocator_header_bytes: None,
+            rss_bytes: None,
+        }
     }
 }
 
@@ -4320,16 +4535,60 @@ impl<K, V> OtpHamtResumedCursor<K, V> {
 ///
 /// Start and end events preserve every node and collision boundary. Entries
 /// expose only their borrowed route hash, key, and value through [`Entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct OtpHamtAllocationIdentity {
+    address: usize,
+    kind: u8,
+}
+
 pub(crate) enum OtpHamtPhysicalEvent<'a, K, V> {
     Empty,
-    HeadBitmapStart { bitmap: u16, child_bytes: usize },
-    HeadArray16Start { child_bytes: usize },
-    BitmapStart { bitmap: u16, child_bytes: usize },
-    CollisionStart { hash: MapKeyHash64, len: usize },
+    HeadBitmapStart {
+        identity: OtpHamtAllocationIdentity,
+        bitmap: u16,
+        child_count: usize,
+        child_bytes: usize,
+        node_bytes: usize,
+    },
+    HeadArray16Start {
+        identity: OtpHamtAllocationIdentity,
+        child_count: usize,
+        child_bytes: usize,
+        node_bytes: usize,
+    },
+    BitmapStart {
+        identity: OtpHamtAllocationIdentity,
+        bitmap: u16,
+        child_count: usize,
+        child_bytes: usize,
+        node_bytes: usize,
+    },
+    CollisionStart {
+        identity: OtpHamtAllocationIdentity,
+        hash: MapKeyHash64,
+        len: usize,
+        node_bytes: usize,
+    },
     Entry(&'a Entry<K, V>),
     HeadEnd,
     BitmapEnd,
     CollisionEnd,
+}
+
+impl<K, V> OtpHamtPhysicalEvent<'_, K, V> {
+    pub(crate) fn allocation_identity(&self) -> Option<OtpHamtAllocationIdentity> {
+        match self {
+            Self::HeadBitmapStart { identity, .. }
+            | Self::HeadArray16Start { identity, .. }
+            | Self::BitmapStart { identity, .. }
+            | Self::CollisionStart { identity, .. } => Some(*identity),
+            Self::Entry(entry) => Some(OtpHamtAllocationIdentity {
+                address: (*entry as *const Entry<K, V>).addr(),
+                kind: 3,
+            }),
+            Self::Empty | Self::HeadEnd | Self::BitmapEnd | Self::CollisionEnd => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4414,32 +4673,55 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
                 PhysicalStep::Event(match &self.container {
                     PhysicalContainer::HeadBitmap { bitmap, children } => {
                         OtpHamtPhysicalEvent::HeadBitmapStart {
+                            identity: OtpHamtAllocationIdentity {
+                                address: children.as_ptr().addr(),
+                                kind: 0,
+                            },
                             bitmap: *bitmap,
+                            child_count: children.len(),
                             child_bytes: size_of_val(*children),
+                            node_bytes: size_of::<HeadNode<K, V>>(),
                         }
                     }
                     PhysicalContainer::HeadArray16 { children } => {
                         OtpHamtPhysicalEvent::HeadArray16Start {
+                            identity: OtpHamtAllocationIdentity {
+                                address: children.as_ptr().addr(),
+                                kind: 0,
+                            },
+                            child_count: children.len(),
                             child_bytes: size_of_val(*children),
+                            node_bytes: size_of::<HeadNode<K, V>>(),
                         }
                     }
                     PhysicalContainer::Bitmap { bitmap, children } => {
                         OtpHamtPhysicalEvent::BitmapStart {
+                            identity: OtpHamtAllocationIdentity {
+                                address: children.as_ptr().addr(),
+                                kind: 1,
+                            },
                             bitmap: *bitmap,
+                            child_count: children.len(),
                             child_bytes: size_of_val(*children),
+                            node_bytes: size_of::<BitmapNode<K, V>>(),
                         }
                     }
                     PhysicalContainer::Collision { hash, entries } => {
                         OtpHamtPhysicalEvent::CollisionStart {
+                            identity: OtpHamtAllocationIdentity {
+                                address: entries.as_ptr().addr(),
+                                kind: 2,
+                            },
                             hash: *hash,
                             len: entries.len(),
+                            node_bytes: size_of::<CollisionNode<K, V>>(),
                         }
                     }
                 })
             }
             PhysicalPhase::Items => match &self.container {
                 PhysicalContainer::HeadBitmap { children, .. }
-                | PhysicalContainer::HeadArray16 { children }
+                | PhysicalContainer::HeadArray16 { children, .. }
                 | PhysicalContainer::Bitmap { children, .. } => {
                     let Some(child) = children.get(self.next) else {
                         self.phase = PhysicalPhase::End;
@@ -4512,6 +4794,28 @@ impl<'a, K, V> OtpHamtPhysicalEvents<'a, K, V> {
             .expect("physical HAMT iterator stack is nonempty");
         self.stack[self.stack_len] = None;
     }
+
+    /// Skip the children of the container whose start event was just yielded.
+    ///
+    /// The caller still receives the matching end event. This is the narrow
+    /// deduplication seam for a multi-root physical census; it exposes no HAMT
+    /// node, entry, or owner handle.
+    pub(crate) fn skip_current_container(&mut self) {
+        let frame = self
+            .stack
+            .get_mut(
+                self.stack_len
+                    .checked_sub(1)
+                    .expect("physical HAMT census has a current container"),
+            )
+            .and_then(Option::as_mut)
+            .expect("physical HAMT census current container is live");
+        assert!(
+            matches!(frame.phase, PhysicalPhase::Items) && frame.next == 0,
+            "physical HAMT subtree skip follows its start event"
+        );
+        frame.phase = PhysicalPhase::End;
+    }
 }
 
 impl<'a, K, V> Iterator for OtpHamtPhysicalEvents<'a, K, V> {
@@ -4559,7 +4863,7 @@ const _: () = {
     assert!(align_of::<BitmapNode<u64, u64>>() == 8);
     assert!(size_of::<CollisionNode<u64, u64>>() == 24);
     assert!(align_of::<CollisionNode<u64, u64>>() == 8);
-    assert!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>() == 24);
+    assert!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>() == 48);
     assert!(align_of::<OtpHamtPhysicalEvent<'static, u64, u64>>() == 8);
     assert!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>() == 832);
     assert!(align_of::<OtpHamtPhysicalEvents<'static, u64, u64>>() == 8);
@@ -4842,7 +5146,7 @@ mod tests {
                 OtpHamtPhysicalEvent::BitmapStart { bitmap, .. } => {
                     PhysicalTrace::BitmapStart(bitmap)
                 }
-                OtpHamtPhysicalEvent::CollisionStart { hash, len } => {
+                OtpHamtPhysicalEvent::CollisionStart { hash, len, .. } => {
                     PhysicalTrace::CollisionStart(hash.get(), len)
                 }
                 OtpHamtPhysicalEvent::Entry(entry) => {
@@ -4866,7 +5170,7 @@ mod tests {
                 OtpHamtPhysicalEvent::BitmapStart { bitmap, .. } => {
                     PhysicalTrace::BitmapStart(bitmap)
                 }
-                OtpHamtPhysicalEvent::CollisionStart { hash, len } => {
+                OtpHamtPhysicalEvent::CollisionStart { hash, len, .. } => {
                     PhysicalTrace::CollisionStart(hash.get(), len)
                 }
                 OtpHamtPhysicalEvent::Entry(entry) => PhysicalTrace::Entry(
@@ -4889,7 +5193,7 @@ mod tests {
         assert_eq!(size_of::<OtpHamtMap<u64, u64>>(), 16);
         assert_eq!(size_of::<BitmapNode<u64, u64>>(), 24);
         assert_eq!(size_of::<CollisionNode<u64, u64>>(), 24);
-        assert_eq!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>(), 24);
+        assert_eq!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>(), 48);
         assert_eq!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>(), 832);
         assert_eq!(size_of::<PreparedLayer<u64, u64>>(), 40);
         assert_eq!(size_of::<PreparedPath<u64, u64>>(), 648);
@@ -5874,6 +6178,49 @@ mod tests {
                 "owning cursor contains forbidden allocation vocabulary: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn consuming_visitor_reports_inline_and_spilled_frontiers_exactly() {
+        assert_eq!(size_of::<OtpHamtConsumingItem<u64, u64>>(), 16);
+        assert_eq!(align_of::<OtpHamtConsumingItem<u64, u64>>(), 8);
+        assert_eq!(size_of::<OtpHamtConsumingVisitor<u64, u64>>(), 528);
+        assert_eq!(align_of::<OtpHamtConsumingVisitor<u64, u64>>(), 8);
+
+        let mut empty = OtpHamtConsumingVisitor::<u64, u64>::new(OtpHamtMap::new());
+        let empty_report = empty.drain(|_, _, _| unreachable!());
+        assert_eq!(empty_report.visitor_inline_bytes, 528);
+        assert_eq!(empty_report.inline_frontier_capacity, 32);
+        assert_eq!(empty_report.frontier_peak, 0);
+        assert_eq!(empty_report.spill_capacity, 0);
+        assert_eq!(empty_report.spill_known_payload_bytes, 0);
+        assert_eq!(empty_report.allocator_header_bytes, None);
+        assert_eq!(empty_report.rss_bytes, None);
+
+        let mut collision = OtpHamtMap::new();
+        for key in 0..65_u64 {
+            collision = insert_u64(&collision, hash(7), key, key + 100, InsertPolicy::Put)
+                .unwrap()
+                .map;
+        }
+        let mut visited = Vec::new();
+        let mut visitor = OtpHamtConsumingVisitor::new(collision);
+        let report = visitor.drain(|key, value, _| visited.push((key, value)));
+        visited.sort_unstable();
+        assert_eq!(
+            visited,
+            (0..65).map(|key| (key, key + 100)).collect::<Vec<_>>()
+        );
+        assert_eq!(report.visitor_inline_bytes, 528);
+        assert_eq!(report.inline_frontier_capacity, 32);
+        assert_eq!(report.frontier_peak, 65);
+        assert!(report.spill_capacity >= report.frontier_peak);
+        assert_eq!(
+            report.spill_known_payload_bytes,
+            report.spill_capacity * size_of::<OtpHamtConsumingItem<u64, u64>>()
+        );
+        assert_eq!(report.allocator_header_bytes, None);
+        assert_eq!(report.rss_bytes, None);
     }
 
     #[test]

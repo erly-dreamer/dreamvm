@@ -263,6 +263,16 @@ Slice 4 and Slice 5a are necessary but insufficient:
   representation, offset, or retained backing. The Store's neutral
   full-manifest lease census feeds the generation-bearing B5 HAMT descriptor
   without exposing binary owner or materialization authority.
+  A root-only consuming constructor also admits an opaque direct same-VM Store
+  as a nested map. One iterative semantic engine discovers each Store DAG,
+  prepares sorted key schedules once, and supplies representation-independent
+  map hash, equality, and size, all keys, then all values order. It accounts
+  and clears transient Store edges and reserves the full two-key graph union
+  before bulk semantic growth is disabled. One transitive census deduplicates
+  Store, physical HAMT allocation, and Fragment identities while counting
+  independent manifest leases separately. Final nested retirement drains a
+  safe consuming HAMT worklist without recursive Store drop. The 64-bit root
+  and entry layouts are 40 and 88 bytes.
   A VM-bound scope can now borrow the immutable entries, stably sort indices
   with one semantic workspace, and publish caller-owned ordered root pairs only
   after all buffers and comparisons succeed. It clones each key and value once,
@@ -277,8 +287,8 @@ Slice 4 and Slice 5a are necessary but insufficient:
   exact admitted-universe ordering plus detached transient accounting. The
   pinned OTP 29 size, key, then value operator law is preserved without
   claiming OTP exact-mode `cmp_term/2`'s flat-map atom-index shortcut. Public
-  comparison, arithmetic ordering, nested maps, ETF, and cross-VM rebuilding
-  remain open.
+  comparison, arithmetic ordering, Fragment-contained map carriers, ETF,
+  production map holders, and cross-VM rebuilding remain open.
   The Resource Fragment source remains test-only and inactive; production
   Resource holders and root integration remain open. The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
@@ -317,7 +327,7 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable key and value roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, private scope-bound exact whole-Store comparison, and neutral full-manifest binary-lease census carried under an owner-local B5 generation |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative nested semantic engine, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 

@@ -1,25 +1,25 @@
 //! Closed persistent-root ownership for the detached HAMT design.
 //!
-//! This module implements only the ownership prerequisite selected by
-//! `persistent-map-store-v1`. A compound root is created by consuming one
-//! complete [`SharedFragmentRootGroup`] and selecting one semantic root. The
-//! resulting value retains one canonical shared owner plus that root's opaque
-//! identity. The backing itself still owns the complete [`super::RootGroup`],
-//! so the unselected per-root capabilities are released during publication
-//! instead of becoming redundant `Arc` edges.
+//! A compound Fragment root is created by consuming one complete
+//! [`SharedFragmentRootGroup`] and selecting one semantic root. The resulting
+//! value retains one canonical shared owner plus that root's opaque identity.
+//! The backing itself still owns the complete [`super::RootGroup`], so the
+//! unselected per-root capabilities are released during publication instead
+//! of becoming redundant `Arc` edges. A second private arm carries one opaque
+//! same-VM nested persistent Store edge created only by that Store's consuming
+//! constructor.
 //!
 //! One backing is one unpartitioned retirement cohort. Internal DAG aliases
 //! and multiple exported roots may share it as one declared semantic lifetime
 //! unit. The private `PersistentMapStore` rejects reuse of that backing across
 //! independently replaceable keys, values, or entries until a partitioned
 //! backing and manifest authority exists. This root module has no HAMT nodes,
-//! semantic equality, routing hash, cursor, process word, mailbox, or
-//! production descriptor.
-
-use std::fmt;
+//! semantic algorithm, routing seed, cursor, process word, mailbox, or public
+//! constructor. Fragment-contained map objects remain outside this carrier.
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::fmt;
 
 use erly_symbols::Atom;
 
@@ -28,6 +28,7 @@ use super::fragment_lifecycle::{
     JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
     JoinedFragmentResourceIdentity, RootResolutionRejection,
 };
+use super::persistent_map_store::PersistentNestedStoreEdge;
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
@@ -234,10 +235,20 @@ fn inject_publication_fault(validated: usize) -> bool {
     })
 }
 
-#[derive(Clone)]
 enum PersistentRootRepr {
     Inline(PortableImmediate),
     Fragment(SharedFragmentRoot),
+    NestedMap(PersistentNestedStoreEdge),
+}
+
+impl Clone for PersistentRootRepr {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline(immediate) => Self::Inline(immediate.clone()),
+            Self::Fragment(root) => Self::Fragment(root.clone()),
+            Self::NestedMap(edge) => Self::NestedMap(edge.clone_for_root()),
+        }
+    }
 }
 
 #[allow(
@@ -250,6 +261,7 @@ pub(super) enum PersistentRootProjection<'root> {
         backing: &'root FragmentBackingV1,
         resolved: ResolvedFragmentRoot,
     },
+    NestedMap,
 }
 
 /// One closed independently retainable root for the private persistent map.
@@ -258,15 +270,17 @@ pub(super) enum PersistentRootProjection<'root> {
 /// group. Construction validates every capability against one exact backing,
 /// selects one semantic root, and releases the redundant per-root `Arc`
 /// capabilities before returning. The backing retains its complete root group
-/// and immutable graph. Clones share that same retirement cohort across
-/// private persistent HAMT versions.
+/// and immutable graph. The private nested-map arm consumes one same-VM Store
+/// and exposes only opaque identity and VM predicates to this sibling module.
+/// Clones share the selected retirement cohort or nested Store across private
+/// persistent HAMT versions.
 ///
 /// This type intentionally implements neither `Eq` nor `Hash`. Root or backing
 /// identity cannot decide BEAM map-key semantics; the private representation-
 /// neutral semantic kernel supplies exact equality and routing hashes.
 #[doc(hidden)]
 #[derive(Clone)]
-#[must_use = "a persistent root retains its immediate or Fragment cohort"]
+#[must_use = "a persistent root retains its immediate, Fragment, or nested Store owner"]
 pub struct PersistentRoot {
     repr: PersistentRootRepr,
 }
@@ -276,7 +290,7 @@ const _: () = {
     assert!(core::mem::align_of::<PortableImmediate>() == 8);
     assert!(core::mem::size_of::<SharedFragmentRoot>() == 32);
     assert!(core::mem::align_of::<SharedFragmentRoot>() == 8);
-    assert!(core::mem::size_of::<PersistentRoot>() == 32);
+    assert!(core::mem::size_of::<PersistentRoot>() == 40);
     assert!(core::mem::align_of::<PersistentRoot>() == 8);
 };
 
@@ -346,12 +360,18 @@ impl PersistentRoot {
         })
     }
 
+    pub(super) fn from_nested_store_edge(edge: PersistentNestedStoreEdge) -> Self {
+        Self {
+            repr: PersistentRootRepr::NestedMap(edge),
+        }
+    }
+
     /// Borrow the portable immediate arm.
     #[must_use]
     pub const fn as_inline(&self) -> Option<&PortableImmediate> {
         match &self.repr {
             PersistentRootRepr::Inline(immediate) => Some(immediate),
-            PersistentRootRepr::Fragment(_) => None,
+            PersistentRootRepr::Fragment(_) | PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -374,6 +394,9 @@ impl PersistentRoot {
             (PersistentRootRepr::Fragment(left), PersistentRootRepr::Fragment(right)) => {
                 left.same_storage(right)
             }
+            (PersistentRootRepr::NestedMap(left), PersistentRootRepr::NestedMap(right)) => {
+                left.same_store(right)
+            }
             _ => false,
         }
     }
@@ -382,6 +405,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.fragment_identity()),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -395,6 +419,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.resolve()),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -411,6 +436,27 @@ impl PersistentRoot {
                 let (backing, resolved) = root.projection()?;
                 Ok(PersistentRootProjection::Fragment { backing, resolved })
             }
+            PersistentRootRepr::NestedMap(_) => Ok(PersistentRootProjection::NestedMap),
+        }
+    }
+
+    pub(super) const fn is_nested_map(&self) -> bool {
+        matches!(&self.repr, PersistentRootRepr::NestedMap(_))
+    }
+
+    pub(super) fn nested_store_edge(&self) -> Option<&PersistentNestedStoreEdge> {
+        match &self.repr {
+            PersistentRootRepr::NestedMap(edge) => Some(edge),
+            PersistentRootRepr::Inline(_) | PersistentRootRepr::Fragment(_) => None,
+        }
+    }
+
+    pub(super) fn into_nested_store_edge(self) -> Result<PersistentNestedStoreEdge, Self> {
+        match self.repr {
+            PersistentRootRepr::NestedMap(edge) => Ok(edge),
+            repr @ (PersistentRootRepr::Inline(_) | PersistentRootRepr::Fragment(_)) => {
+                Err(Self { repr })
+            }
         }
     }
 
@@ -425,6 +471,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_resource_identity(resolved)),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -435,6 +482,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_binary_semantic_view(resolved)),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -444,6 +492,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => Ok(FragmentBinaryLeaseObservation::default()),
             PersistentRootRepr::Fragment(root) => root.retained_binary_lease_observation(),
+            PersistentRootRepr::NestedMap(_) => Err(FragmentBuildRejection::ManifestMetadata),
         }
     }
 
@@ -459,6 +508,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_local_magic_identity(resolved)),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -470,6 +520,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => true,
             PersistentRootRepr::Fragment(root) => root.belongs_to_vm(vm),
+            PersistentRootRepr::NestedMap(edge) => edge.belongs_to_vm(vm),
         }
     }
 
@@ -481,6 +532,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => true,
             PersistentRootRepr::Fragment(root) => root.backing_strong_count() == 1,
+            PersistentRootRepr::NestedMap(_) => true,
         }
     }
 
@@ -492,6 +544,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.backing_strong_count()),
+            PersistentRootRepr::NestedMap(_) => None,
         }
     }
 
@@ -503,6 +556,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => 0,
             PersistentRootRepr::Fragment(root) => root.retained_requested_bytes(),
+            PersistentRootRepr::NestedMap(_) => 0,
         }
     }
 
@@ -514,6 +568,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => 0,
             PersistentRootRepr::Fragment(root) => root.retained_requested_allocations(),
+            PersistentRootRepr::NestedMap(_) => 0,
         }
     }
 }
@@ -528,6 +583,9 @@ impl fmt::Debug for PersistentRoot {
             PersistentRootRepr::Fragment(root) => formatter
                 .debug_struct("PersistentRoot::Fragment")
                 .field("fragment_identity", &root.fragment_identity())
+                .finish_non_exhaustive(),
+            PersistentRootRepr::NestedMap(_) => formatter
+                .debug_struct("PersistentRoot::NestedMap")
                 .finish_non_exhaustive(),
         }
     }
@@ -726,9 +784,9 @@ mod tests {
         assert_eq!(align_of::<PortableImmediate>(), 8);
         assert_eq!(size_of::<SharedFragmentRoot>(), 32);
         assert_eq!(align_of::<SharedFragmentRoot>(), 8);
-        assert_eq!(size_of::<PersistentRootRepr>(), 32);
+        assert_eq!(size_of::<PersistentRootRepr>(), 40);
         assert_eq!(align_of::<PersistentRootRepr>(), 8);
-        assert_eq!(size_of::<PersistentRoot>(), 32);
+        assert_eq!(size_of::<PersistentRoot>(), 40);
         assert_eq!(align_of::<PersistentRoot>(), 8);
         assert!(needs_drop::<PortableImmediate>());
         assert!(needs_drop::<PersistentRoot>());

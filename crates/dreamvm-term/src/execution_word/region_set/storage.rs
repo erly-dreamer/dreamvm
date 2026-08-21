@@ -67,8 +67,8 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
 use super::super::persistent_map_store::{
-    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
-    PersistentMapStore,
+    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
+    PersistentMapObservation, PersistentMapRejection, PersistentMapStore,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -603,6 +603,7 @@ impl HamtDescriptor {
     }
 
     fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
+        let census = self.store.external_lease_census()?;
         Ok(HamtDescriptorObservation {
             descriptor_record_bytes: size_of::<Self>(),
             binary_lease_generation: self.generation,
@@ -612,8 +613,9 @@ impl HamtDescriptor {
             arc_header_bytes_unavailable: true,
             allocator_header_bytes_unavailable: true,
             rss_unavailable: true,
-            store: self.store.observe()?,
-            binary_leases: self.store.external_lease_observation()?,
+            store: census.physical,
+            binary_leases: census.observation,
+            binary_lease_census_scratch: census.scratch,
         })
     }
 }
@@ -635,6 +637,7 @@ struct HamtDescriptorObservation {
     rss_unavailable: bool,
     store: PersistentMapObservation,
     binary_leases: PersistentMapExternalLeaseObservation,
+    binary_lease_census_scratch: PersistentMapCensusScratchReport,
 }
 
 /// Preparation-only carrier for separately typed resident records.
@@ -1510,13 +1513,12 @@ impl FreshB5Input {
                     if !lease.belongs_to_vm(descriptor.store.vm_domain()) {
                         return Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot });
                     }
-                    descriptor
-                        .store
-                        .external_lease_observation()
-                        .map_err(|error| B5BuildRejection::PersistentMapStore {
+                    descriptor.store.external_lease_census().map_err(|error| {
+                        B5BuildRejection::PersistentMapStore {
                             one_based_slot,
                             error,
-                        })?;
+                        }
+                    })?;
                 }
             }
         }
@@ -7176,8 +7178,9 @@ fn trace_b5_reachability(
                             .map_err(DescriptorPayloadRejection::HamtMap)?;
                         let observation = descriptor
                             .store
-                            .external_lease_observation()
-                            .map_err(B5RelocationRejection::PersistentMap)?;
+                            .external_lease_census()
+                            .map_err(B5RelocationRejection::PersistentMap)?
+                            .observation;
                         fold_binary_lease_charge(
                             descriptor.generation,
                             observation.retained_words,
@@ -7555,7 +7558,7 @@ fn b5_trace_traversal_bound(
                     .map_err(DescriptorPayloadRejection::HamtMap)?;
                 descriptor
                     .store
-                    .external_lease_observation()
+                    .external_lease_census()
                     .map_err(B5RelocationRejection::PersistentMap)?;
                 // This bound pass validates the same immutable neutral census
                 // but contributes no charge. The reachable trace folds it once.
@@ -15358,6 +15361,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "the test snapshot keeps every exact descriptor observation inline"
+    )]
     #[derive(Debug, PartialEq, Eq)]
     enum DescriptorProjectionState {
         BigInt {
@@ -17058,6 +17065,7 @@ mod tests {
         let domain = Domain::new();
         let store = persistent_store(&domain);
         let expected_store_observation = store.observe().unwrap();
+        let expected_census_scratch = store.external_lease_census().unwrap().scratch;
         let input = hamt_only_input(&store, 2, 4);
         let plan = B5LayoutPlan::prepare(&input).unwrap();
         assert_eq!(plan.records.len(), 2);
@@ -17104,6 +17112,7 @@ mod tests {
                     rss_unavailable: true,
                     store: expected_store_observation,
                     binary_leases: PersistentMapExternalLeaseObservation::default(),
+                    binary_lease_census_scratch: expected_census_scratch,
                 }
             );
         }

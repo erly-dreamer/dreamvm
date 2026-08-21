@@ -471,12 +471,13 @@ workspace, and reserves every input, index, scratch, and output buffer before
 cloning each sorted key and value root once. The result owns only root pairs.
 It is neither a store cache nor the default cursor, and it survives source
 replacement, removal, and retirement until its caller drops it. Its detached
-report separates the retained 24-byte vector control, 64-byte row payload, and
-Fragment or portable-atom edges from transient reference, index,
+report separates the retained 24-byte vector control, 80-byte row payload, and
+Fragment, nested-Store, or portable-atom edges from transient reference, index,
 merge-scratch, and semantic-workspace capacity. Allocator headers, hash-table
 buckets, and RSS remain typed unavailable. Root clone accounting splits the
 one key and one value clone per row, then classifies each edge by Fragment,
-portable atom, or inert immediate. This is private prerequisite evidence, not
+nested Store, portable atom, or inert immediate. This is private prerequisite
+evidence, not
 a public map-ordering, ETF, formatting, cross-VM, or production-holder adapter.
 
 The same VM-bound scope also compares two Stores without cloning roots. One
@@ -634,12 +635,13 @@ leases plus one ordered resident or immutable child owner: fun environment
 order, alternating map key and value order, or record definition order. HAMT
 maps use a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`.
 Under `PersistentMapScope`, its keys, values, schedules, and cursors contain
-only portable immediate roots, sealed Fragment roots, routing hashes, or stable
-positions. They never contain an owning term, execution word, or process
-borrow. Node layout, fanout, and routing-hash details remain private and
-reversible. A persistent key and its independently replaceable value use
-independently retireable Fragment backings and manifests. Retaining a stored
-key after update cannot pin the replaced value graph. Multi-root Fragment
+only portable immediate roots, sealed Fragment roots, opaque direct nested
+Store roots, routing hashes, or stable positions. They never contain an owning
+term, execution word, or process borrow. Node layout, fanout, and routing-hash
+details remain private and reversible. A persistent key and its independently
+replaceable value use independently retireable Fragment backings, manifests,
+or nested Store edges. Retaining a stored key after update cannot pin the
+replaced value graph. Multi-root Fragment
 storage uses opaque `RootId` values in one move-only `RootGroup` and is allowed
 only within one semantic lifetime unit whose roots retire together. A group
 cannot span backings or split retirement. Sharing across replaceable entries
@@ -649,24 +651,34 @@ The private store now implements that boundary for the closed admitted root
 universe. `PortableImmediate` admits only canonical i61 integers, canonical
 `erly-symbols` atoms without a packed VM index, and nil. A compound
 Fragment-backed `PersistentRoot` can be minted only by consuming one complete
-`SharedFragmentRootGroup` and selecting one semantic root. Store admission
-binds roots to one exact `VmIdentityDomain`, requires sole Fragment-backing
-ownership, and rejects one backing shared by independently replaceable key and
+`SharedFragmentRootGroup` and selecting one semantic root. A separate private
+constructor consumes one same-VM Store into an opaque direct nested-map root;
+it cannot carry a Fragment-contained map object. Store admission binds roots to
+one exact `VmIdentityDomain`, requires sole Fragment-backing ownership where
+applicable, and rejects one backing shared by independently replaceable key and
 value units before publication. The shared private 16-way OTP-shaped HAMT
 kernel path-copies immutable nodes. Changed-value replacement installs the
 whole incoming key and value pair, while old and new values retire
-independently. Removal and final handle drop release each cohort once. The
-owning cursor uses a fixed 17-frame stack and no O(n) entry snapshot.
+independently. Removal releases each versioned edge once. Final nested-Store
+retirement uses one safe consuming HAMT worklist, `Arc::into_inner`, and
+contained descendant destructors, so deep last-owner chains do not recurse.
+The owning cursor uses a fixed 17-frame stack and no O(n) entry snapshot.
 
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
-Fragment capability, 32 bytes for `PersistentRoot`, 72 bytes for a direct-root
+Fragment capability, 40 bytes for `PersistentRoot`, 88 bytes for a direct-root
 entry, 16 bytes for a child, 24 bytes for the store, and 584 bytes for the
 owning cursor. Store observations separate HAMT `Arc` edges, the VM-domain
 edge, Fragment-backing edges, portable-atom edges, child and collision slices,
-and Fragment requested storage. Semantic observations record visits, mixer
-work, stack and hash-table peak lengths and capacities, and the known payload
-lower bound. Hash-table bucket and control layout and allocator headers remain
-typed unavailable; this packet makes no RSS claim. Fault, property, optimized,
+and Fragment requested storage. Transitive observation deduplicates Store,
+physical HAMT allocation, and Fragment identities across nested versions while
+counting independent manifest leases separately. It reports three
+identity-table controls, one borrowed Store-worklist control, their
+capacity-backed payload, and the
+832-byte physical walker separately. Semantic observations record visits,
+mixer work, stack and hash-table peak lengths and capacities, transient nested
+Store edge clones, and the known payload lower bound. Hash-table bucket and
+control allocation, allocator headers, and RSS remain typed unavailable. Fault,
+property, optimized,
 strict-provenance Miri, UI, pinned-OTP vector, and lifecycle evidence cover the
 private precursor.
 
@@ -712,7 +724,14 @@ The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
 bignums, exact finite-float bits, canonical atoms, same-VM local identities,
 legacy resources, binaries, bit binaries, nil, tuples, native records, and cons
-cells. It uses typed
+cells, plus direct same-VM nested Stores at map rank. The map engine discovers
+the immutable Store DAG iteratively, prepares each sorted key schedule once,
+and applies size, every key, then every value order without recursively calling
+whole-Store comparison or hash. Operation-scoped Store edge clones and every
+workspace capacity are reported and cleared on success or error; no schedule
+or owner cache survives a callback. Safe construction is immutable and
+consuming, so a cyclic Store graph cannot be constructed through this API. It
+uses typed
 root, borrowed object-header metadata, and indexed value projection rather
 than assuming contiguous Fragment fields. A manifest-aware opaque resource
 projection exposes only pointer equality and address. The Store neither clones
@@ -729,9 +748,16 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 floats, canonical bignums, same-VM local identity shells, joined local MagicRef
 shells, joined legacy resource identities, and validated binary windows,
 including admitted descendants anywhere in the selected Fragment DAG, without
-allocating or creating a second owner. The binary view supplies only kind,
-significant length, and indexed chunks; it grants no owner or storage
-capability. The bignum view
+allocating or creating a second owner. Its direct nested-map arm projects only
+the private opaque Store edge. The root sibling may clone that opaque edge only
+for root ownership and may test its VM and storage identity; the semantic
+workspace temporarily clones and accounts operation edges inside the Store
+module. The nested-root bridge exposes no raw Store, `Arc`,
+semantic-operation clone, lease, owner, or cache capability to the root sibling
+or its callers. The detached B5 descriptor's existing Store `Arc` ownership is
+separate. The binary view
+supplies only kind, significant length, and indexed chunks; it grants no owner
+or storage capability. The bignum view
 revalidates one sign
 and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
 sources before equality or routing. Local references normalize trailing zero
@@ -742,12 +768,12 @@ representation-neutral over the implemented scalar and compound families,
 including retained local and MagicRef identities after VM terminalization,
 independently owned records, nested records, and shared or duplicated
 record-value DAGs. Ordinary external identity provenance remains
-unrepresentable, external MagicRef provenance rejects, and foreign-VM Fragment
-roots reject before semantic work. Legacy Resource and MagicRef Fragment
+unrepresentable, external MagicRef provenance rejects, and foreign-VM roots
+reject before semantic work. Legacy Resource and MagicRef Fragment
 construction remains test-only and inactive; production Resource and MagicRef
-holders and root integration remain open. The production current-`Term` and
-scoped-execution adapters, nested maps, public and production observable
-ordering, public hashes, and cross-VM rebuilding remain open.
+holders and root integration remain open. Fragment-contained map objects,
+production current-`Term` and scoped-execution adapters, public and production
+observable ordering, public hashes, and cross-VM rebuilding remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 
@@ -757,8 +783,10 @@ candidate owner allocation. Fewer than two selected keys require no pair
 workspace. Otherwise, for distinct selected keys i and j with object counts
 Ni and Nj and maximum object arities Ai and Aj, preparation bounds pair visits
 by the maximum Ni times Nj and task slots by one plus the maximum Ni times Nj
-times min(Ai, Aj). Values and duplicate losers do not enter that comparison
-census. Hash-table buckets, control bytes, allocator
+times min(Ai, Aj). Nested-map signatures additionally reserve the complete
+two-key union of Store, entry, dependency, sorted-order, hash, and pair buffers
+before growth is disabled. Values and duplicate losers do not enter that
+comparison census. Hash-table buckets, control bytes, allocator
 headers, and allocator spare capacity are unavailable and excluded, so this is
 not an RSS or total-allocation cap.
 
@@ -1691,6 +1719,7 @@ for test_name in \
   execution_word::persistent_map_store::tests::persistent_map_local_magic_miri_fault_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_resource_miri_fault_and_version_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_binary_miri_fault_and_retirement_matrix \
+  execution_word::persistent_map_store::tests::persistent_map_nested_store_miri_fault_census_and_retirement_matrix \
   execution_word::persistent_map_store::tests::persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix \
   execution_word::persistent_map_store::tests::persistent_map_exact_compare_miri_fault_and_retirement_matrix
 do

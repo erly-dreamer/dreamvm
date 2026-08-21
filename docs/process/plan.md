@@ -229,8 +229,9 @@ Resource locus receives one fresh cold `0x87` descriptor and qualified
 receives one fresh cold `0x84` descriptor and qualified `INITIAL` slot without
 invoking save or recovery. It has no production consumer
 or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
-admission, one private typed semantic-source walker, immutable path-copy nodes,
-and an O(depth) owning cursor. Its production adapter admits small integers,
+admission, a consuming direct same-VM Store root, one private typed semantic
+engine, immutable path-copy nodes, and an O(depth) owning cursor. Its production
+adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, same-VM local
 references, ports, pids, joined local MagicRef identity, joined legacy Resource
 identity, tuples, self-describing NativeRecords, cons cells, and validated
@@ -244,17 +245,26 @@ Fragment sources remain test-only, and production Resource and MagicRef holder
 integration remains open.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 external identity provenance remains unrepresentable, external MagicRef
-provenance rejects before semantic work, and foreign-VM Fragment roots
-reject before semantic work. A NativeRecord whose value reaches a deferred
-family rejects before publication, while an admitted binary descendant uses
-the same iterative semantic workspace. Its VM-bound scope can also produce one
-caller-owned BEAM-key-ordered root-pair sequence without changing the store or
-default cursor. The same borrowed-order authority compares two Stores in
+provenance rejects before semantic work, and foreign-VM roots reject before
+semantic work. A NativeRecord whose value reaches a deferred family rejects
+before publication, while an admitted binary descendant uses the same
+iterative semantic workspace. Direct nested Stores use map rank,
+representation-neutral hash, exact equality, and size, all keys, then all
+values ordering. The operation discovers each immutable Store DAG iteratively,
+prepares each key schedule once, accounts and clears transient Store edges, and
+pre-reserves the complete two-key union before the bulk workspace latch. Its
+transitive observation and binary-lease census share one physical walker that
+deduplicates Store, HAMT allocation, and Fragment identities while preserving
+independent manifest leases. Final nested retirement drains one safe consuming
+HAMT worklist without recursive Store drop. Its VM-bound scope can also produce
+one caller-owned BEAM-key-ordered root-pair sequence without changing the store
+or default cursor. The same borrowed-order authority compares two Stores in
 DREAM's exact admitted-universe order without cloning roots or retaining a
 schedule. It orders size, every sorted key, then corresponding values and
-returns only an ordering plus detached transient accounting. Public comparison,
-production observable ordering, nested maps, ETF, public hashes, and cross-VM
-rebuilding remain open.
+returns only an ordering plus detached transient accounting. The 64-bit root
+and direct-root entry layouts are now 40 and 88 bytes. Public comparison,
+production observable ordering, Fragment-contained map carriers, production
+map holders, ETF, public hashes, and cross-VM rebuilding remain open.
 The private physical B5 HAMT join now adds one exact detached store edge and
 one owner-local binary-lease generation, qualified projection, stopped
 relocation, rollback, and neutral complete-manifest lease scanning. Fresh

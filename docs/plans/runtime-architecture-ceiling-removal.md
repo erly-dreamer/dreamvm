@@ -380,13 +380,25 @@ RegionSet convergence uses these review boundaries:
   shells remain stable across distribution activation and terminalization.
   Records follow pinned OTP 29 module, name, export, arity, all-field-names,
   then all-values order; only values enter the iterative DAG walk. It rejects
-  foreign-VM Fragment roots, non-i61 values exposed
+  foreign-VM roots, non-i61 values exposed
   through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
   floats, and a deferred record descendant before equality or publication.
   Ordinary external identity provenance remains unrepresentable, and external
   MagicRef provenance rejects before semantic work. The Resource and MagicRef
   Fragment sources remain test-only and inactive; production Resource and
   MagicRef holders and root integration remain open.
+  A root-only consuming constructor admits an opaque direct same-VM Store as a
+  nested map. One iterative operation-scoped engine discovers each immutable
+  Store DAG, prepares sorted key schedules once, and supplies map-rank routing,
+  exact equality, and size, every key, then every value order without recursive
+  whole-Store calls. It accounts and clears transient Store edges and reserves
+  the complete two-key graph union before bulk semantic growth is disabled.
+  One transitive census deduplicates Store, physical HAMT allocation, and
+  Fragment identities while counting independent manifest leases separately.
+  Final nested retirement drains one safe consuming HAMT worklist without
+  recursive Store drop. The 64-bit `PersistentRoot` and direct-root entry
+  layouts are 40 and 88 bytes. Fragment-contained map objects remain a separate
+  carrier gap.
   Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
   sequence. Four fallible buffer reserves and the complete stable semantic sort
   precede the single key and value clone per row; the store retains no schedule
@@ -402,8 +414,8 @@ RegionSet convergence uses these review boundaries:
   This is DREAM's admitted-universe exact total order under the pinned OTP 29
   size, key, then value operator law, not a claim about OTP exact-mode
   `cmp_term/2`'s flat-map atom-index shortcut. Full-family production
-  adapters, public or observable ordered iteration, deterministic ETF, public
-  hashes,
+  adapters, public or observable ordered iteration, Fragment-contained maps,
+  deterministic ETF, public hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its 16-byte record owns one store `Arc` plus one
@@ -456,8 +468,8 @@ RegionSet convergence uses these review boundaries:
   collector integration, the callable-generation and code lease for funs,
   production Resource holders and exhaustive root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
-  complete, but arbitrary nested maps and the other deferred descendants still
-  block valid-graph closure. Close
+  complete, but Fragment-contained maps, production map holders, and the other
+  deferred descendants still block valid-graph closure. Close
   the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
@@ -496,8 +508,10 @@ RegionSet convergence uses these review boundaries:
   root group, validate every capability against one exact backing, select one
   semantic root, and collapse publication to one owner plus `RootId` while the
   backing retains the complete group. Clone that unpartitioned cohort across
-  future store versions, with exact 24-byte immediate and 32-byte root layouts
-  and transactional fault, property, Miri, and UI evidence. Do not add HAMT
+  future store versions, with the exact 24-byte immediate and 32-byte root
+  layouts at that precursor boundary, later superseded by the direct nested
+  Store root. Transactional fault, property, Miri, and UI evidence apply. Do
+  not add HAMT
   nodes, semantic equality or hash, cursors, descriptors, process holders, or
   global entry-placement rules in this packet.
 - [x] Extend the canonical Fragment carrier and existing lifecycle to finite
