@@ -197,8 +197,8 @@ Slice 4 and Slice 5a are necessary but insufficient:
 - `LocalFragmentBuilding`, `SealedUniqueFragment`, and
   `SharedImmutableFragment` prove the local
   tuple, cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary, Resource, and
-  MagicRef lifecycle
+  self-describing NativeRecord, structurally sealed flat-map, and validated
+  Binary/BitBinary, Resource, and MagicRef lifecycle
   precursor. The
   shared branch is one-way safe `Arc` ownership,
   publishes complete root-capability batches pairing the exact owner with each
@@ -209,8 +209,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   heap-copy transit. The historical empty-manifest unique transfer path still
   ends at an attachment candidate. That private heap-copy transit can copy
   the portable-immediate, tuple, cons, finite-float, canonical-bignum,
-  VM-local `Ref`/`Port`/`Pid`, self-describing NativeRecord, and joined
-  Binary/BitBinary, Resource, and MagicRef cohort into B5 while
+  VM-local `Ref`/`Port`/`Pid`, self-describing NativeRecord, structurally sealed
+  flat-map, and joined Binary/BitBinary, Resource, and MagicRef cohort into B5
+  while
   preserving a caller-supplied root cohort. Neither path supplies a production
   graph builder, public owner,
   durable holder, exhaustive runtime root join, or receiver consumer.
@@ -236,7 +237,8 @@ Slice 4 and Slice 5a are necessary but insufficient:
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
-  `Ref`/`Port`/`Pid`, plus self-describing NativeRecord, have the closed
+  `Ref`/`Port`/`Pid`, plus self-describing NativeRecord and structurally sealed
+  flat-map, have the closed
   Fragment storage and scanner forms used by
   the inactive copy cohort. Local identity payloads retain numeric shells only
   and materialize against the exact same VM. Ordinary External `Ref`, `Port`,
@@ -257,18 +259,20 @@ Slice 4 and Slice 5a are necessary but insufficient:
   and a deferred descendant rejects atomically. Resource equality uses exact
   Arc allocation identity through an opaque pointer-only projection; the Store
   creates no owner edge or close authority. External ordinary identity
-  provenance remains unrepresentable, external MagicRef provenance rejects,
-  and foreign-VM roots reject before semantic work. Binary semantics expose
-  only significant bits and length, independent of inline or leased
-  representation, offset, or retained backing. The Store's neutral
+  provenance remains unrepresentable. External MagicRef provenance rejects
+  during complete semantic validation before hashing, comparison, or
+  publication, and foreign-VM roots reject before semantic work. Binary
+  semantics expose only significant bits and length, independent of inline or
+  leased representation, offset, or retained backing. The Store's neutral
   full-manifest lease census feeds the generation-bearing B5 HAMT descriptor
   without exposing binary owner or materialization authority.
   A root-only consuming constructor also admits an opaque direct same-VM Store
-  as a nested map. One iterative semantic engine discovers each Store DAG,
-  prepares sorted key schedules once, and supplies representation-independent
-  map hash, equality, and size, all keys, then all values order. It accounts
-  and clears transient Store edges and reserves the full two-key graph union
-  before bulk semantic growth is disabled. One transitive census deduplicates
+  as a nested map. The same iterative semantic engine discovers direct Store
+  maps and Fragment flat maps at any admitted depth, prepares sorted key
+  schedules once, and supplies representation-independent map hash, equality,
+  and size, all keys, then all values order. It accounts and clears transient
+  Store and Fragment edges, prunes nonselected schedules, and reserves the full
+  selected two-key graph union before bulk semantic growth is disabled. One transitive census deduplicates
   Store, physical HAMT allocation, and Fragment identities while counting
   independent manifest leases separately. Final nested retirement drains a
   safe consuming HAMT worklist without recursive Store drop. The 64-bit root
@@ -287,8 +291,9 @@ Slice 4 and Slice 5a are necessary but insufficient:
   exact admitted-universe ordering plus detached transient accounting. The
   pinned OTP 29 size, key, then value operator law is preserved without
   claiming OTP exact-mode `cmp_term/2`'s flat-map atom-index shortcut. Public
-  comparison, arithmetic ordering, Fragment-contained map carriers, ETF,
-  production map holders, and cross-VM rebuilding remain open.
+  comparison, arithmetic ordering, raw Fragment HAMT normalization,
+  retained-lifecycle flat-map input, ETF, production map holders, and cross-VM
+  rebuilding remain open.
   The Resource Fragment source remains test-only and inactive; production
   Resource holders and root integration remain open. The private B5
   resource descriptor now retains one exact `ResourceRef` Arc identity under
@@ -326,8 +331,8 @@ The descriptor closure is:
 | Family class | Required Slice 5b owner form |
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
-| Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative nested semantic engine, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation |
+| Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range; structurally sealed Fragment flat maps copy to canonical-at-build resident children through the shared semantic schedule |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat maps, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative representation-neutral map engine, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation; raw Fragment HAMT normalization remains deferred |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 

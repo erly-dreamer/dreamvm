@@ -137,20 +137,22 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
     assert!(!persistent_production.contains("MagicManifest"));
     assert_eq!(
         lifecycle.matches("fn joined_local_magic_identity(").count(),
-        2,
-        "one manifest join and one shared-root forwarding seam expose numeric local identity"
+        3,
+        "one manifest join plus shared-root and heap-copy forwarding seams admit local Magic identity"
     );
     assert_eq!(
         persistent_roots
             .matches("fn joined_local_magic_identity(")
             .count(),
-        1
+        2,
+        "the root and operation edge forward restricted local Magic identity"
     );
     assert_eq!(
         persistent_production
             .matches(".joined_local_magic_identity(resolved)")
             .count(),
-        1
+        3,
+        "the Store adapters and unified prepared source consume local Magic identity"
     );
     for forbidden in [
         "JoinedFragmentMagicProjection",

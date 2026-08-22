@@ -153,6 +153,14 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         planner.contains("FragmentObjectShape::NativeRecord"),
         "the sole full-locus planner must consume NativeRecord"
     );
+    assert!(
+        structural.contains("FragmentObjectShape::FlatMap"),
+        "the canonical structural vocabulary must name FlatMap"
+    );
+    assert!(
+        planner.contains("FragmentObjectShape::FlatMap"),
+        "the sole full-locus planner must consume FlatMap"
+    );
     assert_eq!(
         structural
             .matches("pub(super) fn native_record_projection(")
@@ -167,18 +175,19 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         persistent_map.matches(".native_record_projection(").count(),
-        3,
-        "the semantic kernel reads one header plus indexed names and values"
+        11,
+        "the unified semantic adapters remain the only NativeRecord projection consumers"
     );
     assert_eq!(
         planner.matches("copy_faults.check_allocation(").count(),
-        3,
-        "binary data, field-name, and source-child boxes retain named allocation seams"
+        4,
+        "binary data, record boxes, and FlatMap source boxes retain named allocation seams"
     );
     for site in [
         "BeforeBinaryInlineDataBox",
         "BeforeNativeRecordFieldNamesBox",
         "BeforeNativeRecordSourceChildrenBox",
+        "BeforeFlatMapSourceChildrenBox",
     ] {
         assert_eq!(
             planner
@@ -190,9 +199,62 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     assert_eq!(
         storage.matches("copy_faults.check_allocation(").count(),
-        1,
-        "destination-child exact boxing retains its named allocation seam"
+        2,
+        "record and FlatMap destination-child boxes retain named allocation seams"
     );
+    assert_eq!(
+        structural
+            .matches("pub(super) fn flat_map_projection(")
+            .count(),
+        1,
+        "one canonical sealed FlatMap projection remains"
+    );
+    assert_eq!(
+        planner.matches(".flat_map_projection(root)").count(),
+        1,
+        "the copy planner projects each FlatMap before canonical rebuilding"
+    );
+    assert_eq!(
+        persistent_map.matches(".flat_map_projection(").count(),
+        7,
+        "one shared schedule and prepared semantic engine consume FlatMap projection"
+    );
+    assert_eq!(
+        planner
+            .matches("prepare_fragment_copy_map_schedule(source, &roots)")
+            .count(),
+        1,
+        "B5 copy invokes the shared map scheduler once before object planning"
+    );
+    assert_eq!(
+        planner
+            .matches(".ordered_copy_pair(source, root, index)")
+            .count(),
+        1,
+        "B5 copy obtains canonical pairs only through the shared schedule"
+    );
+    assert!(planner.contains("PreparedFragmentDescriptor::FlatMap("));
+    assert!(storage.contains("FlatMapPhysicalOrder::CanonicalAtBuild"));
+    assert!(storage.contains("FlatMapPhysicalOrder::RetainedLifecycleOrder"));
+    for forbidden in [
+        "PersistentMapStore",
+        "PersistentFragmentSemanticEdge",
+        "SharedFragmentRoot",
+        "FragmentManifest",
+        "Arc<PersistentMapStore>",
+        "ObjectKind::HamtMap",
+    ] {
+        assert!(
+            !planner.contains(forbidden),
+            "Fragment copy must not acquire {forbidden}"
+        );
+    }
+    assert!(
+        structural.contains(
+            "ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap"
+        )
+    );
+    assert!(structural.contains("| ObjectKind::HamtMap"));
     assert!(
         structural.contains(
             "FragmentObjectShape::NativeRecord\n            | FragmentObjectShape::Binary\n            | FragmentObjectShape::BitBinary"
@@ -237,8 +299,8 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         persistent_map.matches(".identity_projection(").count(),
-        1,
-        "the semantic store projects each same-VM identity leaf once"
+        3,
+        "the shared semantic adapters project same-VM identity leaves"
     );
     assert_eq!(
         planner.matches(".materialize(source.vm())").count(),
@@ -347,8 +409,8 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         lifecycle.matches("fn joined_binary_semantic_view(").count(),
-        2,
-        "one backing view and one persistent-root forwarding seam remain"
+        3,
+        "one backing view plus shared-root and heap-copy forwarding seams remain"
     );
     assert_eq!(
         lifecycle
@@ -361,8 +423,8 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         persistent_roots
             .matches("fn joined_binary_semantic_view(")
             .count(),
-        1,
-        "persistent roots expose one restricted bit-only projection"
+        2,
+        "the root and operation edge expose restricted bit-only projections"
     );
     assert!(!planner.contains(".leases()") && !planner.contains(".lease("));
     assert!(!planner.contains(".binary_projection("));
@@ -385,22 +447,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         lifecycle.matches("fn joined_resource_identity(").count(),
-        1,
-        "one shared-root seam exposes opaque Resource identity"
+        2,
+        "shared-root and heap-copy seams expose opaque Resource identity"
     );
     assert_eq!(
         persistent_roots
             .matches("fn joined_resource_identity(")
             .count(),
-        1,
-        "one persistent-root seam forwards opaque Resource identity"
+        2,
+        "the root and operation edge forward opaque Resource identity"
     );
     assert_eq!(
         persistent_map
             .matches(".joined_resource_identity(resolved)")
             .count(),
-        1,
-        "the Store has one opaque Resource identity consumer"
+        3,
+        "the Store adapters and unified prepared source consume opaque Resource identity"
     );
     assert_eq!(
         lifecycle
@@ -461,22 +523,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert!(!persistent_map.contains("MagicManifest"));
     assert_eq!(
         lifecycle.matches("fn joined_local_magic_identity(").count(),
-        2,
-        "one manifest join and one shared-root forwarding seam admit local Magic identity"
+        3,
+        "one manifest join plus shared-root and heap-copy forwarding seams admit local Magic identity"
     );
     assert_eq!(
         persistent_roots
             .matches("fn joined_local_magic_identity(")
             .count(),
-        1,
-        "PersistentRoot forwards one restricted local Magic identity view"
+        2,
+        "the root and operation edge forward restricted local Magic identity"
     );
     assert_eq!(
         persistent_map
             .matches(".joined_local_magic_identity(resolved)")
             .count(),
-        1,
-        "the Store semantic projection has one restricted local Magic consumer"
+        3,
+        "the Store adapters and unified prepared source consume local Magic identity"
     );
     assert_eq!(
         lifecycle

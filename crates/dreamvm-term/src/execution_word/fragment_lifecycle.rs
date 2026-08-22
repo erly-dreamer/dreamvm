@@ -1,7 +1,8 @@
 //! Local immutable `fragment-v1` ownership joined to the structural proof.
 //!
-//! This packet admits tuple, cons, numeric, VM-local identity, NativeRecord,
-//! and Binary/BitBinary scanners. Leased binary loci bind bijectively to
+//! This packet admits tuple, cons, flat-map, numeric, VM-local identity,
+//! NativeRecord, and Binary/BitBinary scanners. Flat maps preserve checked
+//! alternating physical fields without asserting semantic order. Leased binary loci bind bijectively to
 //! private frozen-owner manifest entries; every other admitted family keeps
 //! the manifest empty. Unique ownership can enter the private B5 heap-copy
 //! precursor or irreversibly become immutable shared ownership. A shared root
@@ -2933,6 +2934,10 @@ impl FragmentHeapCopySource {
         self.backing().fragment_storage()
     }
 
+    pub(super) fn fragment_identity(&self) -> UniqueFragmentIdentity {
+        self.backing().identity()
+    }
+
     pub(super) fn vm(&self) -> &VmIdentityDomain {
         self.backing().vm()
     }
@@ -2979,6 +2984,31 @@ impl FragmentHeapCopySource {
         root: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
         self.backing().joined_magic_projection(root)
+    }
+
+    pub(super) fn joined_resource_identity(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection> {
+        self.backing()
+            .joined_resource_projection(root)
+            .map(|projection| JoinedFragmentResourceIdentity {
+                owner: projection.owner,
+            })
+    }
+
+    pub(super) fn joined_binary_semantic_view(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        self.backing().joined_binary_semantic_view(root)
+    }
+
+    pub(super) fn joined_local_magic_identity(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
+        self.backing().joined_local_magic_identity(root)
     }
 }
 

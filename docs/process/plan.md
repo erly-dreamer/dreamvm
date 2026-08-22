@@ -219,8 +219,10 @@ Canonical shared Fragment roots and the closed admitted-universe
 `PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
-`Ref`/`Port`/`Pid`, self-describing NativeRecord, and Binary/BitBinary,
-Resource, and MagicRef cohort. It builds a complete replacement B5 allocation
+`Ref`/`Port`/`Pid`, self-describing NativeRecord, structurally sealed flat-map,
+Binary/BitBinary, Resource, and MagicRef cohort. Flat-map copy validates keys
+through the shared iterative schedule, rejects duplicates, and emits
+canonical-at-build alternating children for every checked size. It builds a complete replacement B5 allocation
 and rewrites its explicitly supplied roots. Inline binary values remain direct,
 while each
 distinct joined leased locus receives one fresh B5 support slot. Each joined
@@ -234,8 +236,9 @@ engine, immutable path-copy nodes, and an O(depth) owning cursor. Its production
 adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, same-VM local
 references, ports, pids, joined local MagicRef identity, joined legacy Resource
-identity, tuples, self-describing NativeRecords, cons cells, and validated
-Binary/BitBinary windows. The Resource projection is pointer-only and adds no
+identity, tuples, self-describing NativeRecords, cons cells, structurally sealed
+Fragment flat maps at any admitted depth, and validated Binary/BitBinary
+windows. The Resource projection is pointer-only and adds no
 owner edge. The binary projection exposes significant bits and length without
 owner, storage, lease, recovery, or materialization authority. The MagicRef
 projection
@@ -245,14 +248,17 @@ Fragment sources remain test-only, and production Resource and MagicRef holder
 integration remains open.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 external identity provenance remains unrepresentable, external MagicRef
-provenance rejects before semantic work, and foreign-VM roots reject before
-semantic work. A NativeRecord whose value reaches a deferred family rejects
-before publication, while an admitted binary descendant uses the same
-iterative semantic workspace. Direct nested Stores use map rank,
+provenance rejects during complete semantic validation before hashing,
+comparison, or publication, and foreign-VM roots reject before semantic work.
+A NativeRecord whose value reaches a deferred family rejects before
+publication, while an admitted binary descendant uses the same iterative
+semantic workspace. Direct nested Stores and Fragment flat maps share map rank,
 representation-neutral hash, exact equality, and size, all keys, then all
-values ordering. The operation discovers each immutable Store DAG iteratively,
-prepares each key schedule once, accounts and clears transient Store edges, and
-pre-reserves the complete two-key union before the bulk workspace latch. Its
+values ordering. The operation discovers each immutable graph iteratively,
+prepares each key schedule once, accounts and clears transient Store and
+Fragment edges, prunes schedules from values and duplicate-loser keys, and
+pre-reserves the complete selected two-key union before the bulk workspace
+latch. Its
 transitive observation and binary-lease census share one physical walker that
 deduplicates Store, HAMT allocation, and Fragment identities while preserving
 independent manifest leases. Final nested retirement drains one safe consuming
@@ -263,8 +269,9 @@ DREAM's exact admitted-universe order without cloning roots or retaining a
 schedule. It orders size, every sorted key, then corresponding values and
 returns only an ordering plus detached transient accounting. The 64-bit root
 and direct-root entry layouts are now 40 and 88 bytes. Public comparison,
-production observable ordering, Fragment-contained map carriers, production
-map holders, ETF, public hashes, and cross-VM rebuilding remain open.
+production observable ordering, raw Fragment HAMT normalization,
+retained-lifecycle flat-map input, production map holders, ETF, public hashes,
+and cross-VM rebuilding remain open.
 The private physical B5 HAMT join now adds one exact detached store edge and
 one owner-local binary-lease generation, qualified projection, stopped
 relocation, rollback, and neutral complete-manifest lease scanning. Fresh

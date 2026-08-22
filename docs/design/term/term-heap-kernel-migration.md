@@ -407,8 +407,8 @@ The structural graph obeys these laws:
   but no initialized word or object may remain there, and an initialized
   orphan, overlap, gap, or unclaimed word inside the extent may not.
 
-The scanner set is closed to cons, tuple, float, bignum, VM-local identity,
-and self-describing NativeRecord layouts. A cons cell has exactly two
+The scanner set is closed to cons, tuple, flat-map, float, bignum, VM-local
+identity, and self-describing NativeRecord layouts. A cons cell has exactly two
 term-bearing words. A tuple has one canonical
 `ObjectKind::Tuple` header whose payload count is its arity, followed by exactly
 that many term-bearing words. A float has one exact finite IEEE-754 payload
@@ -422,8 +422,11 @@ and ordered field-name atoms, and the exact `0` or `1` export word. Only its
 final `N` values are graph children. Seal resolves every Atom in tuple, cons,
 and NativeRecord value ranges through the canonical registry without
 interning; it resolves NativeRecord metadata separately without treating it as
-graph edges. Every other `ObjectKind` remains rejected until its exact
-immutable field and descriptor scanner joins this contract.
+graph edges. A flat map requires an even field count and preserves exact
+alternating physical pairs. Seal proves shape and graph closure, not semantic
+key order or uniqueness. Every other `ObjectKind`, including raw `HamtMap`
+topology, remains rejected until its exact immutable scanner or normalization
+boundary joins this contract.
 
 Seal first validates the segment and object ledger, exact coverage, canonical
 words, roots, and every local target's bounds, object start, and shape. It then
@@ -492,9 +495,11 @@ ordinary graphs keep it empty. This is not the full 5b Fragment lifecycle. A
 separate inactive private
 `HeapCopyTransit` now consumes the portable immediate, tuple, cons,
 finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-NativeRecord, and joined Binary/BitBinary, Resource, and MagicRef cohort into
-a complete replacement B5 allocation and rewrites its explicitly supplied
-roots. Local identity shells preserve their
+NativeRecord, structurally sealed flat-map, and joined Binary/BitBinary,
+Resource, and MagicRef cohort into a complete replacement B5 allocation and
+rewrites its explicitly supplied roots. Flat-map keys pass the shared semantic
+schedule and exact duplicate check before allocation; every checked size emits
+one canonical-at-build `ResidentFlatMapDescriptor`. Local identity shells preserve their
 numeric shape and bind to the exact Fragment VM during same-VM admission;
 structural Fragment copy for ordinary External `Ref`, `Port`, and `Pid`
 identities remains deferred. External provenance inside MagicRef follows the
@@ -745,8 +750,9 @@ admits exact same-VM Internal MagicRef numeric shells to the private
 hash. The Store never receives the `Ref` or payload, adds no direct or
 additional per-Magic payload owner edge beyond the existing retained Fragment
 manifest, and invokes no save or recovery. External MagicRef provenance rejects
-before semantic work. The legacy Fragment source remains test-only, and
-production MagicRef holders, roots, and copy consumers remain open.
+inside complete semantic validation before hashing, comparison, or publication.
+The legacy Fragment source remains test-only, and production MagicRef holders,
+roots, and copy consumers remain open.
 The private resource family now has an exact `0x87` resident descriptor
 retaining one `ResourceRef` Arc identity. Build, relocation, collection,
 rollback, receiver loss, and terminal retirement preserve that identity and
@@ -793,7 +799,8 @@ nested-map owner edge. The sibling root module may clone only that opaque edge
 for root ownership and test its VM and storage identity; only the Store module
 may borrow the Store through that edge or mint accounted semantic-operation
 clones. The detached B5 descriptor's own Store `Arc` is separate. Fragment
-FlatMap and HamtMap objects remain a distinct carrier gap.
+FlatMap objects may now inhabit the selected Fragment graph; raw Fragment
+HamtMap topology remains a distinct normalization gap.
 
 The closed admitted-universe store is now implemented beside it. One exact VM
 owns an immutable map built by the shared private 16-way OTP-shaped HAMT
@@ -811,7 +818,10 @@ One private semantic-source seam exposes a root, borrowed object-header
 metadata, and indexed value projection. Its reusable fallible workspace
 supplies exact equality, ordering, and a private equality-consistent routing
 hash without assuming Fragment-contiguous fields. `PersistentRoot` is its only
-production adapter. Selected finite-float, canonical-bignum, same-VM local
+production Store-root adapter. The borrow-only `FragmentHeapCopySource` is the
+second restricted consumer and feeds only the copy policy of the shared map
+schedule before B5 rebuild. It retains no Store, owner edge, or schedule.
+Selected finite-float, canonical-bignum, same-VM local
 identity, joined local MagicRef, Resource, Binary, and BitBinary roots and
 descendants use the same Fragment cohort. Their
 allocation-free semantic views preserve exact float bits, project one
@@ -821,22 +831,25 @@ only significant binary chunks and length. Local
 references normalize trailing zero words and compare high to low, ports compare
 by id, and pids compare serial then id. Test-only exact-VM current `Term` and
 independent arena adapters cover the admitted scalar, tuple, cons,
-native-record, proper-list, improper-list, and DAG shapes. NativeRecord compares
+native-record, flat-map, proper-list, improper-list, and DAG shapes. NativeRecord compares
 module, name, export,
 arity, every canonical field-name atom in definition order, then every value,
 matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
 indexed metadata and value access stays O(1) without a cache or another owner.
-Direct nested Stores use map rank, representation-independent hash and exact
-equality, then size, every sorted key, and every corresponding value order.
-One operation-scoped iterative engine discovers the immutable Store DAG,
-prepares every key schedule once, and never recursively calls whole-Store hash
-or comparison. It reports and unconditionally clears every transient Store
-edge and workspace buffer. Bulk preparation reserves the complete two-key
-nested graph union before disabling semantic growth.
+Direct nested Stores and Fragment flat maps use map rank,
+representation-independent hash and exact equality, then size, every sorted
+key, and every corresponding value order. One operation-scoped iterative
+engine discovers both representations at any admitted depth, prepares every
+key schedule once, and never recursively calls whole-Store hash or comparison.
+It reports and unconditionally clears every transient Store or Fragment edge
+and workspace buffer. Bulk preparation prunes value-only and duplicate-loser
+schedules, retains only selected-key ownerless schedules, and reserves the
+complete two-key graph union before disabling semantic growth.
 Ordinary external identity provenance remains unrepresentable, external
-MagicRef provenance rejects, and foreign-VM roots reject before
-semantic work. The current-`Term` and scoped-execution production adapters and
-the remaining deferred families remain open. This does not close the complete
+MagicRef provenance rejects during complete semantic validation before hashing,
+comparison, or publication, and foreign-VM roots reject before semantic work.
+The current-`Term` and scoped-execution production adapters and the remaining
+deferred families remain open. This does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
 are private and rebuildable.
 
@@ -859,8 +872,8 @@ Faults at every reserve, semantic workspace growth, and every partial root
 clone leave the immutable store and its owners unchanged. Materialized roots
 outlive replacement, removal, and source-store retirement, then retire when
 the caller drops the result. This closes no public ordered-map surface,
-external-identity family, Fragment-contained map carrier, deterministic ETF
-path, or production holder.
+external-identity family, raw Fragment HAMT normalization, retained-lifecycle
+flat-map input, deterministic ETF path, or production holder.
 
 The same borrowed-order authority also serves one private VM-scoped exact
 whole-Store comparator. A foreign right Store rejects before length
@@ -876,8 +889,9 @@ unavailable.
 This implements DREAM's exact admitted-universe map total order under the
 pinned OTP 29 size, sorted-keys, then values operator law. It does not expose a
 public comparator or reproduce OTP exact-mode `cmp_term/2`'s flat-map
-atom-index shortcut, and it closes no Fragment-contained map, arithmetic-order,
-ETF, formatting, public-hash, or cross-VM boundary.
+atom-index shortcut. Raw Fragment HAMT normalization, retained-lifecycle
+flat-map input, arithmetic ordering, ETF, formatting, public hash, and cross-VM
+rebuilding remain open.
 
 The 64-bit store evidence pins 40-byte roots, 88-byte direct-root entries,
 16-byte children,
@@ -953,8 +967,8 @@ PersistentRoot::NestedMap(PersistentNestedStoreEdge)
 
 Only portable small integers, atoms, and nil use `Inline`; admitted compound or
 boxed Fragment objects use a Fragment root, while a direct nested Store uses
-the opaque `NestedMap` arm. Fragment-contained FlatMap and HamtMap objects still
-lack a carrier. A key and its
+the opaque `NestedMap` arm. Structurally sealed FlatMap objects use the Fragment
+arm; raw Fragment HamtMap topology still lacks a normalization carrier. A key and its
 independently replaceable value cannot share one Fragment backing: retaining
 the key after an update must not retain
 the old value graph or its manifest. A multi-root Fragment is permitted only
@@ -2018,7 +2032,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with immediate, Fragment, or direct same-VM nested-Store roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys and values, snapshots, caches, and recursive detachment when the Fragment-contained map carrier, public hashes and ordering, duplicate policies, attached reads, production holders, and cross-VM rebuilding pass |
+| `Boxed::{Map, HamtMap}` | Structurally sealed flat-map words copy through one semantic schedule into canonical-at-build descriptor children; detached HAMT descriptor owns `Arc<PersistentMapStore>` with immediate, Fragment including flat-map, or direct same-VM nested-Store roots | Delete the flat-map descriptor and shared `Term` keys, values, snapshots, caches, and recursive detachment when retained-lifecycle input, raw Fragment HAMT normalization, public hashes and ordering, attached reads, production holders, and cross-VM rebuilding pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
@@ -2229,13 +2243,13 @@ packet reruns applicable rows against this safe production oracle.
 | RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5; the rejected implementation and tournament scaffolding are deleted. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
-| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, Fragment-contained map rejection, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store-edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
+| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, structurally sealed Fragment flat maps in arbitrary physical pair order, mixed representation and deep compound maps, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, raw Fragment HamtMap rejection, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, Current-Term and direct-Store parity, selected-key schedule pruning and no-growth latch, bounded properties, 10K iterative Fragment-map semantics and B5 copy, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store and Fragment edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, any 5c-selected attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
 | Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | 5b ordering differentials, copy counters, a compile or type proof that only the heap value exists, and a fresh heap-only resident-entry measurement with no inherited two-arm bound; 5c reruns current-main layout before selecting any attachment schema, size, or indirection bound, then adds retention, cleanup, owner-state, and leak evidence if selected |
 | Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, 5b unique-owner and heap-copy assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields; if selected, 5c attachment-retention assertions |
-| Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; unsorted dense segments; duplicate and missing segment IDs; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; forged payload headers and cons interiors; canonical finite floats and bignums; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; exact two-bit retained start-index capacity; O(1) start-kind-first shape validation; report separation; complete root-union visit equality; exact signed-zero bits; nonfinite, zero-limb, high-zero, invalid-sign, and noncanonical i61 bignum rejection; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
+| Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; even, empty, large, and malformed odd flat-map fields; unsorted dense segments; duplicate and missing segment IDs; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; forged payload headers and cons interiors; canonical finite floats and bignums; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; exact FlatMap pair-count and physical-order projection without semantic-order authority; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; exact two-bit retained start-index capacity; O(1) start-kind-first shape validation; report separation; complete root-union visit equality; exact signed-zero bits; nonfinite, zero-limb, high-zero, invalid-sign, and noncanonical i61 bignum rejection; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
 | Fragment lifecycle | 5b build, seal, unique and explicit shared ownership, transfer, heap-copy installation, cancellation, exactly-once manifest release, retirement, allocation failure, and rejected send across every durable holder; possible 5c zero-copy attach; later C2 share, integrate, adopt, chunk, and place policies | 5b state-machine, auto-trait, heap-copy-only, shared-final-owner, manifest, and full-holder tests; if 5c selects attachment, its packet first selects a current-main schema and then proves any retained segment, one-backing `RootGroup`, complete occupancy publication extending `DescriptorSlotGeneration`, and manifest accounting law; later exact policy and integration root rewrites |
 | Attachment retirement and reuse | If selected in 5c: full roots, reachable process interiors, descriptor children, attached handles, manifests, native statepoints, receiver exit, stale owner, stale scope, and stale slot generations | Typed major or explicit full-trace completion followed by consuming quiescence, receiver-exit cleanup, density evidence, retirement, and reuse; no minor-scan, counter-only, or best-effort reuse proof; nonwrapping exhaustion terminals |
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
@@ -2346,9 +2360,9 @@ work.
   full-reachability collection over the admitted universe and alone backs the
   scheduler's shallow root-admission proof. Its inactive Fragment copy
   transaction installs the portable-immediate, tuple, cons, finite-float,
-  canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord, and
-  validated Binary/BitBinary, Resource, and MagicRef cohort into a complete
-  replacement B5 and
+  canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord,
+  structurally sealed flat-map, and validated Binary/BitBinary, Resource, and
+  MagicRef cohort into a complete replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
   family coverage, all five binary-vheap policy laws, final density,
@@ -2369,7 +2383,8 @@ work.
   returning the 592-byte report separately from runtime backing.
 - The first production-owner join now consumes that proof for tuple, cons,
   finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-  NativeRecord, and private Binary/BitBinary, Resource, and MagicRef storage
+  NativeRecord, structurally sealed flat-map, and private Binary/BitBinary,
+  Resource, and MagicRef storage
   through `Building` and `SealedUnique`. A nonempty manifest containing Binary,
   Resource, and/or MagicRef entries may enter `SharedImmutableFragment` or the
   private heap-copy transit. The lifecycle supplies VM-wide owner generation
@@ -2380,8 +2395,9 @@ work.
   Full `SegmentId` plus `WordOffset` identity governs that family-neutral
   backing carrier. It grants no identity projection or materialization
   authority. Selected finite-float, canonical-bignum, same-VM local identity,
-  self-describing NativeRecord, Binary, and BitBinary roots and descendants now
-  project through the private allocation-free `PersistentRoot` semantic
+  self-describing NativeRecord, structurally sealed flat-map, Binary, and
+  BitBinary roots and descendants now project through the private
+  allocation-free `PersistentRoot` semantic
   adapter while retaining that same Fragment cohort. The identity projection
   retains only numeric fields. The record projection exposes only canonical
   metadata and indexed values; the binary projection exposes only significant
@@ -2395,16 +2411,17 @@ work.
   resident flat-map and native-record child layouts plus the detached-only
   `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
   shells, joined local MagicRef shells, joined legacy Resource identities,
-  Binary, BitBinary, and NativeRecord with pinned OTP semantics and recursively
-  rejects a deferred descendant. Local MagicRefs reuse ordinary-reference
+  Binary, BitBinary, NativeRecord, structurally sealed Fragment flat maps, and
+  direct same-VM nested Stores with pinned OTP semantics and recursively rejects
+  a deferred descendant. Local MagicRefs reuse ordinary-reference
   semantics and retain
   their payload only through the Fragment manifest; the Store invokes no save
   or recovery. Resource equality uses exact Arc allocation identity and its
   private routing hash uses the strict-provenance address without retaining
   another edge. External identities and external MagicRef provenance, the fun
-  code lease, and the
-  remaining HAMT semantic adapters must exist before arbitrary nested values
-  can cross.
+  code lease, raw Fragment HamtMap normalization, retained-lifecycle flat-map
+  input, and public, production, or cross-VM map boundaries must close before
+  arbitrary nested values can cross.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity

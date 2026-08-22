@@ -124,6 +124,12 @@ pub enum FragmentObjectShape {
     Pid,
     /// Self-describing OTP 29 native record with ordered value children.
     NativeRecord,
+    /// Checked alternating key/value fields for one logical flat map.
+    ///
+    /// Structural sealing preserves the supplied physical pair order. It does
+    /// not certify BEAM key order or uniqueness; the private persistent-map
+    /// semantic planner owns that later consumer validation.
+    FlatMap,
     /// Canonical binary value, either inline or backed by one manifest edge.
     Binary,
     /// Canonical non-byte-aligned bitstring with inline or leased storage.
@@ -146,6 +152,7 @@ impl FragmentObjectShape {
             | Self::Port
             | Self::Pid
             | Self::NativeRecord
+            | Self::FlatMap
             | Self::Binary
             | Self::BitBinary
             | Self::Resource
@@ -180,6 +187,31 @@ pub(super) enum FragmentBinaryProjection<'backing> {
         lease_id: NonZeroU32,
         lease_word_offset: u64,
     },
+}
+
+/// Shape-only view of one structurally sealed flat-map carrier.
+///
+/// Pair order and exact-key uniqueness are deliberately not certified here.
+/// The private persistent-map semantic planner validates both before Store or
+/// B5 publication.
+#[derive(Clone, Copy)]
+pub(super) struct FragmentFlatMapProjection<'backing> {
+    fields: &'backing [FragmentStorageWord],
+}
+
+impl<'backing> FragmentFlatMapProjection<'backing> {
+    pub(super) const fn pair_count(self) -> usize {
+        self.fields.len() / 2
+    }
+
+    pub(super) const fn fields(self) -> &'backing [FragmentStorageWord] {
+        self.fields
+    }
+
+    pub(super) fn pair(self, index: usize) -> Option<(FragmentStorageWord, FragmentStorageWord)> {
+        let first = index.checked_mul(2)?;
+        Some((*self.fields.get(first)?, *self.fields.get(first + 1)?))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -592,6 +624,7 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -765,6 +798,7 @@ fn exact_boxed_shape_and_span(
         ObjectKind::NativeRecord if native_record_layout(payload).is_some() => {
             FragmentObjectShape::NativeRecord
         }
+        ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap,
         ObjectKind::Binary | ObjectKind::BitBinary => {
             match fragment_binary_payload(header.kind(), payload, offset).ok()? {
                 FragmentBinaryProjection::Inline { kind, .. }
@@ -1329,11 +1363,15 @@ impl FragmentBackingV1 {
             .get(segment_index)
             .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
         match resolved.shape {
-            FragmentObjectShape::Tuple => {
+            FragmentObjectShape::Tuple | FragmentObjectShape::FlatMap => {
                 let header = match segment.words.get(offset).copied().and_then(|word| {
                     match word.decode().ok()? {
                         DecodedFragmentStorageWord::Header(header)
-                            if header.kind() == ObjectKind::Tuple =>
+                            if matches!(
+                                (resolved.shape, header.kind()),
+                                (FragmentObjectShape::Tuple, ObjectKind::Tuple)
+                                    | (FragmentObjectShape::FlatMap, ObjectKind::FlatMap)
+                            ) =>
                         {
                             Some(header)
                         }
@@ -1452,6 +1490,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
             | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -1460,6 +1499,20 @@ impl FragmentBackingV1 {
                 Err(FragmentProjectionRejection::MalformedObject)
             }
         }
+    }
+
+    pub(super) fn flat_map_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentFlatMapProjection<'_>, FragmentProjectionRejection> {
+        if resolved.shape() != FragmentObjectShape::FlatMap {
+            return Err(FragmentProjectionRejection::NotTermContainer);
+        }
+        let fields = self.object_fields(resolved)?;
+        if fields.len() % 2 != 0 {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        Ok(FragmentFlatMapProjection { fields })
     }
 
     pub(super) fn identity_projection(
@@ -1516,6 +1569,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Float
             | FragmentObjectShape::BigInt
             | FragmentObjectShape::NativeRecord
+            | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -2751,7 +2805,7 @@ fn scan_object_layout(
             add(&mut report.cons_objects, 1)?;
             (start, 2_usize, 2_usize)
         }
-        FragmentObjectShape::Tuple => {
+        FragmentObjectShape::Tuple | FragmentObjectShape::FlatMap => {
             let header_word = segment
                 .words
                 .get(start)
@@ -2762,13 +2816,23 @@ fn scan_object_layout(
                 Ok(DecodedFragmentStorageWord::Header(header)) => header,
                 _ => return Err(StructuralFragmentSealRejection::MalformedWord),
             };
-            if header.kind() != ObjectKind::Tuple {
+            let expected_kind = if object.shape == FragmentObjectShape::Tuple {
+                ObjectKind::Tuple
+            } else {
+                ObjectKind::FlatMap
+            };
+            if header.kind() != expected_kind {
                 add(&mut report.unsupported_objects, 1)?;
                 return Err(StructuralFragmentSealRejection::UnsupportedObjectKind);
             }
-            add(&mut report.tuple_objects, 1)?;
+            if object.shape == FragmentObjectShape::Tuple {
+                add(&mut report.tuple_objects, 1)?;
+            }
             let field_count = usize::try_from(header.payload_words())
                 .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+            if object.shape == FragmentObjectShape::FlatMap && field_count % 2 != 0 {
+                return Err(StructuralFragmentSealRejection::MalformedWord);
+            }
             let span = field_count
                 .checked_add(1)
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
@@ -3785,6 +3849,78 @@ mod tests {
                 StructuralFragmentSealRejection::MalformedWord,
             );
         }
+    }
+
+    #[test]
+    fn flat_map_seal_preserves_even_physical_pairs_and_rejects_malformed_shape() {
+        let proof = super::super::execution_word_proof();
+        let fields = [2_i64, 20, 1, 10].map(|value| proof.fragment_small(value).unwrap());
+        let success = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                std::iter::once(proof.fragment_header(ObjectKind::FlatMap, 4).unwrap())
+                    .chain(fields)
+                    .collect(),
+                vec![object(&proof, 0, FragmentObjectShape::FlatMap)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .unwrap();
+        assert_eq!(success.report().objects_indexed, 1);
+        assert_eq!(success.report().fields_decoded, 4);
+        let (storage, _) = success.into_parts();
+        let parts = storage.into_fragment_backing().unwrap();
+        let (backing, roots) = parts.into_parts();
+        let resolved = backing
+            .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
+            .unwrap();
+        let projection = backing.flat_map_projection(resolved).unwrap();
+        assert_eq!(projection.pair_count(), 2);
+        assert_eq!(projection.fields(), fields.as_slice());
+        assert_eq!(projection.pair(0), Some((fields[0], fields[1])));
+        assert_eq!(projection.pair(1), Some((fields[2], fields[3])));
+
+        let odd = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                vec![
+                    proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(10).unwrap(),
+                    proof.fragment_small(2).unwrap(),
+                ],
+                vec![object(&proof, 0, FragmentObjectShape::FlatMap)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        assert_rejection(odd, StructuralFragmentSealRejection::MalformedWord);
+
+        let mismatched = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(10).unwrap(),
+                ],
+                vec![object(&proof, 0, FragmentObjectShape::FlatMap)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        assert_rejection(
+            mismatched,
+            StructuralFragmentSealRejection::UnsupportedObjectKind,
+        );
     }
 
     #[test]

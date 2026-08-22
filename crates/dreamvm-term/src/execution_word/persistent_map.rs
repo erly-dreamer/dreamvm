@@ -15,7 +15,8 @@
 //! independently replaceable keys, values, or entries until a partitioned
 //! backing and manifest authority exists. This root module has no HAMT nodes,
 //! semantic algorithm, routing seed, cursor, process word, mailbox, or public
-//! constructor. Fragment-contained map objects remain outside this carrier.
+//! constructor. A Fragment root may contain structurally sealed flat maps; map
+//! semantics remain solely in the sibling Store module.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -241,6 +242,51 @@ enum PersistentRootRepr {
     NestedMap(PersistentNestedStoreEdge),
 }
 
+/// One move-only, operation-scoped Fragment semantic edge.
+///
+/// Only [`PersistentRoot::clone_fragment_for_semantic_operation`] can mint
+/// this restricted owner. It exposes immutable semantic projections to the
+/// Store sibling, never the raw root, manifest, or a clone/retire/materialize
+/// capability.
+pub(super) struct PersistentFragmentSemanticEdge {
+    owner: SharedFragmentRoot,
+}
+
+impl PersistentFragmentSemanticEdge {
+    fn new(owner: SharedFragmentRoot) -> Self {
+        Self { owner }
+    }
+
+    pub(super) fn identity(&self) -> super::UniqueFragmentIdentity {
+        self.owner.fragment_identity()
+    }
+
+    pub(super) fn semantic_backing(&self) -> Result<&FragmentBackingV1, RootResolutionRejection> {
+        self.owner.projection().map(|(backing, _)| backing)
+    }
+
+    pub(super) fn joined_resource_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection> {
+        self.owner.joined_resource_identity(resolved)
+    }
+
+    pub(super) fn joined_binary_semantic_view(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        self.owner.joined_binary_semantic_view(resolved)
+    }
+
+    pub(super) fn joined_local_magic_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
+        self.owner.joined_local_magic_identity(resolved)
+    }
+}
+
 impl Clone for PersistentRootRepr {
     fn clone(&self) -> Self {
         match self {
@@ -409,10 +455,20 @@ impl PersistentRoot {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the representation-neutral semantic kernel consumes typed projection later"
-    )]
+    /// Mint one restricted operation-scoped semantic edge for the Fragment
+    /// arm. The caller must reserve and deduplicate by backing identity before
+    /// invoking this sole production clone seam.
+    pub(super) fn clone_fragment_for_semantic_operation(
+        &self,
+    ) -> Option<PersistentFragmentSemanticEdge> {
+        match &self.repr {
+            PersistentRootRepr::Fragment(root) => {
+                Some(PersistentFragmentSemanticEdge::new(root.clone()))
+            }
+            PersistentRootRepr::Inline(_) | PersistentRootRepr::NestedMap(_) => None,
+        }
+    }
+
     pub(super) fn resolve_fragment(
         &self,
     ) -> Option<Result<ResolvedFragmentRoot, RootResolutionRejection>> {

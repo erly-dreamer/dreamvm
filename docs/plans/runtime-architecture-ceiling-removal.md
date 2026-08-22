@@ -383,10 +383,11 @@ RegionSet convergence uses these review boundaries:
   foreign-VM roots, non-i61 values exposed
   through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
   floats, and a deferred record descendant before equality or publication.
-  Ordinary external identity provenance remains unrepresentable, and external
-  MagicRef provenance rejects before semantic work. The Resource and MagicRef
-  Fragment sources remain test-only and inactive; production Resource and
-  MagicRef holders and root integration remain open.
+  Ordinary external identity provenance remains unrepresentable. External
+  MagicRef provenance rejects during complete semantic validation before
+  hashing, comparison, or publication. The Resource and MagicRef Fragment
+  sources remain test-only and inactive; production Resource and MagicRef
+  holders and root integration remain open.
   A root-only consuming constructor admits an opaque direct same-VM Store as a
   nested map. One iterative operation-scoped engine discovers each immutable
   Store DAG, prepares sorted key schedules once, and supplies map-rank routing,
@@ -397,8 +398,11 @@ RegionSet convergence uses these review boundaries:
   Fragment identities while counting independent manifest leases separately.
   Final nested retirement drains one safe consuming HAMT worklist without
   recursive Store drop. The 64-bit `PersistentRoot` and direct-root entry
-  layouts are 40 and 88 bytes. Fragment-contained map objects remain a separate
-  carrier gap.
+  layouts are 40 and 88 bytes. Structurally sealed Fragment flat maps now use
+  the same iterative map-rank engine at any admitted depth. An operation-scoped
+  move-only Fragment edge binds one backing to one ownerless sorted schedule;
+  bulk preparation retains only selected-key schedules across the no-growth
+  latch. Raw Fragment HAMT normalization remains a separate carrier gap.
   Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
   sequence. Four fallible buffer reserves and the complete stable semantic sort
   precede the single key and value clone per row; the store retains no schedule
@@ -414,8 +418,8 @@ RegionSet convergence uses these review boundaries:
   This is DREAM's admitted-universe exact total order under the pinned OTP 29
   size, key, then value operator law, not a claim about OTP exact-mode
   `cmp_term/2`'s flat-map atom-index shortcut. Full-family production
-  adapters, public or observable ordered iteration, Fragment-contained maps,
-  deterministic ETF, public hashes,
+  adapters, public or observable ordered iteration, raw Fragment HAMT
+  normalization, retained-lifecycle flat-map input, deterministic ETF, public hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its 16-byte record owns one store `Arc` plus one
@@ -468,8 +472,9 @@ RegionSet convergence uses these review boundaries:
   collector integration, the callable-generation and code lease for funs,
   production Resource holders and exhaustive root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
-  complete, but Fragment-contained maps, production map holders, and the other
-  deferred descendants still block valid-graph closure. Close
+  complete and structurally sealed Fragment flat maps are admitted, but raw
+  Fragment HAMT normalization, production map holders, and the other deferred
+  descendants still block valid-graph closure. Close
   the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
@@ -582,8 +587,9 @@ RegionSet convergence uses these review boundaries:
   heap-or-attached schema.
   The inactive private prerequisite now copies the portable immediate, tuple,
   cons, finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`,
-  self-describing NativeRecord, and validated Binary/BitBinary, Resource, and
-  MagicRef cohort into a complete replacement B5 allocation. Inline binaries
+  self-describing NativeRecord, structurally sealed flat-map, and validated
+  Binary/BitBinary, Resource, and MagicRef cohort into a complete replacement
+  B5 allocation. Inline binaries
   stay direct; each
   distinct joined leased locus gets one fresh B5 support slot. It preserves
   full-locus aliases and rewrites the caller-supplied root cohorts. Each joined

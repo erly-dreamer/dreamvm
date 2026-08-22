@@ -8,7 +8,9 @@ lifecycle
 
 The term-kernel precursor proves that unpublished Fragment words form one
 finite self-contained DAG over the admitted cons, tuple, finite-float, and
-canonical-bignum layouts. It consumes the candidate, normalizes dense segment
+canonical-bignum layouts plus structurally sealed flat maps. A flat map keeps
+an even alternating field sequence in its exact physical order; this seal does
+not assert semantic key order or uniqueness. It consumes the candidate, normalizes dense segment
 identity, freezes typed root locations and segment buffers, and retains packed
 exact-start metadata on success. Rejection consumes storage. It does not create
 a production Fragment owner.
@@ -241,7 +243,8 @@ records exactly one success or one rejection reason.
   unreachable object, temporary allocation, and counter overflow;
 - `segments_checked`, `roots_checked`, and `published_words_scanned`;
 - `objects_indexed`, `cons_objects`, `tuple_objects`, and
-  `unsupported_objects`;
+  `unsupported_objects`; FlatMap uses the existing aggregate object and field
+  counters rather than widening the 592-byte report with another family field;
 - `fields_decoded`, `layout_edges_examined`, and `local_edges_validated`;
 - `traversal_objects_entered`, `traversal_edges_examined`,
   `shared_black_edges`, and `gray_cycle_edges`;

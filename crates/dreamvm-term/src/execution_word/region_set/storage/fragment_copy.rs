@@ -1,10 +1,20 @@
 //! Full-locus planning for the private Fragment-to-B5 copy transaction.
+//!
+//! Structurally sealed flat maps are validated through the shared iterative
+//! semantic scheduler. Copy planning emits their keys and values in the
+//! returned canonical order without retaining a Store, Fragment owner, or map
+//! schedule in B5.
 
 use std::collections::HashMap;
 
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
     JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection, JoinedFragmentResourceProjection,
+};
+#[cfg(test)]
+use crate::execution_word::persistent_map_store::CanonicalFragmentMapScheduleReport;
+use crate::execution_word::persistent_map_store::{
+    PersistentMapRejection, prepare_fragment_copy_map_schedule,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -91,9 +101,16 @@ pub(super) struct PreparedFragmentNativeRecord {
     pub(super) destination_children: Vec<ExecutionWord>,
 }
 
+pub(super) struct PreparedFragmentFlatMap {
+    pub(super) pair_count: usize,
+    pub(super) source_children: Box<[FragmentStorageWord]>,
+    pub(super) destination_children: Vec<ExecutionWord>,
+}
+
 pub(super) enum PreparedFragmentDescriptor {
     Resident(ResidentDescriptorInput),
     NativeRecord(PreparedFragmentNativeRecord),
+    FlatMap(PreparedFragmentFlatMap),
 }
 
 impl PreparedFragmentDescriptor {
@@ -101,6 +118,7 @@ impl PreparedFragmentDescriptor {
         match self {
             Self::Resident(input) => input.kind(),
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
+            Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
         }
     }
 }
@@ -113,6 +131,46 @@ pub(super) struct FragmentCopyPlan {
     pub(super) direct_starts: Box<[DirectStartShape]>,
     pub(super) descriptor_inputs: Box<[Option<PreparedFragmentDescriptor>]>,
     pub(super) binary_inputs: Box<[Option<PreparedFragmentBinary>]>,
+    #[cfg(test)]
+    pub(super) planning_report: FragmentCopyPlanningReport,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FragmentCopyPlanningReport {
+    pub(super) map_schedule: CanonicalFragmentMapScheduleReport,
+    pub(super) root_capacity: usize,
+    pub(super) discovered_capacity: usize,
+    pub(super) flat_map_source_child_capacity: usize,
+    pub(super) flat_map_destination_child_capacity: usize,
+    pub(super) root_payload_bytes: u64,
+    pub(super) flat_map_source_child_payload_bytes: u64,
+    pub(super) flat_map_destination_child_payload_bytes: u64,
+    pub(super) flat_map_child_allocations: u64,
+    pub(super) schedule_build_phase_known_payload_bytes: u64,
+    pub(super) post_schedule_generic_peak_known_payload_bytes: u64,
+    pub(super) post_schedule_peak_known_payload_bytes: u64,
+    pub(super) simultaneous_peak_known_payload_bytes: u64,
+    pub(super) post_schedule_generic_allocation_peak: u64,
+    pub(super) post_schedule_known_allocation_peak: u64,
+    pub(super) schedule_build_control_inline_bytes: usize,
+    pub(super) post_schedule_control_inline_bytes: usize,
+    pub(super) hash_table_bucket_bytes: Option<u64>,
+    pub(super) allocator_header_bytes: Option<u64>,
+    pub(super) rss_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+fn planning_payload_bytes(count: usize, element: usize) -> Result<u64, FragmentHeapCopyRejection> {
+    u64::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(u64::try_from(element).ok()?))
+        .ok_or(FragmentHeapCopyRejection::Capacity)
+}
+
+#[cfg(test)]
+fn planning_allocation(capacity: usize) -> u64 {
+    u64::from(capacity != 0)
 }
 
 impl FragmentCopyPlan {
@@ -134,6 +192,10 @@ impl FragmentCopyPlan {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?,
             );
         }
+        let map_schedule = prepare_fragment_copy_map_schedule(source, &roots)
+            .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+        #[cfg(test)]
+        let map_schedule_report = map_schedule.report();
 
         let mut states = HashMap::new();
         states
@@ -191,7 +253,9 @@ impl FragmentCopyPlan {
             });
             if matches!(
                 frame.root.shape(),
-                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+                FragmentObjectShape::Tuple
+                    | FragmentObjectShape::Cons
+                    | FragmentObjectShape::FlatMap
             ) {
                 let fields = source
                     .storage()
@@ -347,6 +411,8 @@ impl FragmentCopyPlan {
         }
 
         let object_count = discovered.len();
+        #[cfg(test)]
+        let discovered_capacity = discovered.capacity();
         let mut by_locus = HashMap::new();
         by_locus
             .try_reserve(discovered.len())
@@ -369,6 +435,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid
                         | FragmentObjectShape::NativeRecord
+                        | FragmentObjectShape::FlatMap
                         | FragmentObjectShape::Resource
                         | FragmentObjectShape::MagicRef
                 )
@@ -434,6 +501,7 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
                 | FragmentObjectShape::NativeRecord
+                | FragmentObjectShape::FlatMap
                 | FragmentObjectShape::Resource
                 | FragmentObjectShape::MagicRef => {
                     let zero_based_slot = first_descriptor_slot
@@ -597,6 +665,48 @@ impl FragmentCopyPlan {
                                 },
                             )
                         }
+                        FragmentObjectShape::FlatMap => {
+                            let projection = source
+                                .storage()
+                                .flat_map_projection(root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let pair_count = projection.pair_count();
+                            let field_count = pair_count
+                                .checked_mul(2)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let mut source_children = Vec::new();
+                            source_children
+                                .try_reserve_exact(field_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&source_children, field_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            for index in 0..pair_count {
+                                let (key, value) = map_schedule
+                                    .ordered_copy_pair(source, root, index)
+                                    .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                                source_children.push(key);
+                                source_children.push(value);
+                            }
+                            let mut destination_children = Vec::new();
+                            destination_children
+                                .try_reserve_exact(field_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&destination_children, field_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
+                                pair_count,
+                                source_children: {
+                                    copy_faults.check_allocation(
+                                        FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
+                                    )?;
+                                    finish_exact_box(source_children, field_count)
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?
+                                },
+                                destination_children,
+                            })
+                        }
                         FragmentObjectShape::Resource => {
                             PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Resource(
                                 resource_by_locus
@@ -726,6 +836,8 @@ impl FragmentCopyPlan {
         if !has_exact_capacity(&exported, roots.len()) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
+        #[cfg(test)]
+        let roots_capacity = roots.capacity();
         for root in roots {
             exported.push(
                 *by_locus
@@ -733,6 +845,304 @@ impl FragmentCopyPlan {
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
             );
         }
+        #[cfg(test)]
+        let planning_report = {
+            let mut owned_payload_bytes = 0_u64;
+            let mut owned_allocations = 0_u64;
+            let mut flat_map_source_child_capacity = 0_usize;
+            let mut flat_map_destination_child_capacity = 0_usize;
+            let mut flat_map_source_child_payload_bytes = 0_u64;
+            let mut flat_map_destination_child_payload_bytes = 0_u64;
+            let mut flat_map_child_allocations = 0_u64;
+            for input in descriptor_inputs.iter().flatten() {
+                match input {
+                    PreparedFragmentDescriptor::FlatMap(map) => {
+                        flat_map_source_child_capacity = flat_map_source_child_capacity
+                            .checked_add(map.source_children.len())
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        flat_map_destination_child_capacity = flat_map_destination_child_capacity
+                            .checked_add(map.destination_children.capacity())
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        let source_payload = planning_payload_bytes(
+                            map.source_children.len(),
+                            size_of::<FragmentStorageWord>(),
+                        )?;
+                        let destination_payload = planning_payload_bytes(
+                            map.destination_children.capacity(),
+                            size_of::<ExecutionWord>(),
+                        )?;
+                        flat_map_source_child_payload_bytes = flat_map_source_child_payload_bytes
+                            .checked_add(source_payload)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        flat_map_destination_child_payload_bytes =
+                            flat_map_destination_child_payload_bytes
+                                .checked_add(destination_payload)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        let allocations = planning_allocation(map.source_children.len())
+                            + planning_allocation(map.destination_children.capacity());
+                        flat_map_child_allocations = flat_map_child_allocations
+                            .checked_add(allocations)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        owned_payload_bytes = owned_payload_bytes
+                            .checked_add(source_payload)
+                            .and_then(|bytes| bytes.checked_add(destination_payload))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        owned_allocations = owned_allocations
+                            .checked_add(allocations)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    PreparedFragmentDescriptor::NativeRecord(record) => {
+                        for (count, element) in [
+                            (record.field_names.len(), size_of::<AtomIndex>()),
+                            (
+                                record.source_children.len(),
+                                size_of::<FragmentStorageWord>(),
+                            ),
+                            (
+                                record.destination_children.capacity(),
+                                size_of::<ExecutionWord>(),
+                            ),
+                        ] {
+                            owned_payload_bytes = owned_payload_bytes
+                                .checked_add(planning_payload_bytes(count, element)?)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            owned_allocations = owned_allocations
+                                .checked_add(planning_allocation(count))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        }
+                    }
+                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(
+                        bigint,
+                    )) => {
+                        owned_payload_bytes = owned_payload_bytes
+                            .checked_add(planning_payload_bytes(
+                                bigint.limbs.len(),
+                                size_of::<u64>(),
+                            )?)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        owned_allocations = owned_allocations
+                            .checked_add(planning_allocation(bigint.limbs.len()))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::FlatMap(map)) => {
+                        owned_payload_bytes = owned_payload_bytes
+                            .checked_add(planning_payload_bytes(
+                                map.children.slots.len(),
+                                size_of::<ExecutionWord>(),
+                            )?)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        owned_allocations = owned_allocations
+                            .checked_add(planning_allocation(map.children.slots.len()))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::NativeRecord(record),
+                    ) => {
+                        for (count, element) in [
+                            (record.field_names.len(), size_of::<AtomIndex>()),
+                            (record.children.slots.len(), size_of::<ExecutionWord>()),
+                        ] {
+                            owned_payload_bytes = owned_payload_bytes
+                                .checked_add(planning_payload_bytes(count, element)?)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            owned_allocations = owned_allocations
+                                .checked_add(planning_allocation(count))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        }
+                    }
+                    PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::Float(_)
+                        | ResidentDescriptorInput::Ref(_)
+                        | ResidentDescriptorInput::MagicRef(_)
+                        | ResidentDescriptorInput::Port(_)
+                        | ResidentDescriptorInput::Resource(_)
+                        | ResidentDescriptorInput::Pid(_)
+                        | ResidentDescriptorInput::BinaryLease(_)
+                        | ResidentDescriptorInput::MatchContext(_),
+                    ) => {}
+                }
+            }
+            for binary in binary_inputs.iter().flatten() {
+                if let PreparedFragmentBinary::Inline { data, .. } = binary {
+                    owned_payload_bytes = owned_payload_bytes
+                        .checked_add(planning_payload_bytes(data.len(), size_of::<u64>())?)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    owned_allocations = owned_allocations
+                        .checked_add(planning_allocation(data.len()))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                }
+            }
+
+            let roots_bytes =
+                planning_payload_bytes(roots_capacity, size_of::<ResolvedFragmentRoot>())?;
+            let common_bytes = roots_bytes
+                .checked_add(planning_payload_bytes(
+                    states.capacity(),
+                    size_of::<(FragmentLocus, VisitState)>(),
+                )?)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(stack.capacity(), size_of::<VisitFrame>()).ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            binary_by_locus.capacity(),
+                            size_of::<(FragmentLocus, UnplacedFragmentBinary)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            resource_by_locus.capacity(),
+                            size_of::<(FragmentLocus, ContainedResourceDescriptor)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            magic_by_locus.capacity(),
+                            size_of::<(FragmentLocus, ContainedMagicRefDescriptor)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            by_locus.capacity(),
+                            size_of::<(FragmentLocus, usize)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            objects.capacity(),
+                            size_of::<PlannedFragmentObject>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            descriptor_inputs.capacity(),
+                            size_of::<Option<PreparedFragmentDescriptor>>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            binary_inputs.capacity(),
+                            size_of::<Option<PreparedFragmentBinary>>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| bytes.checked_add(owned_payload_bytes))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let object_phase_bytes = common_bytes
+                .checked_add(planning_payload_bytes(
+                    discovered_capacity,
+                    size_of::<ResolvedFragmentRoot>(),
+                )?)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let final_phase_bytes = common_bytes
+                .checked_add(planning_payload_bytes(
+                    direct_starts.capacity(),
+                    size_of::<DirectStartShape>(),
+                )?)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(exported.capacity(), size_of::<usize>()).ok()?,
+                    )
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let post_schedule_generic_peak = object_phase_bytes.max(final_phase_bytes);
+            let schedule_build_phase_known_payload_bytes = roots_bytes
+                .checked_add(map_schedule_report.simultaneous_peak_known_payload_bytes())
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let post_schedule_peak_known_payload_bytes = map_schedule_report
+                .retained_known_payload_bytes()
+                .checked_add(post_schedule_generic_peak)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+
+            let common_allocations = planning_allocation(roots_capacity)
+                + planning_allocation(states.capacity())
+                + planning_allocation(stack.capacity())
+                + planning_allocation(binary_by_locus.capacity())
+                + planning_allocation(resource_by_locus.capacity())
+                + planning_allocation(magic_by_locus.capacity())
+                + planning_allocation(by_locus.capacity())
+                + planning_allocation(objects.capacity())
+                + planning_allocation(descriptor_inputs.capacity())
+                + planning_allocation(binary_inputs.capacity())
+                + owned_allocations;
+            let object_phase_allocations =
+                common_allocations + planning_allocation(discovered_capacity);
+            let final_phase_allocations = common_allocations
+                + planning_allocation(direct_starts.capacity())
+                + planning_allocation(exported.capacity());
+            let post_schedule_known_allocation_peak = map_schedule_report
+                .retained_known_allocations()
+                .checked_add(object_phase_allocations.max(final_phase_allocations))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+
+            let common_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
+                + map_schedule_report.schedule_inline_bytes()
+                + size_of::<HashMap<FragmentLocus, VisitState>>()
+                + size_of::<Vec<VisitFrame>>()
+                + size_of::<HashMap<FragmentLocus, UnplacedFragmentBinary>>()
+                + size_of::<HashMap<FragmentLocus, ContainedResourceDescriptor>>()
+                + size_of::<HashMap<FragmentLocus, ContainedMagicRefDescriptor>>()
+                + size_of::<HashMap<FragmentLocus, usize>>()
+                + size_of::<Vec<PlannedFragmentObject>>()
+                + size_of::<Vec<Option<PreparedFragmentDescriptor>>>()
+                + size_of::<Vec<Option<PreparedFragmentBinary>>>();
+            let object_control_inline_bytes =
+                common_control_inline_bytes + size_of::<std::vec::IntoIter<ResolvedFragmentRoot>>();
+            let final_control_inline_bytes = common_control_inline_bytes
+                + size_of::<Vec<DirectStartShape>>()
+                + size_of::<Vec<usize>>();
+            let schedule_build_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
+                + map_schedule_report.builder_control_inline_bytes();
+            let post_schedule_control_inline_bytes =
+                object_control_inline_bytes.max(final_control_inline_bytes);
+
+            FragmentCopyPlanningReport {
+                map_schedule: map_schedule_report,
+                root_capacity: roots_capacity,
+                discovered_capacity,
+                flat_map_source_child_capacity,
+                flat_map_destination_child_capacity,
+                root_payload_bytes: roots_bytes,
+                flat_map_source_child_payload_bytes,
+                flat_map_destination_child_payload_bytes,
+                flat_map_child_allocations,
+                schedule_build_phase_known_payload_bytes,
+                post_schedule_generic_peak_known_payload_bytes: post_schedule_generic_peak,
+                post_schedule_peak_known_payload_bytes,
+                simultaneous_peak_known_payload_bytes: schedule_build_phase_known_payload_bytes
+                    .max(post_schedule_peak_known_payload_bytes),
+                post_schedule_generic_allocation_peak: object_phase_allocations
+                    .max(final_phase_allocations),
+                post_schedule_known_allocation_peak,
+                schedule_build_control_inline_bytes,
+                post_schedule_control_inline_bytes,
+                hash_table_bucket_bytes: None,
+                allocator_header_bytes: None,
+                rss_bytes: None,
+            }
+        };
         Ok(Self {
             objects: finish_exact_box(objects, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
@@ -746,6 +1156,8 @@ impl FragmentCopyPlan {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             binary_inputs: finish_exact_box(binary_inputs, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            #[cfg(test)]
+            planning_report,
         })
     }
 
@@ -827,6 +1239,7 @@ pub(super) enum FragmentHeapCopyRejection {
     Cycle,
     Word(FragmentStorageWordError),
     Projection(FragmentProjectionRejection),
+    MapSemantics(PersistentMapRejection),
     Capacity,
     Allocation,
     PreparationPanicked,
@@ -845,6 +1258,9 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     BeforeNativeRecordFieldNamesBox,
     BeforeNativeRecordSourceChildrenBox,
     BeforeNativeRecordDestinationChildrenBox,
+    BeforeFlatMapSourceChildrenBox,
+    BeforeFlatMapDestinationChildrenBox,
+    AfterImportedFlatMapChild { map: usize, child: usize },
     AfterImportedWord(usize),
     AfterImportedNativeRecordChild { record: usize, child: usize },
     AfterImportedRecord(usize),

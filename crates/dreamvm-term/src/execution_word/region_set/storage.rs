@@ -12,11 +12,13 @@
 //! and match contexts. It also closes
 //! pre-swap rollback, stopped full-reachability collection, and terminal
 //! teardown for that admitted graph. An inactive private transaction also
-//! copies the empty-manifest portable immediate, tuple, cons, finite-float,
-//! canonical-bignum, VM-local Ref/Port/Pid, and self-describing NativeRecord
-//! Fragment cohort into B5 and rewrites its supplied roots.
-//! Broad HAMT semantic admission remains deferred until its full family
-//! adapters close. This module deliberately does not claim attachment,
+//! copies the portable-immediate, tuple, cons, flat-map, finite-float,
+//! canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord,
+//! Binary/BitBinary, Resource, and MagicRef Fragment cohort into B5 and
+//! rewrites its supplied roots. Flat maps of every checked size become one
+//! `ResidentFlatMapDescriptor` with canonical-at-build children; stopped
+//! relocation preserves that historical tag and exact child order.
+//! Raw Fragment HAMT normalization remains deferred. This module deliberately does not claim attachment,
 //! unrestricted fresh graph admission, or complete term-family coverage.
 
 #![allow(
@@ -51,6 +53,8 @@ use super::{
     RegionSetOwnerBuildRejection,
 };
 
+#[cfg(test)]
+use self::fragment_copy::FragmentCopyPlanningReport;
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, PreparedFragmentDescriptor,
@@ -72,7 +76,8 @@ use super::super::persistent_map_store::{
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
-    PersistentMapFault, arm_fault as arm_persistent_map_fault,
+    PersistentMapFault, arm_fault as arm_persistent_map_fault, arm_semantic_reserve_fault,
+    clear_semantic_reserve_fault,
 };
 use super::super::structural_fragment::ResolvedFragmentRoot;
 #[cfg(test)]
@@ -3538,6 +3543,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns the exact B5 owner and root cohort without boxing"
+    )]
     fn install_fragment_copy(
         self,
         lease: &SchedulerTermLease,
@@ -3553,6 +3562,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "fault injection preserves the exact owner-return transaction shape"
+    )]
     fn install_fragment_copy_with_fault(
         self,
         lease: &SchedulerTermLease,
@@ -3568,6 +3581,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "typed failure returns the exact B5 owner and root cohort without boxing"
+    )]
     fn install_fragment_copy_inner(
         mut self,
         lease: &SchedulerTermLease,
@@ -6636,6 +6653,44 @@ fn initialize_fragment_copy(
                     plan.take_descriptor_input(zero_based_slot, first_descriptor_slot)?;
                 let record = match prepared {
                     PreparedFragmentDescriptor::Resident(record) => record,
+                    PreparedFragmentDescriptor::FlatMap(mut map) => {
+                        let child_count = map.source_children.len();
+                        for (index, field) in map.source_children.iter().copied().enumerate() {
+                            map.destination_children.push(fragment_term_word(
+                                fragment,
+                                plan,
+                                field,
+                                draft.base(),
+                                destination,
+                            )?);
+                            copy_faults.check(
+                                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
+                                    map: imported_ordinal,
+                                    child: index
+                                        .checked_add(1)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                },
+                            )?;
+                        }
+                        if map.destination_children.len() != child_count
+                            || map.destination_children.capacity() != child_count
+                        {
+                            return Err(FragmentHeapCopyRejection::Allocation);
+                        }
+                        copy_faults.check_allocation(
+                            FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+                        )?;
+                        let children = finish_exact_box(map.destination_children, child_count)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        ResidentDescriptorInput::FlatMap(
+                            ResidentFlatMapDescriptor::new(
+                                map.pair_count,
+                                FlatMapPhysicalOrder::CanonicalAtBuild,
+                                children,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        )
+                    }
                     PreparedFragmentDescriptor::NativeRecord(mut record) => {
                         let child_count = record.source_children.len();
                         for (index, field) in record.source_children.iter().copied().enumerate() {
@@ -8194,14 +8249,17 @@ mod tests {
 
     use super::super::super::persistent_map::{PersistentRoot, PortableImmediate};
     use super::super::super::{
-        FragmentObjectShape, FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind,
-        SegmentId, TermPublicationPhase, WordCount, WordOffset, execution_word_proof,
+        FragmentObjectShape, FragmentReferenceKind, FragmentRootShape, FragmentVmDomain,
+        FragmentVmOwner, ObjectKind, SegmentId, TermPublicationPhase, WordCount, WordOffset,
+        execution_word_proof,
     };
     use super::*;
     #[cfg(not(miri))]
     use crate::Term;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-    use crate::{NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner};
+    use crate::{
+        FragmentStorageWord, NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
 
     trait AmbiguousIfSend<Marker> {
         fn proof() {}
@@ -8598,6 +8656,152 @@ mod tests {
             (sealed, weak)
         }
 
+        fn sealed_flat_map(&self, pairs: &[(i64, i64)]) -> (SealedUniqueFragment, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let field_count = pairs.len().checked_mul(2).unwrap();
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::FlatMap, u64::try_from(field_count).unwrap())
+                    .unwrap(),
+            ];
+            for (key, value) in pairs {
+                words.push(proof.fragment_small(*key).unwrap());
+                words.push(proof.fragment_small(*value).unwrap());
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
+            let sealed = self
+                .fragment_domain
+                .begin_local(storage, manifest)
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
+        fn sealed_nested_flat_maps(&self) -> (SealedUniqueFragment, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let inner = proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(3).unwrap(),
+            );
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(6).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                    inner,
+                    proof.fragment_small(30).unwrap(),
+                    proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(10).unwrap(),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::FlatMap,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(3).unwrap(),
+                        FragmentObjectShape::FlatMap,
+                    ),
+                ],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let sealed = self
+                .fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
+        fn sealed_nested_flat_map_chain(&self, depth: usize) -> (SealedUniqueFragment, Weak<()>) {
+            assert!(depth > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut words = Vec::with_capacity(depth * 3);
+            let mut starts = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let offset = index * 3;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                ));
+                words.push(proof.fragment_header(ObjectKind::FlatMap, 2).unwrap());
+                words.push(proof.fragment_small(0).unwrap());
+                if index + 1 == depth {
+                    words.push(proof.fragment_small(91).unwrap());
+                } else {
+                    words.push(proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset + 3).unwrap()).unwrap(),
+                    ));
+                }
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let sealed = self
+                .fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
         fn sealed_inline_binary(
             &self,
             kind: ObjectKind,
@@ -8790,6 +8994,74 @@ mod tests {
                 .unwrap()
                 .seal()
                 .unwrap()
+        }
+
+        fn sealed_flat_map_with_magic(
+            &self,
+            identity: Ref,
+            payload: MagicPayload,
+            magic_is_key: bool,
+        ) -> (SealedUniqueFragment, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let source = self
+                .fragment_domain
+                .begin_magic_source(identity, payload)
+                .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let id = manifest
+                .acquire_magic(&source, segment, WordOffset::new(4).unwrap())
+                .unwrap();
+            drop(source);
+            let magic = proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(3).unwrap(),
+            );
+            let small = proof.fragment_small(1).unwrap();
+            let (key, value) = if magic_is_key {
+                (magic, small)
+            } else {
+                (small, magic)
+            };
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(5).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                    key,
+                    value,
+                    proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+                    proof.fragment_magic_lease_id(id.get()).unwrap(),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::FlatMap,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(3).unwrap(),
+                        FragmentObjectShape::MagicRef,
+                    ),
+                ],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let sealed = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
         }
 
         fn sealed_two_magic(&self, identity: Ref, payload: MagicPayload) -> SealedUniqueFragment {
@@ -13348,6 +13620,529 @@ mod tests {
                 physical_after.deallocations - physical_before.deallocations
             );
             drop(failure.owner);
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_normalizes_large_flat_maps_to_one_canonical_descriptor() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let pairs = (0..40_i64)
+            .rev()
+            .map(|key| (key, key * 10))
+            .collect::<Vec<_>>();
+        let (fragment, probe) = fragments.sealed_flat_map(&pairs);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("valid Fragment flat map must install"),
+        };
+        assert!(probe.upgrade().is_none());
+        assert_eq!(success.exported_roots.len(), 1);
+        let DecodedExecutionWord::External(reference) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("Fragment flat map must export a descriptor reference");
+        };
+        let descriptor_reference = success
+            .owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::FlatMap(descriptor) = success
+            .owner
+            .project_descriptor(descriptor_reference)
+            .unwrap()
+        else {
+            panic!("Fragment flat map must become one resident flat-map descriptor");
+        };
+        assert_eq!(descriptor.pair_count, 40);
+        assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+        let expected = (0..40_i64)
+            .flat_map(|key| [key, key * 10])
+            .map(|value| ExecutionWord::small(value).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(descriptor.children.slots.as_ref(), expected);
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let growth = B5Growth {
+            young_capacity: source.descriptor.young_capacity + 1,
+            old_capacity: source.descriptor.old_capacity + 1,
+            cold_capacity: source.descriptor.cold_capacity + 1,
+        };
+        let grown = match success.owner.grow_stopped(success.exported_roots, growth) {
+            Ok(grown) => grown,
+            Err(_) => panic!("copied Fragment flat map must relocate"),
+        };
+        let DecodedExecutionWord::External(reference) = grown.roots[0].decode().unwrap() else {
+            panic!("relocated flat map must remain a descriptor reference");
+        };
+        let descriptor_reference = grown
+            .owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::FlatMap(descriptor) = grown
+            .owner
+            .project_descriptor(descriptor_reference)
+            .unwrap()
+        else {
+            panic!("relocated flat map must retain its descriptor family");
+        };
+        assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+        assert_eq!(descriptor.children.slots.as_ref(), expected);
+        grown.owner.close();
+    }
+    #[test]
+    fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_flat_maps() {
+        for depth in [1, 10_000] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let (fragment, probe) = fragments.sealed_nested_flat_map_chain(depth);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+                Ok(success) => success,
+                Err(_) => panic!("nested Fragment flat-map chain must copy"),
+            };
+            assert!(probe.upgrade().is_none());
+            assert_eq!(success.exported_roots.len(), 1);
+            let DecodedExecutionWord::External(reference) =
+                success.exported_roots[0].decode().unwrap()
+            else {
+                panic!("nested Fragment flat-map root must export a descriptor");
+            };
+            let reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::FlatMap(map) =
+                success.owner.project_descriptor(reference).unwrap()
+            else {
+                panic!("nested Fragment flat-map root must stay a flat map");
+            };
+            assert_eq!(map.pair_count, 1);
+            assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+            success.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_rejects_duplicate_flat_map_keys_before_publication() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let projection = owner_projection_state(&owner);
+        let (fragment, probe) = fragments.sealed_flat_map(&[(1, 10), (1, 20)]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let before = test_lifecycle();
+        let failure = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .err()
+            .expect("duplicate Fragment flat-map keys must reject");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::MapSemantics(PersistentMapRejection::DuplicateKey)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), projection);
+        assert!(failure.existing_roots.is_empty());
+        assert!(probe.upgrade().is_none());
+        let after = test_lifecycle();
+        assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+        assert_eq!(
+            after.allocations - before.allocations,
+            after.deallocations - before.deallocations
+        );
+        failure.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
+        fn report_for(
+            owner: &RegionSetOwner,
+            domain: &Domain,
+            fragment: SealedUniqueFragment,
+        ) -> FragmentCopyPlanningReport {
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let (destination, _) = owner.begin_fragment_heap_copy(&domain.lease).unwrap();
+            let source = match transit.into_heap_copy_source(&destination) {
+                Ok(source) => source,
+                Err(_) => panic!("matching Fragment copy destination must admit"),
+            };
+            let live = LiveB5Source::open(owner).unwrap();
+            let plan = FragmentCopyPlan::prepare(
+                &source,
+                live.descriptor.young_len,
+                live.descriptor.cold_len,
+                &FragmentHeapCopyFaultSelector::default(),
+            )
+            .unwrap();
+            let report = plan.planning_report;
+            drop(plan);
+            assert!(!source.retire_contained());
+            report
+        }
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (ordinary, ordinary_probe) = fragments.sealed_tuple(&[1, 2]);
+        let ordinary = report_for(&owner, &domain, ordinary);
+        assert_eq!(ordinary.map_schedule.map_count(), 0);
+        assert_eq!(ordinary.map_schedule.pair_count(), 0);
+        assert_eq!(ordinary.map_schedule.retained_known_payload_bytes(), 0);
+        assert_eq!(ordinary.map_schedule.retained_known_allocations(), 0);
+        assert_eq!(ordinary.flat_map_source_child_capacity, 0);
+        assert_eq!(ordinary.flat_map_destination_child_capacity, 0);
+        assert_eq!(ordinary.flat_map_source_child_payload_bytes, 0);
+        assert_eq!(ordinary.flat_map_destination_child_payload_bytes, 0);
+        assert_eq!(ordinary.flat_map_child_allocations, 0);
+        assert_eq!(
+            ordinary.schedule_build_phase_known_payload_bytes,
+            ordinary
+                .root_payload_bytes
+                .checked_add(
+                    ordinary
+                        .map_schedule
+                        .simultaneous_peak_known_payload_bytes(),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            ordinary.post_schedule_peak_known_payload_bytes,
+            ordinary
+                .map_schedule
+                .retained_known_payload_bytes()
+                .checked_add(ordinary.post_schedule_generic_peak_known_payload_bytes)
+                .unwrap()
+        );
+        assert_eq!(
+            ordinary.post_schedule_known_allocation_peak,
+            ordinary.map_schedule.retained_known_allocations()
+                + ordinary.post_schedule_generic_allocation_peak
+        );
+        assert_eq!(
+            ordinary.simultaneous_peak_known_payload_bytes,
+            ordinary
+                .schedule_build_phase_known_payload_bytes
+                .max(ordinary.post_schedule_peak_known_payload_bytes)
+        );
+        assert!(ordinary.map_schedule.unavailable_axes_are_explicit());
+        assert_eq!(ordinary.hash_table_bucket_bytes, None);
+        assert_eq!(ordinary.allocator_header_bytes, None);
+        assert_eq!(ordinary.rss_bytes, None);
+        assert!(ordinary_probe.upgrade().is_none());
+
+        for (pairs, expected_pairs) in [(Vec::new(), 0_usize), (vec![(1, 10)], 1)] {
+            let (fragment, probe) = fragments.sealed_flat_map(&pairs);
+            let report = report_for(&owner, &domain, fragment);
+            assert_eq!(report.map_schedule.map_count(), 1);
+            assert_eq!(report.map_schedule.pair_count(), expected_pairs);
+            assert_eq!(report.flat_map_source_child_capacity, expected_pairs * 2);
+            assert_eq!(
+                report.flat_map_destination_child_capacity,
+                expected_pairs * 2
+            );
+            assert_eq!(
+                report.simultaneous_peak_known_payload_bytes,
+                report
+                    .schedule_build_phase_known_payload_bytes
+                    .max(report.post_schedule_peak_known_payload_bytes)
+            );
+            assert!(probe.upgrade().is_none());
+        }
+
+        let (nested, nested_probe) = fragments.sealed_nested_flat_maps();
+        let nested = report_for(&owner, &domain, nested);
+        assert_eq!(nested.map_schedule.map_count(), 2);
+        assert_eq!(nested.map_schedule.pair_count(), 2);
+        assert_eq!(nested.flat_map_source_child_capacity, 4);
+        assert_eq!(nested.flat_map_destination_child_capacity, 4);
+        assert_eq!(nested.flat_map_child_allocations, 4);
+        assert_eq!(
+            nested.simultaneous_peak_known_payload_bytes,
+            nested
+                .schedule_build_phase_known_payload_bytes
+                .max(nested.post_schedule_peak_known_payload_bytes)
+        );
+        assert!(nested_probe.upgrade().is_none());
+
+        let pairs = (0..40_i64)
+            .rev()
+            .map(|key| (key, key * 10))
+            .collect::<Vec<_>>();
+        let (map, map_probe) = fragments.sealed_flat_map(&pairs);
+        let map = report_for(&owner, &domain, map);
+        assert_eq!(map.map_schedule.map_count(), 1);
+        assert_eq!(map.map_schedule.pair_count(), 40);
+        assert!(map.map_schedule.builder_map_capacity() > 1);
+        assert_eq!(map.flat_map_source_child_capacity, 80);
+        assert_eq!(map.flat_map_destination_child_capacity, 80);
+        assert_eq!(
+            map.flat_map_source_child_payload_bytes,
+            u64::try_from(80 * size_of::<FragmentStorageWord>()).unwrap()
+        );
+        assert_eq!(
+            map.flat_map_destination_child_payload_bytes,
+            u64::try_from(80 * size_of::<ExecutionWord>()).unwrap()
+        );
+        assert_eq!(map.flat_map_child_allocations, 2);
+        assert_eq!(
+            map.schedule_build_phase_known_payload_bytes,
+            map.root_payload_bytes
+                .checked_add(map.map_schedule.simultaneous_peak_known_payload_bytes())
+                .unwrap()
+        );
+        assert_eq!(
+            map.post_schedule_peak_known_payload_bytes,
+            map.map_schedule
+                .retained_known_payload_bytes()
+                .checked_add(map.post_schedule_generic_peak_known_payload_bytes)
+                .unwrap()
+        );
+        assert_eq!(
+            map.post_schedule_known_allocation_peak,
+            map.map_schedule.retained_known_allocations()
+                + map.post_schedule_generic_allocation_peak
+        );
+        assert_eq!(
+            map.simultaneous_peak_known_payload_bytes,
+            map.schedule_build_phase_known_payload_bytes
+                .max(map.post_schedule_peak_known_payload_bytes)
+        );
+        assert!(map.schedule_build_control_inline_bytes > 0);
+        assert!(map.post_schedule_control_inline_bytes > 0);
+        assert!(map.map_schedule.unavailable_axes_are_explicit());
+        assert_eq!(map.hash_table_bucket_bytes, None);
+        assert_eq!(map.allocator_header_bytes, None);
+        assert_eq!(map.rss_bytes, None);
+        assert!(map_probe.upgrade().is_none());
+        owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_flat_map_semantic_reserve_faults_are_failure_atomic() {
+        let baseline_domain = Domain::new();
+        let baseline_fragments = HamtFragmentDomain::new(&baseline_domain.vm);
+        let baseline_owner = RegionSetOwner::build_empty(&baseline_domain.lease).unwrap();
+        let (baseline_fragment, baseline_probe) =
+            baseline_fragments.sealed_flat_map(&[(3, 30), (1, 10), (2, 20)]);
+        let baseline_transit = baseline_owner
+            .prepare_fragment_heap_copy_transit(&baseline_domain.lease, baseline_fragment)
+            .unwrap();
+        arm_semantic_reserve_fault(usize::MAX);
+        let baseline = match baseline_owner.install_fragment_copy(
+            &baseline_domain.lease,
+            Box::new([]),
+            baseline_transit,
+        ) {
+            Ok(success) => success,
+            Err(_) => panic!("unarmed Fragment map copy must succeed"),
+        };
+        let (armed, reserve_attempts) = clear_semantic_reserve_fault();
+        assert!(armed);
+        assert!(reserve_attempts > 0);
+        assert!(baseline_probe.upgrade().is_none());
+        baseline.owner.close();
+
+        for ordinal in 0..reserve_attempts {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let (fragment, probe) = fragments.sealed_flat_map(&[(3, 30), (1, 10), (2, 20)]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = test_lifecycle();
+            arm_semantic_reserve_fault(ordinal);
+            let failure = owner
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .err()
+                .expect("every observed Fragment map reserve ordinal must reject");
+            assert!(matches!(
+                failure.rejection,
+                FragmentHeapCopyRejection::MapSemantics(PersistentMapRejection::Storage { .. })
+            ));
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert!(failure.existing_roots.is_empty());
+            assert!(probe.upgrade().is_none());
+            assert!(!clear_semantic_reserve_fault().0);
+            let after = test_lifecycle();
+            assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+            assert_eq!(
+                after.allocations - before.allocations,
+                after.deallocations - before.deallocations
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_flat_map_magic_values_copy_but_magic_keys_reject() {
+        let value_domain = Domain::new();
+        let value_fragments = HamtFragmentDomain::new(&value_domain.vm);
+        let value_identity = Ref::external(
+            erly_symbols::Ref::new(
+                Atom::known("fragment-map-magic-value@copy.test"),
+                7,
+                &[181, 0, 0, 0, 0],
+            )
+            .unwrap(),
+        );
+        let expected_value_identity = value_identity.clone();
+        let (value_payload, value_saves, value_drops) = tracked_magic_payload(None);
+        let value_payload_alias = value_payload.clone();
+        let value_owner = RegionSetOwner::build_empty(&value_domain.lease).unwrap();
+        let (value_fragment, value_probe) =
+            value_fragments.sealed_flat_map_with_magic(value_identity, value_payload, false);
+        let value_transit = value_owner
+            .prepare_fragment_heap_copy_transit(&value_domain.lease, value_fragment)
+            .unwrap();
+        let value_success = match value_owner.install_fragment_copy(
+            &value_domain.lease,
+            Box::new([]),
+            value_transit,
+        ) {
+            Ok(success) => success,
+            Err(_) => panic!("external MagicRef map value must copy"),
+        };
+        assert!(value_probe.upgrade().is_none());
+        let DecodedExecutionWord::External(map_reference) =
+            value_success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("copied Fragment map must export one descriptor");
+        };
+        let map_reference = value_success
+            .owner
+            .descriptor_reference(NonZeroU32::new(map_reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::FlatMap(map) = value_success
+            .owner
+            .project_descriptor(map_reference)
+            .unwrap()
+        else {
+            panic!("copied Fragment map must remain a flat map");
+        };
+        assert_eq!(map.pair_count, 1);
+        assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+        assert_eq!(map.children.slots[0], ExecutionWord::small(1).unwrap());
+        let DecodedExecutionWord::External(magic_reference) =
+            map.children.slots[1].decode().unwrap()
+        else {
+            panic!("external MagicRef map value must remain a descriptor");
+        };
+        let magic_reference = value_success
+            .owner
+            .descriptor_reference(NonZeroU32::new(magic_reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::MagicRef(magic) = value_success
+            .owner
+            .project_descriptor(magic_reference)
+            .unwrap()
+        else {
+            panic!("map value must select the MagicRef descriptor");
+        };
+        assert_eq!(magic.identity, expected_value_identity);
+        assert!(magic.payload.same_shell(&value_payload_alias));
+        assert_eq!(value_saves.load(Ordering::SeqCst), 0);
+        value_success.owner.close();
+        assert_eq!(value_drops.load(Ordering::SeqCst), 0);
+        drop(value_payload_alias);
+        assert_eq!(value_drops.load(Ordering::SeqCst), 1);
+
+        let key_domain = Domain::new();
+        let key_fragments = HamtFragmentDomain::new(&key_domain.vm);
+        let key_identity = Ref::external(
+            erly_symbols::Ref::new(
+                Atom::known("fragment-map-magic-key@copy.test"),
+                7,
+                &[191, 0, 0, 0, 0],
+            )
+            .unwrap(),
+        );
+        let (key_payload, key_saves, key_drops) = tracked_magic_payload(None);
+        let key_payload_alias = key_payload.clone();
+        let key_owner = RegionSetOwner::build_empty(&key_domain.lease).unwrap();
+        let key_projection = owner_projection_state(&key_owner);
+        let (key_fragment, key_probe) =
+            key_fragments.sealed_flat_map_with_magic(key_identity, key_payload, true);
+        let key_transit = key_owner
+            .prepare_fragment_heap_copy_transit(&key_domain.lease, key_fragment)
+            .unwrap();
+        let before = test_lifecycle();
+        let key_failure = key_owner
+            .install_fragment_copy(&key_domain.lease, Box::new([]), key_transit)
+            .err()
+            .expect("external MagicRef map key must reject before publication");
+        assert_eq!(
+            key_failure.rejection,
+            FragmentHeapCopyRejection::MapSemantics(
+                PersistentMapRejection::ExternalIdentityProvenance,
+            )
+        );
+        assert_eq!(owner_projection_state(&key_failure.owner), key_projection);
+        assert!(key_failure.existing_roots.is_empty());
+        assert!(key_probe.upgrade().is_none());
+        assert_eq!(key_saves.load(Ordering::SeqCst), 0);
+        let after = test_lifecycle();
+        assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+        assert_eq!(
+            after.allocations - before.allocations,
+            after.deallocations - before.deallocations
+        );
+        key_failure.owner.close();
+        assert_eq!(key_drops.load(Ordering::SeqCst), 0);
+        drop(key_payload_alias);
+        assert_eq!(key_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragment_heap_copy_flat_map_faults_are_failure_atomic() {
+        for fault in [
+            FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
+            FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { map: 1, child: 1 },
+            FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+        ] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let (fragment, probe) = fragments.sealed_flat_map(&[(2, 20), (1, 10)]);
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("every FlatMap planning or child-import fault must reject");
+            let expected = match fault {
+                FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox
+                | FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox => {
+                    FragmentHeapCopyRejection::Allocation
+                }
+                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { .. } => {
+                    FragmentHeapCopyRejection::Injected(fault)
+                }
+                _ => unreachable!("the FlatMap fault cohort is closed"),
+            };
+            assert_eq!(failure.rejection, expected);
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert!(failure.existing_roots.is_empty());
+            assert!(probe.upgrade().is_none());
+            let after = test_lifecycle();
+            assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+            assert_eq!(
+                after.allocations - before.allocations,
+                after.deallocations - before.deallocations
+            );
+            failure.owner.close();
         }
     }
 

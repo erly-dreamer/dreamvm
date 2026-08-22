@@ -76,6 +76,9 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "owner.joined_binary_semantic_view(resolved)",
         "fn external_lease_census(",
         "struct PersistentNestedStoreEdge(Arc<PersistentMapStore>);",
+        "enum SemanticMapLocation",
+        "struct CanonicalFragmentMapSchedule",
+        "fn prepare_unreported_canonical_fragment_map_schedule(",
         "fn prepare_nested_maps(",
         "OtpHamtConsumingVisitor",
     ] {
@@ -122,7 +125,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(kernel.contains("pub(crate) struct OtpHamtMap<K, V>"));
     assert!(kernel.contains("const BITS_PER_LEVEL: u32 = 4;"));
     assert!(production.contains(
-        "| PersistentMapTermFamily::NativeRecord => PersistentMapFamilyAdmission::FragmentCompound"
+        "| PersistentMapTermFamily::NativeRecord\n        | PersistentMapTermFamily::FlatMap => PersistentMapFamilyAdmission::FragmentCompound"
+    ));
+    assert!(production.contains(
+        "PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::Rejected(\n            PersistentMapDeferredFamily::HamtMapNormalization,"
     ));
     assert!(production.contains(
         "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
@@ -137,6 +143,154 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(!production.contains("BinarySemanticKernel"));
     assert!(!production.contains("BinaryOwnerLease"));
     assert!(!production.contains("BinaryStorage"));
+
+    let fragment_edge = roots_production
+        .split_once("pub(super) struct PersistentFragmentSemanticEdge")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("impl Clone for PersistentRootRepr"))
+        .map(|(edge, _)| edge)
+        .expect("one opaque Fragment semantic edge");
+    for required in [
+        "owner: SharedFragmentRoot",
+        "fn new(owner: SharedFragmentRoot) -> Self",
+        "pub(super) fn identity(&self)",
+        "pub(super) fn semantic_backing(&self)",
+        "pub(super) fn joined_resource_identity(",
+        "pub(super) fn joined_binary_semantic_view(",
+        "pub(super) fn joined_local_magic_identity(",
+    ] {
+        assert!(
+            fragment_edge.contains(required),
+            "Fragment semantic edge retains {required}"
+        );
+    }
+    for forbidden in [
+        "pub(super) fn new(",
+        "#[derive(Clone",
+        "impl Clone",
+        "impl Deref",
+        "fn owner(",
+        "-> &SharedFragmentRoot",
+        "into_owner",
+        "materialize",
+        "manifest",
+        "lease",
+        "retire",
+        "close(",
+        "cache",
+    ] {
+        assert!(
+            !fragment_edge.contains(forbidden),
+            "Fragment semantic edge must not expose or acquire {forbidden}"
+        );
+    }
+    let fragment_mint = roots_production
+        .split_once("pub(super) fn clone_fragment_for_semantic_operation(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("pub(super) fn resolve_fragment("))
+        .map(|(mint, _)| mint)
+        .expect("one reserved Fragment semantic edge mint seam");
+    assert_eq!(
+        fragment_mint
+            .matches("PersistentFragmentSemanticEdge::new(root.clone())")
+            .count(),
+        1
+    );
+    assert!(
+        roots_production.contains("reserve and deduplicate by backing identity before"),
+        "the sole Fragment edge mint documents its caller-side reserve law"
+    );
+    assert_eq!(
+        production
+            .matches(".clone_fragment_for_semantic_operation()")
+            .count(),
+        2,
+        "only first registration and post-latch rebound mint Fragment edges"
+    );
+    assert_eq!(
+        crate_production
+            .matches("PersistentFragmentSemanticEdge::new(")
+            .count(),
+        1,
+        "only the PersistentRoot sibling can construct a Fragment semantic edge"
+    );
+    assert_eq!(
+        crate_production
+            .matches(".clone_fragment_for_semantic_operation()")
+            .count(),
+        2,
+        "only the Store registry consumes the Fragment edge mint seam"
+    );
+    assert_eq!(
+        crate_production.matches(".semantic_backing()").count(),
+        1,
+        "only the Store trait bridge may borrow a backing through the opaque edge"
+    );
+
+    let fragment_schedule = production
+        .split_once("pub(super) struct CanonicalFragmentMapSchedule {")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("impl CanonicalFragmentMapScheduleReport"))
+        .map(|(schedule, _)| schedule)
+        .expect("one ownerless canonical Fragment map schedule");
+    for required in [
+        "identity: UniqueFragmentIdentity",
+        "maps: Box<[ResolvedFragmentRoot]>",
+        "map_indices: SemanticTable<ResolvedFragmentRoot, usize>",
+        "orders: Box<[CanonicalFragmentMapOrder]>",
+        "pair_indices: Box<[usize]>",
+        "#[cfg(test)]\n    pub(super) fn report(",
+        "pub(super) fn ordered_copy_pair(",
+    ] {
+        assert!(
+            fragment_schedule.contains(required),
+            "Fragment map schedule retains {required}"
+        );
+    }
+    for forbidden in [
+        "PersistentRoot",
+        "PersistentMapStore",
+        "SharedFragmentRoot",
+        "FragmentManifest",
+        "Arc<",
+        "Weak<",
+        "impl Clone",
+        "#[derive(Clone",
+        "unsafe",
+        "lease",
+        "cache",
+    ] {
+        assert!(
+            !fragment_schedule.contains(forbidden),
+            "ownerless Fragment map schedule must not retain {forbidden}"
+        );
+    }
+    assert_eq!(
+        production
+            .matches("fn prepare_unreported_canonical_fragment_map_schedule(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        production
+            .matches("pub(super) fn prepare_fragment_copy_map_schedule(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        crate_production
+            .matches("prepare_fragment_copy_map_schedule(")
+            .count(),
+        2,
+        "one definition and the sole B5 copy consumer remain"
+    );
+    assert_eq!(
+        crate_production.matches(".ordered_copy_pair(").count(),
+        1,
+        "only the B5 copy planner consumes the copy-only pair projection"
+    );
+    assert!(!production.contains("SharedFragmentRoot"));
+    assert!(!production.contains("FragmentManifest"));
 
     let binary_view = lifecycle
         .split_once("pub(super) struct JoinedFragmentBinarySemanticView")
@@ -453,7 +607,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         3
     );
     assert_eq!(production.matches("into_unique_store()").count(), 1);
-    assert_eq!(production.matches(".nested_store_edge()").count(), 5);
+    assert_eq!(production.matches(".nested_store_edge()").count(), 7);
     assert_eq!(
         production
             .matches("PersistentRoot::from_nested_store_edge(")
@@ -499,17 +653,17 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(!nested_edge.contains("derive(Clone)"));
     for (token, expected) in [
         (".clone_for_root()", 1),
-        (".nested_store_edge()", 5),
+        (".nested_store_edge()", 7),
         (".into_nested_store_edge()", 1),
         ("PersistentRoot::from_nested_store_edge(", 1),
-        (".is_nested_map()", 4),
+        (".is_nested_map()", 1),
         (".clone_for_semantic_operation()", 3),
         (".into_unique_store()", 1),
         ("OtpHamtConsumingVisitor::new(", 1),
         ("visitor.push_map(", 1),
         ("visitor.drain(", 1),
         ("PersistentMapRejection::CyclicNestedMapGraph", 3),
-        (".entry_from_checkpoint(", 1),
+        (".entry_from_checkpoint(", 2),
         (".physical_events()", 1),
         ("events.skip_current_container()", 3),
         ("event.allocation_identity()", 1),
@@ -532,7 +686,9 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "fn finish_nested_operation(",
         "fn clear_nested_operation(",
         "self.prepare_nested_maps(&[left, right])?;",
-        "let result = self.hash_root_inner(routing, root);",
+        "let result = self.hash_root_inner(routing, root).map(|(hash, _)| hash);",
+        "fn run_prepared_hash(",
+        "fn run_prepared_compare(",
         "let nested_finish = self.finish_nested_operation();",
         "self.clear_nested_operation();",
         "PersistentMapRejection::CyclicNestedMapGraph",
@@ -552,6 +708,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "Weak<",
         "unsafe",
         "cache",
+        "NestedHashTask",
+        "NestedPairTask",
     ] {
         assert!(
             !nested_semantics.contains(forbidden),
@@ -563,6 +721,13 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             .matches("PersistentMapRejection::CyclicNestedMapGraph")
             .count(),
         3
+    );
+    assert_eq!(
+        production
+            .matches("SemanticMapLocation::Fragment {")
+            .count(),
+        3,
+        "one projection plus hash and comparison routes share Fragment map identity"
     );
 
     let census_core = production
@@ -608,7 +773,11 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("one borrow-only checkpoint resolver");
     assert!(!checkpoint.contains("Arc::clone"));
     assert!(!checkpoint.contains("unsafe"));
-    assert_eq!(production.matches(".entry_from_checkpoint(").count(), 1);
+    assert_eq!(
+        production.matches(".entry_from_checkpoint(").count(),
+        2,
+        "the unified prepared source and nested registry resolve borrowed HAMT entries"
+    );
 
     let physical = kernel
         .split_once("pub(crate) struct OtpHamtAllocationIdentity")
@@ -920,10 +1089,30 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
 
     for definition in [
         "fn exact_semantic_hash<Source>",
-        "fn exact_semantic_equal<Left, Right>",
         "fn exact_semantic_compare<Left, Right>",
     ] {
-        let offset = store.find(definition).expect("test-only oracle definition");
+        assert_eq!(
+            production.matches(definition).count(),
+            1,
+            "one allocation-owning pre-latch planner helper remains: {definition}"
+        );
+    }
+    let schedule_builder = production
+        .split_once("fn prepare_unreported_canonical_fragment_map_schedule(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn prepare_canonical_fragment_map_schedule("))
+        .map(|(builder, _)| builder)
+        .expect("one pre-latch Fragment map schedule builder");
+    assert_eq!(schedule_builder.matches("exact_semantic_hash(").count(), 1);
+    assert_eq!(
+        schedule_builder.matches("exact_semantic_compare(").count(),
+        2
+    );
+    let definition = "fn exact_semantic_equal<Left, Right>";
+    {
+        let offset = store
+            .find(definition)
+            .expect("test-only equality oracle definition");
         let prefix = &store[..offset];
         let preceding = prefix.lines().rev().find(|line| !line.trim().is_empty());
         assert_eq!(
