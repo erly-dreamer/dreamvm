@@ -481,10 +481,17 @@ RegionSet convergence uses these review boundaries:
   `HostOp::ApplyFunNative`, generated binding, and universal MFA leasing remain
   outside this cut. The native `BindingOpen` and `CodeBindingLease` half stays
   C4/C5 work, and the structural Fun carrier remains separate.
+- [x] Admit the private dormant structural Fun carrier without joining runtime
+  invocation authority. Local and external value metadata and ordered
+  environments now seal in Fragment, participate in `PersistentMapStore`
+  semantics, and copy into a value-only B5 descriptor whose scan, relocation,
+  collection, rollback, retirement, layout, accounting, fault, property, and
+  strict-provenance evidence are closed. No callable-generation lease, loaded
+  code module owner, native binding, artifact, cache, or ambient lookup enters
+  the carrier.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
-  collector integration, the structural Fun carrier that retains logical
-  entry identity without holding a callable-generation lease,
-  production Resource holders and exhaustive root integration, and the full
+  collector integration, production Fun and Resource holders and exhaustive
+  root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
   complete and structurally sealed Fragment flat maps are admitted, but raw
   Fragment HAMT normalization, production map holders, and the other deferred

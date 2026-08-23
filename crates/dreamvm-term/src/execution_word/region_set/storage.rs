@@ -6,14 +6,14 @@
 //! a higher-ranked migration callback.
 //! The packet closes fresh allocation, checked spare capacity, qualified
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
-//! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
+//! the exact typed big-int, float, ref, Fun, port, pid, flat-map, and native-record
 //! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
 //! record, immutable binary owners over every current storage form, windows,
 //! and match contexts. It also closes
 //! pre-swap rollback, stopped full-reachability collection, and terminal
 //! teardown for that admitted graph. An inactive private transaction also
 //! copies the portable-immediate, tuple, cons, flat-map, finite-float,
-//! canonical-bignum, VM-local Ref/Port/Pid, self-describing NativeRecord,
+//! canonical-bignum, VM-local Ref/Port/Pid, dormant Fun, self-describing NativeRecord,
 //! Binary/BitBinary, Resource, and MagicRef Fragment cohort into B5 and
 //! rewrites its supplied roots. Flat maps of every checked size become one
 //! `ResidentFlatMapDescriptor` with canonical-at-build children; stopped
@@ -44,8 +44,8 @@ use std::sync::atomic::AtomicUsize;
 use crate::NativeResourceBinaryLease;
 use crate::binary_storage::{BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage};
 use crate::{
-    AtomIndex, MagicPayload, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref,
-    ResourceRef,
+    AtomIndex, FunKind, MagicPayload, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port,
+    Ref, ResourceRef,
 };
 
 use super::{
@@ -79,7 +79,7 @@ use super::super::persistent_map_store::{
     PersistentMapFault, arm_fault as arm_persistent_map_fault, arm_semantic_reserve_fault,
     clear_semantic_reserve_fault,
 };
-use super::super::structural_fragment::ResolvedFragmentRoot;
+use super::super::structural_fragment::{FragmentProjectionRejection, ResolvedFragmentRoot};
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
 use super::super::term_domain::{
@@ -360,6 +360,90 @@ impl Drop for ContainedResourceDescriptor {
 #[repr(transparent)]
 struct ResidentPidDescriptor {
     identity: Pid,
+}
+
+/// Value-only dormant fun metadata and its ordered captured environment.
+///
+/// This record owns no callable generation, code module, native binding, or
+/// lookup capability. Invocation resolves its logical identity through the
+/// CodeServer boundary after production term cutover.
+#[repr(C)]
+struct ResidentFunDescriptor {
+    module: AtomIndex,
+    function: AtomIndex,
+    creator: Option<Pid>,
+    children: ResidentChildren,
+    new_uniq: Option<[u8; 16]>,
+    arity: u32,
+    fun_label: u32,
+    index: u32,
+    old_index: i32,
+    old_uniq: u32,
+    kind: FunKind,
+}
+
+impl ResidentFunDescriptor {
+    fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
+        if self.kind == FunKind::Local
+            && (self.arity > u32::from(u8::MAX)
+                || self.children.len() > usize::from(u8::MAX)
+                || self
+                    .creator
+                    .as_ref()
+                    .is_some_and(|creator| creator.id() != 0 || creator.serial() != 0))
+        {
+            return Err(DescriptorPayloadRejection::InvalidFun);
+        }
+        if self.kind == FunKind::External
+            && (self.fun_label != u32::MAX
+                || self.index != 0
+                || self.old_index != 0
+                || self.old_uniq != 0
+                || self.new_uniq.is_some()
+                || self.creator.is_some()
+                || !self.children.slots.is_empty())
+        {
+            return Err(DescriptorPayloadRejection::InvalidFun);
+        }
+        Ok(())
+    }
+
+    fn validate_marker(
+        &self,
+        marker: &PublicationTargetMarker,
+    ) -> Result<(), DescriptorPayloadRejection> {
+        self.validate()?;
+        match self.creator.as_ref() {
+            Some(creator)
+                if creator
+                    .internal_domain()
+                    .is_some_and(|vm| marker.belongs_to_vm(vm)) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(DescriptorPayloadRejection::InvalidFun),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Borrow-only dormant Fun observation over one exact resident descriptor.
+///
+/// This view exposes scalar value metadata and ordered execution children. It
+/// carries no code, generation, native binding, or owner projection.
+#[cfg(test)]
+struct ResidentFunProjection<'owner> {
+    module: &'owner AtomIndex,
+    function: &'owner AtomIndex,
+    creator: Option<&'owner Pid>,
+    environment: &'owner [ExecutionWord],
+    new_uniq: Option<&'owner [u8; 16]>,
+    arity: u32,
+    fun_label: u32,
+    index: u32,
+    old_index: i32,
+    old_uniq: u32,
+    kind: FunKind,
 }
 
 /// Collection generation owned by one BinRef-equivalent lease.
@@ -657,6 +741,7 @@ enum ResidentDescriptorInput {
     Port(ResidentPortDescriptor),
     Resource(ContainedResourceDescriptor),
     Pid(ResidentPidDescriptor),
+    Fun(ResidentFunDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
@@ -673,6 +758,7 @@ impl ResidentDescriptorInput {
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
             Self::Resource(_) => DescriptorRecordKind::ResidentResource,
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
+            Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
@@ -692,6 +778,7 @@ enum DescriptorRecordKind {
     ResidentFloat = 0x82,
     ResidentRef = 0x83,
     ResidentMagicRef = 0x84,
+    ResidentFun = 0x85,
     ResidentPort = 0x86,
     ResidentResource = 0x87,
     ResidentPid = 0x88,
@@ -703,11 +790,12 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
         Self::ResidentMagicRef,
+        Self::ResidentFun,
         Self::ResidentPort,
         Self::ResidentResource,
         Self::ResidentPid,
@@ -735,6 +823,7 @@ impl DescriptorRecordKind {
             Self::ResidentFloat => Layout::new::<ResidentFloatDescriptor>(),
             Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
             Self::ResidentMagicRef => Layout::new::<ResidentMagicRefDescriptor>(),
+            Self::ResidentFun => Layout::new::<ResidentFunDescriptor>(),
             Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
             Self::ResidentResource => Layout::new::<ResidentResourceDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
@@ -750,7 +839,6 @@ impl DescriptorRecordKind {
 /// Exact dependency that keeps one family outside this relocation packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredFamilyDependency {
-    CallableGenerationCodeLease,
     CompletePersistentMapFamilyClosure,
 }
 
@@ -782,7 +870,7 @@ const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef)
         }
         MigrationTermFamily::Fun => {
-            B5FamilyAdmission::Deferred(DeferredFamilyDependency::CallableGenerationCodeLease)
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun)
         }
         MigrationTermFamily::Port => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort)
@@ -881,6 +969,7 @@ impl PackedDescriptorRecordLocator {
             0x82 => DescriptorRecordKind::ResidentFloat,
             0x83 => DescriptorRecordKind::ResidentRef,
             0x84 => DescriptorRecordKind::ResidentMagicRef,
+            0x85 => DescriptorRecordKind::ResidentFun,
             0x86 => DescriptorRecordKind::ResidentPort,
             0x87 => DescriptorRecordKind::ResidentResource,
             0x88 => DescriptorRecordKind::ResidentPid,
@@ -908,6 +997,7 @@ const _: () = {
     assert!(
         DescriptorRecordKind::ResidentMagicRef as u8 == OwnerDescriptorFamilyCode::MagicRef as u8
     );
+    assert!(DescriptorRecordKind::ResidentFun as u8 == OwnerDescriptorFamilyCode::Fun as u8);
     assert!(DescriptorRecordKind::ResidentPort as u8 == OwnerDescriptorFamilyCode::Port as u8);
     assert!(
         DescriptorRecordKind::ResidentResource as u8 == OwnerDescriptorFamilyCode::Resource as u8
@@ -940,6 +1030,8 @@ const _: () = {
     assert!(size_of::<ResidentMagicRefDescriptor>() == 64);
     assert!(align_of::<ResidentMagicRefDescriptor>() == 8);
     assert!(size_of::<ContainedMagicRefDescriptor>() == 64);
+    assert!(size_of::<ResidentFunDescriptor>() == 136);
+    assert!(align_of::<ResidentFunDescriptor>() == 8);
     assert!(size_of::<ResidentPortDescriptor>() == 24);
     assert!(size_of::<ResidentResourceDescriptor>() == 32);
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
@@ -1061,6 +1153,7 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentFloat => assert_send::<ResidentFloatDescriptor>(),
         DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
         DescriptorRecordKind::ResidentMagicRef => assert_send::<ResidentMagicRefDescriptor>(),
+        DescriptorRecordKind::ResidentFun => assert_send::<ResidentFunDescriptor>(),
         DescriptorRecordKind::ResidentPort => assert_send::<ResidentPortDescriptor>(),
         DescriptorRecordKind::ResidentResource => assert_send::<ResidentResourceDescriptor>(),
         DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
@@ -2093,6 +2186,11 @@ impl<'owner> LiveB5Source<'owner> {
                     .validate_marker(self.marker())
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
             }
+            DescriptorRecordKind::ResidentFun => {
+                // SAFETY: same trusted concrete-record premise.
+                unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() }
+                    .validate_marker(self.marker())?;
+            }
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same trusted concrete-record premise.
                 let _ = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
@@ -2712,6 +2810,7 @@ enum DescriptorPayloadRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     MagicRef(MagicRefDescriptorRejection),
+    InvalidFun,
     FlatMapChildCount { pair_count: usize, children: usize },
     HamtMap(HamtDescriptorRejection),
     BinaryLease(BinaryOwnerLeaseRejection),
@@ -4686,6 +4785,11 @@ impl RegionSetOwner {
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
                 Ok(ResidentDescriptorView::MagicRef(descriptor))
             }
+            DescriptorRecordKind::ResidentFun => Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: observed_kind,
+                },
+            ),
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same qualified concrete-record premise.
                 Ok(ResidentDescriptorView::Port(unsafe {
@@ -4744,6 +4848,63 @@ impl RegionSetOwner {
                 Ok(ResidentDescriptorView::NativeRecord(descriptor))
             }
         }
+    }
+
+    #[cfg(test)]
+    fn project_fun_descriptor(
+        &self,
+        reference: DescriptorReference,
+    ) -> Result<ResidentFunProjection<'_>, B5ProjectionRejection> {
+        let (owner_generation, scope_epoch) = self.owner_identity()?;
+        if owner_generation != reference.owner_generation {
+            return Err(B5ProjectionRejection::OwnerGenerationMismatch {
+                expected: reference.owner_generation,
+                observed: owner_generation,
+            });
+        }
+        if scope_epoch != reference.scope_epoch {
+            return Err(B5ProjectionRejection::ScopeEpochMismatch {
+                expected: reference.scope_epoch,
+                observed: scope_epoch,
+            });
+        }
+        let (slot, observed_kind, record) =
+            self.validated_descriptor_locus(reference.one_based_slot)?;
+        if slot.generation != reference.generation {
+            return Err(B5ProjectionRejection::SlotGenerationMismatch {
+                expected: reference.generation,
+                observed: slot.generation,
+            });
+        }
+        if observed_kind != reference.kind {
+            return Err(B5ProjectionRejection::RecordKindMismatch {
+                expected: reference.kind,
+                observed: observed_kind,
+            });
+        }
+        if observed_kind != DescriptorRecordKind::ResidentFun {
+            return Err(B5ProjectionRejection::RecordKindMismatch {
+                expected: DescriptorRecordKind::ResidentFun,
+                observed: observed_kind,
+            });
+        }
+        // SAFETY: the qualified slot kind, exact checked record start,
+        // alignment, and complete extent select this resident Fun record.
+        let descriptor = unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+        descriptor.validate_marker(self.publication_marker()?)?;
+        Ok(ResidentFunProjection {
+            module: &descriptor.module,
+            function: &descriptor.function,
+            creator: descriptor.creator.as_ref(),
+            environment: &descriptor.children.slots,
+            new_uniq: descriptor.new_uniq.as_ref(),
+            arity: descriptor.arity,
+            fun_label: descriptor.fun_label,
+            index: descriptor.index,
+            old_index: descriptor.old_index,
+            old_uniq: descriptor.old_uniq,
+            kind: descriptor.kind,
+        })
     }
 
     fn scan_binary_vheap(
@@ -5079,6 +5240,15 @@ impl RegionSetOwner {
                 // exclusive owner access permits mutating its child owner.
                 unsafe {
                     &mut (*record.cast::<ResidentFlatMapDescriptor>().as_ptr())
+                        .children
+                        .slots
+                }
+            }
+            DescriptorRecordKind::ResidentFun => {
+                // SAFETY: the validated locus selects this concrete record and
+                // exclusive owner access permits mutating its child owner.
+                unsafe {
+                    &mut (*record.cast::<ResidentFunDescriptor>().as_ptr())
                         .children
                         .slots
                 }
@@ -6137,6 +6307,37 @@ fn initialize_relocated_descriptors(
                     source_descriptor.payload.clone(),
                 ))
             }
+            DescriptorRecordKind::ResidentFun => {
+                // SAFETY: same validated concrete-record premise. The copied
+                // record remains value-only; its ordered children are the only
+                // rewritten execution edges.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentFunDescriptor>().as_ptr() };
+                source_descriptor.validate_marker(source.marker())?;
+                let children = rewrite_descriptor_children(
+                    &source_descriptor.children.slots,
+                    one_based_slot,
+                    source,
+                    draft.base(),
+                    destination,
+                    collection,
+                    faults,
+                    work,
+                )?;
+                ResidentDescriptorInput::Fun(ResidentFunDescriptor {
+                    module: source_descriptor.module.clone(),
+                    function: source_descriptor.function.clone(),
+                    creator: source_descriptor.creator.clone(),
+                    children: ResidentChildren::new(children),
+                    new_uniq: source_descriptor.new_uniq,
+                    arity: source_descriptor.arity,
+                    fun_label: source_descriptor.fun_label,
+                    index: source_descriptor.index,
+                    old_index: source_descriptor.old_index,
+                    old_uniq: source_descriptor.old_uniq,
+                    kind: source_descriptor.kind,
+                })
+            }
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same validated concrete-record premise.
                 let source_descriptor =
@@ -6731,6 +6932,55 @@ fn initialize_fragment_copy(
                             .map_err(|_| FragmentHeapCopyRejection::InvalidNativeRecord)?,
                         )
                     }
+                    PreparedFragmentDescriptor::Fun(mut fun) => {
+                        let child_count = fun.source_children.len();
+                        for (index, field) in fun.source_children.iter().copied().enumerate() {
+                            fun.destination_children.push(fragment_term_word(
+                                fragment,
+                                plan,
+                                field,
+                                draft.base(),
+                                destination,
+                            )?);
+                            copy_faults.check(
+                                FragmentHeapCopyFaultPoint::AfterImportedFunChild {
+                                    fun: imported_ordinal,
+                                    child: index
+                                        .checked_add(1)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                },
+                            )?;
+                        }
+                        if fun.destination_children.len() != child_count
+                            || fun.destination_children.capacity() != child_count
+                        {
+                            return Err(FragmentHeapCopyRejection::Allocation);
+                        }
+                        copy_faults.check_allocation(
+                            FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox,
+                        )?;
+                        let children = finish_exact_box(fun.destination_children, child_count)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        let descriptor = ResidentFunDescriptor {
+                            module: fun.module,
+                            function: fun.function,
+                            creator: fun.creator,
+                            children: ResidentChildren::new(children),
+                            new_uniq: fun.new_uniq,
+                            arity: fun.arity,
+                            fun_label: fun.fun_label,
+                            index: fun.index,
+                            old_index: fun.old_index,
+                            old_uniq: fun.old_uniq,
+                            kind: fun.kind,
+                        };
+                        descriptor.validate().map_err(|_| {
+                            FragmentHeapCopyRejection::Projection(
+                                FragmentProjectionRejection::MalformedObject,
+                            )
+                        })?;
+                        ResidentDescriptorInput::Fun(descriptor)
+                    }
                 };
                 initialize_fragment_descriptor(
                     draft,
@@ -7203,6 +7453,28 @@ fn trace_b5_reachability(
                             .validate_marker(source.marker())
                             .map_err(DescriptorPayloadRejection::MagicRef)?;
                     }
+                    DescriptorRecordKind::ResidentFun => {
+                        // SAFETY: checked record kind and extent select this
+                        // complete value-only fun and its ordered children.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+                        descriptor.validate_marker(source.marker())?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            push_b5_trace_work(
+                                &mut pending,
+                                traversal_bound,
+                                (
+                                    child,
+                                    RelocationWordLocation::DescriptorChild {
+                                        one_based_slot,
+                                        index: child_index,
+                                    },
+                                ),
+                            )?;
+                        }
+                    }
                     DescriptorRecordKind::ResidentFlatMap => {
                         // SAFETY: same checked concrete-record premise.
                         let descriptor =
@@ -7598,6 +7870,12 @@ fn b5_trace_traversal_bound(
                     .map_err(DescriptorPayloadRejection::MagicRef)?;
                 0
             }
+            DescriptorRecordKind::ResidentFun => {
+                // SAFETY: checked concrete-record premise.
+                let descriptor = unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+                descriptor.validate_marker(source.marker())?;
+                descriptor.children.len()
+            }
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: checked concrete-record premise.
                 let descriptor = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
@@ -7923,6 +8201,15 @@ fn write_resident_descriptor_record(
                     .write(record);
             }
         }
+        ResidentDescriptorInput::Fun(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentFunDescriptor>()
+                    .write(record);
+            }
+        }
         ResidentDescriptorInput::Port(record) => {
             // SAFETY: same checked concrete-record premise.
             unsafe {
@@ -8051,6 +8338,15 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
                 base.as_ptr()
                     .add(plan.offset)
                     .cast::<ResidentMagicRefDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentFun => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentFunDescriptor>()
                     .drop_in_place();
             }
         }
@@ -8256,6 +8552,7 @@ mod tests {
     use super::*;
     #[cfg(not(miri))]
     use crate::Term;
+    use crate::atom_registry;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
         FragmentStorageWord, NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner,
@@ -8692,6 +8989,172 @@ mod tests {
             let sealed = self
                 .fragment_domain
                 .begin_local(storage, manifest)
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
+        fn sealed_fun_with_aliased_tuple(&self) -> (SealedUniqueFragment, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("b5_fragment_fun_module"));
+            let function = atom_registry::intern_atom(&Atom::known("b5_fragment_fun_function"));
+            let external_module =
+                atom_registry::intern_atom(&Atom::known("b5_fragment_external_fun_module"));
+            let external_function =
+                atom_registry::intern_atom(&Atom::known("b5_fragment_external_fun_function"));
+            let tuple = proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(17).unwrap(),
+            );
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(35).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::Fun, 16).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(function.index()).unwrap(),
+                    proof.fragment_bigint_limb(2),
+                    proof.fragment_bigint_limb(17),
+                    proof.fragment_bigint_limb(3),
+                    proof.fragment_bigint_limb(u64::from((-8_i32) as u32)),
+                    proof.fragment_bigint_limb(91),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_bigint_limb(0x0706_0504_0302_0100),
+                    proof.fragment_bigint_limb(0x0f0e_0d0c_0b0a_0908),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    tuple,
+                    tuple,
+                    proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+                    proof.fragment_small(41).unwrap(),
+                    proof.fragment_small(43).unwrap(),
+                    proof.fragment_header(ObjectKind::Fun, 14).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_atom(external_module.index()).unwrap(),
+                    proof.fragment_atom(external_function.index()).unwrap(),
+                    proof.fragment_bigint_limb(300),
+                    proof.fragment_bigint_limb(u64::from(u32::MAX)),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                ],
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Fun,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(17).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(20).unwrap(),
+                        FragmentObjectShape::Fun,
+                    ),
+                ],
+            );
+            let roots = [0, 20]
+                .into_iter()
+                .map(|offset| {
+                    proof.fragment_root_location(
+                        FragmentRootShape::Boxed,
+                        segment,
+                        WordOffset::new(offset).unwrap(),
+                    )
+                })
+                .collect();
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let sealed = self
+                .fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap();
+            (sealed, weak)
+        }
+
+        fn sealed_nested_fun_chain(&self, depth: usize) -> (SealedUniqueFragment, Weak<()>) {
+            assert!(depth > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("b5_deep_fun_module"));
+            let function = atom_registry::intern_atom(&Atom::known("b5_deep_fun_function"));
+            let words_per_fun = 16;
+            let mut words = Vec::with_capacity(depth * words_per_fun);
+            let mut starts = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let offset = index * words_per_fun;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Fun,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::Fun, 15).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(function.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_bigint_limb(17),
+                    proof.fragment_bigint_limb(3),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(91),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                ]);
+                words.push(if index + 1 == depth {
+                    proof.fragment_small(91).unwrap()
+                } else {
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset + words_per_fun).unwrap()).unwrap(),
+                    )
+                });
+            }
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let sealed = self
+                .fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
                 .unwrap()
                 .seal()
                 .unwrap();
@@ -14147,6 +14610,186 @@ mod tests {
     }
 
     #[test]
+    fn fragment_heap_copy_fun_preserves_metadata_aliases_growth_collection_and_retirement() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let before = test_lifecycle();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, probe) = fragments.sealed_fun_with_aliased_tuple();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|failure| panic!("Fun copy rejected: {:?}", failure.rejection));
+        assert!(probe.upgrade().is_none());
+        assert_eq!(success.exported_roots.len(), 2);
+
+        let assert_funs = |owner: &RegionSetOwner, roots: &[ExecutionWord]| {
+            let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
+                panic!("a resident Fun exports one descriptor root");
+            };
+            let reference = owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            let fun = owner.project_fun_descriptor(reference).unwrap();
+            assert_eq!(fun.kind, FunKind::Local);
+            assert_eq!(fun.module.atom().as_str(), "b5_fragment_fun_module");
+            assert_eq!(fun.function.atom().as_str(), "b5_fragment_fun_function");
+            assert_eq!(fun.arity, 2);
+            assert_eq!(fun.fun_label, 17);
+            assert_eq!(fun.index, 3);
+            assert_eq!(fun.old_index, -8);
+            assert_eq!(fun.old_uniq, 91);
+            assert_eq!(
+                fun.new_uniq,
+                Some(&core::array::from_fn::<_, 16, _>(|index| index as u8))
+            );
+            let creator = fun.creator.expect("local creator survives materialization");
+            assert_eq!((creator.id(), creator.serial()), (0, 0));
+            assert_eq!(fun.environment.len(), 2);
+            assert_eq!(fun.environment[0], fun.environment[1]);
+            assert!(matches!(
+                fun.environment[0].decode().unwrap(),
+                DecodedExecutionWord::Direct(_)
+            ));
+
+            let DecodedExecutionWord::External(reference) = roots[1].decode().unwrap() else {
+                panic!("an external resident Fun exports one descriptor root");
+            };
+            let reference = owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            let fun = owner.project_fun_descriptor(reference).unwrap();
+            assert_eq!(fun.kind, FunKind::External);
+            assert_eq!(
+                fun.module.atom().as_str(),
+                "b5_fragment_external_fun_module"
+            );
+            assert_eq!(
+                fun.function.atom().as_str(),
+                "b5_fragment_external_fun_function"
+            );
+            assert_eq!(fun.arity, 300);
+            assert_eq!(fun.fun_label, u32::MAX);
+            assert_eq!(fun.index, 0);
+            assert_eq!(fun.old_index, 0);
+            assert_eq!(fun.old_uniq, 0);
+            assert_eq!(fun.new_uniq, None);
+            assert_eq!(fun.creator, None);
+            assert!(fun.environment.is_empty());
+        };
+
+        assert_funs(&success.owner, &success.exported_roots);
+        let grown = success
+            .owner
+            .grow_stopped(success.exported_roots, RELOCATION_GROWTH)
+            .unwrap_or_else(|failure| panic!("Fun growth rejected: {:?}", failure.rejection));
+        assert_funs(&grown.owner, &grown.roots);
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .unwrap_or_else(|failure| panic!("Fun collection rejected: {:?}", failure.rejection));
+        assert_funs(&collected.owner, &collected.roots);
+        assert_eq!(collected.report.reachable_descriptors, 2);
+        assert_eq!(collected.report.reachable_young_objects, 1);
+        let after_copy = test_lifecycle();
+        assert_eq!(
+            after_copy.fragment_copy_commits,
+            before.fragment_copy_commits + 1
+        );
+        collected.owner.close();
+        let after_close = test_lifecycle();
+        assert_eq!(
+            after_close.allocations - before.allocations,
+            after_close.deallocations - before.deallocations
+        );
+    }
+
+    #[test]
+    fn fragment_heap_copy_fun_allocation_and_child_faults_are_failure_atomic() {
+        for fault in [
+            FragmentHeapCopyFaultPoint::BeforeFunSourceChildrenBox,
+            FragmentHeapCopyFaultPoint::AfterImportedFunChild { fun: 1, child: 1 },
+            FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox,
+        ] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let projection = owner_projection_state(&owner);
+            let (fragment, probe) = fragments.sealed_fun_with_aliased_tuple();
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let before = test_lifecycle();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
+                .err()
+                .expect("every Fun planning or child-import fault must reject");
+            let expected = match fault {
+                FragmentHeapCopyFaultPoint::BeforeFunSourceChildrenBox
+                | FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox => {
+                    FragmentHeapCopyRejection::Allocation
+                }
+                FragmentHeapCopyFaultPoint::AfterImportedFunChild { .. } => {
+                    FragmentHeapCopyRejection::Injected(fault)
+                }
+                _ => unreachable!("the Fun fault cohort is closed"),
+            };
+            assert_eq!(failure.rejection, expected);
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert!(failure.existing_roots.is_empty());
+            assert!(probe.upgrade().is_none());
+            let after = test_lifecycle();
+            assert_eq!(after.fragment_copy_commits, before.fragment_copy_commits);
+            assert_eq!(
+                after.allocations - before.allocations,
+                after.deallocations - before.deallocations
+            );
+            failure.owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_fun_chain_is_iterative_on_small_stack() {
+        std::thread::Builder::new()
+            .name("fragment-copy-fun-chain".into())
+            // Both depth 1 and depth 10,000 overflow a 128 KiB debug
+            // worker. This 256 KiB envelope isolates that fixed frame floor
+            // while the paired depths prove traversal stays iterative.
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                for depth in [1, 10_000] {
+                    let domain = Domain::new();
+                    let fragments = HamtFragmentDomain::new(&domain.vm);
+                    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                    let (fragment, probe) = fragments.sealed_nested_fun_chain(depth);
+                    let transit = owner
+                        .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                        .unwrap();
+                    let success = owner
+                        .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                        .unwrap_or_else(|failure| {
+                            panic!("deep Fun copy rejected: {:?}", failure.rejection)
+                        });
+                    assert!(probe.upgrade().is_none());
+                    let collected = success
+                        .owner
+                        .collect_stopped(success.exported_roots)
+                        .unwrap_or_else(|failure| {
+                            panic!("deep Fun collection rejected: {:?}", failure.rejection)
+                        });
+                    assert_eq!(collected.report.reachable_descriptors, depth);
+                    assert_eq!(collected.report.reachable_young_objects, 0);
+                    collected.owner.close();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn fragment_heap_copy_preserves_aliases_and_numeric_payloads() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
@@ -15419,6 +16062,22 @@ mod tests {
         })
     }
 
+    fn fun(domain: &Domain, children: Box<[ExecutionWord]>) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Fun(ResidentFunDescriptor {
+            module: atom("fun_module"),
+            function: atom("fun_function"),
+            creator: Some(domain.vm.mint_pid(0, 0).unwrap()),
+            children: ResidentChildren::new(children),
+            new_uniq: Some(core::array::from_fn(|index| index as u8)),
+            arity: 2,
+            fun_label: 17,
+            index: 3,
+            old_index: -8,
+            old_uniq: 91,
+            kind: FunKind::Local,
+        })
+    }
+
     fn nil_word() -> ExecutionWord {
         ExecutionWord::nil()
     }
@@ -15672,6 +16331,7 @@ mod tests {
                 Some(float(42.25)),
                 Some(reference(domain, [7, 8, 9])),
                 Some(magic_reference(domain, [10, 11, 12])),
+                Some(fun(domain, vec![nil_word(), nil_word()].into_boxed_slice())),
                 Some(port(domain, 13)),
                 Some(ordinary_resource()),
                 Some(pid(domain, 17, 19)),
@@ -15686,8 +16346,8 @@ mod tests {
                 Some(native_record(2)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor(domain, 8)].into_boxed_slice(),
-            descriptor_capacity: 12,
+            hamt_descriptors: vec![hamt_descriptor(domain, 9)].into_boxed_slice(),
+            descriptor_capacity: 13,
         }
     }
 
@@ -15874,15 +16534,16 @@ mod tests {
         let float = external_word(2);
         let reference = external_word(3);
         let magic_reference = external_word(4);
-        let port = external_word(5);
-        let resource = external_word(6);
-        let pid = external_word(7);
-        let flat_map = external_word(8);
+        let fun = external_word(5);
+        let port = external_word(6);
+        let resource = external_word(7);
+        let pid = external_word(8);
+        let flat_map = external_word(9);
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(11);
-        let native_record = external_word(12);
+        let match_context = external_word(12);
+        let native_record = external_word(13);
 
         owner
             .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -15900,25 +16561,31 @@ mod tests {
             .overwrite_direct_execution_for_test(DirectSpace::Old, 1, native_record)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 0, old)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(5).unwrap(), 0, young)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 1, big_int)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(5).unwrap(), 1, old)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 2, native_record)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, old)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 3, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 1, big_int)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(11).unwrap(), 0, binary)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 2, native_record)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 0, young)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, flat_map)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 1, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 0, binary)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 0, young)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 1, flat_map)
             .unwrap();
 
         let roots = vec![
@@ -15929,6 +16596,7 @@ mod tests {
             float,
             reference,
             magic_reference,
+            fun,
             port,
             resource,
             pid,
@@ -16180,6 +16848,20 @@ mod tests {
             identity: Ref,
             payload_address: usize,
         },
+        Fun {
+            reference: DescriptorReference,
+            module: AtomIndex,
+            function: AtomIndex,
+            creator: Option<Pid>,
+            environment: Box<[ExecutionWord]>,
+            new_uniq: Option<[u8; 16]>,
+            arity: u32,
+            fun_label: u32,
+            index: u32,
+            old_index: i32,
+            old_uniq: u32,
+            kind: FunKind,
+        },
         Port {
             reference: DescriptorReference,
             identity: Port,
@@ -16264,6 +16946,24 @@ mod tests {
                     reference,
                     store_address: Arc::as_ptr(&descriptor.store).addr(),
                     observation: descriptor.observe().unwrap(),
+                });
+                continue;
+            }
+            if reference.kind == DescriptorRecordKind::ResidentFun {
+                let descriptor = owner.project_fun_descriptor(reference).unwrap();
+                descriptors.push(DescriptorProjectionState::Fun {
+                    reference,
+                    module: descriptor.module.clone(),
+                    function: descriptor.function.clone(),
+                    creator: descriptor.creator.cloned(),
+                    environment: descriptor.environment.to_vec().into_boxed_slice(),
+                    new_uniq: descriptor.new_uniq.copied(),
+                    arity: descriptor.arity,
+                    fun_label: descriptor.fun_label,
+                    index: descriptor.index,
+                    old_index: descriptor.old_index,
+                    old_uniq: descriptor.old_uniq,
+                    kind: descriptor.kind,
                 });
                 continue;
             }
@@ -16389,6 +17089,8 @@ mod tests {
         fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner();
         fragment_heap_copy_preserves_native_record_metadata_values_and_aliases();
         fragment_heap_copy_native_record_faults_preserve_inhabited_owner();
+        fragment_heap_copy_fun_preserves_metadata_aliases_growth_collection_and_retirement();
+        fragment_heap_copy_fun_allocation_and_child_faults_are_failure_atomic();
         native_record_copy_binding_rejection_and_receiver_loss_retire_source();
         fragment_heap_copy_uses_full_segment_and_offset_loci();
         fragment_heap_copy_rejection_preserves_destination_and_retires_source();
@@ -16473,7 +17175,7 @@ mod tests {
         struct FixedMaximumWidthSlotCost {
             generation: u64,
             kind: u64,
-            maximum_payload: [u64; 11],
+            maximum_payload: [u64; 17],
         }
 
         assert_eq!(size_of::<B5Header>(), 32);
@@ -16481,20 +17183,25 @@ mod tests {
         assert_eq!(size_of::<CanonicalDescriptor>(), 48);
         assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
         assert_eq!(size_of::<ResidentFlatMapDescriptor>(), 32);
+        assert_eq!(size_of::<ResidentFunDescriptor>(), 136);
         assert_eq!(size_of::<BinaryStorage>(), 16);
         assert_eq!(size_of::<BinaryOwnerLease>(), 24);
         assert_eq!(size_of::<ResidentBinaryLeaseDescriptor>(), 32);
         assert_eq!(size_of::<ResidentBinaryLeaseDescriptor>() - 24, 8);
         assert_eq!(size_of::<ResidentMatchContextDescriptor>(), 24);
         assert_eq!(size_of::<ResidentNativeRecordDescriptor>(), 88);
-        assert_eq!(size_of::<FixedMaximumWidthSlotCost>(), 104);
+        assert_eq!(size_of::<FixedMaximumWidthSlotCost>(), 152);
         assert_eq!(
             size_of::<ColdDescriptorSlot>() + size_of::<ResidentFlatMapDescriptor>(),
             48
         );
         assert_eq!(
-            size_of::<ColdDescriptorSlot>() + size_of::<ResidentNativeRecordDescriptor>(),
+            size_of::<ColdDescriptorSlot>() + size_of::<ResidentFunDescriptor>(),
             size_of::<FixedMaximumWidthSlotCost>()
+        );
+        assert!(
+            size_of::<ColdDescriptorSlot>() + size_of::<ResidentNativeRecordDescriptor>()
+                < size_of::<FixedMaximumWidthSlotCost>()
         );
         assert_eq!(size_of::<RegionSetOwner>(), 8);
         assert_eq!(size_of::<Option<B5Handle>>(), 8);
@@ -16503,6 +17210,25 @@ mod tests {
         assert_eq!(empty.allocation.size(), 32);
         assert_eq!(empty.allocation.align(), 8);
         assert!(empty.descriptor_offset.is_none());
+
+        let domain = Domain::new();
+        let fun_plan = B5LayoutPlan::prepare(&FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(fun(&domain, Box::new([])))].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        })
+        .unwrap();
+        assert_eq!(fun_plan.records.len(), 1);
+        assert_eq!(fun_plan.records[0].kind, DescriptorRecordKind::ResidentFun);
+        assert_eq!(fun_plan.allocation.size(), 232);
+        assert_eq!(
+            fun_plan.allocation.size() - empty.allocation.size(),
+            size_of::<CanonicalDescriptor>()
+                + size_of::<ColdDescriptorSlot>()
+                + size_of::<ResidentFunDescriptor>()
+        );
 
         let input = inhabited_input();
         let plan = B5LayoutPlan::prepare(&input).unwrap();
@@ -16568,6 +17294,47 @@ mod tests {
     }
 
     #[test]
+    fn resident_fun_rejects_wide_local_state_and_noncanonical_creator() {
+        let domain = Domain::new();
+        let foreign = Domain::new();
+        let descriptor = |arity, child_count, creator: Option<Pid>| ResidentFunDescriptor {
+            module: atom("resident_fun_boundary_module"),
+            function: atom("resident_fun_boundary_function"),
+            creator,
+            children: ResidentChildren::new(vec![nil_word(); child_count].into_boxed_slice()),
+            new_uniq: None,
+            arity,
+            fun_label: 1,
+            index: 1,
+            old_index: -1,
+            old_uniq: 1,
+            kind: FunKind::Local,
+        };
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        assert!(
+            descriptor(255, 255, Some(domain.vm.mint_pid(0, 0).unwrap()))
+                .validate_marker(owner.publication_marker().unwrap())
+                .is_ok()
+        );
+        for invalid in [
+            descriptor(256, 0, None),
+            descriptor(1, 256, None),
+            descriptor(1, 0, Some(domain.vm.mint_pid(1, 0).unwrap())),
+        ] {
+            assert_eq!(
+                invalid.validate(),
+                Err(DescriptorPayloadRejection::InvalidFun)
+            );
+        }
+        let foreign_creator = descriptor(1, 0, Some(foreign.vm.mint_pid(0, 0).unwrap()));
+        assert_eq!(
+            foreign_creator.validate_marker(owner.publication_marker().unwrap()),
+            Err(DescriptorPayloadRejection::InvalidFun)
+        );
+        owner.close();
+    }
+
+    #[test]
     fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
         assert_eq!(
             MigrationTermFamily::ALL.map(b5_family_admission),
@@ -16578,7 +17345,7 @@ mod tests {
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef,),
-                B5FamilyAdmission::Deferred(DeferredFamilyDependency::CallableGenerationCodeLease,),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentResource),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
@@ -16596,7 +17363,7 @@ mod tests {
         assert_eq!(
             DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
             [
-                0x81, 0x82, 0x83, 0x84, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f,
+                0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f,
             ]
         );
 
@@ -18318,7 +19085,7 @@ mod tests {
         let domain = Domain::new();
         let (owner, roots) = all_admitted_relocation_fixture(&domain);
         let mut roots = roots.into_vec();
-        roots.push(external_word(9));
+        roots.push(external_word(10));
         let roots = roots.into_boxed_slice();
         let source = owner_projection_state(&owner);
         let worker_lease = domain.owner.acquire_scheduler_lease().unwrap();
@@ -19146,7 +19913,7 @@ mod tests {
         assert_eq!(expected_kinds.as_slice(), DescriptorRecordKind::ALL);
         drop(source);
         let mut roots = roots.into_vec();
-        roots.push(external_word(9));
+        roots.push(external_word(10));
 
         let success = owner
             .collect_stopped(roots.into_boxed_slice())
@@ -19223,8 +19990,8 @@ mod tests {
         let original_base = before.base_address;
         let original_roots_address = roots.as_ptr().addr();
         let original_external_roots =
-            [3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14].map(|index| (index, roots[index]));
-        let references = (1..=12)
+            [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15].map(|index| (index, roots[index]));
+        let references = (1..=13)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -19246,9 +20013,10 @@ mod tests {
         let after = owner_projection_state(&owner);
         assert_ne!(after.base_address, original_base);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
-        assert_eq!(&after.descriptors[..7], &before.descriptors[..7]);
-        assert_eq!(after.descriptors[8], before.descriptors[8]);
+        assert_eq!(&after.descriptors[..4], &before.descriptors[..4]);
+        assert_eq!(&after.descriptors[5..8], &before.descriptors[5..8]);
         assert_eq!(after.descriptors[9], before.descriptors[9]);
+        assert_eq!(after.descriptors[10], before.descriptors[10]);
         assert_eq!(roots[0], roots[1]);
         for (index, original) in original_external_roots {
             assert_eq!(roots[index], original);
@@ -19261,12 +20029,12 @@ mod tests {
             .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
             .unwrap();
         let big_int = external_word(1);
-        let flat_map = external_word(8);
+        let flat_map = external_word(9);
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(11);
-        let native_record = external_word(12);
+        let match_context = external_word(12);
+        let native_record = external_word(13);
         assert_eq!(roots[0], young);
         assert_eq!(roots[2], old);
         assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
@@ -19274,8 +20042,8 @@ mod tests {
         assert_eq!(execution_at(&owner, DirectSpace::Young, 3), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 0), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 1), native_record);
-        assert_eq!(roots[11], binary);
-        assert_eq!(roots[12], match_context);
+        assert_eq!(roots[12], binary);
+        assert_eq!(roots[13], match_context);
 
         match owner.project_descriptor(references[0]).unwrap() {
             ResidentDescriptorView::BigInt(descriptor) => {
@@ -19345,7 +20113,11 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[4]).unwrap() {
+        let fun = owner.project_fun_descriptor(references[4]).unwrap();
+        assert_eq!(fun.environment, [young, old]);
+        assert_eq!(fun.kind, FunKind::Local);
+
+        match owner.project_descriptor(references[5]).unwrap() {
             ResidentDescriptorView::Port(descriptor) => {
                 assert_eq!(descriptor.identity.local_parts(&domain.vm), Some(13));
             }
@@ -19360,9 +20132,9 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[5]).unwrap() {
+        match owner.project_descriptor(references[6]).unwrap() {
             ResidentDescriptorView::Resource(descriptor) => {
-                let DescriptorProjectionState::Resource { identity, .. } = before.descriptors[5]
+                let DescriptorProjectionState::Resource { identity, .. } = before.descriptors[6]
                 else {
                     panic!("wrong source descriptor")
                 };
@@ -19380,7 +20152,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[6]).unwrap() {
+        match owner.project_descriptor(references[7]).unwrap() {
             ResidentDescriptorView::Pid(descriptor) => {
                 assert_eq!(descriptor.identity.local_parts(&domain.vm), Some((17, 19)));
             }
@@ -19395,7 +20167,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[7]).unwrap() {
+        match owner.project_descriptor(references[8]).unwrap() {
             ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
                 descriptor.children.slots.as_ref(),
                 [old, big_int, native_record, flat_map]
@@ -19411,7 +20183,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        let hamt_before = match &before.descriptors[8] {
+        let hamt_before = match &before.descriptors[9] {
             DescriptorProjectionState::HamtMap {
                 store_address,
                 observation,
@@ -19419,11 +20191,11 @@ mod tests {
             } => (*store_address, *observation),
             _ => panic!("wrong detached descriptor"),
         };
-        let hamt = owner.project_hamt_descriptor(references[8]).unwrap();
+        let hamt = owner.project_hamt_descriptor(references[9]).unwrap();
         assert_eq!(Arc::as_ptr(&hamt.store).addr(), hamt_before.0);
         assert_eq!(hamt.observe().unwrap(), hamt_before.1);
 
-        match owner.project_descriptor(references[9]).unwrap() {
+        match owner.project_descriptor(references[10]).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 assert_eq!(descriptor.owner.accessible_bytes().len(), 1024);
                 assert_eq!(descriptor.owner.retained_byte_charge(), 1024);
@@ -19440,7 +20212,7 @@ mod tests {
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[10]).unwrap() {
+        match owner.project_descriptor(references[11]).unwrap() {
             ResidentDescriptorView::MatchContext(descriptor) => {
                 assert_eq!(descriptor.source, binary);
                 assert_eq!(descriptor.bit_position, 0);
@@ -19457,7 +20229,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[11]).unwrap() {
+        match owner.project_descriptor(references[12]).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
             }
@@ -19473,22 +20245,22 @@ mod tests {
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
 
-        assert_eq!(report.roots_rewritten, 15);
-        assert_eq!(report.interior_words_rewritten, 14);
-        assert_eq!(report.direct_references_rewritten, 10);
-        assert_eq!(report.cold_references_validated, 17);
+        assert_eq!(report.roots_rewritten, 16);
+        assert_eq!(report.interior_words_rewritten, 16);
+        assert_eq!(report.direct_references_rewritten, 12);
+        assert_eq!(report.cold_references_validated, 18);
         assert_eq!(report.region_set_allocations_live_before_swap, 2);
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.allocation_attempts, 1);
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 12);
+        assert_eq!(snapshot.initialized_records_dropped, 13);
         assert_eq!(snapshot.relocation_attempts, 1);
         assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
-        assert_eq!(snapshot.initialized_records_dropped, 24);
+        assert_eq!(snapshot.initialized_records_dropped, 26);
         assert_eq!(snapshot.close_terminalizations, 1);
     }
 
@@ -21229,6 +22001,11 @@ mod tests {
                 DescriptorRecordKind::ResidentMagicRef,
             ),
             (
+                ObjectKind::Fun,
+                MigrationTermFamily::Fun,
+                DescriptorRecordKind::ResidentFun,
+            ),
+            (
                 ObjectKind::Port,
                 MigrationTermFamily::Port,
                 DescriptorRecordKind::ResidentPort,
@@ -21283,18 +22060,11 @@ mod tests {
             failure.owner.close();
         }
 
-        for (kind, family, dependency) in [
-            (
-                ObjectKind::Fun,
-                MigrationTermFamily::Fun,
-                DeferredFamilyDependency::CallableGenerationCodeLease,
-            ),
-            (
-                ObjectKind::HamtMap,
-                MigrationTermFamily::HamtMap,
-                DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
-            ),
-        ] {
+        for (kind, family, dependency) in [(
+            ObjectKind::HamtMap,
+            MigrationTermFamily::HamtMap,
+            DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
+        )] {
             let owner = RegionSetOwner::build(&domain.lease, input_for(kind)).unwrap();
             let before = owner_projection_state(&owner);
             let failure = owner
@@ -21419,7 +22189,7 @@ mod tests {
     fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=12 {
+        for one_based_slot in 1..=13 {
             faults.push((
                 RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
                 one_based_slot - 1,
@@ -21476,7 +22246,7 @@ mod tests {
             assert_eq!(snapshot.deallocations, 2);
             assert_eq!(
                 snapshot.initialized_records_dropped,
-                expected_candidate_drops + 12
+                expected_candidate_drops + 13
             );
             assert_eq!(snapshot.close_terminalizations, 1);
         }
@@ -21486,7 +22256,7 @@ mod tests {
     fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=12 {
+        for one_based_slot in 1..=13 {
             faults.push((
                 BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
                 one_based_slot,
@@ -21496,7 +22266,7 @@ mod tests {
                 one_based_slot,
             ));
         }
-        faults.push((BuildFaultPoint::BeforePublication, 12));
+        faults.push((BuildFaultPoint::BeforePublication, 13));
 
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();

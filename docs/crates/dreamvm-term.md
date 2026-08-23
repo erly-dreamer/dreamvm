@@ -544,14 +544,19 @@ provenance-derived direct and qualified cold-record projection, retained
 deallocation layout, checked spare capacity, and exactly-once close,
 exhaustion, and drop terminals. It also closes consuming stopped growth and
 pre-swap rollback for tuple and cons direct objects plus exact typed big-int,
-float, ref, port, resource, pid, flat-map, and native-record descriptors. The
-descriptor codes match `owner-descriptor-v1`; identity records retain their
-exact VM or
-external-node lease. The private `0x87` resource record owns one exact
-`ResourceRef` Arc identity and never invokes explicit close during relocation
-or retirement. A prepublication guard contains hostile final resource drops
+float, ref, Fun, port, resource, pid, flat-map, and native-record descriptors.
+The descriptor codes match `owner-descriptor-v1`; identity records retain
+their exact VM or external-node lease. The private `0x87` resource record owns
+one exact `ResourceRef` Arc identity and never invokes explicit close during
+relocation or retirement. A prepublication guard contains hostile final resource drops
 until the record enters the existing draft and retirement guards. Flat-map
-and native-record records expose every resident child. A detached `0x8b` HAMT
+and native-record records expose every resident child. The private `0x85` Fun
+record is 136 bytes with eight-byte alignment. Together with its 16-byte cold
+slot it requests a 152-byte record extent, excluding its separately allocated
+ordered environment. Exact layout tests and Fragment-copy planning account for
+that record and the source and destination environment allocations; container
+buckets, allocator headers, and RSS remain explicitly unavailable. A detached
+`0x8b` HAMT
 record owns one exact
 `Arc<PersistentMapStore>` and no execution-word children. The binary
 prerequisite captures a private immutable `BinaryOwnerLease` from every real
@@ -592,11 +597,10 @@ touching the source; after commit, unreachable descriptor payloads and the old
 allocation retire exactly once. The binary-vheap projection uses this one
 traversal law rather than a second binary-only graph walker.
 
-The exhaustive family table now admits the private resource and MagicRef
-descriptors, binary windows over private immutable
-Ordinary, NativeResource, frozen Writable, and Repacked owners, plus match
-contexts, while retaining exact dependency rejections for
-funs and complete HAMT family semantics. A dedicated
+The exhaustive family table now admits the private resource, MagicRef, and Fun
+descriptors, binary windows over private immutable Ordinary, NativeResource,
+frozen Writable, and Repacked owners, plus match contexts, while retaining an
+exact dependency rejection for complete HAMT family semantics. A dedicated
 private input can already install the physical HAMT record, but the broad HAMT
 family remains deferred until its remaining semantic adapters close. The
 admitted transaction validates every root and interior reference, rewrites
@@ -645,9 +649,14 @@ access laws. A range cannot name another owner, recover one globally, or
 survive its owner. A descriptor may not contain `Term`, `OffHeapTerm`, `Any`,
 or a raw process pointer.
 
-Fun, flat-map, and native-record descriptors own only their metadata and typed
-leases plus one ordered resident or immutable child owner: fun environment
-order, alternating map key and value order, or record definition order. HAMT
+The private Fun descriptor owns only logical value metadata, optional
+normalized same-VM creator provenance, and environment words in order. It owns
+no callable-generation lease, loaded code module owner, native binding,
+artifact, cache, or lookup capability. Structurally sealed local and external
+Fragment Funs use the same value law in `PersistentMapStore` and copy into the
+private `0x85` resident descriptor. Flat-map and native-record descriptors
+likewise own family metadata plus one ordered resident or immutable child owner:
+alternating map key and value order or record definition order. HAMT
 maps use a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`.
 Under `PersistentMapScope`, its keys, values, schedules, and cursors contain
 only portable immediate roots, sealed Fragment roots, opaque direct nested

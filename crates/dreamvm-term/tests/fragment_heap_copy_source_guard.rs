@@ -39,6 +39,18 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     let persistent_map =
         fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
             .expect("persistent map store source");
+    let storage_production = storage
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("B5 storage production prefix");
+    let structural_production = structural
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("structural Fragment production prefix");
+    let persistent_map_production = persistent_map
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("persistent Store production prefix");
     let persistent_roots =
         fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
             .expect("persistent root source");
@@ -161,6 +173,112 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         planner.contains("FragmentObjectShape::FlatMap"),
         "the sole full-locus planner must consume FlatMap"
     );
+    assert!(
+        structural.contains("FragmentObjectShape::Fun"),
+        "the canonical structural vocabulary must name Fun"
+    );
+    assert!(
+        planner.contains("FragmentObjectShape::Fun"),
+        "the sole full-locus planner must consume Fun"
+    );
+    assert_eq!(
+        structural_production
+            .matches("pub(super) fn fun_projection(")
+            .count(),
+        1,
+        "one canonical sealed Fun projection remains"
+    );
+    assert_eq!(
+        planner.matches(".fun_projection(root)").count(),
+        1,
+        "the copy planner has one Fun projection consumer"
+    );
+    assert_eq!(
+        structural_production.matches(".fun_projection(").count(),
+        1,
+        "the structural container visitor is the only in-module Fun projection consumer"
+    );
+    assert_eq!(
+        persistent_map_production
+            .matches(".fun_projection(")
+            .count(),
+        1,
+        "the unified semantic adapter is the only Store Fun projection consumer"
+    );
+    assert_eq!(
+        planner.matches("PreparedFragmentDescriptor::Fun").count(),
+        2,
+        "Fun preparation and accounting share one prepared carrier"
+    );
+    assert_eq!(
+        storage_production
+            .matches("PreparedFragmentDescriptor::Fun")
+            .count(),
+        1,
+        "B5 installation consumes the prepared Fun carrier once"
+    );
+    assert_eq!(
+        storage_production
+            .matches("ResidentFunDescriptor {")
+            .count(),
+        4,
+        "one declaration, one inherent impl, and two resident Fun construction paths remain"
+    );
+    let fragment_fun_projection = structural_production
+        .split_once("pub(super) struct FragmentFunProjection")
+        .and_then(|(_, suffix)| suffix.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("one private Fragment Fun projection declaration");
+    let prepared_fun = planner
+        .split_once("pub(super) struct PreparedFragmentFun")
+        .and_then(|(_, suffix)| suffix.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("one private prepared Fun declaration");
+    let resident_fun = storage_production
+        .split_once("struct ResidentFunDescriptor")
+        .and_then(|(_, suffix)| suffix.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("one private resident Fun declaration");
+    for forbidden in [
+        "CallableGenerationLease",
+        "CodeServer",
+        "DreamModule",
+        "CodeBindingLease",
+        "BindingOpen",
+        "NativeCodeService",
+        "Arc<",
+        "HashMap<",
+        "Term",
+        "OffHeapTerm",
+        "PersistentRoot",
+        "SharedFragmentRoot",
+        "ResourceRef",
+        "MagicPayload",
+        "BinaryOwnerLease",
+    ] {
+        assert!(
+            !fragment_fun_projection.contains(forbidden)
+                && !prepared_fun.contains(forbidden)
+                && !resident_fun.contains(forbidden),
+            "dormant Fun carriers must not retain runtime authority {forbidden}"
+        );
+    }
+    assert!(
+        !structural_production
+            .contains("#[derive(Clone)]\npub(super) struct FragmentFunProjection"),
+        "the borrowed Fun projection stays non-owning and non-cloneable"
+    );
+    assert!(
+        storage.contains("#[cfg(test)]\nstruct ResidentFunProjection<'owner>"),
+        "resident Fun observation must remain test-only"
+    );
+    assert!(
+        storage.contains("#[cfg(test)]\n    fn project_fun_descriptor("),
+        "the resident Fun projector must remain test-only"
+    );
+    assert!(storage.contains(
+        "DescriptorRecordKind::ResidentFun => Err(\n                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection"
+    ));
     assert_eq!(
         structural
             .matches("pub(super) fn native_record_projection(")
@@ -180,14 +298,15 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         planner.matches("copy_faults.check_allocation(").count(),
-        4,
-        "binary data, record boxes, and FlatMap source boxes retain named allocation seams"
+        5,
+        "binary data, record boxes, FlatMap, and Fun source boxes retain named allocation seams"
     );
     for site in [
         "BeforeBinaryInlineDataBox",
         "BeforeNativeRecordFieldNamesBox",
         "BeforeNativeRecordSourceChildrenBox",
         "BeforeFlatMapSourceChildrenBox",
+        "BeforeFunSourceChildrenBox",
     ] {
         assert_eq!(
             planner
@@ -199,8 +318,8 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     assert_eq!(
         storage.matches("copy_faults.check_allocation(").count(),
-        2,
-        "record and FlatMap destination-child boxes retain named allocation seams"
+        3,
+        "record, FlatMap, and Fun destination-child boxes retain named allocation seams"
     );
     assert_eq!(
         structural
@@ -304,8 +423,8 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         planner.matches(".materialize(source.vm())").count(),
-        1,
-        "one exact-VM materialization site remains"
+        2,
+        "identity shells and normalized Fun creator provenance materialize through two exact-VM sites"
     );
     assert_eq!(
         structural.matches(".identity_projection(").count(),
@@ -596,6 +715,28 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     for source_path in sources {
         let source = fs::read_to_string(&source_path).expect("Rust source");
+        for (symbol, owner) in [
+            (
+                "FragmentFunProjection",
+                manifest.join("src/execution_word/structural_fragment.rs"),
+            ),
+            (
+                "PreparedFragmentFun",
+                manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"),
+            ),
+            (
+                "ResidentFunDescriptor",
+                manifest.join("src/execution_word/region_set/storage.rs"),
+            ),
+        ] {
+            if source_path != owner {
+                assert!(
+                    !source.contains(symbol),
+                    "private dormant Fun carrier {symbol} escaped into {}",
+                    source_path.display()
+                );
+            }
+        }
         if source_path != manifest.join("src/execution_word/region_set/storage.rs") {
             for symbol in [
                 ".prepare_fragment_heap_copy_transit(",
@@ -617,6 +758,11 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".identity_projection("),
                 "identity projection consumer escaped into {}",
+                source_path.display()
+            );
+            assert!(
+                !source.contains(".fun_projection("),
+                "Fun projection consumer escaped into {}",
                 source_path.display()
             );
         }

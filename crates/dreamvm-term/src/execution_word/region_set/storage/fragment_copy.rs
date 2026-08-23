@@ -107,10 +107,26 @@ pub(super) struct PreparedFragmentFlatMap {
     pub(super) destination_children: Vec<ExecutionWord>,
 }
 
+pub(super) struct PreparedFragmentFun {
+    pub(super) module: AtomIndex,
+    pub(super) function: AtomIndex,
+    pub(super) creator: Option<Pid>,
+    pub(super) new_uniq: Option<[u8; 16]>,
+    pub(super) arity: u32,
+    pub(super) fun_label: u32,
+    pub(super) index: u32,
+    pub(super) old_index: i32,
+    pub(super) old_uniq: u32,
+    pub(super) kind: FunKind,
+    pub(super) source_children: Box<[FragmentStorageWord]>,
+    pub(super) destination_children: Vec<ExecutionWord>,
+}
+
 pub(super) enum PreparedFragmentDescriptor {
     Resident(ResidentDescriptorInput),
     NativeRecord(PreparedFragmentNativeRecord),
     FlatMap(PreparedFragmentFlatMap),
+    Fun(PreparedFragmentFun),
 }
 
 impl PreparedFragmentDescriptor {
@@ -119,6 +135,7 @@ impl PreparedFragmentDescriptor {
             Self::Resident(input) => input.kind(),
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
+            Self::Fun(_) => DescriptorRecordKind::ResidentFun,
         }
     }
 }
@@ -255,6 +272,7 @@ impl FragmentCopyPlan {
                 frame.root.shape(),
                 FragmentObjectShape::Tuple
                     | FragmentObjectShape::Cons
+                    | FragmentObjectShape::Fun
                     | FragmentObjectShape::FlatMap
             ) {
                 let fields = source
@@ -434,6 +452,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid
+                        | FragmentObjectShape::Fun
                         | FragmentObjectShape::NativeRecord
                         | FragmentObjectShape::FlatMap
                         | FragmentObjectShape::Resource
@@ -500,6 +519,7 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
+                | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
                 | FragmentObjectShape::FlatMap
                 | FragmentObjectShape::Resource
@@ -593,6 +613,60 @@ impl FragmentCopyPlan {
                                     ));
                                 }
                             }
+                        }
+                        FragmentObjectShape::Fun => {
+                            let projection = source
+                                .storage()
+                                .fun_projection(root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let creator = match projection.creator {
+                                Some(payload) => match payload.materialize(source.vm()) {
+                                    LocalIdentityMaterialization::Pid(pid) => Some(pid),
+                                    LocalIdentityMaterialization::Ref(_)
+                                    | LocalIdentityMaterialization::Port(_) => {
+                                        return Err(FragmentHeapCopyRejection::Projection(
+                                            FragmentProjectionRejection::MalformedObject,
+                                        ));
+                                    }
+                                },
+                                None => None,
+                            };
+                            let child_count = projection.env.len();
+                            let mut source_children = Vec::new();
+                            source_children
+                                .try_reserve_exact(child_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&source_children, child_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            source_children.extend_from_slice(projection.env);
+                            let mut destination_children = Vec::new();
+                            destination_children
+                                .try_reserve_exact(child_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            if !has_exact_capacity(&destination_children, child_count) {
+                                return Err(FragmentHeapCopyRejection::Allocation);
+                            }
+                            PreparedFragmentDescriptor::Fun(PreparedFragmentFun {
+                                module: projection.module,
+                                function: projection.function,
+                                creator,
+                                new_uniq: projection.new_uniq,
+                                arity: projection.arity,
+                                fun_label: projection.fun_label,
+                                index: projection.index,
+                                old_index: projection.old_index,
+                                old_uniq: projection.old_uniq,
+                                kind: projection.kind,
+                                source_children: {
+                                    copy_faults.check_allocation(
+                                        FragmentHeapCopyFaultPoint::BeforeFunSourceChildrenBox,
+                                    )?;
+                                    finish_exact_box(source_children, child_count)
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?
+                                },
+                                destination_children,
+                            })
                         }
                         FragmentObjectShape::NativeRecord => {
                             let projection = source
@@ -911,6 +985,22 @@ impl FragmentCopyPlan {
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
                         }
                     }
+                    PreparedFragmentDescriptor::Fun(fun) => {
+                        for (count, element) in [
+                            (fun.source_children.len(), size_of::<FragmentStorageWord>()),
+                            (
+                                fun.destination_children.capacity(),
+                                size_of::<ExecutionWord>(),
+                            ),
+                        ] {
+                            owned_payload_bytes = owned_payload_bytes
+                                .checked_add(planning_payload_bytes(count, element)?)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            owned_allocations = owned_allocations
+                                .checked_add(planning_allocation(count))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        }
+                    }
                     PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(
                         bigint,
                     )) => {
@@ -957,6 +1047,7 @@ impl FragmentCopyPlan {
                         | ResidentDescriptorInput::Port(_)
                         | ResidentDescriptorInput::Resource(_)
                         | ResidentDescriptorInput::Pid(_)
+                        | ResidentDescriptorInput::Fun(_)
                         | ResidentDescriptorInput::BinaryLease(_)
                         | ResidentDescriptorInput::MatchContext(_),
                     ) => {}
@@ -1261,6 +1352,9 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     BeforeFlatMapSourceChildrenBox,
     BeforeFlatMapDestinationChildrenBox,
     AfterImportedFlatMapChild { map: usize, child: usize },
+    BeforeFunSourceChildrenBox,
+    BeforeFunDestinationChildrenBox,
+    AfterImportedFunChild { fun: usize, child: usize },
     AfterImportedWord(usize),
     AfterImportedNativeRecordChild { record: usize, child: usize },
     AfterImportedRecord(usize),

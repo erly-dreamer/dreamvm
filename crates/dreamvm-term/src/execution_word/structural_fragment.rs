@@ -16,9 +16,9 @@ use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
 
-use crate::AtomIndex;
 use crate::atom_registry;
 use crate::vm_identity::ValidatedLocalIdentityPayload;
+use crate::{AtomIndex, FunKind};
 
 use super::{
     BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedFragmentStorageWord, ExecutionWordProof,
@@ -122,6 +122,8 @@ pub enum FragmentObjectShape {
     Port,
     /// Exact VM-local process identity scalar shell.
     Pid,
+    /// Dormant local or external fun metadata with ordered environment values.
+    Fun,
     /// Self-describing OTP 29 native record with ordered value children.
     NativeRecord,
     /// Checked alternating key/value fields for one logical flat map.
@@ -151,6 +153,7 @@ impl FragmentObjectShape {
             | Self::Ref
             | Self::Port
             | Self::Pid
+            | Self::Fun
             | Self::NativeRecord
             | Self::FlatMap
             | Self::Binary
@@ -168,6 +171,22 @@ impl FragmentObjectShape {
 
 const FRAGMENT_BINARY_INLINE_BITS_LIMIT: u64 = 512;
 const FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS: usize = 4;
+pub(super) const FRAGMENT_FUN_METADATA_WORDS: usize = 14;
+
+/// Value-only view of one dormant fun carrier.
+pub(super) struct FragmentFunProjection<'backing> {
+    pub(super) kind: FunKind,
+    pub(super) module: AtomIndex,
+    pub(super) function: AtomIndex,
+    pub(super) arity: u32,
+    pub(super) fun_label: u32,
+    pub(super) index: u32,
+    pub(super) old_index: i32,
+    pub(super) old_uniq: u32,
+    pub(super) new_uniq: Option<[u8; 16]>,
+    pub(super) creator: Option<ValidatedLocalIdentityPayload>,
+    pub(super) env: &'backing [FragmentStorageWord],
+}
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -623,6 +642,7 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
@@ -795,6 +815,7 @@ fn exact_boxed_shape_and_span(
         ObjectKind::Pid if validate_local_identity_payload(ObjectKind::Pid, payload).is_some() => {
             FragmentObjectShape::Pid
         }
+        ObjectKind::Fun if fragment_fun_shape(payload).is_some() => FragmentObjectShape::Fun,
         ObjectKind::NativeRecord if native_record_layout(payload).is_some() => {
             FragmentObjectShape::NativeRecord
         }
@@ -1007,6 +1028,112 @@ fn native_record_layout(payload: &[FragmentStorageWord]) -> Option<FragmentNativ
         decoded_atom_index(*word)?;
     }
     Some(layout)
+}
+
+struct FragmentFunShape<'payload> {
+    kind: FunKind,
+    module_index: u32,
+    function_index: u32,
+    arity: u32,
+    fun_label: u32,
+    index: u32,
+    old_index: i32,
+    old_uniq: u32,
+    new_uniq: Option<[u8; 16]>,
+    creator: Option<ValidatedLocalIdentityPayload>,
+    env: &'payload [FragmentStorageWord],
+}
+
+fn fragment_fun_shape(payload: &[FragmentStorageWord]) -> Option<FragmentFunShape<'_>> {
+    let metadata = payload.get(..FRAGMENT_FUN_METADATA_WORDS)?;
+    let kind = match metadata[0].scalar_payload_bits() {
+        0 => FunKind::Local,
+        1 => FunKind::External,
+        _ => return None,
+    };
+    let module_index = decoded_atom_index(metadata[1])?;
+    let function_index = decoded_atom_index(metadata[2])?;
+    let arity = u32::try_from(metadata[3].scalar_payload_bits()).ok()?;
+    let fun_label = u32::try_from(metadata[4].scalar_payload_bits()).ok()?;
+    let index = u32::try_from(metadata[5].scalar_payload_bits()).ok()?;
+    let old_index = u32::try_from(metadata[6].scalar_payload_bits()).ok()? as i32;
+    let old_uniq = u32::try_from(metadata[7].scalar_payload_bits()).ok()?;
+    let new_uniq = match metadata[8].scalar_payload_bits() {
+        0 if metadata[9].scalar_payload_bits() == 0 && metadata[10].scalar_payload_bits() == 0 => {
+            None
+        }
+        1 => {
+            let mut bytes = [0_u8; 16];
+            bytes[..8].copy_from_slice(&metadata[9].scalar_payload_bits().to_le_bytes());
+            bytes[8..].copy_from_slice(&metadata[10].scalar_payload_bits().to_le_bytes());
+            Some(bytes)
+        }
+        _ => return None,
+    };
+    let creator = match metadata[11].scalar_payload_bits() {
+        0 if metadata[12].scalar_payload_bits() == 0 && metadata[13].scalar_payload_bits() == 0 => {
+            None
+        }
+        1 if kind == FunKind::Local
+            && metadata[12].scalar_payload_bits() == 0
+            && metadata[13].scalar_payload_bits() == 0 =>
+        {
+            ValidatedLocalIdentityPayload::pid(&[0, 0]).ok()
+        }
+        _ => return None,
+    };
+    if metadata[11].scalar_payload_bits() == 1 && creator.is_none() {
+        return None;
+    }
+    let env = &payload[FRAGMENT_FUN_METADATA_WORDS..];
+    if kind == FunKind::Local && (arity > u32::from(u8::MAX) || env.len() > usize::from(u8::MAX)) {
+        return None;
+    }
+    if kind == FunKind::External
+        && (fun_label != u32::MAX
+            || index != 0
+            || old_index != 0
+            || old_uniq != 0
+            || new_uniq.is_some()
+            || creator.is_some()
+            || !env.is_empty())
+    {
+        return None;
+    }
+    Some(FragmentFunShape {
+        kind,
+        module_index,
+        function_index,
+        arity,
+        fun_label,
+        index,
+        old_index,
+        old_uniq,
+        new_uniq,
+        creator,
+        env,
+    })
+}
+
+fn fragment_fun_payload(payload: &[FragmentStorageWord]) -> Option<FragmentFunProjection<'_>> {
+    let shape = fragment_fun_shape(payload)?;
+    Some(FragmentFunProjection {
+        kind: shape.kind,
+        module: atom_registry::resolve(shape.module_index)?
+            .atom_index()
+            .clone(),
+        function: atom_registry::resolve(shape.function_index)?
+            .atom_index()
+            .clone(),
+        arity: shape.arity,
+        fun_label: shape.fun_label,
+        index: shape.index,
+        old_index: shape.old_index,
+        old_uniq: shape.old_uniq,
+        new_uniq: shape.new_uniq,
+        creator: shape.creator,
+        env: shape.env,
+    })
 }
 
 fn validate_local_identity_payload(
@@ -1404,6 +1531,7 @@ impl FragmentBackingV1 {
                             .ok_or(FragmentProjectionRejection::MalformedObject)?,
                 )
                 .ok_or(FragmentProjectionRejection::MalformedObject),
+            FragmentObjectShape::Fun => self.fun_projection(resolved).map(|fun| fun.env),
             FragmentObjectShape::Float
             | FragmentObjectShape::BigInt
             | FragmentObjectShape::Ref
@@ -1415,6 +1543,21 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Resource
             | FragmentObjectShape::MagicRef => Err(FragmentProjectionRejection::NotTermContainer),
         }
+    }
+
+    pub(super) fn fun_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<FragmentFunProjection<'_>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == FragmentObjectShape::Fun)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        fragment_fun_payload(boxed_payload(segment, offset, ObjectKind::Fun)?)
+            .ok_or(FragmentProjectionRejection::MalformedObject)
     }
 
     pub(super) fn numeric_projection(
@@ -1489,6 +1632,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Port
             | FragmentObjectShape::Pid
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
@@ -1568,6 +1712,7 @@ impl FragmentBackingV1 {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Float
             | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
             | FragmentObjectShape::Binary
@@ -2938,6 +3083,52 @@ fn scan_object_layout(
                 span,
             )
         }
+        FragmentObjectShape::Fun => {
+            let header_word = segment
+                .words
+                .get(start)
+                .copied()
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            add(&mut report.published_words_scanned, 1)?;
+            let header = match header_word.decode() {
+                Ok(DecodedFragmentStorageWord::Header(header)) => header,
+                _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+            };
+            if header.kind() != ObjectKind::Fun {
+                add(&mut report.unsupported_objects, 1)?;
+                return Err(StructuralFragmentSealRejection::UnsupportedObjectKind);
+            }
+            let payload_words = usize::try_from(header.payload_words())
+                .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload_start = start
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload_end = payload_start
+                .checked_add(payload_words)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let payload = segment
+                .words
+                .get(payload_start..payload_end)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            let shape = fragment_fun_shape(payload)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            require_canonical_atom_word(payload[1])?;
+            require_canonical_atom_word(payload[2])?;
+            add(
+                &mut report.published_words_scanned,
+                usize_u64(FRAGMENT_FUN_METADATA_WORDS)?,
+            )?;
+            let span = payload_words
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            (
+                payload_start
+                    .checked_add(FRAGMENT_FUN_METADATA_WORDS)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?,
+                shape.env.len(),
+                span,
+            )
+        }
     };
 
     let field_end = field_start
@@ -3924,6 +4115,190 @@ mod tests {
     }
 
     #[test]
+    fn fun_carrier_seals_local_metadata_and_ordered_environment() {
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_fun_module");
+        let function = registered_atom("fragment_fun_function");
+        let words = vec![
+            proof.fragment_header(ObjectKind::Fun, 16).unwrap(),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_atom(module).unwrap(),
+            proof.fragment_atom(function).unwrap(),
+            proof.fragment_bigint_limb(2),
+            proof.fragment_bigint_limb(17),
+            proof.fragment_bigint_limb(3),
+            proof.fragment_bigint_limb(u64::from((-8_i32) as u32)),
+            proof.fragment_bigint_limb(91),
+            proof.fragment_bigint_limb(1),
+            proof.fragment_bigint_limb(0x0706_0504_0302_0100),
+            proof.fragment_bigint_limb(0x0f0e_0d0c_0b0a_0908),
+            proof.fragment_bigint_limb(1),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_small(41).unwrap(),
+            proof.fragment_atom(module).unwrap(),
+        ];
+        let success = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                words,
+                vec![object(&proof, 0, FragmentObjectShape::Fun)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .expect("a value-only local Fun carrier with an ordered environment must seal");
+        assert_eq!(success.report().objects_indexed, 1);
+        assert_eq!(success.report().fields_decoded, 2);
+        let (backing, roots) = success
+            .into_parts()
+            .0
+            .into_fragment_backing()
+            .unwrap()
+            .into_parts();
+        let root = backing
+            .resolve_location(roots.location(NonZeroU32::MIN).unwrap())
+            .unwrap();
+        let fun = backing.fun_projection(root).unwrap();
+        assert_eq!(fun.kind, FunKind::Local);
+        assert_eq!(fun.module.index(), module);
+        assert_eq!(fun.function.index(), function);
+        assert_eq!(fun.arity, 2);
+        assert_eq!(fun.fun_label, 17);
+        assert_eq!(fun.index, 3);
+        assert_eq!(fun.old_index, -8);
+        assert_eq!(fun.old_uniq, 91);
+        assert_eq!(
+            fun.new_uniq,
+            Some(core::array::from_fn(|index| index as u8))
+        );
+        assert_eq!(
+            fun.creator,
+            Some(ValidatedLocalIdentityPayload::Pid { id: 0, serial: 0 })
+        );
+        assert_eq!(fun.env.len(), 2);
+        assert_eq!(
+            fun.env[0].decode().unwrap(),
+            DecodedFragmentStorageWord::Small(41)
+        );
+        assert_eq!(
+            fun.env[1].decode().unwrap(),
+            DecodedFragmentStorageWord::Atom(module)
+        );
+    }
+
+    #[test]
+    fn fun_carrier_enforces_local_width_creator_and_external_canonicality() {
+        let proof = super::super::execution_word_proof();
+        let module = registered_atom("fragment_fun_boundary_module");
+        let function = registered_atom("fragment_fun_boundary_function");
+        let fun_words = |kind: u64,
+                         arity: u32,
+                         fun_label: u32,
+                         index: u32,
+                         old_index: i32,
+                         old_uniq: u32,
+                         new_uniq: bool,
+                         creator: Option<(u32, u32)>,
+                         env_len: usize| {
+            let mut words = vec![
+                proof
+                    .fragment_header(
+                        ObjectKind::Fun,
+                        u64::try_from(FRAGMENT_FUN_METADATA_WORDS + env_len).unwrap(),
+                    )
+                    .unwrap(),
+                proof.fragment_bigint_limb(kind),
+                proof.fragment_atom(module).unwrap(),
+                proof.fragment_atom(function).unwrap(),
+                proof.fragment_bigint_limb(u64::from(arity)),
+                proof.fragment_bigint_limb(u64::from(fun_label)),
+                proof.fragment_bigint_limb(u64::from(index)),
+                proof.fragment_bigint_limb(u64::from(old_index as u32)),
+                proof.fragment_bigint_limb(u64::from(old_uniq)),
+                proof.fragment_bigint_limb(u64::from(new_uniq)),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(u64::from(creator.is_some())),
+                proof.fragment_bigint_limb(u64::from(creator.unwrap_or((0, 0)).0)),
+                proof.fragment_bigint_limb(u64::from(creator.unwrap_or((0, 0)).1)),
+            ];
+            words.extend(
+                (0..env_len)
+                    .map(|index| proof.fragment_small(i64::try_from(index).unwrap()).unwrap()),
+            );
+            words
+        };
+        let seal = |words| {
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    words,
+                    vec![object(&proof, 0, FragmentObjectShape::Fun)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+            .seal()
+        };
+
+        assert!(seal(fun_words(0, 255, 1, 1, -1, 1, false, Some((0, 0)), 255)).is_ok());
+        for words in [
+            fun_words(0, 256, 1, 1, -1, 1, false, Some((0, 0)), 0),
+            fun_words(0, 1, 1, 1, -1, 1, false, Some((0, 0)), 256),
+            fun_words(0, 1, 1, 1, -1, 1, false, Some((1, 0)), 0),
+        ] {
+            assert_rejection(
+                candidate(
+                    &proof,
+                    vec![segment(
+                        &proof,
+                        1,
+                        words,
+                        vec![object(&proof, 0, FragmentObjectShape::Fun)],
+                        0,
+                    )],
+                    vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+                ),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+
+        let external = seal(fun_words(1, u32::MAX, u32::MAX, 0, 0, 0, false, None, 0))
+            .expect("canonical external Fun metadata must seal");
+        assert_eq!(external.report().fields_decoded, 0);
+        for words in [
+            fun_words(1, 1, 0, 0, 0, 0, false, None, 0),
+            fun_words(1, 1, u32::MAX, 1, 0, 0, false, None, 0),
+            fun_words(1, 1, u32::MAX, 0, 1, 0, false, None, 0),
+            fun_words(1, 1, u32::MAX, 0, 0, 1, false, None, 0),
+            fun_words(1, 1, u32::MAX, 0, 0, 0, true, None, 0),
+            fun_words(1, 1, u32::MAX, 0, 0, 0, false, Some((0, 0)), 0),
+            fun_words(1, 1, u32::MAX, 0, 0, 0, false, None, 1),
+        ] {
+            assert_rejection(
+                candidate(
+                    &proof,
+                    vec![segment(
+                        &proof,
+                        1,
+                        words,
+                        vec![object(&proof, 0, FragmentObjectShape::Fun)],
+                        0,
+                    )],
+                    vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+                ),
+                StructuralFragmentSealRejection::MalformedWord,
+            );
+        }
+    }
+
+    #[test]
     fn every_term_atom_and_native_record_metadata_atom_must_be_registered() {
         const UNUSED_INDEX: u32 = (1 << 24) - 1;
         assert!(atom_registry::resolve(UNUSED_INDEX).is_none());
@@ -3931,6 +4306,8 @@ mod tests {
         let module = registered_atom("fragment_native_record_atom_module");
         let name = registered_atom("fragment_native_record_atom_name");
         let field = registered_atom("fragment_native_record_atom_field");
+        let fun_module = registered_atom("fragment_fun_atom_module");
+        let fun_function = registered_atom("fragment_fun_atom_function");
         let unknown = proof.fragment_atom(UNUSED_INDEX).unwrap();
         let rejection = StructuralFragmentSealRejection::UnknownCanonicalAtom {
             index: UNUSED_INDEX,
@@ -3993,6 +4370,44 @@ mod tests {
         ] {
             assert_rejection(native_record_candidate(&proof, payload), rejection);
         }
+
+        let fun_candidate = |module_word, function_word| {
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    vec![
+                        proof.fragment_header(ObjectKind::Fun, 14).unwrap(),
+                        proof.fragment_bigint_limb(1),
+                        module_word,
+                        function_word,
+                        proof.fragment_bigint_limb(300),
+                        proof.fragment_bigint_limb(u64::from(u32::MAX)),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                        proof.fragment_bigint_limb(0),
+                    ],
+                    vec![object(&proof, 0, FragmentObjectShape::Fun)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+        };
+        assert_rejection(
+            fun_candidate(unknown, proof.fragment_atom(fun_function).unwrap()),
+            rejection,
+        );
+        assert_rejection(
+            fun_candidate(proof.fragment_atom(fun_module).unwrap(), unknown),
+            rejection,
+        );
     }
 
     #[test]

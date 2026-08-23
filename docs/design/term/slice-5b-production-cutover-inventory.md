@@ -305,9 +305,11 @@ Slice 4 and Slice 5a are necessary but insufficient:
   complete payload without invoking save or recovery. Its private Fragment
   carrier and copy join are closed. The private Store consumes only its
   restricted same-VM numeric identity projection; public term, 5c, and
-  production holder consumers remain closed. The remaining Fun
-  owner and full map semantic adapters must close before arbitrary execution
-  slots can switch to `ExecutionWord`.
+  production holder consumers remain closed. The private dormant Fun boundary
+  is closed across structural Fragment validation, Store semantics, B5 copy,
+  tracing, relocation, collection, and retirement without callable or native
+  authority. Production Fun holders and full map semantic adapters must still
+  close before arbitrary execution slots can switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,
 ETF conversion, cross-VM carrier, and durable subsystem holder admitted in 5b
@@ -331,7 +333,7 @@ The descriptor closure is:
 | Family class | Required Slice 5b owner form |
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
-| Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range; structurally sealed Fragment flat maps copy to canonical-at-build resident children through the shared semantic schedule |
+| Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range; structurally sealed Fragment flat maps copy to canonical-at-build resident children through the shared semantic schedule, while private local and external dormant Funs copy complete value metadata and ordered environments into a value-only resident descriptor |
 | HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat maps, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative representation-neutral map engine, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation; raw Fragment HAMT normalization remains deferred |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |

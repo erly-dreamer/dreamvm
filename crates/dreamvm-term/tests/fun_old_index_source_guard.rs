@@ -173,6 +173,23 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             ],
         ),
         (
+            "crates/dreamvm-term/src/execution_word/region_set/storage/fragment_copy.rs",
+            &["old_index: projection.old_index,"],
+        ),
+        (
+            "crates/dreamvm-term/src/execution_word/region_set/storage.rs",
+            &[
+                "|| self.old_index != 0",
+                "old_index: descriptor.old_index,",
+                "old_index: source_descriptor.old_index,",
+                "old_index: fun.old_index,",
+            ],
+        ),
+        (
+            "crates/dreamvm-term/src/execution_word/structural_fragment.rs",
+            &["old_index: shape.old_index,"],
+        ),
+        (
             "crates/dreamvm-term/src/tagged.rs",
             &["old_index: source_fun.old_index,"],
         ),

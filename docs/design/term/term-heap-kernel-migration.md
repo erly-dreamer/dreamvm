@@ -552,12 +552,12 @@ safe young and old vectors and old `HeapRegions` authority atomically in slice
 adds an eight-byte owner beside them. The owner cannot live in
 `ProcessRareState`, a scheduler table, or a PID-indexed table.
 
-Every owner has fixed hot process-space authority. Deferred descriptors use
-lazy paged cold storage in 5b. Attachment storage remains an unselected 5c
-extension. The production boxed C3 resident can use a lazy move-stable owner
-allocation or reopen an inline owner. Those placements, exact 48-byte and
-64-byte controls, page geometry, and tiny-fragment layout remain private
-measured choices.
+Every private B5 owner has fixed direct spaces and qualified cold descriptor
+slots plus variable records in the same coallocated RegionSet allocation.
+There is no selected lazy-page or second owner authority. Embedding that sole
+owner in `ProcessHeap` remains part of the atomic 5b cut, while attachment
+storage remains an unselected 5c extension. Resizing, placement, and density
+policy remain later measured choices over this one physical authority.
 
 Three nonzero, nonwrapping clocks are separate types and authorities:
 
@@ -653,17 +653,21 @@ owners. A borrowed read-only projection view may unify them. Neither owner
 admits `Term`,
 `OffHeapTerm`, an untyped payload, or a direct process pointer.
 
-The fun descriptor stores metadata and typed identity and code leases; its
-children are environment words in order. The flat-map descriptor stores pair
-count and ordering metadata; its children are alternating keys and values in
-pair order. The native-record descriptor stores record metadata and field
-names; its children are values in definition order. These family-specific
-layouts are the scanner contract, not conventions interpreted by a generic
-payload visitor.
+The private Fun descriptor stores complete dormant value metadata, optional
+normalized same-VM creator provenance, and environment words in order. It owns
+no callable-generation lease, loaded code module owner, native binding,
+artifact, cache, or lookup capability. Invocation authority remains in
+CodeServer and is acquired only by an admitted runtime call route. The
+flat-map descriptor stores pair count and ordering metadata; its children are
+alternating keys and values in pair order. The native-record descriptor stores
+record metadata and field names; its children are values in definition order.
+These family-specific layouts are the scanner contract, not conventions
+interpreted by a generic payload visitor.
 
 The private selected B5 precursor now realizes the exact resident subset for
-big ints, finite floats, ordinary refs, ports, pids, flat maps, and native
-records. Its locator codes are the corresponding `owner-descriptor-v1` codes.
+big ints, finite floats, ordinary refs, Funs, ports, pids, flat maps, and
+native records. Its locator codes are the corresponding
+`owner-descriptor-v1` codes.
 Big-int digits and native-record field names clone fallibly before
 publication; identity records clone the concrete identity value and therefore
 retain its exact VM or external-node lease without lookup. The scanner table
@@ -738,7 +742,15 @@ owner and roots byte-for-byte, and rollback clones retire without mutating the
 source. After commit, unreachable Arc-backed payloads and the replaced owner
 retire once.
 
-Fun remains deferred until the final callable-generation and code lease exists.
+The private `0x85` Fun carrier is complete for dormant local and external
+values. Structural Fragment sealing validates canonical metadata and ordered
+environment fields. `PersistentMapStore` applies the current local and
+external equality, hash, and order laws without including observational
+metadata. Fragment heap copy creates one value-only resident descriptor,
+rewrites its children iteratively, and includes it in relocation, collection,
+rollback, retirement, layout, allocation, fault, property, and
+strict-provenance evidence. Production holders, public Fun and ETF surfaces,
+cross-VM rebuilding, and invocation remain separate boundaries.
 MagicRef now has a private cold `0x84` B5 descriptor that preserves every
 currently constructible `Ref` shell and the complete opaque payload, including
 an optional save hook. Internal references must match the B5 VM and External
@@ -2242,7 +2254,7 @@ packet reruns applicable rows against this safe production oracle.
 | Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
 | RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5; the rejected implementation and tournament scaffolding are deleted. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
-| Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
+| Family descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, structurally sealed Fragment flat maps in arbitrary physical pair order, mixed representation and deep compound maps, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, raw Fragment HamtMap rejection, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, Current-Term and direct-Store parity, selected-key schedule pruning and no-growth latch, bounded properties, 10K iterative Fragment-map semantics and B5 copy, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store and Fragment edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, any 5c-selected attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
@@ -2418,8 +2430,8 @@ work.
   their payload only through the Fragment manifest; the Store invokes no save
   or recovery. Resource equality uses exact Arc allocation identity and its
   private routing hash uses the strict-provenance address without retaining
-  another edge. External identities and external MagicRef provenance, the fun
-  code lease, raw Fragment HamtMap normalization, retained-lifecycle flat-map
+  another edge. External identities and external MagicRef provenance, raw
+  Fragment HamtMap normalization, retained-lifecycle flat-map
   input, and public, production, or cross-VM map boundaries must close before
   arbitrary nested values can cross.
   Persistent keys and independently replaceable

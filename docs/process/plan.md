@@ -291,11 +291,18 @@ resume. Purge closes entry before CPC and has typed pending, killing, and
 retiring terminals. Spawn(Fun), `HostOp::ApplyFunNative`, universal MFA
 leasing, and native generation binding remain explicit later boundaries.
 
-The next C1 train closes unrestricted valid graphs, the structural Fun family
-carrier and its native code lease, production Resource
-holders and root integration, full-HAMT semantic adapters, cross-owner binary
-transfer, production collection, five binary-vheap policy words, and
-current-main density before the direct 5b switch.
+The private dormant structural Fun family is now closed across Fragment
+validation, `PersistentMapStore` semantics, and B5 copy, scan, relocation,
+collection, rollback, and retirement. It retains logical ErlFunEntry value
+metadata and ordered environments but no callable-generation lease, loaded
+code module owner, native binding, artifact, cache, or ambient lookup.
+Invocation continues to acquire its separate CodeServer authority only at the
+admitted runtime call route.
+
+The next C1 train closes unrestricted valid graphs, production Fun and
+Resource holders and root integration, full-HAMT semantic adapters,
+cross-owner binary transfer, production collection, five binary-vheap policy
+words, and current-main density before the direct 5b switch.
 Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may
 separately open a heap-or-attached schema only after tracing,
 quiescence, cleanup, retirement, reuse, current-main layout, and density pass.

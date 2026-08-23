@@ -28,6 +28,7 @@ use std::cell::Cell;
 
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
+use crate::FunKind;
 #[cfg(test)]
 use crate::ResourceRef;
 use crate::VmIdentityDomain;
@@ -138,7 +139,6 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    CallableLease,
     HamtMapNormalization,
     MatchCursorLease,
 }
@@ -151,6 +151,7 @@ const fn persistent_map_family_admission(
         | PersistentMapTermFamily::Atom
         | PersistentMapTermFamily::Nil => PersistentMapFamilyAdmission::PortableImmediate,
         PersistentMapTermFamily::Cons
+        | PersistentMapTermFamily::Fun
         | PersistentMapTermFamily::Tuple
         | PersistentMapTermFamily::NativeRecord
         | PersistentMapTermFamily::FlatMap => PersistentMapFamilyAdmission::FragmentCompound,
@@ -164,9 +165,6 @@ const fn persistent_map_family_admission(
         | PersistentMapTermFamily::MagicRef
         | PersistentMapTermFamily::Port
         | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
-        PersistentMapTermFamily::Fun => {
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::CallableLease)
-        }
         PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::Rejected(
             PersistentMapDeferredFamily::HamtMapNormalization,
         ),
@@ -1200,6 +1198,17 @@ enum PreparedSemanticObject {
 
 #[derive(Clone, Copy)]
 enum SemanticObjectHeader<'source> {
+    FunLocal {
+        module: &'source str,
+        index: u32,
+        old_uniq: u32,
+        env_count: usize,
+    },
+    FunExternal {
+        module: &'source str,
+        function: &'source str,
+        arity: u32,
+    },
     Tuple {
         arity: usize,
     },
@@ -1220,6 +1229,8 @@ enum SemanticObjectHeader<'source> {
 impl SemanticObjectHeader<'_> {
     const fn value_count(self) -> usize {
         match self {
+            Self::FunLocal { env_count, .. } => env_count,
+            Self::FunExternal { .. } => 0,
             Self::Tuple { arity } => arity,
             Self::NativeRecord { field_count, .. } => field_count,
             Self::Cons => 2,
@@ -1229,10 +1240,43 @@ impl SemanticObjectHeader<'_> {
 
     const fn rank(self) -> u8 {
         match self {
+            Self::FunLocal { .. } | Self::FunExternal { .. } => 4,
             Self::Tuple { .. } => 7,
             Self::NativeRecord { .. } => 8,
             Self::Map { .. } => 9,
             Self::Cons => 11,
+        }
+    }
+}
+
+fn fragment_fun_semantic_header(
+    backing: &FragmentBackingV1,
+    object: ResolvedFragmentRoot,
+) -> Result<SemanticObjectHeader<'static>, PersistentMapRejection> {
+    let fun = backing.fun_projection(object)?;
+    let module = atom_registry::resolve(fun.module.index())
+        .ok_or(PersistentMapRejection::UnknownCanonicalAtom {
+            index: fun.module.index(),
+        })?
+        .name();
+    match fun.kind {
+        FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
+            module,
+            index: fun.index,
+            old_uniq: fun.old_uniq,
+            env_count: fun.env.len(),
+        }),
+        FunKind::External => {
+            let function = atom_registry::resolve(fun.function.index())
+                .ok_or(PersistentMapRejection::UnknownCanonicalAtom {
+                    index: fun.function.index(),
+                })?
+                .name();
+            Ok(SemanticObjectHeader::FunExternal {
+                module,
+                function,
+                arity: fun.arity,
+            })
         }
     }
 }
@@ -1514,6 +1558,7 @@ where
         match object.shape() {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Cons
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord => {
                 Ok(SemanticValue::Object(FragmentPlanObject::Object(object)))
             }
@@ -1627,6 +1672,9 @@ where
                     arity: self.owner.fragment_backing()?.object_fields(object)?.len(),
                 }),
                 FragmentObjectShape::Cons => Ok(SemanticObjectHeader::Cons),
+                FragmentObjectShape::Fun => {
+                    fragment_fun_semantic_header(self.owner.fragment_backing()?, object)
+                }
                 FragmentObjectShape::NativeRecord => {
                     let record = self
                         .owner
@@ -1891,6 +1939,7 @@ impl<'source> PreparedSemanticSource<'source> {
         match object.shape() {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Cons
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord => {
                 Ok(SemanticValue::Object(PreparedSemanticObject::Fragment {
                     owner,
@@ -2098,6 +2147,7 @@ impl ExactMapKeySemanticSource for PreparedSemanticSource<'_> {
                         arity: backing.object_fields(object)?.len(),
                     }),
                     FragmentObjectShape::Cons => Ok(SemanticObjectHeader::Cons),
+                    FragmentObjectShape::Fun => fragment_fun_semantic_header(backing, object),
                     FragmentObjectShape::NativeRecord => {
                         let record = backing.native_record_projection(object)?;
                         Ok(SemanticObjectHeader::NativeRecord {
@@ -2235,6 +2285,7 @@ impl<'root> PersistentRootSemanticSource<'root> {
         match resolved.shape() {
             FragmentObjectShape::Tuple
             | FragmentObjectShape::Cons
+            | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord => Ok(SemanticValue::Object(resolved)),
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
                 match self.backing()?.numeric_projection(resolved)? {
@@ -2324,6 +2375,7 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
                 arity: backing.object_fields(object)?.len(),
             }),
             FragmentObjectShape::Cons => Ok(SemanticObjectHeader::Cons),
+            FragmentObjectShape::Fun => fragment_fun_semantic_header(backing, object),
             FragmentObjectShape::NativeRecord => {
                 let record = backing.native_record_projection(object)?;
                 Ok(SemanticObjectHeader::NativeRecord {
@@ -2431,6 +2483,45 @@ where
     }
     match (left, right) {
         (
+            SemanticObjectHeader::FunLocal {
+                module: left_module,
+                index: left_index,
+                old_uniq: left_old_uniq,
+                env_count: left_env_count,
+            },
+            SemanticObjectHeader::FunLocal {
+                module: right_module,
+                index: right_index,
+                old_uniq: right_old_uniq,
+                env_count: right_env_count,
+            },
+        ) => Ok(left_module
+            .cmp(right_module)
+            .then_with(|| left_index.cmp(&right_index))
+            .then_with(|| left_old_uniq.cmp(&right_old_uniq))
+            .then_with(|| left_env_count.cmp(&right_env_count))),
+        (
+            SemanticObjectHeader::FunExternal {
+                module: left_module,
+                function: left_function,
+                arity: left_arity,
+            },
+            SemanticObjectHeader::FunExternal {
+                module: right_module,
+                function: right_function,
+                arity: right_arity,
+            },
+        ) => Ok(left_module
+            .cmp(right_module)
+            .then_with(|| left_function.cmp(right_function))
+            .then_with(|| left_arity.cmp(&right_arity))),
+        (SemanticObjectHeader::FunLocal { .. }, SemanticObjectHeader::FunExternal { .. }) => {
+            Ok(Ordering::Less)
+        }
+        (SemanticObjectHeader::FunExternal { .. }, SemanticObjectHeader::FunLocal { .. }) => {
+            Ok(Ordering::Greater)
+        }
+        (
             SemanticObjectHeader::Tuple { arity: left },
             SemanticObjectHeader::Tuple { arity: right },
         ) => Ok(left.cmp(&right)),
@@ -2481,6 +2572,7 @@ where
 
 #[derive(Clone, Copy)]
 enum SemanticHashHeader {
+    Fun(u64),
     Tuple,
     NativeRecord(u64),
     Cons,
@@ -2498,6 +2590,40 @@ where
     Source: ExactMapKeySemanticSource,
 {
     match header {
+        SemanticObjectHeader::FunLocal {
+            module,
+            index,
+            old_uniq,
+            env_count,
+        } => {
+            let mut hasher = routing.build_hasher();
+            0_u8.hash(&mut hasher);
+            module.hash(&mut hasher);
+            index.hash(&mut hasher);
+            old_uniq.hash(&mut hasher);
+            env_count.hash(&mut hasher);
+            work.mixer_finishes = work
+                .mixer_finishes
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Ok(SemanticHashHeader::Fun(hasher.finish()))
+        }
+        SemanticObjectHeader::FunExternal {
+            module,
+            function,
+            arity,
+        } => {
+            let mut hasher = routing.build_hasher();
+            1_u8.hash(&mut hasher);
+            module.hash(&mut hasher);
+            function.hash(&mut hasher);
+            arity.hash(&mut hasher);
+            work.mixer_finishes = work
+                .mixer_finishes
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Ok(SemanticHashHeader::Fun(hasher.finish()))
+        }
         SemanticObjectHeader::Tuple { .. } => Ok(SemanticHashHeader::Tuple),
         SemanticObjectHeader::Cons => Ok(SemanticHashHeader::Cons),
         SemanticObjectHeader::Map { pair_count, .. } => Ok(SemanticHashHeader::Map(pair_count)),
@@ -2776,6 +2902,11 @@ where
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 let mut hasher = routing.build_hasher();
                 let hashes_arity = match header {
+                    SemanticHashHeader::Fun(metadata) => {
+                        8_u8.hash(&mut hasher);
+                        metadata.hash(&mut hasher);
+                        false
+                    }
                     SemanticHashHeader::Tuple => {
                         5_u8.hash(&mut hasher);
                         true
@@ -4809,6 +4940,11 @@ impl PersistentSemanticWorkspace {
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     let mut hasher = routing.build_hasher();
                     let hashes_arity = match header {
+                        SemanticHashHeader::Fun(metadata) => {
+                            8_u8.hash(&mut hasher);
+                            metadata.hash(&mut hasher);
+                            false
+                        }
                         SemanticHashHeader::Tuple => {
                             5_u8.hash(&mut hasher);
                             true
@@ -5704,7 +5840,7 @@ fn fragment_object_field_count(
     object: ResolvedFragmentRoot,
 ) -> Result<usize, PersistentMapRejection> {
     match object.shape() {
-        FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+        FragmentObjectShape::Tuple | FragmentObjectShape::Cons | FragmentObjectShape::Fun => {
             Ok(backing.object_fields(object)?.len())
         }
         FragmentObjectShape::NativeRecord => {
@@ -8264,7 +8400,9 @@ mod tests {
     };
 
     use super::super::fragment_lifecycle::FragmentMagicSourceRejection;
-    use super::super::structural_fragment::cyclic_tuple_fragment_test_projection;
+    use super::super::structural_fragment::{
+        FRAGMENT_FUN_METADATA_WORDS, cyclic_tuple_fragment_test_projection,
+    };
     use super::super::{
         FragmentObjectShape, FragmentObjectStart, FragmentReferenceKind, FragmentRootLocation,
         FragmentRootShape, FragmentStorageWord, FragmentVmDomain, FragmentVmOwner, ObjectKind,
@@ -8575,11 +8713,11 @@ mod tests {
                     },
                 ))),
                 ReprView::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                ReprView::Tuple(_) | ReprView::NativeRecord(_) | ReprView::Cons(_, _) => {
-                    Ok(SemanticValue::Object(BorrowedTermObject(term)))
-                }
+                ReprView::Fun(_)
+                | ReprView::Tuple(_)
+                | ReprView::NativeRecord(_)
+                | ReprView::Cons(_, _) => Ok(SemanticValue::Object(BorrowedTermObject(term))),
                 ReprView::Ref(_)
-                | ReprView::Fun(_)
                 | ReprView::Port(_)
                 | ReprView::Pid(_)
                 | ReprView::Map(_)
@@ -8604,6 +8742,19 @@ mod tests {
             object: Self::Object,
         ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
             match object.0.view() {
+                ReprView::Fun(fun) => match fun.kind {
+                    FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
+                        module: fun.module.atom().as_str(),
+                        index: fun.index,
+                        old_uniq: fun.old_uniq,
+                        env_count: fun.env.len(),
+                    }),
+                    FunKind::External => Ok(SemanticObjectHeader::FunExternal {
+                        module: fun.module.atom().as_str(),
+                        function: fun.function.atom().as_str(),
+                        arity: fun.arity,
+                    }),
+                },
                 ReprView::Tuple(fields) => Ok(SemanticObjectHeader::Tuple {
                     arity: fields.len(),
                 }),
@@ -8639,6 +8790,7 @@ mod tests {
             index: usize,
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             let field = match object.0.view() {
+                ReprView::Fun(fun) if fun.kind == FunKind::Local => fun.env.get(index),
                 ReprView::Tuple(fields) => fields.get(index),
                 ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
                 ReprView::Cons(head, _) if index == 0 => Some(head),
@@ -8732,6 +8884,7 @@ mod tests {
             index: usize,
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             let field = match object.0.view() {
+                ReprView::Fun(fun) if fun.kind == FunKind::Local => fun.env.get(index),
                 ReprView::Tuple(fields) => fields.get(index),
                 ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
                 ReprView::Cons(head, _) if index == 0 => Some(head),
@@ -9390,6 +9543,118 @@ mod tests {
                 )],
                 FragmentRootShape::Boxed,
             )
+        }
+
+        fn fun_of_smalls(
+            &self,
+            kind: FunKind,
+            module_name: &str,
+            function_name: &str,
+            arity: u32,
+            fun_label: u32,
+            index: u32,
+            old_index: i32,
+            old_uniq: u32,
+            new_uniq: Option<[u8; 16]>,
+            creator: bool,
+            env: &[i64],
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let module = atom_registry::intern_atom(&Atom::known(module_name));
+            let function = atom_registry::intern_atom(&Atom::known(function_name));
+            let mut words = Vec::with_capacity(1 + FRAGMENT_FUN_METADATA_WORDS + env.len());
+            words.push(
+                proof
+                    .fragment_header(
+                        ObjectKind::Fun,
+                        u64::try_from(FRAGMENT_FUN_METADATA_WORDS + env.len()).unwrap(),
+                    )
+                    .unwrap(),
+            );
+            words.push(proof.fragment_bigint_limb(match kind {
+                FunKind::Local => 0,
+                FunKind::External => 1,
+            }));
+            words.push(proof.fragment_atom(module.index()).unwrap());
+            words.push(proof.fragment_atom(function.index()).unwrap());
+            words.push(proof.fragment_bigint_limb(u64::from(arity)));
+            words.push(proof.fragment_bigint_limb(u64::from(fun_label)));
+            words.push(proof.fragment_bigint_limb(u64::from(index)));
+            words.push(proof.fragment_bigint_limb(u64::from(old_index as u32)));
+            words.push(proof.fragment_bigint_limb(u64::from(old_uniq)));
+            let (present, low, high) = match new_uniq {
+                Some(bytes) => (
+                    1,
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+                ),
+                None => (0, 0, 0),
+            };
+            words.push(proof.fragment_bigint_limb(present));
+            words.push(proof.fragment_bigint_limb(low));
+            words.push(proof.fragment_bigint_limb(high));
+            words.push(proof.fragment_bigint_limb(u64::from(creator)));
+            words.push(proof.fragment_bigint_limb(0));
+            words.push(proof.fragment_bigint_limb(0));
+            words.extend(
+                env.iter()
+                    .map(|value| proof.fragment_small(*value).unwrap()),
+            );
+            self.root(
+                words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Fun,
+                    ),
+                ],
+                FragmentRootShape::Boxed,
+            )
+        }
+
+        fn nested_fun_chain(&self, depth: usize) -> (PersistentRoot, Weak<()>) {
+            assert!(depth > 0);
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let module = atom_registry::intern_atom(&Atom::known("deep_fragment_fun_module"));
+            let function = atom_registry::intern_atom(&Atom::known("deep_fragment_fun_function"));
+            let words_per_fun = 1 + FRAGMENT_FUN_METADATA_WORDS + 1;
+            let mut words = Vec::with_capacity(depth * words_per_fun);
+            let mut starts = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let offset = index * words_per_fun;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Fun,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::Fun, 15).unwrap(),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_atom(module.index()).unwrap(),
+                    proof.fragment_atom(function.index()).unwrap(),
+                    proof.fragment_bigint_limb(1),
+                    proof.fragment_bigint_limb(17),
+                    proof.fragment_bigint_limb(3),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(91),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                    proof.fragment_bigint_limb(0),
+                ]);
+                words.push(if index + 1 == depth {
+                    proof.fragment_small(91).unwrap()
+                } else {
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset + words_per_fun).unwrap()).unwrap(),
+                    )
+                });
+            }
+            self.root(words, starts, FragmentRootShape::Boxed)
         }
 
         fn compound_with_flat_map(
@@ -10478,6 +10743,7 @@ mod tests {
                 PersistentMapTermFamily::Atom,
                 PersistentMapTermFamily::Nil,
                 PersistentMapTermFamily::Cons,
+                PersistentMapTermFamily::Fun,
                 PersistentMapTermFamily::BigInt,
                 PersistentMapTermFamily::Float,
                 PersistentMapTermFamily::Ref,
@@ -10498,7 +10764,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Fun),
-            PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::CallableLease)
+            PersistentMapFamilyAdmission::FragmentCompound
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::Resource),
@@ -10522,6 +10788,203 @@ mod tests {
                 persistent_map_family_admission(family),
                 PersistentMapFamilyAdmission::FragmentScalar
             );
+        }
+    }
+
+    #[test]
+    fn persistent_map_fragment_fun_matches_current_term_hash_order_and_lookup() {
+        let domains = TestDomains::new();
+        let module = atom_registry::intern_atom(&Atom::known("fragment_fun_semantic_module"));
+        let function = atom_registry::intern_atom(&Atom::known("fragment_fun_semantic_function"));
+        let uniq = core::array::from_fn(|index| index as u8);
+        let (local, local_probe) = domains.fun_of_smalls(
+            FunKind::Local,
+            module.atom().as_str(),
+            function.atom().as_str(),
+            2,
+            17,
+            3,
+            -8,
+            91,
+            Some(uniq),
+            true,
+            &[41, 43],
+        );
+        let local_term = Term::fun(crate::FunClosure {
+            module: module.clone(),
+            function: function.clone(),
+            arity: 2,
+            fun_label: 999,
+            env: vec![Term::int(41), Term::int(43)],
+            index: 3,
+            old_index: 77,
+            old_uniq: 91,
+            new_uniq: Some(Box::new([0xa5; 16])),
+            kind: FunKind::Local,
+            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
+        });
+        assert_root_matches_current_term(&local, &local_term);
+
+        let (same_local, same_local_probe) = domains.fun_of_smalls(
+            FunKind::Local,
+            module.atom().as_str(),
+            function.atom().as_str(),
+            2,
+            200,
+            3,
+            100,
+            91,
+            None,
+            false,
+            &[41, 43],
+        );
+        let (external, external_probe) = domains.fun_of_smalls(
+            FunKind::External,
+            module.atom().as_str(),
+            function.atom().as_str(),
+            300,
+            u32::MAX,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[],
+        );
+        let external_term = Term::fun(crate::FunClosure {
+            module: module.clone(),
+            function: function.clone(),
+            arity: 300,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        assert_root_matches_current_term(&external, &external_term);
+
+        let (different_env, different_env_probe) = domains.fun_of_smalls(
+            FunKind::Local,
+            module.atom().as_str(),
+            function.atom().as_str(),
+            2,
+            17,
+            3,
+            -8,
+            91,
+            Some(uniq),
+            true,
+            &[41, 44],
+        );
+        let different_env_term = Term::fun(crate::FunClosure {
+            module: module.clone(),
+            function: function.clone(),
+            arity: 2,
+            fun_label: 17,
+            env: vec![Term::int(41), Term::int(44)],
+            index: 3,
+            old_index: -8,
+            old_uniq: 91,
+            new_uniq: Some(Box::new(uniq)),
+            kind: FunKind::Local,
+            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
+        });
+        assert_root_matches_current_term(&different_env, &different_env_term);
+
+        let (longer_env, longer_env_probe) = domains.fun_of_smalls(
+            FunKind::Local,
+            module.atom().as_str(),
+            function.atom().as_str(),
+            2,
+            17,
+            3,
+            -8,
+            91,
+            Some(uniq),
+            true,
+            &[41, 43, 0],
+        );
+        let longer_env_term = Term::fun(crate::FunClosure {
+            module: module.clone(),
+            function: function.clone(),
+            arity: 2,
+            fun_label: 17,
+            env: vec![Term::int(41), Term::int(43), Term::int(0)],
+            index: 3,
+            old_index: -8,
+            old_uniq: 91,
+            new_uniq: Some(Box::new(uniq)),
+            kind: FunKind::Local,
+            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
+        });
+        assert_root_matches_current_term(&longer_env, &longer_env_term);
+
+        let local_source = PersistentRootSemanticSource::new(&local).unwrap();
+        let same_local_source = PersistentRootSemanticSource::new(&same_local).unwrap();
+        let external_source = PersistentRootSemanticSource::new(&external).unwrap();
+        let different_env_source = PersistentRootSemanticSource::new(&different_env).unwrap();
+        let longer_env_source = PersistentRootSemanticSource::new(&longer_env).unwrap();
+        assert!(
+            exact_semantic_equal(&local_source, &same_local_source)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_hash(&FixedMapKeyState, &local_source)
+                .unwrap()
+                .0,
+            exact_semantic_hash(&FixedMapKeyState, &same_local_source)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            exact_semantic_compare(&local_source, &external_source)
+                .unwrap()
+                .0,
+            local_term.cmp(&external_term)
+        );
+        assert_eq!(
+            exact_semantic_compare(&external_source, &local_source)
+                .unwrap()
+                .0,
+            external_term.cmp(&local_term)
+        );
+        assert_eq!(
+            exact_semantic_compare(&local_source, &different_env_source)
+                .unwrap()
+                .0,
+            local_term.cmp(&different_env_term)
+        );
+        assert_eq!(
+            exact_semantic_compare(&local_source, &longer_env_source)
+                .unwrap()
+                .0,
+            local_term.cmp(&longer_env_term)
+        );
+
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(local, small(11)), (external, small(13))],
+        )
+        .unwrap();
+        let scope = store.scope(&domains.vm).unwrap();
+        let (found, _) = scope.get(&same_local).unwrap();
+        assert_small(found.unwrap().value(), 11);
+        drop(scope);
+        drop(store);
+        drop(same_local);
+        drop((different_env, longer_env));
+        for probe in [
+            local_probe,
+            same_local_probe,
+            external_probe,
+            different_env_probe,
+            longer_env_probe,
+        ] {
+            assert!(probe.upgrade().is_none());
         }
     }
 
@@ -13533,6 +13996,32 @@ mod tests {
             &[],
         );
         let (cons, _) = domains.proper_list(&[1]);
+        let (fun, fun_probe) = domains.fun_of_smalls(
+            FunKind::External,
+            "rank_fun_module",
+            "rank_fun_function",
+            1,
+            u32::MAX,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[],
+        );
+        let fun_term = Term::fun(crate::FunClosure {
+            module: atom_registry::intern_atom(&Atom::known("rank_fun_module")),
+            function: atom_registry::intern_atom(&Atom::known("rank_fun_function")),
+            arity: 1,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
         let rank_rows = [
             (small(0), Term::int(0)),
             (float, Term::float(-0.0)),
@@ -13541,6 +14030,7 @@ mod tests {
                 Term::atom(Atom::known("identity_rank_atom")),
             ),
             (ordinary.clone(), ordinary_term.clone()),
+            (fun, fun_term),
             (port.clone(), port_term.clone()),
             (pid.clone(), pid_term.clone()),
             (tuple, Term::tuple(vec![])),
@@ -13564,6 +14054,15 @@ mod tests {
             assert_eq!(pair[0].1.cmp(&pair[1].1), Ordering::Less);
         }
         assert_eq!(SemanticLocalIdentity::reference(&[1]).unwrap().rank(), 3);
+        assert_eq!(
+            SemanticObjectHeader::FunExternal {
+                module: "m",
+                function: "f",
+                arity: 0,
+            }
+            .rank(),
+            4
+        );
         assert_eq!(SemanticLocalIdentity::Port { id: 1 }.rank(), 5);
         assert_eq!(SemanticLocalIdentity::Pid { id: 1, serial: 1 }.rank(), 6);
         assert_eq!(SemanticObjectHeader::Tuple { arity: 0 }.rank(), 7);
@@ -13580,6 +14079,7 @@ mod tests {
         assert_eq!(scalar_rank(&SemanticScalar::Nil), 10);
         assert_eq!(SemanticObjectHeader::Cons.rank(), 11);
         drop(rank_rows);
+        assert!(fun_probe.upgrade().is_none());
 
         let (stored_key, stored_key_probe) = domains.local_ref(&[7, 11, 3, 0]);
         let store = PersistentMapStore::from_pairs_last_wins(
@@ -15479,6 +15979,67 @@ mod tests {
                 );
             }
             drop((left_fragment, right_fragment, left_direct, right_direct));
+            prop_assert!(left_probe.upgrade().is_none());
+            prop_assert!(right_probe.upgrade().is_none());
+        }
+
+        #[test]
+        fn property_fragment_local_fun_environments_match_current_term(
+            left_env in prop::collection::vec(-100_i64..100, 0..12),
+            right_env in prop::collection::vec(-100_i64..100, 0..12),
+        ) {
+            let domains = TestDomains::new();
+            let module = atom_registry::intern_atom(&Atom::known("property_fragment_fun_module"));
+            let function = atom_registry::intern_atom(&Atom::known("property_fragment_fun_function"));
+            let (left, left_probe) = domains.fun_of_smalls(
+                FunKind::Local,
+                module.atom().as_str(),
+                function.atom().as_str(),
+                3,
+                17,
+                9,
+                -4,
+                81,
+                None,
+                false,
+                &left_env,
+            );
+            let (right, right_probe) = domains.fun_of_smalls(
+                FunKind::Local,
+                module.atom().as_str(),
+                function.atom().as_str(),
+                3,
+                200,
+                9,
+                42,
+                81,
+                Some([0xa5; 16]),
+                true,
+                &right_env,
+            );
+            let current = |env: &[i64]| Term::fun(crate::FunClosure {
+                module: module.clone(),
+                function: function.clone(),
+                arity: 3,
+                fun_label: 999,
+                env: env.iter().copied().map(Term::int).collect(),
+                index: 9,
+                old_index: 77,
+                old_uniq: 81,
+                new_uniq: Some(Box::new([0x5a; 16])),
+                kind: FunKind::Local,
+                creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
+            });
+            let left_current = current(&left_env);
+            let right_current = current(&right_env);
+            assert_root_matches_current_term(&left, &left_current);
+            assert_root_matches_current_term(&right, &right_current);
+            let mut workspace = PersistentSemanticWorkspace::default();
+            prop_assert_eq!(
+                workspace.compare_roots(&left, &right).unwrap(),
+                left_current.cmp(&right_current)
+            );
+            drop((left, right));
             prop_assert!(left_probe.upgrade().is_none());
             prop_assert!(right_probe.upgrade().is_none());
         }
@@ -17392,6 +17953,35 @@ mod tests {
         right.join().unwrap();
         assert!(probe.upgrade().is_none());
         assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[test]
+    fn persistent_map_fragment_fun_chain_is_iterative_on_small_stack() {
+        const DEPTH: usize = 10_000;
+        let domains = TestDomains::new();
+        let (left, left_probe) = domains.nested_fun_chain(DEPTH);
+        let (right, right_probe) = domains.nested_fun_chain(DEPTH);
+        std::thread::Builder::new()
+            .name("persistent-map-fragment-fun-semantics".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut workspace = PersistentSemanticWorkspace::default();
+                let left_hash = workspace.hash_root(&FixedMapKeyState, &left).unwrap();
+                let right_hash = workspace.hash_root(&FixedMapKeyState, &right).unwrap();
+                assert_eq!(left_hash, right_hash);
+                assert_eq!(
+                    workspace.compare_roots(&left, &right).unwrap(),
+                    Ordering::Equal
+                );
+                let work = workspace.work();
+                assert!(work.object_visits >= u64::try_from(DEPTH).unwrap());
+                assert!(work.field_visits >= u64::try_from(DEPTH).unwrap());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(left_probe.upgrade().is_none());
+        assert!(right_probe.upgrade().is_none());
     }
 
     #[test]
