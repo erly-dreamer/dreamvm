@@ -274,6 +274,7 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Cons
                     | FragmentObjectShape::Fun
                     | FragmentObjectShape::FlatMap
+                    | FragmentObjectShape::HamtMap
             ) {
                 let fields = source
                     .storage()
@@ -455,6 +456,7 @@ impl FragmentCopyPlan {
                         | FragmentObjectShape::Fun
                         | FragmentObjectShape::NativeRecord
                         | FragmentObjectShape::FlatMap
+                        | FragmentObjectShape::HamtMap
                         | FragmentObjectShape::Resource
                         | FragmentObjectShape::MagicRef
                 )
@@ -522,6 +524,7 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
                 | FragmentObjectShape::FlatMap
+                | FragmentObjectShape::HamtMap
                 | FragmentObjectShape::Resource
                 | FragmentObjectShape::MagicRef => {
                     let zero_based_slot = first_descriptor_slot
@@ -739,10 +742,10 @@ impl FragmentCopyPlan {
                                 },
                             )
                         }
-                        FragmentObjectShape::FlatMap => {
+                        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
                             let projection = source
                                 .storage()
-                                .flat_map_projection(root)
+                                .structural_map_projection(root)
                                 .map_err(FragmentHeapCopyRejection::Projection)?;
                             let pair_count = projection.pair_count();
                             let field_count = pair_count

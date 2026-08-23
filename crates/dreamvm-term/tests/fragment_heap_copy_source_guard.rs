@@ -51,6 +51,12 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         .split_once("#[cfg(test)]\nmod tests")
         .map(|(production, _)| production)
         .expect("persistent Store production prefix");
+    let crate_production = [
+        structural_production,
+        planner.as_str(),
+        persistent_map_production,
+    ]
+    .concat();
     let persistent_roots =
         fs::read_to_string(manifest.join("src/execution_word/persistent_map.rs"))
             .expect("persistent root source");
@@ -172,6 +178,14 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     assert!(
         planner.contains("FragmentObjectShape::FlatMap"),
         "the sole full-locus planner must consume FlatMap"
+    );
+    assert!(
+        structural.contains("FragmentObjectShape::HamtMap"),
+        "the canonical structural vocabulary must name the raw-HAMT pair carrier"
+    );
+    assert!(
+        planner.contains("FragmentObjectShape::HamtMap"),
+        "the sole full-locus planner must consume the raw-HAMT pair carrier"
     );
     assert!(
         structural.contains("FragmentObjectShape::Fun"),
@@ -323,20 +337,29 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         structural
-            .matches("pub(super) fn flat_map_projection(")
+            .matches("pub(super) fn structural_map_projection(")
             .count(),
         1,
-        "one canonical sealed FlatMap projection remains"
+        "one canonical sealed structural-map projection remains"
     );
     assert_eq!(
-        planner.matches(".flat_map_projection(root)").count(),
+        planner.matches(".structural_map_projection(root)").count(),
         1,
-        "the copy planner projects each FlatMap before canonical rebuilding"
+        "the copy planner projects each structural map before canonical rebuilding"
     );
     assert_eq!(
-        persistent_map.matches(".flat_map_projection(").count(),
+        persistent_map
+            .matches(".structural_map_projection(")
+            .count(),
         7,
-        "one shared schedule and prepared semantic engine consume FlatMap projection"
+        "one shared schedule and prepared semantic engine consume both structural map shapes"
+    );
+    assert_eq!(
+        crate_production
+            .matches(".structural_map_projection(")
+            .count(),
+        8,
+        "only the B5 planner and Store semantic engine consume structural map projection"
     );
     assert_eq!(
         planner
@@ -362,6 +385,10 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "FragmentManifest",
         "Arc<PersistentMapStore>",
         "ObjectKind::HamtMap",
+        "HamtDescriptor",
+        "OtpHamtMap",
+        "RandomState",
+        "imbl::",
     ] {
         assert!(
             !planner.contains(forbidden),
@@ -373,7 +400,12 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             "ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap"
         )
     );
-    assert!(structural.contains("| ObjectKind::HamtMap"));
+    assert!(
+        structural.contains(
+            "ObjectKind::HamtMap if payload.len() % 2 == 0 => FragmentObjectShape::HamtMap"
+        )
+    );
+    assert!(planner.contains("FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {"));
     assert!(
         structural.contains(
             "FragmentObjectShape::NativeRecord\n            | FragmentObjectShape::Binary\n            | FragmentObjectShape::BitBinary"
@@ -763,6 +795,11 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             assert!(
                 !source.contains(".fun_projection("),
                 "Fun projection consumer escaped into {}",
+                source_path.display()
+            );
+            assert!(
+                !source.contains(".structural_map_projection("),
+                "structural map projection consumer escaped into {}",
                 source_path.display()
             );
         }

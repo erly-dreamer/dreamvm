@@ -132,6 +132,12 @@ pub enum FragmentObjectShape {
     /// not certify BEAM key order or uniqueness; the private persistent-map
     /// semantic planner owns that later consumer validation.
     FlatMap,
+    /// Checked alternating key/value fields from one raw HAMT source.
+    ///
+    /// Structural sealing preserves source enumeration order only long enough
+    /// for the private persistent-map planner to validate and canonicalize it.
+    /// No source topology, routing hash, or cache becomes Fragment authority.
+    HamtMap,
     /// Canonical binary value, either inline or backed by one manifest edge.
     Binary,
     /// Canonical non-byte-aligned bitstring with inline or leased storage.
@@ -156,6 +162,7 @@ impl FragmentObjectShape {
             | Self::Fun
             | Self::NativeRecord
             | Self::FlatMap
+            | Self::HamtMap
             | Self::Binary
             | Self::BitBinary
             | Self::Resource
@@ -208,17 +215,17 @@ pub(super) enum FragmentBinaryProjection<'backing> {
     },
 }
 
-/// Shape-only view of one structurally sealed flat-map carrier.
+/// Shape-only view of one structurally sealed flat-map or raw-HAMT carrier.
 ///
 /// Pair order and exact-key uniqueness are deliberately not certified here.
 /// The private persistent-map semantic planner validates both before Store or
 /// B5 publication.
 #[derive(Clone, Copy)]
-pub(super) struct FragmentFlatMapProjection<'backing> {
+pub(super) struct FragmentStructuralMapProjection<'backing> {
     fields: &'backing [FragmentStorageWord],
 }
 
-impl<'backing> FragmentFlatMapProjection<'backing> {
+impl<'backing> FragmentStructuralMapProjection<'backing> {
     pub(super) const fn pair_count(self) -> usize {
         self.fields.len() / 2
     }
@@ -645,6 +652,7 @@ impl PackedFragmentStartKind {
             | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -820,6 +828,7 @@ fn exact_boxed_shape_and_span(
             FragmentObjectShape::NativeRecord
         }
         ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap,
+        ObjectKind::HamtMap if payload.len() % 2 == 0 => FragmentObjectShape::HamtMap,
         ObjectKind::Binary | ObjectKind::BitBinary => {
             match fragment_binary_payload(header.kind(), payload, offset).ok()? {
                 FragmentBinaryProjection::Inline { kind, .. }
@@ -1490,7 +1499,9 @@ impl FragmentBackingV1 {
             .get(segment_index)
             .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
         match resolved.shape {
-            FragmentObjectShape::Tuple | FragmentObjectShape::FlatMap => {
+            FragmentObjectShape::Tuple
+            | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap => {
                 let header = match segment.words.get(offset).copied().and_then(|word| {
                     match word.decode().ok()? {
                         DecodedFragmentStorageWord::Header(header)
@@ -1498,6 +1509,7 @@ impl FragmentBackingV1 {
                                 (resolved.shape, header.kind()),
                                 (FragmentObjectShape::Tuple, ObjectKind::Tuple)
                                     | (FragmentObjectShape::FlatMap, ObjectKind::FlatMap)
+                                    | (FragmentObjectShape::HamtMap, ObjectKind::HamtMap)
                             ) =>
                         {
                             Some(header)
@@ -1635,6 +1647,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -1645,18 +1658,21 @@ impl FragmentBackingV1 {
         }
     }
 
-    pub(super) fn flat_map_projection(
+    pub(super) fn structural_map_projection(
         &self,
         resolved: ResolvedFragmentRoot,
-    ) -> Result<FragmentFlatMapProjection<'_>, FragmentProjectionRejection> {
-        if resolved.shape() != FragmentObjectShape::FlatMap {
+    ) -> Result<FragmentStructuralMapProjection<'_>, FragmentProjectionRejection> {
+        if !matches!(
+            resolved.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
             return Err(FragmentProjectionRejection::NotTermContainer);
         }
         let fields = self.object_fields(resolved)?;
         if fields.len() % 2 != 0 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
-        Ok(FragmentFlatMapProjection { fields })
+        Ok(FragmentStructuralMapProjection { fields })
     }
 
     pub(super) fn identity_projection(
@@ -1715,6 +1731,7 @@ impl FragmentBackingV1 {
             | FragmentObjectShape::Fun
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
@@ -2950,7 +2967,9 @@ fn scan_object_layout(
             add(&mut report.cons_objects, 1)?;
             (start, 2_usize, 2_usize)
         }
-        FragmentObjectShape::Tuple | FragmentObjectShape::FlatMap => {
+        FragmentObjectShape::Tuple
+        | FragmentObjectShape::FlatMap
+        | FragmentObjectShape::HamtMap => {
             let header_word = segment
                 .words
                 .get(start)
@@ -2961,10 +2980,11 @@ fn scan_object_layout(
                 Ok(DecodedFragmentStorageWord::Header(header)) => header,
                 _ => return Err(StructuralFragmentSealRejection::MalformedWord),
             };
-            let expected_kind = if object.shape == FragmentObjectShape::Tuple {
-                ObjectKind::Tuple
-            } else {
-                ObjectKind::FlatMap
+            let expected_kind = match object.shape {
+                FragmentObjectShape::Tuple => ObjectKind::Tuple,
+                FragmentObjectShape::FlatMap => ObjectKind::FlatMap,
+                FragmentObjectShape::HamtMap => ObjectKind::HamtMap,
+                _ => unreachable!("the structural map arm is exhaustive"),
             };
             if header.kind() != expected_kind {
                 add(&mut report.unsupported_objects, 1)?;
@@ -2975,7 +2995,11 @@ fn scan_object_layout(
             }
             let field_count = usize::try_from(header.payload_words())
                 .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
-            if object.shape == FragmentObjectShape::FlatMap && field_count % 2 != 0 {
+            if matches!(
+                object.shape,
+                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+            ) && field_count % 2 != 0
+            {
                 return Err(StructuralFragmentSealRejection::MalformedWord);
             }
             let span = field_count
@@ -4069,7 +4093,7 @@ mod tests {
         let resolved = backing
             .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
             .unwrap();
-        let projection = backing.flat_map_projection(resolved).unwrap();
+        let projection = backing.structural_map_projection(resolved).unwrap();
         assert_eq!(projection.pair_count(), 2);
         assert_eq!(projection.fields(), fields.as_slice());
         assert_eq!(projection.pair(0), Some((fields[0], fields[1])));
@@ -4112,6 +4136,67 @@ mod tests {
             mismatched,
             StructuralFragmentSealRejection::UnsupportedObjectKind,
         );
+    }
+
+    #[test]
+    fn raw_hamt_map_seals_for_semantic_normalization() {
+        let proof = super::super::execution_word_proof();
+        let fields = [2_i64, 20, 1, 10].map(|value| proof.fragment_small(value).unwrap());
+        let sealed = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                std::iter::once(proof.fragment_header(ObjectKind::HamtMap, 4).unwrap())
+                    .chain(fields)
+                    .collect(),
+                vec![object(&proof, 0, FragmentObjectShape::HamtMap)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .expect("a raw HAMT source must seal before semantic normalization");
+        assert_eq!(sealed.report().objects_indexed, 1);
+
+        let odd = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                vec![
+                    proof.fragment_header(ObjectKind::HamtMap, 3).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(10).unwrap(),
+                    proof.fragment_small(2).unwrap(),
+                ],
+                vec![object(&proof, 0, FragmentObjectShape::HamtMap)],
+                0,
+            )],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        );
+        assert_rejection(odd, StructuralFragmentSealRejection::MalformedWord);
+
+        for (kind, shape) in [
+            (ObjectKind::FlatMap, FragmentObjectShape::HamtMap),
+            (ObjectKind::HamtMap, FragmentObjectShape::FlatMap),
+        ] {
+            let mismatched = candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    vec![proof.fragment_header(kind, 0).unwrap()],
+                    vec![object(&proof, 0, shape)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            );
+            assert_rejection(
+                mismatched,
+                StructuralFragmentSealRejection::UnsupportedObjectKind,
+            );
+        }
     }
 
     #[test]

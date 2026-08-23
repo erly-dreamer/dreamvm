@@ -290,12 +290,12 @@ ordered values. Only those final values are term-bearing children. Seal resolves
 every Atom in tuple, cons, and NativeRecord value ranges through the canonical
 registry without interning; it separately resolves NativeRecord module, name,
 and field-name metadata without treating that metadata as graph edges. A
-structurally sealed flat map has an even field count and preserves its exact
-alternating `key, value` physical pairs. Structural seal proves only shape and
-graph closure: it neither asserts semantic key order nor accepts duplicate keys
-as canonical. Consumer validation supplies those laws. Every other
-`ObjectKind`, including raw `HamtMap` topology, remains inadmissible until its
-exact immutable layout or normalization boundary is implemented.
+structurally sealed flat map or raw `HamtMap` pair carrier has an even field
+count and preserves its exact alternating `key, value` enumeration. Structural
+seal proves only shape and graph closure: it neither asserts semantic key order
+nor accepts duplicate keys as canonical. Consumer validation supplies those
+laws. The raw carrier represents no source HAMT nodes, routing hashes, cache,
+or allocation policy.
 
 The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
 temporary-memory use, and copies or swizzles zero payload words. Candidate
@@ -599,10 +599,10 @@ traversal law rather than a second binary-only graph walker.
 
 The exhaustive family table now admits the private resource, MagicRef, and Fun
 descriptors, binary windows over private immutable Ordinary, NativeResource,
-frozen Writable, and Repacked owners, plus match contexts, while retaining an
-exact dependency rejection for complete HAMT family semantics. A dedicated
-private input can already install the physical HAMT record, but the broad HAMT
-family remains deferred until its remaining semantic adapters close. The
+frozen Writable, and Repacked owners, match contexts, and sealed raw `HamtMap`
+pair carriers. Fragment flat-map and raw-HAMT enumerations both normalize to
+the canonical `ResidentFlatMapDescriptor`; the detached physical
+`HamtDescriptor` remains the separate Store owner. The
 admitted transaction validates every root and interior reference, rewrites
 mixed cycles and DAG aliases from replacement provenance without recursive
 traversal, preserves the three clocks and descriptor generations, and commits
@@ -677,8 +677,9 @@ universe. `PortableImmediate` admits only canonical i61 integers, canonical
 Fragment-backed `PersistentRoot` can be minted only by consuming one complete
 `SharedFragmentRootGroup` and selecting one semantic root. A separate private
 constructor consumes one same-VM Store into an opaque direct nested-map root;
-the Fragment arm may contain structurally sealed flat maps at any admitted
-depth. Store admission binds roots to one exact `VmIdentityDomain`, requires
+the Fragment arm may contain structurally sealed flat-map and topology-neutral
+raw-HAMT pair carriers at any admitted depth. Store admission binds roots to one
+exact `VmIdentityDomain`, requires
 sole Fragment-backing ownership where
 applicable, and rejects one backing shared by independently replaceable key and
 value units before publication. The shared private 16-way OTP-shaped HAMT
@@ -736,7 +737,7 @@ charge twice. Build, relocation, and collection fault matrices,
 strict-provenance Miri, randomized alias schedules, Fragment final-drop probes,
 optimized tests, and UI evidence cover this physical join.
 No `ProcessHeap`, mailbox, 5c attachment, public constructor, current-`Term`
-production adapter, or unrestricted HAMT family consumes it.
+production adapter, or production `HamtMapStorage` adapter consumes it.
 
 Strict-provenance Miri covers the new Fragment, store, path-copy, observation,
 rollback, and teardown paths. The test-only current-`Term` adapter runs in the
@@ -749,9 +750,10 @@ The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
 bignums, exact finite-float bits, canonical atoms, same-VM local identities,
 legacy resources, binaries, bit binaries, nil, tuples, native records, and cons
-cells, plus structurally sealed Fragment flat maps and direct same-VM nested
-Stores at map rank. One map engine discovers both representations at every
-admitted graph depth, prepares each sorted key schedule once, and applies size,
+cells, plus structurally sealed Fragment flat-map and raw-HAMT pair carriers
+and direct same-VM nested Stores at map rank. One map engine discovers all
+three representations at every admitted graph depth, prepares each sorted key
+schedule once, and applies size,
 every key, then every value order without recursively calling whole-Store
 comparison or hash. Fragment physical pair order is never semantic authority.
 Operation-scoped Store and Fragment edge clones, ownerless schedules, and every
@@ -810,10 +812,11 @@ during complete semantic validation before hashing, comparison, or
 publication, and foreign-VM roots reject before semantic work. Legacy Resource
 and MagicRef Fragment
 construction remains test-only and inactive; production Resource and MagicRef
-holders and root integration remain open. Raw Fragment `HamtMap` normalization,
-production current-`Term` and scoped-execution adapters, public and production
-observable ordering, retained-lifecycle flat-map input, public hashes, and
-cross-VM rebuilding remain open.
+holders and root integration remain open. The production `HamtMapStorage`
+source-node adapter and holder cutover, production current-`Term` and
+scoped-execution adapters, public and production observable ordering,
+retained-lifecycle map input, public hashes, and cross-VM rebuilding remain
+open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 

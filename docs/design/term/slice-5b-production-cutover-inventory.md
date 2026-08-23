@@ -291,7 +291,7 @@ Slice 4 and Slice 5a are necessary but insufficient:
   exact admitted-universe ordering plus detached transient accounting. The
   pinned OTP 29 size, key, then value operator law is preserved without
   claiming OTP exact-mode `cmp_term/2`'s flat-map atom-index shortcut. Public
-  comparison, arithmetic ordering, raw Fragment HAMT normalization,
+  comparison, arithmetic ordering, the production `HamtMapStorage` adapter,
   retained-lifecycle flat-map input, ETF, production map holders, and cross-VM
   rebuilding remain open.
   The Resource Fragment source remains test-only and inactive; production
@@ -334,7 +334,7 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range; structurally sealed Fragment flat maps copy to canonical-at-build resident children through the shared semantic schedule, while private local and external dormant Funs copy complete value metadata and ordered environments into a value-only resident descriptor |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat maps, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative representation-neutral map engine, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation; raw Fragment HAMT normalization remains deferred |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative representation-neutral map engine, canonical B5 resident-map rebuilding, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation; production `HamtMapStorage` source-node admission remains open |
 | Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 

@@ -5,10 +5,10 @@
 //! sealed local Fragment roots for tuples, native records, cons cells, finite
 //! floats, canonical bignums, legacy resources, ordinary VM-local identities,
 //! manifest-joined local MagicRef numeric shells, and validated binary or bit
-//! binary windows from one exact VM. Structurally sealed Fragment flat maps use
-//! the same representation-neutral iterative map engine at any admitted graph
-//! depth. A consuming same-VM constructor separately admits a direct nested
-//! Store root. Raw Fragment HAMT topology remains a typed normalization gap.
+//! binary windows from one exact VM. Structurally sealed Fragment flat-map and
+//! raw-HAMT pair enumerations use the same representation-neutral iterative map
+//! engine at any admitted graph depth. A consuming same-VM constructor
+//! separately admits a direct nested Store root.
 //! Immutable HAMT nodes path-copy across versions while each compound key or
 //! value retains an independently retireable Fragment cohort or nested Store
 //! edge.
@@ -76,9 +76,10 @@ impl FixedMapKeyState {
 /// universe explicit without depending on the temporary legacy family bridge.
 /// `MagicRef` names the real term family; the live manifest projection still
 /// rejects external identity provenance during complete semantic validation,
-/// before hashing, comparison, or publication. Flat maps use one structurally
-/// sealed Fragment carrier. Raw Fragment HAMT topology is not admitted; a
-/// future source adapter may erase that topology during rebuild.
+/// before hashing, comparison, or publication. Flat-map and raw-HAMT pair
+/// enumerations use structurally sealed Fragment carriers. One semantic
+/// schedule erases their enumeration and insertion order during rebuild; no
+/// source HAMT topology is represented or retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapTermFamily {
     Small,
@@ -139,7 +140,6 @@ enum PersistentMapFamilyAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistentMapDeferredFamily {
     InternalSentinel,
-    HamtMapNormalization,
     MatchCursorLease,
 }
 
@@ -154,7 +154,8 @@ const fn persistent_map_family_admission(
         | PersistentMapTermFamily::Fun
         | PersistentMapTermFamily::Tuple
         | PersistentMapTermFamily::NativeRecord
-        | PersistentMapTermFamily::FlatMap => PersistentMapFamilyAdmission::FragmentCompound,
+        | PersistentMapTermFamily::FlatMap
+        | PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::FragmentCompound,
         PersistentMapTermFamily::NonValue => {
             PersistentMapFamilyAdmission::Rejected(PersistentMapDeferredFamily::InternalSentinel)
         }
@@ -165,9 +166,6 @@ const fn persistent_map_family_admission(
         | PersistentMapTermFamily::MagicRef
         | PersistentMapTermFamily::Port
         | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar,
-        PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::Rejected(
-            PersistentMapDeferredFamily::HamtMapNormalization,
-        ),
         PersistentMapTermFamily::Binary | PersistentMapTermFamily::BitBinary => {
             PersistentMapFamilyAdmission::FragmentScalar
         }
@@ -1436,7 +1434,7 @@ impl CanonicalFragmentMapSchedule {
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         owner
             .fragment_backing()?
-            .flat_map_projection(object)?
+            .structural_map_projection(object)?
             .pair(physical)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
@@ -1547,7 +1545,10 @@ where
         &self,
         object: ResolvedFragmentRoot,
     ) -> Result<SemanticValue<'_, FragmentPlanObject>, PersistentMapRejection> {
-        if object.shape() == FragmentObjectShape::FlatMap {
+        if matches!(
+            object.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
             return self
                 .plan
                 .map_index(object)
@@ -1601,7 +1602,9 @@ where
                     SemanticBinary::Fragment(view),
                 )))
             }
-            FragmentObjectShape::FlatMap => unreachable!("flat map returned above"),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                unreachable!("map returned above")
+            }
         }
     }
 
@@ -1744,7 +1747,7 @@ where
                 let pair = self
                     .owner
                     .fragment_backing()?
-                    .flat_map_projection(object)?
+                    .structural_map_projection(object)?
                     .pair(physical_pair)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 self.word_value(if side == 0 { pair.0 } else { pair.1 })
@@ -1926,7 +1929,10 @@ impl<'source> PreparedSemanticSource<'source> {
         owner: SemanticFragmentOwnerLocus,
         object: ResolvedFragmentRoot,
     ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
-        if object.shape() == FragmentObjectShape::FlatMap {
+        if matches!(
+            object.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
             let map = self
                 .fragment_plan(owner)?
                 .map_index(object)
@@ -1985,7 +1991,9 @@ impl<'source> PreparedSemanticSource<'source> {
                     SemanticBinary::Fragment(view),
                 )))
             }
-            FragmentObjectShape::FlatMap => unreachable!("flat map returned above"),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                unreachable!("map returned above")
+            }
         }
     }
 
@@ -2350,7 +2358,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
                     SemanticBinary::Fragment(view),
                 )))
             }
-            FragmentObjectShape::FlatMap => Err(PersistentMapRejection::InvalidFragmentProjection),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
         }
     }
 }
@@ -2395,7 +2405,8 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::Resource
             | FragmentObjectShape::MagicRef
-            | FragmentObjectShape::FlatMap => {
+            | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap => {
                 Err(PersistentMapRejection::InvalidFragmentProjection)
             }
         }
@@ -5814,7 +5825,10 @@ fn register_fragment_map(
     indices: &mut SemanticTable<ResolvedFragmentRoot, usize>,
     object: ResolvedFragmentRoot,
 ) -> Result<usize, PersistentMapRejection> {
-    if object.shape() != FragmentObjectShape::FlatMap {
+    if !matches!(
+        object.shape(),
+        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+    ) {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
     if let Some(index) = indices.get(&object).copied() {
@@ -5846,7 +5860,9 @@ fn fragment_object_field_count(
         FragmentObjectShape::NativeRecord => {
             Ok(backing.native_record_projection(object)?.field_count())
         }
-        FragmentObjectShape::FlatMap => Ok(backing.flat_map_projection(object)?.fields().len()),
+        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+            Ok(backing.structural_map_projection(object)?.fields().len())
+        }
         FragmentObjectShape::Float
         | FragmentObjectShape::BigInt
         | FragmentObjectShape::Ref
@@ -6117,7 +6133,10 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         }
         reserve_semantic_table(&mut visit_states, 1, "Fragment map discovery visits")?;
         visit_states.insert(root, NestedVisitState::Visiting);
-        if root.shape() == FragmentObjectShape::FlatMap {
+        if matches!(
+            root.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
             register_fragment_map(&mut maps, &mut map_indices, root)?;
         }
         reserve_semantic_vec(&mut dfs, 1, false, "Fragment map discovery stack")?;
@@ -6142,7 +6161,10 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                                     "Fragment map discovery visits",
                                 )?;
                                 visit_states.insert(child, NestedVisitState::Visiting);
-                                if child.shape() == FragmentObjectShape::FlatMap {
+                                if matches!(
+                                    child.shape(),
+                                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                                ) {
                                     register_fragment_map(&mut maps, &mut map_indices, child)?;
                                 }
                                 reserve_semantic_vec(
@@ -6188,7 +6210,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
     let mut pair_total = 0_usize;
     let mut maximum_pair_count = 0_usize;
     for &object in &maps {
-        let pair_count = backing.flat_map_projection(object)?.pair_count();
+        let pair_count = backing.structural_map_projection(object)?.pair_count();
         let field_count = pair_count
             .checked_mul(2)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -6253,7 +6275,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             &mut current,
             &mut scratch[..order.pair_count],
             |left, right| {
-                let projection = backing.flat_map_projection(plan.maps[map])?;
+                let projection = backing.structural_map_projection(plan.maps[map])?;
                 let left = projection
                     .pair(left)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
@@ -6278,7 +6300,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             },
         )?;
         for pair in current.windows(2) {
-            let projection = backing.flat_map_projection(plan.maps[map])?;
+            let projection = backing.structural_map_projection(plan.maps[map])?;
             let left = FragmentMapSemanticSource::new(
                 owner,
                 &plan,
@@ -6329,7 +6351,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         FragmentMapValidationPolicy::CopyMapKeys => {
             let mut work = SemanticWork::default();
             for map in 0..plan.maps.len() {
-                let projection = backing.flat_map_projection(plan.maps[map])?;
+                let projection = backing.structural_map_projection(plan.maps[map])?;
                 for index in 0..projection.pair_count() {
                     let key = projection
                         .pair(index)
@@ -9524,11 +9546,28 @@ mod tests {
         }
 
         fn flat_map_of_small_pairs(&self, pairs: &[(i64, i64)]) -> (PersistentRoot, Weak<()>) {
+            self.structural_map_of_small_pairs(FragmentObjectShape::FlatMap, pairs)
+        }
+
+        fn hamt_map_of_small_pairs(&self, pairs: &[(i64, i64)]) -> (PersistentRoot, Weak<()>) {
+            self.structural_map_of_small_pairs(FragmentObjectShape::HamtMap, pairs)
+        }
+
+        fn structural_map_of_small_pairs(
+            &self,
+            shape: FragmentObjectShape,
+            pairs: &[(i64, i64)],
+        ) -> (PersistentRoot, Weak<()>) {
             let proof = execution_word_proof();
             let field_count = pairs.len().checked_mul(2).unwrap();
+            let kind = match shape {
+                FragmentObjectShape::FlatMap => ObjectKind::FlatMap,
+                FragmentObjectShape::HamtMap => ObjectKind::HamtMap,
+                _ => panic!("structural map fixture requires a map shape"),
+            };
             let mut words = vec![
                 proof
-                    .fragment_header(ObjectKind::FlatMap, u64::try_from(field_count).unwrap())
+                    .fragment_header(kind, u64::try_from(field_count).unwrap())
                     .unwrap(),
             ];
             for (key, value) in pairs {
@@ -9537,10 +9576,7 @@ mod tests {
             }
             self.root(
                 words,
-                vec![proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
-                    FragmentObjectShape::FlatMap,
-                )],
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
                 FragmentRootShape::Boxed,
             )
         }
@@ -9738,8 +9774,17 @@ mod tests {
             )
         }
 
-        fn nested_flat_map_chain(&self, depth: usize) -> (PersistentRoot, Weak<()>) {
+        fn nested_structural_map_chain(
+            &self,
+            shape: FragmentObjectShape,
+            depth: usize,
+        ) -> (PersistentRoot, Weak<()>) {
             assert!(depth > 0);
+            let kind = match shape {
+                FragmentObjectShape::FlatMap => ObjectKind::FlatMap,
+                FragmentObjectShape::HamtMap => ObjectKind::HamtMap,
+                _ => panic!("nested structural-map fixture requires a map shape"),
+            };
             let proof = execution_word_proof();
             let segment = SegmentId::new(1).unwrap();
             let mut words = Vec::with_capacity(depth * 3);
@@ -9748,9 +9793,9 @@ mod tests {
                 let offset = index * 3;
                 starts.push(proof.fragment_object_start(
                     WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
-                    FragmentObjectShape::FlatMap,
+                    shape,
                 ));
-                words.push(proof.fragment_header(ObjectKind::FlatMap, 2).unwrap());
+                words.push(proof.fragment_header(kind, 2).unwrap());
                 words.push(proof.fragment_small(0).unwrap());
                 if index + 1 == depth {
                     words.push(proof.fragment_small(91).unwrap());
@@ -10710,14 +10755,14 @@ mod tests {
                     PersistentMapFamilyAdmission::FragmentCompound
                 ))
                 .count(),
-            4
+            6
         );
         assert_eq!(
             admitted
                 .iter()
                 .filter(|admission| matches!(admission, PersistentMapFamilyAdmission::Rejected(_)))
                 .count(),
-            4
+            2
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::BigInt),
@@ -10743,16 +10788,17 @@ mod tests {
                 PersistentMapTermFamily::Atom,
                 PersistentMapTermFamily::Nil,
                 PersistentMapTermFamily::Cons,
-                PersistentMapTermFamily::Fun,
                 PersistentMapTermFamily::BigInt,
                 PersistentMapTermFamily::Float,
                 PersistentMapTermFamily::Ref,
                 PersistentMapTermFamily::MagicRef,
+                PersistentMapTermFamily::Fun,
                 PersistentMapTermFamily::Port,
                 PersistentMapTermFamily::Resource,
                 PersistentMapTermFamily::Pid,
                 PersistentMapTermFamily::Tuple,
                 PersistentMapTermFamily::FlatMap,
+                PersistentMapTermFamily::HamtMap,
                 PersistentMapTermFamily::Binary,
                 PersistentMapTermFamily::BitBinary,
                 PersistentMapTermFamily::NativeRecord,
@@ -10772,9 +10818,7 @@ mod tests {
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::HamtMap),
-            PersistentMapFamilyAdmission::Rejected(
-                PersistentMapDeferredFamily::HamtMapNormalization
-            )
+            PersistentMapFamilyAdmission::FragmentCompound
         );
         assert_eq!(
             persistent_map_family_admission(PersistentMapTermFamily::NativeRecord),
@@ -15885,15 +15929,106 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_fragment_hamt_erases_source_order_and_matches_store_and_current_term() {
+        let domains = TestDomains::new();
+        let hamt_pairs = (0..40_i64)
+            .rev()
+            .map(|key| (key, key * 10))
+            .collect::<Vec<_>>();
+        let flat_pairs = (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>();
+        let (hamt, hamt_probe) = domains.hamt_map_of_small_pairs(&hamt_pairs);
+        let (flat, flat_probe) = domains.flat_map_of_small_pairs(&flat_pairs);
+        let direct = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            flat_pairs
+                .iter()
+                .map(|(key, value)| (small(*key), small(*value)))
+                .collect(),
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let collision = forced_collision_store(
+            &domains.vm,
+            flat_pairs
+                .iter()
+                .map(|(key, value)| (small(*key), small(*value)))
+                .collect(),
+        )
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let current_hamt = Term::map_from_pairs(
+            hamt_pairs
+                .iter()
+                .map(|(key, value)| (Term::int(*key), Term::int(*value)))
+                .collect(),
+        );
+        let current_flat = Term::map_from_pairs(
+            flat_pairs
+                .iter()
+                .map(|(key, value)| (Term::int(*key), Term::int(*value)))
+                .collect(),
+        );
+        assert_eq!(current_hamt, current_flat);
+
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(
+            workspace.compare_roots(&hamt, &flat).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace.compare_roots(&hamt, &direct).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace.compare_roots(&hamt, &collision).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            workspace.hash_root(&FixedMapKeyState, &hamt).unwrap(),
+            workspace.hash_root(&FixedMapKeyState, &direct).unwrap()
+        );
+
+        let mut unequal_pairs = Vec::new();
+        unequal_pairs.push(flat_pairs[..39].to_vec());
+        let mut different_key = flat_pairs.clone();
+        different_key[39].0 = 100;
+        unequal_pairs.push(different_key);
+        let mut different_value = flat_pairs.clone();
+        different_value[20].1 += 1;
+        unequal_pairs.push(different_value);
+        for pairs in unequal_pairs {
+            let (other, probe) = domains.hamt_map_of_small_pairs(&pairs);
+            let current_other = Term::map_from_pairs(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
+                    .collect(),
+            );
+            assert_eq!(
+                workspace.compare_roots(&hamt, &other).unwrap(),
+                current_hamt.cmp(&current_other)
+            );
+            drop(other);
+            assert!(probe.upgrade().is_none());
+        }
+        drop((hamt, flat, direct, collision));
+        assert!(hamt_probe.upgrade().is_none());
+        assert!(flat_probe.upgrade().is_none());
+    }
+
     proptest! {
         #[test]
-        fn property_fragment_flat_maps_match_direct_store_and_current_term(
+        fn property_fragment_structural_maps_match_direct_store_and_current_term(
             left_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
             right_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
             left_rotation in 0_usize..12,
             right_rotation in 0_usize..12,
             left_reverse in any::<bool>(),
             right_reverse in any::<bool>(),
+            left_hamt in any::<bool>(),
+            right_hamt in any::<bool>(),
         ) {
             let domains = TestDomains::new();
             let left_model = left_pairs.into_iter().collect::<std::collections::BTreeMap<_, _>>();
@@ -15914,8 +16049,16 @@ mod tests {
             if right_reverse {
                 right_pairs.reverse();
             }
-            let (left_fragment, left_probe) = domains.flat_map_of_small_pairs(&left_pairs);
-            let (right_fragment, right_probe) = domains.flat_map_of_small_pairs(&right_pairs);
+            let (left_fragment, left_probe) = if left_hamt {
+                domains.hamt_map_of_small_pairs(&left_pairs)
+            } else {
+                domains.flat_map_of_small_pairs(&left_pairs)
+            };
+            let (right_fragment, right_probe) = if right_hamt {
+                domains.hamt_map_of_small_pairs(&right_pairs)
+            } else {
+                domains.flat_map_of_small_pairs(&right_pairs)
+            };
             let left_direct = PersistentMapStore::from_pairs_last_wins(
                 domains.vm.clone(),
                 left_pairs
@@ -18149,7 +18292,7 @@ mod tests {
         drop(direct);
         assert!(fragment_probe.upgrade().is_none());
 
-        let (duplicate, duplicate_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (1, 20)]);
+        let (duplicate, duplicate_probe) = domains.hamt_map_of_small_pairs(&[(1, 10), (1, 20)]);
         let error = match PersistentMapStore::from_pairs_last_wins(
             domains.vm.clone(),
             vec![(duplicate, small(1))],
@@ -18319,20 +18462,42 @@ mod tests {
     }
 
     #[test]
-    fn persistent_map_fragment_map_miri_fault_replace_remove_and_retirement_matrix() {
+    fn persistent_map_fragment_hamt_miri_fault_replace_remove_and_retirement_matrix() {
         let domains = TestDomains::new();
-        let (stored_key, stored_key_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
-        let (stored_value, stored_value_probe) = domains.flat_map_of_small_pairs(&[(2, 20)]);
+        let (stored_key, stored_key_probe) = domains.hamt_map_of_small_pairs(&[(1, 10)]);
+        let (stored_value, stored_value_probe) = domains.hamt_map_of_small_pairs(&[(2, 20)]);
         let first = PersistentMapStore::from_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, stored_value)],
         )
         .unwrap();
+        let direct_key = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), small(10))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let direct_value = PersistentMapStore::from_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(2), small(20))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let (found, _) = first.scope(&domains.vm).unwrap().get(&direct_key).unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(
+            workspace
+                .compare_roots(found.unwrap().value(), &direct_value)
+                .unwrap(),
+            Ordering::Equal
+        );
         let before = first.observe().unwrap();
 
-        let (fault_key, fault_key_probe) = domains.flat_map_of_small_pairs(&[(3, 30)]);
+        let (fault_key, fault_key_probe) = domains.hamt_map_of_small_pairs(&[(3, 30)]);
         let fault_key_identity = fault_key.fragment_storage_identity().unwrap();
-        let (fault_value, fault_value_probe) = domains.flat_map_of_small_pairs(&[(4, 40)]);
+        let (fault_value, fault_value_probe) = domains.hamt_map_of_small_pairs(&[(4, 40)]);
         let fault_value_identity = fault_value.fragment_storage_identity().unwrap();
         arm_fault(PersistentMapFault::BeforeKernelMutation);
         let failure = first
@@ -18361,9 +18526,9 @@ mod tests {
         assert!(fault_key_probe.upgrade().is_none());
         assert!(fault_value_probe.upgrade().is_none());
 
-        let (replacement_key, replacement_key_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let (replacement_key, replacement_key_probe) = domains.hamt_map_of_small_pairs(&[(1, 10)]);
         let (replacement_value, replacement_value_probe) =
-            domains.flat_map_of_small_pairs(&[(5, 50)]);
+            domains.hamt_map_of_small_pairs(&[(5, 50)]);
         let second = first
             .scope(&domains.vm)
             .unwrap()
@@ -18376,7 +18541,7 @@ mod tests {
         assert!(replacement_key_probe.upgrade().is_some());
         assert!(replacement_value_probe.upgrade().is_some());
 
-        let (removal_key, removal_key_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let (removal_key, removal_key_probe) = domains.hamt_map_of_small_pairs(&[(1, 10)]);
         let removed = second
             .scope(&domains.vm)
             .unwrap()
@@ -18392,12 +18557,17 @@ mod tests {
     }
 
     #[test]
-    fn persistent_map_fragment_map_semantics_are_iterative_in_128k_debug_stack() {
+    fn persistent_map_fragment_structural_map_semantics_are_iterative_in_128k_debug_stack() {
         let domains = TestDomains::new();
         let mut observations = Vec::new();
-        for depth in [1, 10_000] {
-            let (left, left_probe) = domains.nested_flat_map_chain(depth);
-            let (right, right_probe) = domains.nested_flat_map_chain(depth);
+        for (shape, depth) in [
+            (FragmentObjectShape::FlatMap, 1),
+            (FragmentObjectShape::HamtMap, 1),
+            (FragmentObjectShape::FlatMap, 10_000),
+            (FragmentObjectShape::HamtMap, 10_000),
+        ] {
+            let (left, left_probe) = domains.nested_structural_map_chain(shape, depth);
+            let (right, right_probe) = domains.nested_structural_map_chain(shape, depth);
             let observation = std::thread::Builder::new()
                 .name(format!("persistent-map-fragment-semantics-{depth}"))
                 .stack_size(128 * 1024)
@@ -18424,8 +18594,10 @@ mod tests {
             assert!(right_probe.upgrade().is_none());
             observations.push(observation);
         }
-        assert!(observations[1].0 > observations[0].0);
-        assert!(observations[1].1 > observations[0].1);
+        assert!(observations[2].0 > observations[0].0);
+        assert!(observations[3].0 > observations[1].0);
+        assert!(observations[2].1 > observations[0].1);
+        assert!(observations[3].1 > observations[1].1);
     }
 
     #[test]

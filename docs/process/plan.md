@@ -237,8 +237,9 @@ adapter admits small integers,
 canonical atoms, nil, finite floats, canonical bignums, same-VM local
 references, ports, pids, joined local MagicRef identity, joined legacy Resource
 identity, tuples, self-describing NativeRecords, cons cells, structurally sealed
-Fragment flat maps at any admitted depth, and validated Binary/BitBinary
-windows. The Resource projection is pointer-only and adds no
+Fragment flat-map and topology-neutral raw-HAMT pair carriers at any admitted
+depth, and validated Binary/BitBinary windows. The Resource projection is
+pointer-only and adds no
 owner edge. The binary projection exposes significant bits and length without
 owner, storage, lease, recovery, or materialization authority. The MagicRef
 projection
@@ -252,7 +253,8 @@ provenance rejects during complete semantic validation before hashing,
 comparison, or publication, and foreign-VM roots reject before semantic work.
 A NativeRecord whose value reaches a deferred family rejects before
 publication, while an admitted binary descendant uses the same iterative
-semantic workspace. Direct nested Stores and Fragment flat maps share map rank,
+semantic workspace. Direct nested Stores, Fragment flat-map carriers, and
+topology-neutral raw-HAMT pair carriers share map rank,
 representation-neutral hash, exact equality, and size, all keys, then all
 values ordering. The operation discovers each immutable graph iteratively,
 prepares each key schedule once, accounts and clears transient Store and
@@ -269,8 +271,8 @@ DREAM's exact admitted-universe order without cloning roots or retaining a
 schedule. It orders size, every sorted key, then corresponding values and
 returns only an ordering plus detached transient accounting. The 64-bit root
 and direct-root entry layouts are now 40 and 88 bytes. Public comparison,
-production observable ordering, raw Fragment HAMT normalization,
-retained-lifecycle flat-map input, production map holders, ETF, public hashes,
+production observable ordering, the production `HamtMapStorage` adapter,
+retained-lifecycle map input, production map holders, ETF, public hashes,
 and cross-VM rebuilding remain open.
 The private physical B5 HAMT join now adds one exact detached store edge and
 one owner-local binary-lease generation, qualified projection, stopped
@@ -278,7 +280,7 @@ relocation, rollback, and neutral complete-manifest lease scanning. Fresh
 admission validates that fallible census before publication-marker clock
 advancement and before any raw B5 allocation attempt. Traversal-bound
 validation checks it without charge, and reachable tracing folds it once per
-descriptor. Full-family adapters and semantic HAMT admission remain open.
+descriptor. Full-family and production `HamtMapStorage` adapters remain open.
 These precursors remain unreachable from `ProcessHeap` and grant no production
 constructor.
 
@@ -300,7 +302,7 @@ Invocation continues to acquire its separate CodeServer authority only at the
 admitted runtime call route.
 
 The next C1 train closes unrestricted valid graphs, production Fun and
-Resource holders and root integration, full-HAMT semantic adapters,
+Resource holders and root integration, the production `HamtMapStorage` adapter,
 cross-owner binary transfer, production collection, five binary-vheap policy
 words, and current-main density before the direct 5b switch.
 Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may

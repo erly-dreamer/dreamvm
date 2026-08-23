@@ -422,11 +422,10 @@ and ordered field-name atoms, and the exact `0` or `1` export word. Only its
 final `N` values are graph children. Seal resolves every Atom in tuple, cons,
 and NativeRecord value ranges through the canonical registry without
 interning; it resolves NativeRecord metadata separately without treating it as
-graph edges. A flat map requires an even field count and preserves exact
-alternating physical pairs. Seal proves shape and graph closure, not semantic
-key order or uniqueness. Every other `ObjectKind`, including raw `HamtMap`
-topology, remains rejected until its exact immutable scanner or normalization
-boundary joins this contract.
+graph edges. A flat-map or raw-`HamtMap` pair carrier requires an even field
+count and preserves its exact alternating enumeration. Seal proves shape and
+graph closure, not semantic key order or uniqueness. The raw carrier represents
+no source HAMT nodes, routing hashes, cache, or allocation policy.
 
 Seal first validates the segment and object ledger, exact coverage, canonical
 words, roots, and every local target's bounds, object start, and shape. It then
@@ -775,8 +774,8 @@ identity through an opaque pointer-only projection for roots and admitted
 descendants. It creates no `ResourceRef` edge, cache, close authority, or
 materialized term. The Resource Fragment source remains test-only and inactive;
 production Resource holders and root integration remain open. HAMTs now have
-their physical B5 descriptor but still need the remaining semantic families
-and production adapters around `PersistentMapStore`. This
+their detached physical B5 descriptor and topology-neutral Fragment pair
+carrier but still need production adapters around `PersistentMapStore`. This
 is current private implementation evidence, not a production constructor,
 holder cutover, production Resource holder or root integration, or a claim of
 unrestricted fresh-input family closure. The current build path does not yet
@@ -811,8 +810,8 @@ nested-map owner edge. The sibling root module may clone only that opaque edge
 for root ownership and test its VM and storage identity; only the Store module
 may borrow the Store through that edge or mint accounted semantic-operation
 clones. The detached B5 descriptor's own Store `Arc` is separate. Fragment
-FlatMap objects may now inhabit the selected Fragment graph; raw Fragment
-HamtMap topology remains a distinct normalization gap.
+FlatMap and topology-neutral raw-HamtMap pair carriers may now inhabit the
+selected Fragment graph and share one semantic normalization schedule.
 
 The closed admitted-universe store is now implemented beside it. One exact VM
 owns an immutable map built by the shared private 16-way OTP-shaped HAMT
@@ -884,8 +883,8 @@ Faults at every reserve, semantic workspace growth, and every partial root
 clone leave the immutable store and its owners unchanged. Materialized roots
 outlive replacement, removal, and source-store retirement, then retire when
 the caller drops the result. This closes no public ordered-map surface,
-external-identity family, raw Fragment HAMT normalization, retained-lifecycle
-flat-map input, deterministic ETF path, or production holder.
+external-identity family, production `HamtMapStorage` source-node adapter,
+retained-lifecycle map input, deterministic ETF path, or production holder.
 
 The same borrowed-order authority also serves one private VM-scoped exact
 whole-Store comparator. A foreign right Store rejects before length
@@ -901,9 +900,9 @@ unavailable.
 This implements DREAM's exact admitted-universe map total order under the
 pinned OTP 29 size, sorted-keys, then values operator law. It does not expose a
 public comparator or reproduce OTP exact-mode `cmp_term/2`'s flat-map
-atom-index shortcut. Raw Fragment HAMT normalization, retained-lifecycle
-flat-map input, arithmetic ordering, ETF, formatting, public hash, and cross-VM
-rebuilding remain open.
+atom-index shortcut. The production `HamtMapStorage` adapter,
+retained-lifecycle map input, arithmetic ordering, ETF, formatting, public hash,
+and cross-VM rebuilding remain open.
 
 The 64-bit store evidence pins 40-byte roots, 88-byte direct-root entries,
 16-byte children,
@@ -941,8 +940,9 @@ its generation, while repeated descriptors preserve store aliases and
 Fragment manifests remain detached ownership rather than collector word
 slots. Record locus, owner, scope, slot generation, initialized-prefix
 rollback, and source/candidate terminal laws use the same B5 checks as every
-other cold descriptor. The B5 family table continues to reject broad HAMT
-admission until the remaining semantic adapters land.
+other cold descriptor. Raw Fragment HamtMap pair carriers instead normalize to
+`ResidentFlatMapDescriptor`; production `HamtMapStorage` admission remains
+open.
 
 The physical join keeps detached HAMT inputs separate from resident descriptor
 inputs and validates input order, exact VM provenance, and the Store's neutral
@@ -979,8 +979,8 @@ PersistentRoot::NestedMap(PersistentNestedStoreEdge)
 
 Only portable small integers, atoms, and nil use `Inline`; admitted compound or
 boxed Fragment objects use a Fragment root, while a direct nested Store uses
-the opaque `NestedMap` arm. Structurally sealed FlatMap objects use the Fragment
-arm; raw Fragment HamtMap topology still lacks a normalization carrier. A key and its
+the opaque `NestedMap` arm. Structurally sealed FlatMap and topology-neutral
+raw-HamtMap pair carriers use the Fragment arm. A key and its
 independently replaceable value cannot share one Fragment backing: retaining
 the key after an update must not retain
 the old value graph or its manifest. A multi-root Fragment is permitted only
@@ -2044,7 +2044,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Structurally sealed flat-map words copy through one semantic schedule into canonical-at-build descriptor children; detached HAMT descriptor owns `Arc<PersistentMapStore>` with immediate, Fragment including flat-map, or direct same-VM nested-Store roots | Delete the flat-map descriptor and shared `Term` keys, values, snapshots, caches, and recursive detachment when retained-lifecycle input, raw Fragment HAMT normalization, public hashes and ordering, attached reads, production holders, and cross-VM rebuilding pass |
+| `Boxed::{Map, HamtMap}` | Structurally sealed flat-map and topology-neutral raw-HAMT pair words copy through one semantic schedule into canonical-at-build descriptor children; detached HAMT descriptor owns `Arc<PersistentMapStore>` with immediate, Fragment map carriers, or direct same-VM nested-Store roots | Delete the flat-map descriptor and shared `Term` keys, values, snapshots, caches, and recursive detachment when retained-lifecycle input, the production `HamtMapStorage` source-node adapter, public hashes and ordering, attached reads, production holders, and cross-VM rebuilding pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
@@ -2255,7 +2255,7 @@ packet reruns applicable rows against this safe production oracle.
 | RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5; the rejected implementation and tournament scaffolding are deleted. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Family descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
-| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, structurally sealed Fragment flat maps in arbitrary physical pair order, mixed representation and deep compound maps, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, raw Fragment HamtMap rejection, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, Current-Term and direct-Store parity, selected-key schedule pruning and no-growth latch, bounded properties, 10K iterative Fragment-map semantics and B5 copy, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store and Fragment edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
+| Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, direct nested Store DAGs, structurally sealed Fragment flat-map and raw-HAMT pair carriers in arbitrary enumeration order, mixed representation and deep compound maps, synthetic cycle detection, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, malformed and duplicate raw-HAMT carriers, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, Current-Term and direct-Store parity, selected-key schedule pruning and no-growth latch, bounded properties, 10K iterative Fragment-map semantics and B5 copy, unspecified default iteration with a bounded cursor, ordered materialization, transitive Store/HAMT/Fragment census, 40-byte root and 88-byte entry layout, transient Store and Fragment edge accounting, structural sharing, iterative final retirement, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, any 5c-selected attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
@@ -2423,16 +2423,17 @@ work.
   resident flat-map and native-record child layouts plus the detached-only
   `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
   shells, joined local MagicRef shells, joined legacy Resource identities,
-  Binary, BitBinary, NativeRecord, structurally sealed Fragment flat maps, and
-  direct same-VM nested Stores with pinned OTP semantics and recursively rejects
+  Binary, BitBinary, NativeRecord, structurally sealed Fragment flat-map and
+  topology-neutral raw-HAMT pair carriers, and direct same-VM nested Stores with
+  pinned OTP semantics and recursively rejects
   a deferred descendant. Local MagicRefs reuse ordinary-reference
   semantics and retain
   their payload only through the Fragment manifest; the Store invokes no save
   or recovery. Resource equality uses exact Arc allocation identity and its
   private routing hash uses the strict-provenance address without retaining
-  another edge. External identities and external MagicRef provenance, raw
-  Fragment HamtMap normalization, retained-lifecycle flat-map
-  input, and public, production, or cross-VM map boundaries must close before
+  another edge. External identities and external MagicRef provenance, the
+  production `HamtMapStorage` adapter, retained-lifecycle map input, and public,
+  production, or cross-VM map boundaries must close before
   arbitrary nested values can cross.
   Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.

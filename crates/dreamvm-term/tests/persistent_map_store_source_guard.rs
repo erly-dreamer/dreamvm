@@ -125,11 +125,14 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(kernel.contains("pub(crate) struct OtpHamtMap<K, V>"));
     assert!(kernel.contains("const BITS_PER_LEVEL: u32 = 4;"));
     assert!(production.contains(
-        "| PersistentMapTermFamily::NativeRecord\n        | PersistentMapTermFamily::FlatMap => PersistentMapFamilyAdmission::FragmentCompound"
+        "| PersistentMapTermFamily::NativeRecord\n        | PersistentMapTermFamily::FlatMap\n        | PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::FragmentCompound"
     ));
-    assert!(production.contains(
-        "PersistentMapTermFamily::HamtMap => PersistentMapFamilyAdmission::Rejected(\n            PersistentMapDeferredFamily::HamtMapNormalization,"
-    ));
+    assert!(!production.contains("HamtMapNormalization"));
+    assert_eq!(
+        production.matches(".structural_map_projection(").count(),
+        7,
+        "one shared schedule and prepared semantic engine consume both structural map shapes"
+    );
     assert!(production.contains(
         "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
     ));

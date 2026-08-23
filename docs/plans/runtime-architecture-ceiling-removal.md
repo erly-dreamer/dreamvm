@@ -314,10 +314,11 @@ RegionSet convergence uses these review boundaries:
   second B5 or Fragment incident channel. The locator codes match
   `owner-descriptor-v1`;
   identity values retain their exact leases, and resident containers expose
-  every child. The table exhaustively classifies `MigrationTermFamily::ALL`
-  and returns exact dependency rejections for fun and complete HAMT semantic
-  closure. Checked nonrecursive relocation preserves mixed cycles, DAG
-  aliases, source authority, original roots, and exact record-drop prefixes.
+  every child. The table exhaustively classifies `MigrationTermFamily::ALL`;
+  dormant Fun and topology-neutral raw-HAMT pair carriers now have exact
+  resident descriptors. Checked nonrecursive relocation preserves mixed
+  cycles, DAG aliases, source authority, original roots, and exact record-drop
+  prefixes.
   This closes only the expanded typed subset, not the production holder or
   unrestricted family cut.
 - [x] Add the ordinary-binary B5 prerequisite and the reusable binary-vheap
@@ -398,11 +399,12 @@ RegionSet convergence uses these review boundaries:
   Fragment identities while counting independent manifest leases separately.
   Final nested retirement drains one safe consuming HAMT worklist without
   recursive Store drop. The 64-bit `PersistentRoot` and direct-root entry
-  layouts are 40 and 88 bytes. Structurally sealed Fragment flat maps now use
-  the same iterative map-rank engine at any admitted depth. An operation-scoped
+  layouts are 40 and 88 bytes. Structurally sealed Fragment flat-map and
+  topology-neutral raw-HAMT pair carriers now use the same iterative map-rank
+  engine at any admitted depth. An operation-scoped
   move-only Fragment edge binds one backing to one ownerless sorted schedule;
   bulk preparation retains only selected-key schedules across the no-growth
-  latch. Raw Fragment HAMT normalization remains a separate carrier gap.
+  latch. The production `HamtMapStorage` source-node adapter remains separate.
   Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
   sequence. Four fallible buffer reserves and the complete stable semantic sort
   precede the single key and value clone per row; the store retains no schedule
@@ -418,8 +420,8 @@ RegionSet convergence uses these review boundaries:
   This is DREAM's admitted-universe exact total order under the pinned OTP 29
   size, key, then value operator law, not a claim about OTP exact-mode
   `cmp_term/2`'s flat-map atom-index shortcut. Full-family production
-  adapters, public or observable ordered iteration, raw Fragment HAMT
-  normalization, retained-lifecycle flat-map input, deterministic ETF, public hashes,
+  adapters, public or observable ordered iteration, the production
+  `HamtMapStorage` adapter, retained-lifecycle map input, deterministic ETF, public hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its 16-byte record owns one store `Arc` plus one
@@ -493,9 +495,9 @@ RegionSet convergence uses these review boundaries:
   collector integration, production Fun and Resource holders and exhaustive
   root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
-  complete and structurally sealed Fragment flat maps are admitted, but raw
-  Fragment HAMT normalization, production map holders, and the other deferred
-  descendants still block valid-graph closure. Close
+  complete and structurally sealed Fragment flat-map and raw-HAMT pair carriers
+  are admitted, but the production `HamtMapStorage` adapter, production map
+  holders, and the other deferred descendants still block valid-graph closure. Close
   the binary family with cross-owner destination-lease
   minting, Fragment and message transfer, alias-sensitive introspection, and
   authoritative B5-to-`ProcessHeap` usage accounting for all five policy
