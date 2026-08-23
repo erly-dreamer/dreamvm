@@ -19,8 +19,8 @@
 //! capability. The `Attached` location below describes carrier location, not
 //! fragment sharing policy.
 //!
-//! Production telemetry is fixed-size cold-path state: twenty `AtomicU64`
-//! fields plus a saturation flag (168 bytes on the supported 64-bit target)
+//! Production telemetry is fixed-size cold-path state: twenty-two `AtomicU64`
+//! fields plus a saturation flag (184 bytes on the supported 64-bit target)
 //! per protocol domain. Acquisition, release, and owner transitions use
 //! relaxed atomics only at manifest lifecycle boundaries. Ordinary direct
 //! process-word projection performs no manifest lookup and no telemetry
@@ -55,7 +55,7 @@ std::thread_local! {
 /// Largest owner slot representable by the selected execution word.
 pub const MAX_EXTERNAL_OWNER_SLOT: u32 = (1 << 28) - 1;
 
-/// External payload family retained by one manifest lease.
+/// External owner or lease family retained by one manifest entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalLeaseKind {
     /// Refcounted binary bytes or a compatibility binary owner.
@@ -66,6 +66,8 @@ pub enum ExternalLeaseKind {
     Magic,
     /// One exact module literal generation.
     Literal,
+    /// One exact ordinary External Pid, Port, or Ref identity owner.
+    ExternalIdentity,
     /// A detached legacy owner retained during family migration.
     DetachedLegacy,
 }
@@ -237,11 +239,13 @@ struct DomainCounters {
     acquired_resource: AtomicU64,
     acquired_magic: AtomicU64,
     acquired_literal: AtomicU64,
+    acquired_external_identity: AtomicU64,
     acquired_legacy: AtomicU64,
     released_binary: AtomicU64,
     released_resource: AtomicU64,
     released_magic: AtomicU64,
     released_literal: AtomicU64,
+    released_external_identity: AtomicU64,
     released_legacy: AtomicU64,
     ownership_transitions: AtomicU64,
     aborted_builders: AtomicU64,
@@ -292,6 +296,8 @@ pub struct ManifestKindCounts {
     pub magic: u64,
     /// Exact literal-generation leases.
     pub literal: u64,
+    /// Ordinary External Pid, Port, and Ref identity leases.
+    pub external_identity: u64,
     /// Detached legacy leases.
     pub detached_legacy: u64,
 }
@@ -303,18 +309,20 @@ impl ManifestKindCounts {
             ExternalLeaseKind::Resource => &mut self.resource,
             ExternalLeaseKind::Magic => &mut self.magic,
             ExternalLeaseKind::Literal => &mut self.literal,
+            ExternalLeaseKind::ExternalIdentity => &mut self.external_identity,
             ExternalLeaseKind::DetachedLegacy => &mut self.detached_legacy,
         };
         *slot = slot.saturating_add(1);
     }
 
-    /// Return all payload families combined.
+    /// Return all owner and lease families combined.
     #[must_use]
     pub const fn total(self) -> u64 {
         self.binary
             .saturating_add(self.resource)
             .saturating_add(self.magic)
             .saturating_add(self.literal)
+            .saturating_add(self.external_identity)
             .saturating_add(self.detached_legacy)
     }
 
@@ -324,6 +332,9 @@ impl ManifestKindCounts {
             resource: self.resource.checked_sub(released.resource)?,
             magic: self.magic.checked_sub(released.magic)?,
             literal: self.literal.checked_sub(released.literal)?,
+            external_identity: self
+                .external_identity
+                .checked_sub(released.external_identity)?,
             detached_legacy: self.detached_legacy.checked_sub(released.detached_legacy)?,
         })
     }
@@ -455,6 +466,7 @@ impl ExternalManifestDomain {
             ExternalLeaseKind::Resource => &counters.acquired_resource,
             ExternalLeaseKind::Magic => &counters.acquired_magic,
             ExternalLeaseKind::Literal => &counters.acquired_literal,
+            ExternalLeaseKind::ExternalIdentity => &counters.acquired_external_identity,
             ExternalLeaseKind::DetachedLegacy => &counters.acquired_legacy,
         };
         counters.add(counter, 1);
@@ -473,6 +485,12 @@ impl ExternalManifestDomain {
         }
         if counts.literal != 0 {
             counters.add(&counters.released_literal, counts.literal);
+        }
+        if counts.external_identity != 0 {
+            counters.add(
+                &counters.released_external_identity,
+                counts.external_identity,
+            );
         }
         if counts.detached_legacy != 0 {
             counters.add(&counters.released_legacy, counts.detached_legacy);
@@ -529,6 +547,7 @@ impl ExternalManifestDomain {
                 resource: counters.acquired_resource.load(Ordering::Relaxed),
                 magic: counters.acquired_magic.load(Ordering::Relaxed),
                 literal: counters.acquired_literal.load(Ordering::Relaxed),
+                external_identity: counters.acquired_external_identity.load(Ordering::Relaxed),
                 detached_legacy: counters.acquired_legacy.load(Ordering::Relaxed),
             },
             released: ManifestKindCounts {
@@ -536,6 +555,7 @@ impl ExternalManifestDomain {
                 resource: counters.released_resource.load(Ordering::Relaxed),
                 magic: counters.released_magic.load(Ordering::Relaxed),
                 literal: counters.released_literal.load(Ordering::Relaxed),
+                external_identity: counters.released_external_identity.load(Ordering::Relaxed),
                 detached_legacy: counters.released_legacy.load(Ordering::Relaxed),
             },
             ownership_transitions: counters.ownership_transitions.load(Ordering::Relaxed),
@@ -2190,7 +2210,9 @@ mod tests {
                         drops: Arc::clone(&self.drops),
                     })))
                 }
-                ExternalLeaseKind::Literal | ExternalLeaseKind::DetachedLegacy => {
+                ExternalLeaseKind::Literal
+                | ExternalLeaseKind::ExternalIdentity
+                | ExternalLeaseKind::DetachedLegacy => {
                     panic!("term-layer proof covers binary, resource, and magic")
                 }
             }
@@ -2775,7 +2797,7 @@ mod tests {
     fn production_counter_storage_is_fixed_and_off_word_projection() {
         assert_eq!(
             std::mem::size_of::<DomainCounters>(),
-            20 * std::mem::size_of::<AtomicU64>() + 8
+            22 * std::mem::size_of::<AtomicU64>() + 8
         );
         assert_eq!(
             std::mem::size_of::<ExternalManifestDomain>(),

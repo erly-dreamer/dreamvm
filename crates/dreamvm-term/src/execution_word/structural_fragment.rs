@@ -178,6 +178,7 @@ impl FragmentObjectShape {
 
 const FRAGMENT_BINARY_INLINE_BITS_LIMIT: u64 = 512;
 const FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS: usize = 4;
+pub(super) const FRAGMENT_EXTERNAL_IDENTITY_MARKER: u64 = 1 << 60;
 pub(super) const FRAGMENT_FUN_METADATA_WORDS: usize = 14;
 
 /// Value-only view of one dormant fun carrier.
@@ -253,10 +254,18 @@ pub(super) struct FragmentMagicProjection {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct FragmentExternalIdentityProjection {
+    pub(super) kind: ObjectKind,
+    pub(super) lease_id: NonZeroU32,
+    pub(super) lease_word_offset: WordOffset,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum FragmentManifestProjection<'backing> {
     Binary(FragmentBinaryProjection<'backing>),
     Resource(FragmentResourceProjection),
     Magic(FragmentMagicProjection),
+    ExternalIdentity(FragmentExternalIdentityProjection),
 }
 
 /// Closed sign code in one immutable Fragment bignum payload.
@@ -812,15 +821,22 @@ fn exact_boxed_shape_and_span(
             .is_finite()
             .then_some(FragmentObjectShape::Float)?,
         ObjectKind::BigInt if canonical_bigint_payload(payload) => FragmentObjectShape::BigInt,
-        ObjectKind::Ref if validate_local_identity_payload(ObjectKind::Ref, payload).is_some() => {
+        ObjectKind::Ref
+            if fragment_external_identity_payload(ObjectKind::Ref, payload, offset).is_ok()
+                || validate_local_identity_payload(ObjectKind::Ref, payload).is_some() =>
+        {
             FragmentObjectShape::Ref
         }
         ObjectKind::Port
-            if validate_local_identity_payload(ObjectKind::Port, payload).is_some() =>
+            if fragment_external_identity_payload(ObjectKind::Port, payload, offset).is_ok()
+                || validate_local_identity_payload(ObjectKind::Port, payload).is_some() =>
         {
             FragmentObjectShape::Port
         }
-        ObjectKind::Pid if validate_local_identity_payload(ObjectKind::Pid, payload).is_some() => {
+        ObjectKind::Pid
+            if fragment_external_identity_payload(ObjectKind::Pid, payload, offset).is_ok()
+                || validate_local_identity_payload(ObjectKind::Pid, payload).is_some() =>
+        {
             FragmentObjectShape::Pid
         }
         ObjectKind::Fun if fragment_fun_shape(payload).is_some() => FragmentObjectShape::Fun,
@@ -850,6 +866,38 @@ fn exact_boxed_shape_and_span(
         _ => return None,
     };
     Some((shape, payload_words.checked_add(1)?))
+}
+
+fn fragment_external_identity_payload(
+    kind: ObjectKind,
+    payload: &[FragmentStorageWord],
+    object_offset: usize,
+) -> Result<FragmentExternalIdentityProjection, FragmentProjectionRejection> {
+    if !matches!(kind, ObjectKind::Ref | ObjectKind::Port | ObjectKind::Pid) {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let [marker, lease_word] = payload else {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    };
+    if marker.scalar_payload_bits() != FRAGMENT_EXTERNAL_IDENTITY_MARKER {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let raw_id = u32::try_from(lease_word.scalar_payload_bits())
+        .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+    if raw_id > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+        return Err(FragmentProjectionRejection::MalformedObject);
+    }
+    let lease_id = NonZeroU32::new(raw_id).ok_or(FragmentProjectionRejection::MalformedObject)?;
+    let lease_word_offset = u64::try_from(object_offset)
+        .ok()
+        .and_then(|offset| offset.checked_add(2))
+        .and_then(|offset| WordOffset::new(offset).ok())
+        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+    Ok(FragmentExternalIdentityProjection {
+        kind,
+        lease_id,
+        lease_word_offset,
+    })
 }
 
 fn fragment_magic_payload(
@@ -1293,7 +1341,10 @@ impl FragmentBackingV1 {
                     shape @ (FragmentObjectShape::Binary
                     | FragmentObjectShape::BitBinary
                     | FragmentObjectShape::Resource
-                    | FragmentObjectShape::MagicRef),
+                    | FragmentObjectShape::MagicRef
+                    | FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid),
                 ) = segment.exact_start_shape(offset_word)
                 else {
                     continue;
@@ -1315,6 +1366,14 @@ impl FragmentBackingV1 {
                     }
                     FragmentObjectShape::MagicRef => {
                         FragmentManifestProjection::Magic(self.magic_projection(resolved)?)
+                    }
+                    FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid => {
+                        let Some(projection) = self.external_identity_projection(resolved)? else {
+                            continue;
+                        };
+                        FragmentManifestProjection::ExternalIdentity(projection)
                     }
                     _ => unreachable!("manifest visitor is closed"),
                 };
@@ -1745,6 +1804,32 @@ impl FragmentBackingV1 {
         }
         validate_local_identity_payload(expected, payload)
             .ok_or(FragmentProjectionRejection::MalformedObject)
+    }
+
+    pub(super) fn external_identity_projection(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<FragmentExternalIdentityProjection>, FragmentProjectionRejection> {
+        let resolved = self
+            .resolve_location(resolved.location)
+            .filter(|current| current.shape == resolved.shape)
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let expected = match resolved.shape {
+            FragmentObjectShape::Ref => ObjectKind::Ref,
+            FragmentObjectShape::Port => ObjectKind::Port,
+            FragmentObjectShape::Pid => ObjectKind::Pid,
+            _ => return Err(FragmentProjectionRejection::MalformedObject),
+        };
+        let segment = self.segment_for(resolved)?;
+        let offset = usize::try_from(resolved.word_offset())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let payload = boxed_payload(segment, offset, expected)?;
+        if payload.first().map(|word| word.scalar_payload_bits())
+            != Some(FRAGMENT_EXTERNAL_IDENTITY_MARKER)
+        {
+            return Ok(None);
+        }
+        fragment_external_identity_payload(expected, payload, offset).map(Some)
     }
 
     pub(super) fn native_record_projection(
@@ -4639,7 +4724,7 @@ mod tests {
     }
 
     #[test]
-    fn local_identity_scanners_reject_every_malformed_scalar_layout() {
+    fn identity_scanners_reject_every_malformed_scalar_layout() {
         let proof = super::super::execution_word_proof();
         for payload in [vec![], vec![0; erly_symbols::REF_MAX_IDS + 1]] {
             assert_rejection(
@@ -4698,6 +4783,24 @@ mod tests {
             ),
             StructuralFragmentSealRejection::MalformedWord,
         );
+
+        for (kind, shape) in [
+            (ObjectKind::Ref, FragmentObjectShape::Ref),
+            (ObjectKind::Port, FragmentObjectShape::Port),
+            (ObjectKind::Pid, FragmentObjectShape::Pid),
+        ] {
+            for payload in [
+                vec![FRAGMENT_EXTERNAL_IDENTITY_MARKER],
+                vec![FRAGMENT_EXTERNAL_IDENTITY_MARKER, 0],
+                vec![FRAGMENT_EXTERNAL_IDENTITY_MARKER, 1_u64 << 32],
+                vec![FRAGMENT_EXTERNAL_IDENTITY_MARKER, 1, 2],
+            ] {
+                assert_rejection(
+                    local_identity_candidate(&proof, kind, shape, &payload),
+                    StructuralFragmentSealRejection::MalformedWord,
+                );
+            }
+        }
     }
 
     #[test]

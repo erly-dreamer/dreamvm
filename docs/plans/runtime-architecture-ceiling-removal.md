@@ -366,9 +366,9 @@ RegionSet convergence uses these review boundaries:
   One borrowed-header and indexed-value semantic-source seam serves the
   production `PersistentRoot` adapter and test-only current-`Term` and
   independent adapters for small, canonical boxed-bignum, exact finite-float,
-  atom, same-VM `Ref`/`Port`/`Pid`, joined local MagicRef identity, joined
-  legacy Resource identity, Binary, BitBinary, nil, tuple, NativeRecord, and
-  cons semantics.
+  atom, same-VM and manifest-joined ordinary External `Ref`/`Port`/`Pid`, joined
+  local MagicRef identity, joined legacy Resource identity, Binary, BitBinary,
+  nil, tuple, NativeRecord, dormant Fun, and cons semantics.
   Resource identity uses an opaque joined pointer-only projection with no new
   owner edge or close authority. Local MagicRef identity uses a copied
   numeric-only projection and retains its payload only through the existing
@@ -379,21 +379,24 @@ RegionSet convergence uses these review boundaries:
   compare high to
   low, ports compare by id, and pids compare serial then id; those numeric
   shells remain stable across distribution activation and terminalization.
-  Records follow pinned OTP 29 module, name, export, arity, all-field-names,
+  Ordinary External identities borrow their exact canonical node, creation,
+  and numeric metadata from a same-locus Fragment-manifest owner. Records follow
+  pinned OTP 29 module, name, export, arity, all-field-names,
   then all-values order; only values enter the iterative DAG walk. It rejects
   foreign-VM roots, non-i61 values exposed
   through a small arm, i61 values exposed through a boxed bignum arm, nonfinite
   floats, and a deferred record descendant before equality or publication.
-  Ordinary external identity provenance remains unrepresentable. External
-  MagicRef provenance rejects during complete semantic validation before
+  External MagicRef provenance rejects during complete semantic validation before
   hashing, comparison, or publication. The Resource and MagicRef Fragment
   sources remain test-only and inactive; production Resource and MagicRef
   holders and root integration remain open.
   A root-only consuming constructor admits an opaque direct same-VM Store as a
   nested map. One iterative operation-scoped engine discovers each immutable
-  Store DAG, prepares sorted key schedules once, and supplies map-rank routing,
-  exact equality, and size, every key, then every value order without recursive
-  whole-Store calls. It accounts and clears transient Store edges and reserves
+  Store DAG, prepares each transient key schedule once, and supplies
+  representation-independent map-rank routing, exact equality, and size without
+  recursive whole-Store calls. Each immutable Store version owns one order
+  lineage: Flat versions retain physical ordinals while HAMT versions derive
+  current semantic order. It accounts and clears transient Store edges and reserves
   the complete two-key graph union before bulk semantic growth is disabled.
   One transitive census deduplicates Store, physical HAMT allocation, and
   Fragment identities while counting independent manifest leases separately.
@@ -406,22 +409,24 @@ RegionSet convergence uses these review boundaries:
   bulk preparation retains only selected-key schedules across the no-growth
   latch. The production `HamtMapStorage` source-node adapter remains separate.
   Its VM-bound scope also materializes one caller-owned BEAM-key-ordered root
-  sequence. Four fallible buffer reserves and the complete stable semantic sort
-  precede the single key and value clone per row; the store retains no schedule
-  or cache. Retained 24-byte vector control, row payload and root edges,
+  sequence. Fallible buffer reserves and any dynamic semantic sort precede the
+  single key and value clone per row; Flat lineage requires no sort. The Store
+  retains no transient schedule or cache beyond its typed representation
+  lineage. Retained 24-byte vector control, row payload and root edges,
   transient sort and semantic workspace, clone operations, and unavailable
   allocator, bucket, and RSS axes are reported separately. Pinned OTP behavior,
   properties, faults, strict-provenance Miri, layout, ownership, and truthful
   scratch observations cover the private precursor. The same borrowed-order
   authority implements one private scope-bound exact whole-Store comparator.
   It rejects foreign Stores before length observation, compares unequal sizes
-  without allocation, compares all sorted keys before values, clones no roots
-  or owners, and reports five transient vector capacities plus semantic work.
+  without allocation, compares all representation-owned keys before values,
+  clones no roots or owners, and reports five transient vector capacities plus
+  semantic work.
   This is DREAM's admitted-universe exact total order under the pinned OTP 29
   size, key, then value operator law, not a claim about OTP exact-mode
   `cmp_term/2`'s flat-map atom-index shortcut. Full-family production
   adapters, public or observable ordered iteration, the production
-  `HamtMapStorage` adapter, retained-lifecycle map input, deterministic ETF, public hashes,
+  `HamtMapStorage` adapter, production retained-map input, deterministic ETF, public hashes,
   cross-VM rebuilding, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [x] Join `PersistentMapStore` to the private B5 owner with the exact detached
   `0x8b` `HamtDescriptor`. Its 16-byte record owns one store `Arc` plus one

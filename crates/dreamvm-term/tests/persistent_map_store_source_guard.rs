@@ -81,6 +81,14 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "fn prepare_unreported_canonical_fragment_map_schedule(",
         "fn prepare_nested_maps(",
         "OtpHamtConsumingVisitor",
+        "order_lineage: PersistentMapOrderLineage",
+        "enum PersistentMapOrderLineage",
+        "Flat(Vec<usize>)",
+        "HamtDynamic",
+        "enum PersistentMapSourceOrder",
+        "fn prepare_put_lineage(",
+        "fn prepare_remove_lineage(",
+        "fn finish_lineage_mutation(",
     ] {
         assert!(
             production.contains(required),
@@ -93,6 +101,85 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             .count(),
         1,
         "the store has one physical HAMT owner"
+    );
+    assert_eq!(
+        production
+            .matches("order_lineage: PersistentMapOrderLineage")
+            .count(),
+        1,
+        "each immutable Store version owns one representation lineage"
+    );
+    let order_lineage = production
+        .split_once("enum PersistentMapOrderLineage {")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once(
+                "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum PersistentMapSourceOrder",
+            )
+            .map(|(body, _)| body)
+        })
+        .expect("one private Store order-lineage declaration");
+    for forbidden in [
+        "PersistentRoot",
+        "PersistentNestedStoreEdge",
+        "SharedFragmentRoot",
+        "Fragment",
+        "OtpHamtMap",
+        "Arc<",
+        "Weak<",
+        "HashMap<",
+        "ExternalNodeLease",
+        "impl Clone",
+        "cache",
+    ] {
+        assert!(
+            !order_lineage.contains(forbidden),
+            "the ownerless order lineage must not retain {forbidden}"
+        );
+    }
+    assert!(!production.contains("#[derive(Clone)]\nenum PersistentMapOrderLineage"));
+    assert!(!production.contains("impl Clone for PersistentMapOrderLineage"));
+    assert_eq!(
+        production.matches("PersistentMapSourceOrder::Flat").count(),
+        3
+    );
+    assert_eq!(
+        production
+            .matches("PersistentMapSourceOrder::HamtDynamic")
+            .count(),
+        6
+    );
+    assert_eq!(
+        production
+            .matches("core::ptr::from_ref(entry).addr()")
+            .count(),
+        5,
+        "transient entry addresses stay confined to point-lineage preparation and rebinding"
+    );
+    assert_eq!(
+        production.matches("lineage_reserve_attempt(").count(),
+        5,
+        "all retained-lineage allocations retain deterministic rollback seams"
+    );
+    assert_eq!(production.matches("fn lineage_reserve_attempt(").count(), 1);
+    assert_eq!(
+        production
+            .matches("lineage_reserve_attempt(stage)?;")
+            .count(),
+        2,
+        "version-copy and point-transition lineage reserves share the injected boundary"
+    );
+    assert_eq!(
+        production
+            .matches("lineage_reserve_attempt(\"persistent bulk order-lineage entry references\")")
+            .count(),
+        1
+    );
+    assert_eq!(
+        production
+            .matches("lineage_reserve_attempt(\"persistent bulk order-lineage ordinals\")")
+            .count(),
+        1
     );
 
     for forbidden in [
@@ -161,6 +248,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "pub(super) fn joined_resource_identity(",
         "pub(super) fn joined_binary_semantic_view(",
         "pub(super) fn joined_local_magic_identity(",
+        "pub(super) fn joined_external_identity_semantic(",
     ] {
         assert!(
             fragment_edge.contains(required),
@@ -229,6 +317,39 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         1,
         "only the Store trait bridge may borrow a backing through the opaque edge"
     );
+
+    let external_semantics = production
+        .split_once("fn compare_external_numeric(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("enum SemanticScalar").map(|(body, _)| body))
+        .expect("one ordinary External identity semantic kernel");
+    for required in [
+        ".with_parts(",
+        ".with_local_node_creation(",
+        "JoinedFragmentExternalIdentityNumericRef::Ref",
+        "JoinedFragmentExternalIdentityNumericRef::Port",
+        "JoinedFragmentExternalIdentityNumericRef::Pid",
+    ] {
+        assert!(external_semantics.contains(required));
+    }
+    for forbidden in [
+        "ExternalNodeLease",
+        "Ref::external",
+        "Port::external",
+        "Pid::external",
+        "external_with_lease",
+        "clone_exact",
+        "to_erly",
+        "materialize",
+        "cache",
+    ] {
+        assert!(
+            !external_semantics.contains(forbidden),
+            "Store semantics must not acquire External identity authority {forbidden}"
+        );
+    }
+    assert_eq!(production.matches(".with_parts(").count(), 4);
+    assert_eq!(production.matches(".with_local_node_creation(").count(), 1);
 
     let fragment_schedule = production
         .split_once("pub(super) struct CanonicalFragmentMapSchedule {")
@@ -362,9 +483,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     let joined_local_magic = lifecycle
         .split_once("pub(super) struct JoinedFragmentLocalMagicIdentity")
         .map(|(_, tail)| tail)
-        .and_then(|tail| {
-            tail.split_once("pub(super) enum JoinedFragmentLocalMagicIdentityRejection")
-        })
+        .and_then(|tail| tail.split_once("/// Borrowed scalar shell of one exact"))
         .map(|(identity, _)| identity)
         .expect("one opaque joined local Magic identity definition");
     assert!(joined_local_magic.contains("payload: ValidatedLocalIdentityPayload"));

@@ -26,8 +26,9 @@ use erly_symbols::Atom;
 
 use super::fragment_lifecycle::{
     FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinarySemanticView,
-    JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
-    JoinedFragmentResourceIdentity, RootResolutionRejection,
+    JoinedFragmentExternalIdentitySemantic, JoinedFragmentLocalMagicIdentity,
+    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
+    RootResolutionRejection,
 };
 use super::persistent_map_store::PersistentNestedStoreEdge;
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
@@ -284,6 +285,13 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
         self.owner.joined_local_magic_identity(resolved)
+    }
+
+    pub(super) fn joined_external_identity_semantic(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        self.owner.joined_external_identity_semantic(resolved)
     }
 }
 
@@ -564,6 +572,20 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.joined_local_magic_identity(resolved)),
+            PersistentRootRepr::NestedMap(_) => None,
+        }
+    }
+
+    pub(super) fn joined_external_identity_semantic(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Option<Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection>>
+    {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => {
+                Some(root.joined_external_identity_semantic(resolved))
+            }
             PersistentRootRepr::NestedMap(_) => None,
         }
     }

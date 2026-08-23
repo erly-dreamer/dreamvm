@@ -2,10 +2,11 @@
 //!
 //! This module is a private production precursor. It owns no process word and
 //! exposes no runtime facade. The store admits only portable immediates and
-//! sealed local Fragment roots for tuples, native records, cons cells, finite
-//! floats, canonical bignums, legacy resources, ordinary VM-local identities,
-//! manifest-joined local MagicRef numeric shells, and validated binary or bit
-//! binary windows from one exact VM. Structurally sealed Fragment flat-map and
+//! sealed local Fragment roots for tuples, native records, dormant Fun values,
+//! cons cells, finite floats, canonical bignums, legacy resources, ordinary
+//! VM-local and manifest-joined External identities, manifest-joined local
+//! MagicRef numeric shells, and validated binary or bit binary windows from one
+//! exact VM. Structurally sealed Fragment flat-map and
 //! raw-HAMT pair enumerations use the same representation-neutral iterative map
 //! engine at any admitted graph depth. A consuming same-VM constructor
 //! separately admits a direct nested Store root.
@@ -43,6 +44,7 @@ use crate::vm_identity::ValidatedLocalIdentityPayload;
 
 use super::fragment_lifecycle::{
     FragmentHeapCopySource, JoinedFragmentBinarySemanticView,
+    JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
     RootResolutionRejection,
 };
@@ -373,6 +375,9 @@ std::thread_local! {
     static SEMANTIC_RESERVE_FAULT: Cell<(Option<usize>, usize)> = const {
         Cell::new((None, 0))
     };
+    static LINEAGE_RESERVE_FAULT: Cell<(Option<usize>, usize)> = const {
+        Cell::new((None, 0))
+    };
     static FORCE_BULK_SEMANTIC_CONTRACT: Cell<bool> = const { Cell::new(false) };
     static PAIR_LATCH_RESERVE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -396,6 +401,38 @@ pub(super) fn clear_semantic_reserve_fault() -> (bool, usize) {
     SEMANTIC_RESERVE_FAULT.with(|control| {
         let (armed, attempts) = control.replace((None, 0));
         (armed.is_some(), attempts)
+    })
+}
+
+#[cfg(test)]
+fn arm_lineage_reserve_fault(ordinal: usize) {
+    LINEAGE_RESERVE_FAULT.with(|control| {
+        assert!(control.replace((Some(ordinal), 0)).0.is_none());
+    });
+}
+
+#[cfg(test)]
+fn clear_lineage_reserve_fault() -> (bool, usize) {
+    LINEAGE_RESERVE_FAULT.with(|control| {
+        let (armed, attempts) = control.replace((None, 0));
+        (armed.is_some(), attempts)
+    })
+}
+
+#[cfg(test)]
+fn lineage_reserve_attempt(stage: &'static str) -> Result<(), PersistentMapRejection> {
+    LINEAGE_RESERVE_FAULT.with(|control| {
+        let (armed, ordinal) = control.get();
+        let next = ordinal
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if armed == Some(ordinal) {
+            control.set((None, next));
+            Err(PersistentMapRejection::Storage { stage })
+        } else {
+            control.set((armed, next));
+            Ok(())
+        }
     })
 }
 
@@ -951,12 +988,191 @@ impl SemanticLocalIdentity {
     }
 }
 
+fn identity_rank(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Ref => 3,
+        ObjectKind::Port => 5,
+        ObjectKind::Pid => 6,
+        _ => unreachable!("ordinary identity kind is closed"),
+    }
+}
+
+fn compare_node_creation(
+    left_node: &erly_symbols::Atom,
+    left_creation: u32,
+    right_node: &erly_symbols::Atom,
+    right_creation: u32,
+) -> Ordering {
+    left_node
+        .cmp(right_node)
+        .then_with(|| left_creation.cmp(&right_creation))
+}
+
+fn normalized_reference_words(words: &[u32]) -> &[u32] {
+    let normalized = words
+        .iter()
+        .rposition(|word| *word != 0)
+        .map_or(0, |index| index + 1);
+    &words[..normalized]
+}
+
+fn compare_reference_words(left: &[u32], right: &[u32]) -> Ordering {
+    let left = normalized_reference_words(left);
+    let right = normalized_reference_words(right);
+    left.len()
+        .cmp(&right.len())
+        .then_with(|| left.iter().rev().cmp(right.iter().rev()))
+}
+
+fn compare_external_numeric_to_local(
+    kind: ObjectKind,
+    external: JoinedFragmentExternalIdentityNumericRef<'_>,
+    local: &SemanticLocalIdentity,
+) -> Ordering {
+    match (kind, external, local) {
+        (
+            ObjectKind::Ref,
+            JoinedFragmentExternalIdentityNumericRef::Ref(left),
+            SemanticLocalIdentity::Ref { .. },
+        ) => compare_reference_words(
+            left,
+            local
+                .normalized_reference_words()
+                .expect("Ref exposes normalized words"),
+        ),
+        (
+            ObjectKind::Port,
+            JoinedFragmentExternalIdentityNumericRef::Port(left),
+            SemanticLocalIdentity::Port { id: right },
+        ) => left.cmp(right),
+        (
+            ObjectKind::Pid,
+            JoinedFragmentExternalIdentityNumericRef::Pid {
+                id: left_id,
+                serial: left_serial,
+            },
+            SemanticLocalIdentity::Pid {
+                id: right_id,
+                serial: right_serial,
+            },
+        ) => left_serial
+            .cmp(right_serial)
+            .then_with(|| left_id.cmp(right_id)),
+        _ => Ordering::Equal,
+    }
+}
+
+fn compare_external_numeric(
+    kind: ObjectKind,
+    left: JoinedFragmentExternalIdentityNumericRef<'_>,
+    right: JoinedFragmentExternalIdentityNumericRef<'_>,
+) -> Ordering {
+    match (kind, left, right) {
+        (
+            ObjectKind::Ref,
+            JoinedFragmentExternalIdentityNumericRef::Ref(left),
+            JoinedFragmentExternalIdentityNumericRef::Ref(right),
+        ) => compare_reference_words(left, right),
+        (
+            ObjectKind::Port,
+            JoinedFragmentExternalIdentityNumericRef::Port(left),
+            JoinedFragmentExternalIdentityNumericRef::Port(right),
+        ) => left.cmp(&right),
+        (
+            ObjectKind::Pid,
+            JoinedFragmentExternalIdentityNumericRef::Pid {
+                id: left_id,
+                serial: left_serial,
+            },
+            JoinedFragmentExternalIdentityNumericRef::Pid {
+                id: right_id,
+                serial: right_serial,
+            },
+        ) => left_serial
+            .cmp(&right_serial)
+            .then_with(|| left_id.cmp(&right_id)),
+        _ => Ordering::Equal,
+    }
+}
+
+fn compare_external_to_local(
+    external: &JoinedFragmentExternalIdentitySemantic<'_>,
+    local: &SemanticLocalIdentity,
+) -> Ordering {
+    let rank = identity_rank(external.kind()).cmp(&local.rank());
+    if rank != Ordering::Equal {
+        return rank;
+    }
+    external.with_parts(|kind, external_node, external_creation, external_numeric| {
+        external.with_local_node_creation(|local_node, local_creation| match kind {
+            ObjectKind::Ref | ObjectKind::Port => {
+                compare_node_creation(external_node, external_creation, local_node, local_creation)
+                    .then_with(|| compare_external_numeric_to_local(kind, external_numeric, local))
+            }
+            ObjectKind::Pid => compare_external_numeric_to_local(kind, external_numeric, local)
+                .then_with(|| {
+                    compare_node_creation(
+                        external_node,
+                        external_creation,
+                        local_node,
+                        local_creation,
+                    )
+                }),
+            _ => unreachable!("ordinary identity kind is closed"),
+        })
+    })
+}
+
+fn compare_external_identities(
+    left: &JoinedFragmentExternalIdentitySemantic<'_>,
+    right: &JoinedFragmentExternalIdentitySemantic<'_>,
+) -> Ordering {
+    let rank = identity_rank(left.kind()).cmp(&identity_rank(right.kind()));
+    if rank != Ordering::Equal {
+        return rank;
+    }
+    left.with_parts(|kind, left_node, left_creation, left_numeric| {
+        right.with_parts(|right_kind, right_node, right_creation, right_numeric| {
+            debug_assert_eq!(kind, right_kind);
+            match kind {
+                ObjectKind::Ref | ObjectKind::Port => {
+                    compare_node_creation(left_node, left_creation, right_node, right_creation)
+                        .then_with(|| compare_external_numeric(kind, left_numeric, right_numeric))
+                }
+                ObjectKind::Pid => compare_external_numeric(kind, left_numeric, right_numeric)
+                    .then_with(|| {
+                        compare_node_creation(left_node, left_creation, right_node, right_creation)
+                    }),
+                _ => unreachable!("ordinary identity kind is closed"),
+            }
+        })
+    })
+}
+
+fn hash_external_numeric_shell<H: Hasher>(
+    identity: &JoinedFragmentExternalIdentitySemantic<'_>,
+    state: &mut H,
+) {
+    identity.with_parts(|kind, _, _, numeric| match (kind, numeric) {
+        (ObjectKind::Ref, JoinedFragmentExternalIdentityNumericRef::Ref(words)) => {
+            normalized_reference_words(words).hash(state);
+        }
+        (ObjectKind::Port, JoinedFragmentExternalIdentityNumericRef::Port(id)) => id.hash(state),
+        (ObjectKind::Pid, JoinedFragmentExternalIdentityNumericRef::Pid { id, serial }) => {
+            serial.hash(state);
+            id.hash(state);
+        }
+        _ => unreachable!("ordinary identity kind is closed"),
+    });
+}
+
 enum SemanticScalar<'source> {
     Small(CanonicalSmall),
     BigInt(CanonicalBigInt<'source>),
     Float(ExactFiniteFloat),
     Atom(&'source str),
     LocalIdentity(SemanticLocalIdentity),
+    ExternalIdentity(JoinedFragmentExternalIdentitySemantic<'source>),
     Resource(SemanticResourceIdentity<'source>),
     Binary(SemanticBinary<'source>),
     Nil,
@@ -1079,6 +1295,11 @@ trait FragmentSemanticOwner {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<ValidatedLocalIdentityPayload, PersistentMapRejection>;
+
+    fn semantic_external_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection>;
 }
 
 impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
@@ -1123,6 +1344,14 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
                 }
             })
     }
+
+    fn semantic_external_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection> {
+        self.joined_external_identity_semantic(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
 }
 
 impl FragmentSemanticOwner for FragmentHeapCopySource {
@@ -1166,6 +1395,28 @@ impl FragmentSemanticOwner for FragmentHeapCopySource {
                 }
             })
     }
+
+    fn semantic_external_identity(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection> {
+        self.joined_external_identity_semantic_for_store(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+}
+
+fn semantic_fragment_identity<'owner>(
+    owner: &'owner impl FragmentSemanticOwner,
+    resolved: ResolvedFragmentRoot,
+) -> Result<SemanticScalar<'owner>, PersistentMapRejection> {
+    if let Some(identity) = owner.semantic_external_identity(resolved)? {
+        return Ok(SemanticScalar::ExternalIdentity(identity));
+    }
+    Ok(SemanticScalar::LocalIdentity(
+        SemanticLocalIdentity::from_validated(
+            owner.fragment_backing()?.identity_projection(resolved)?,
+        ),
+    ))
 }
 
 enum SemanticValue<'source, Object> {
@@ -1573,13 +1824,9 @@ where
                     )),
                 }
             }
-            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
-                Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
-                    SemanticLocalIdentity::from_validated(
-                        self.owner.fragment_backing()?.identity_projection(object)?,
-                    ),
-                )))
-            }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => Ok(
+                SemanticValue::Scalar(semantic_fragment_identity(self.owner, object)?),
+            ),
             FragmentObjectShape::Resource => Ok(SemanticValue::Scalar(SemanticScalar::Resource(
                 SemanticResourceIdentity::Fragment(self.owner.semantic_resource_identity(object)?),
             ))),
@@ -1962,13 +2209,9 @@ impl<'source> PreparedSemanticSource<'source> {
                     )),
                 }
             }
-            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
-                Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
-                    SemanticLocalIdentity::from_validated(
-                        edge.fragment_backing()?.identity_projection(object)?,
-                    ),
-                )))
-            }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => Ok(
+                SemanticValue::Scalar(semantic_fragment_identity(edge, object)?),
+            ),
             FragmentObjectShape::Resource => Ok(SemanticValue::Scalar(SemanticScalar::Resource(
                 SemanticResourceIdentity::Fragment(edge.semantic_resource_identity(object)?),
             ))),
@@ -2306,11 +2549,23 @@ impl<'root> PersistentRootSemanticSource<'root> {
                 }
             }
             FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
-                Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
-                    SemanticLocalIdentity::from_validated(
-                        self.backing()?.identity_projection(resolved)?,
-                    ),
-                )))
+                if let Some(identity) = self
+                    .owner
+                    .and_then(|owner| owner.joined_external_identity_semantic(resolved))
+                    .transpose()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .flatten()
+                {
+                    Ok(SemanticValue::Scalar(SemanticScalar::ExternalIdentity(
+                        identity,
+                    )))
+                } else {
+                    Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
+                        SemanticLocalIdentity::from_validated(
+                            self.backing()?.identity_projection(resolved)?,
+                        ),
+                    )))
+                }
             }
             FragmentObjectShape::Resource => {
                 let resource = self
@@ -2466,6 +2721,15 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => left == right,
         (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
             left.rank() == right.rank() && left.compare_same_family(right) == Ordering::Equal
+        }
+        (SemanticScalar::ExternalIdentity(left), SemanticScalar::ExternalIdentity(right)) => {
+            compare_external_identities(left, right) == Ordering::Equal
+        }
+        (SemanticScalar::ExternalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
+            compare_external_to_local(left, right) == Ordering::Equal
+        }
+        (SemanticScalar::LocalIdentity(left), SemanticScalar::ExternalIdentity(right)) => {
+            compare_external_to_local(right, left) == Ordering::Equal
         }
         (SemanticScalar::Resource(left), SemanticScalar::Resource(right)) => left.ptr_eq(*right),
         (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
@@ -2663,6 +2927,78 @@ where
     }
 }
 
+fn finish_semantic_object_hash(
+    routing: &FixedMapKeyState,
+    header: SemanticHashHeader,
+    children: &[u64],
+    work: &mut SemanticWork,
+) -> Result<u64, PersistentMapRejection> {
+    let mut hasher = routing.build_hasher();
+    match header {
+        SemanticHashHeader::Fun(metadata) => {
+            8_u8.hash(&mut hasher);
+            metadata.hash(&mut hasher);
+            for digest in children {
+                digest.hash(&mut hasher);
+            }
+        }
+        SemanticHashHeader::Tuple => {
+            5_u8.hash(&mut hasher);
+            children.len().hash(&mut hasher);
+            for digest in children {
+                digest.hash(&mut hasher);
+            }
+        }
+        SemanticHashHeader::Cons => {
+            6_u8.hash(&mut hasher);
+            children.len().hash(&mut hasher);
+            for digest in children {
+                digest.hash(&mut hasher);
+            }
+        }
+        SemanticHashHeader::NativeRecord(metadata) => {
+            7_u8.hash(&mut hasher);
+            metadata.hash(&mut hasher);
+            children.len().hash(&mut hasher);
+            for digest in children {
+                digest.hash(&mut hasher);
+            }
+        }
+        SemanticHashHeader::Map(pair_count) => {
+            if children.len()
+                != pair_count
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let mut unordered = 0_u64;
+            for pair in children.chunks_exact(2) {
+                let mut pair_hasher = routing.build_hasher();
+                11_u8.hash(&mut pair_hasher);
+                pair[0].hash(&mut pair_hasher);
+                pair[1].hash(&mut pair_hasher);
+                unordered ^= pair_hasher.finish();
+            }
+            work.mixer_finishes = work
+                .mixer_finishes
+                .checked_add(
+                    u64::try_from(pair_count)
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            10_u8.hash(&mut hasher);
+            pair_count.hash(&mut hasher);
+            unordered.hash(&mut hasher);
+        }
+    }
+    work.mixer_finishes = work
+        .mixer_finishes
+        .checked_add(1)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    Ok(hasher.finish())
+}
+
 fn hash_scalar(
     routing: &FixedMapKeyState,
     scalar: &SemanticScalar<'_>,
@@ -2694,6 +3030,16 @@ fn hash_scalar(
             }
             .hash(&mut hasher);
             identity.hash_numeric_shell(&mut hasher);
+        }
+        SemanticScalar::ExternalIdentity(identity) => {
+            match identity.kind() {
+                ObjectKind::Ref => 5_u8,
+                ObjectKind::Port => 6_u8,
+                ObjectKind::Pid => 7_u8,
+                _ => unreachable!("ordinary identity kind is closed"),
+            }
+            .hash(&mut hasher);
+            hash_external_numeric_shell(identity, &mut hasher);
         }
         SemanticScalar::Resource(resource) => {
             8_u8.hash(&mut hasher);
@@ -2911,44 +3257,9 @@ where
                     .len()
                     .checked_sub(arity)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let mut hasher = routing.build_hasher();
-                let hashes_arity = match header {
-                    SemanticHashHeader::Fun(metadata) => {
-                        8_u8.hash(&mut hasher);
-                        metadata.hash(&mut hasher);
-                        false
-                    }
-                    SemanticHashHeader::Tuple => {
-                        5_u8.hash(&mut hasher);
-                        true
-                    }
-                    SemanticHashHeader::Cons => {
-                        6_u8.hash(&mut hasher);
-                        true
-                    }
-                    SemanticHashHeader::NativeRecord(metadata) => {
-                        7_u8.hash(&mut hasher);
-                        metadata.hash(&mut hasher);
-                        true
-                    }
-                    SemanticHashHeader::Map(pair_count) => {
-                        10_u8.hash(&mut hasher);
-                        pair_count.hash(&mut hasher);
-                        false
-                    }
-                };
-                if hashes_arity {
-                    arity.hash(&mut hasher);
-                }
-                for digest in &digests[first..] {
-                    digest.hash(&mut hasher);
-                }
-                let digest = hasher.finish();
+                let digest =
+                    finish_semantic_object_hash(routing, header, &digests[first..], &mut work)?;
                 digests.truncate(first);
-                work.mixer_finishes = work
-                    .mixer_finishes
-                    .checked_add(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
                 memo.insert(object, HashMemo::Done(digest));
                 reserve_semantic_vec(&mut digests, 1, true, "exact semantic hash digests")?;
                 digests.push(digest);
@@ -3186,6 +3497,7 @@ fn scalar_rank(value: &SemanticScalar<'_>) -> u8 {
         SemanticScalar::Float(_) => 1,
         SemanticScalar::Atom(_) => 2,
         SemanticScalar::LocalIdentity(identity) => identity.rank(),
+        SemanticScalar::ExternalIdentity(identity) => identity_rank(identity.kind()),
         SemanticScalar::Resource(_) => 3,
         SemanticScalar::Nil => 10,
         SemanticScalar::Binary(_) => 12,
@@ -3223,14 +3535,33 @@ fn compare_scalars(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> Ord
         (SemanticScalar::LocalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
             left.compare_same_family(right)
         }
+        (SemanticScalar::ExternalIdentity(left), SemanticScalar::ExternalIdentity(right)) => {
+            compare_external_identities(left, right)
+        }
+        (SemanticScalar::ExternalIdentity(left), SemanticScalar::LocalIdentity(right)) => {
+            compare_external_to_local(left, right)
+        }
+        (SemanticScalar::LocalIdentity(left), SemanticScalar::ExternalIdentity(right)) => {
+            compare_external_to_local(right, left).reverse()
+        }
         (
             SemanticScalar::LocalIdentity(SemanticLocalIdentity::Ref { .. }),
             SemanticScalar::Resource(_),
         ) => Ordering::Less,
+        (SemanticScalar::ExternalIdentity(left), SemanticScalar::Resource(_))
+            if left.kind() == ObjectKind::Ref =>
+        {
+            Ordering::Less
+        }
         (
             SemanticScalar::Resource(_),
             SemanticScalar::LocalIdentity(SemanticLocalIdentity::Ref { .. }),
         ) => Ordering::Greater,
+        (SemanticScalar::Resource(_), SemanticScalar::ExternalIdentity(right))
+            if right.kind() == ObjectKind::Ref =>
+        {
+            Ordering::Greater
+        }
         (SemanticScalar::Resource(left), SemanticScalar::Resource(right)) => {
             if left.ptr_eq(*right) {
                 Ordering::Equal
@@ -3395,6 +3726,12 @@ fn semantic_compare(
 
 type SemanticTable<K, V> = HashMap<K, V, BuildHasherDefault<MapKeyHasher64>>;
 
+/// Bound for the reusable semantic graph workspace only.
+///
+/// This is not a whole-operation or whole-Store allocation ceiling. Source
+/// rows, kernel mutation/build allocations, and the ownerless Flat order
+/// lineage remain separately fallible owners. Retained lineage payload is
+/// reported by [`PersistentMapObservation`].
 const MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4663,44 +5000,50 @@ impl PersistentSemanticWorkspace {
                 self.allow_growth,
                 "persistent nested semantic current order",
             )?;
-            self.nested_current_order.extend(0..len);
-            let mut current_order = core::mem::take(&mut self.nested_current_order);
-            let mut scratch = core::mem::take(&mut self.nested_sort_scratch);
-            let reserve = Self::reserve_vec(
-                &mut scratch,
-                len,
-                self.allow_growth,
-                "persistent nested semantic sort scratch",
-            );
-            if let Err(error) = reserve {
+            edge.store()
+                .order_lineage
+                .fill_indices(len, &mut self.nested_current_order)?;
+            if edge.store().order_lineage.is_dynamic() {
+                let mut current_order = core::mem::take(&mut self.nested_current_order);
+                let mut scratch = core::mem::take(&mut self.nested_sort_scratch);
+                let reserve = Self::reserve_vec(
+                    &mut scratch,
+                    len,
+                    self.allow_growth,
+                    "persistent nested semantic sort scratch",
+                );
+                if let Err(error) = reserve {
+                    self.nested_current_order = current_order;
+                    self.nested_sort_scratch = scratch;
+                    return Err(error);
+                }
+                scratch.resize(len, 0);
+                let sort = stable_sort_indices(
+                    &mut current_order[..len],
+                    &mut scratch[..len],
+                    |left, right| {
+                        let left_checkpoint =
+                            self.nested_entry_checkpoints[checkpoint_start + left];
+                        let right_checkpoint =
+                            self.nested_entry_checkpoints[checkpoint_start + right];
+                        self.compare_nested_locations(
+                            NestedRootLocation {
+                                store: store_index,
+                                checkpoint: left_checkpoint,
+                                side: NestedRootSide::Key,
+                            },
+                            NestedRootLocation {
+                                store: store_index,
+                                checkpoint: right_checkpoint,
+                                side: NestedRootSide::Key,
+                            },
+                        )
+                    },
+                );
                 self.nested_current_order = current_order;
                 self.nested_sort_scratch = scratch;
-                return Err(error);
+                sort?;
             }
-            scratch.resize(len, 0);
-            let sort = stable_sort_indices(
-                &mut current_order[..len],
-                &mut scratch[..len],
-                |left, right| {
-                    let left_checkpoint = self.nested_entry_checkpoints[checkpoint_start + left];
-                    let right_checkpoint = self.nested_entry_checkpoints[checkpoint_start + right];
-                    self.compare_nested_locations(
-                        NestedRootLocation {
-                            store: store_index,
-                            checkpoint: left_checkpoint,
-                            side: NestedRootSide::Key,
-                        },
-                        NestedRootLocation {
-                            store: store_index,
-                            checkpoint: right_checkpoint,
-                            side: NestedRootSide::Key,
-                        },
-                    )
-                },
-            );
-            self.nested_current_order = current_order;
-            self.nested_sort_scratch = scratch;
-            sort?;
             Self::reserve_vec(
                 &mut self.nested_order_indices,
                 len,
@@ -4949,47 +5292,12 @@ impl PersistentSemanticWorkspace {
                         .len()
                         .checked_sub(arity)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let mut hasher = routing.build_hasher();
-                    let hashes_arity = match header {
-                        SemanticHashHeader::Fun(metadata) => {
-                            8_u8.hash(&mut hasher);
-                            metadata.hash(&mut hasher);
-                            false
-                        }
-                        SemanticHashHeader::Tuple => {
-                            5_u8.hash(&mut hasher);
-                            true
-                        }
-                        SemanticHashHeader::Cons => {
-                            6_u8.hash(&mut hasher);
-                            true
-                        }
-                        SemanticHashHeader::NativeRecord(metadata) => {
-                            7_u8.hash(&mut hasher);
-                            metadata.hash(&mut hasher);
-                            true
-                        }
-                        SemanticHashHeader::Map(pair_count) => {
-                            10_u8.hash(&mut hasher);
-                            pair_count.hash(&mut hasher);
-                            false
-                        }
-                    };
-                    if hashes_arity {
-                        arity.hash(&mut hasher);
-                    }
-                    for digest in &digests[first..] {
-                        digest.hash(&mut hasher);
-                    }
-                    let digest = hasher.finish();
+                    let digest =
+                        finish_semantic_object_hash(routing, header, &digests[first..], &mut work)?;
                     digests.truncate(first);
                     Self::reserve_vec(digests, 1, allow_growth, "prepared semantic hash digests")?;
                     digests.push(digest);
                     memo.insert(object, HashMemo::Done(digest));
-                    work.mixer_finishes = work
-                        .mixer_finishes
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
                 }
             }
             task_peak = task_peak.max(tasks.len());
@@ -5470,6 +5778,12 @@ enum PutPolicy {
     UpdateExisting,
 }
 
+/// Semantic work and kernel path shape for one point operation.
+///
+/// This is deliberately not an allocation-peak report. A successful Flat
+/// version can retain a separately fallible order-lineage allocation, which
+/// is owned by that immutable Store and reported through
+/// [`PersistentMapObservation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PersistentMapOperationReport {
     semantic_work: SemanticWork,
@@ -5612,6 +5926,7 @@ struct PersistentMapMutation {
     previous: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
     removed: Option<Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
     unused: Option<(PersistentRoot, PersistentRoot)>,
+    unused_key: Option<PersistentRoot>,
 }
 
 #[derive(Debug)]
@@ -6619,6 +6934,82 @@ impl PersistentNestedStoreEdge {
 pub(super) struct PersistentMapStore {
     vm: VmIdentityDomain,
     map: OtpHamtMap<PersistentRoot, PersistentRoot>,
+    order_lineage: PersistentMapOrderLineage,
+}
+
+/// Representation-owned observable order for one immutable Store version.
+///
+/// Flat maps retain only physical entry ordinals selected at publication.
+/// HAMTs derive current semantic BEAM-key order after enumerating the
+/// immutable kernel. Neither form owns a key, root, Fragment, nested Store
+/// edge, or semantic comparator.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+enum PersistentMapOrderLineage {
+    Flat(Vec<usize>),
+    HamtDynamic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistentMapSourceOrder {
+    Flat,
+    HamtDynamic,
+}
+
+const PERSISTENT_FLAT_MAP_LIMIT: usize = 32;
+
+impl PersistentMapOrderLineage {
+    fn empty() -> Self {
+        Self::Flat(Vec::new())
+    }
+
+    fn fill_indices(
+        &self,
+        len: usize,
+        destination: &mut Vec<usize>,
+    ) -> Result<(), PersistentMapRejection> {
+        destination.clear();
+        match self {
+            Self::Flat(order) => {
+                if order.len() != len {
+                    return Err(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "flat order lineage length differs from Store length",
+                    });
+                }
+                destination.extend_from_slice(order);
+            }
+            Self::HamtDynamic => destination.extend(0..len),
+        }
+        Ok(())
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::HamtDynamic)
+    }
+
+    fn copy_for_version(&self, stage: &'static str) -> Result<Self, PersistentMapRejection> {
+        match self {
+            Self::Flat(order) => {
+                let mut copied = Vec::new();
+                #[cfg(test)]
+                lineage_reserve_attempt(stage)?;
+                copied
+                    .try_reserve_exact(order.len())
+                    .map_err(|_| PersistentMapRejection::Storage { stage })?;
+                copied.extend_from_slice(order);
+                Ok(Self::Flat(copied))
+            }
+            Self::HamtDynamic => Ok(Self::HamtDynamic),
+        }
+    }
+}
+
+/// Allocation-complete flat lineage transition prepared before HAMT mutation.
+///
+/// A nonzero slot is the address of one retained entry allocation. Zero names
+/// the sole replacement or insertion entry allocated by the kernel commit.
+enum PersistentMapLineageMutationPlan {
+    Flat(Vec<usize>),
+    HamtDynamic,
 }
 
 struct PersistentMapNestedRootError {
@@ -6640,16 +7031,24 @@ impl PersistentMapNestedRootError {
 const _: () = {
     assert!(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 88);
     assert!(align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>() == 8);
-    assert!(size_of::<PersistentMapStore>() == 24);
+    assert!(size_of::<PersistentMapStore>() == 48);
     assert!(align_of::<PersistentMapStore>() == 8);
 };
 
 impl PersistentMapStore {
-    fn new(vm: VmIdentityDomain) -> Self {
+    fn new_with_source(vm: VmIdentityDomain, source: PersistentMapSourceOrder) -> Self {
         Self {
             vm,
             map: OtpHamtMap::new(),
+            order_lineage: match source {
+                PersistentMapSourceOrder::Flat => PersistentMapOrderLineage::empty(),
+                PersistentMapSourceOrder::HamtDynamic => PersistentMapOrderLineage::HamtDynamic,
+            },
         }
+    }
+
+    fn new_hamt_dynamic(vm: VmIdentityDomain) -> Self {
+        Self::new_with_source(vm, PersistentMapSourceOrder::HamtDynamic)
     }
 
     fn into_nested_root(
@@ -6664,29 +7063,58 @@ impl PersistentMapStore {
         ))
     }
 
-    pub(super) fn from_pairs_last_wins(
+    pub(super) fn from_hamt_pairs_last_wins(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
     ) -> Result<Self, PersistentMapBulkError> {
-        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, None, None)
+        Self::from_pair_vec(
+            vm,
+            pairs,
+            PutPolicy::LastWins,
+            PersistentMapSourceOrder::HamtDynamic,
+            None,
+            None,
+        )
     }
 
-    fn from_pairs_reject_duplicates(
+    fn from_flat_pairs_last_wins(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
     ) -> Result<Self, PersistentMapBulkError> {
-        Self::from_pair_vec(vm, pairs, PutPolicy::RejectDuplicate, None, None)
+        Self::from_pair_vec(
+            vm,
+            pairs,
+            PutPolicy::LastWins,
+            PersistentMapSourceOrder::Flat,
+            None,
+            None,
+        )
+    }
+
+    fn from_hamt_pairs_reject_duplicates(
+        vm: VmIdentityDomain,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+    ) -> Result<Self, PersistentMapBulkError> {
+        Self::from_pair_vec(
+            vm,
+            pairs,
+            PutPolicy::RejectDuplicate,
+            PersistentMapSourceOrder::HamtDynamic,
+            None,
+            None,
+        )
     }
 
     fn from_pair_vec(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
         policy: PutPolicy,
+        source_order: PersistentMapSourceOrder,
         kernel_reserve_fault: Option<usize>,
         semantic_workspace_limit: Option<usize>,
     ) -> Result<Self, PersistentMapBulkError> {
         if pairs.is_empty() {
-            return Ok(Self::new(vm));
+            return Ok(Self::new_with_source(vm, source_order));
         }
         let mut workspace = PersistentSemanticWorkspace::default();
         workspace.begin_bulk_operation();
@@ -6777,7 +7205,11 @@ impl PersistentMapStore {
                 let cohort = &strict[first_sorted..cursor];
                 let first = *cohort.iter().min().expect("nonempty strict-key cohort");
                 let last = *cohort.iter().max().expect("nonempty strict-key cohort");
-                selected.push((first, last));
+                let selected_key = match policy {
+                    PutPolicy::LastWins => last,
+                    PutPolicy::RejectDuplicate | PutPolicy::UpdateExisting => first,
+                };
+                selected.push((selected_key, last));
             }
 
             let semantic_pair_bounds = prepare_semantic_pair_bounds(
@@ -6802,14 +7234,6 @@ impl PersistentMapStore {
                 Ok(prepared) => prepared,
                 Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
             };
-        if let Err(cause) = workspace.finish_bulk_preparation(
-            semantic_pair_bounds.0,
-            semantic_pair_bounds.1,
-            nested_semantic_bounds,
-            semantic_workspace_limit.unwrap_or(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
-        ) {
-            return Err(PersistentMapBulkError { cause, pairs });
-        }
         let route_indices = (|| {
             let mut route_indices = Vec::new();
             route_indices
@@ -6839,6 +7263,47 @@ impl PersistentMapStore {
             Ok(route_indices) => route_indices,
             Err(cause) => return Err(PersistentMapBulkError { cause, pairs }),
         };
+        let mut lineage_entries = Vec::new();
+        let retain_flat_order = source_order == PersistentMapSourceOrder::Flat
+            && selected.len() <= PERSISTENT_FLAT_MAP_LIMIT;
+        #[cfg(test)]
+        if retain_flat_order
+            && let Err(cause) =
+                lineage_reserve_attempt("persistent bulk order-lineage entry references")
+        {
+            return Err(PersistentMapBulkError { cause, pairs });
+        }
+        if retain_flat_order && lineage_entries.try_reserve_exact(selected.len()).is_err() {
+            return Err(PersistentMapBulkError {
+                cause: PersistentMapRejection::Storage {
+                    stage: "persistent bulk order-lineage entry references",
+                },
+                pairs,
+            });
+        }
+        let mut lineage_order = Vec::new();
+        #[cfg(test)]
+        if retain_flat_order
+            && let Err(cause) = lineage_reserve_attempt("persistent bulk order-lineage ordinals")
+        {
+            return Err(PersistentMapBulkError { cause, pairs });
+        }
+        if retain_flat_order && lineage_order.try_reserve_exact(selected.len()).is_err() {
+            return Err(PersistentMapBulkError {
+                cause: PersistentMapRejection::Storage {
+                    stage: "persistent bulk order-lineage ordinals",
+                },
+                pairs,
+            });
+        }
+        if let Err(cause) = workspace.finish_bulk_preparation(
+            semantic_pair_bounds.0,
+            semantic_pair_bounds.1,
+            nested_semantic_bounds,
+            semantic_workspace_limit.unwrap_or(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES),
+        ) {
+            return Err(PersistentMapBulkError { cause, pairs });
+        }
         let candidates = (|| {
             let mut candidates = SourceBackedRows::new(&pairs, selected.len())?;
             for order_index in route_indices {
@@ -6882,10 +7347,35 @@ impl PersistentMapStore {
                 return Err(PersistentMapBulkError { cause, pairs });
             }
         };
+        let order_lineage = if retain_flat_order {
+            lineage_entries.extend(map.iter());
+            for (first, _) in &selected {
+                let mut matches = lineage_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.key().same_storage(&pairs[*first].0));
+                let physical = matches
+                    .next()
+                    .map(|(index, _)| index)
+                    .expect("selected flat source retains one physical entry");
+                assert!(
+                    matches.next().is_none(),
+                    "selected flat source cannot name two physical entries"
+                );
+                lineage_order.push(physical);
+            }
+            PersistentMapOrderLineage::Flat(lineage_order)
+        } else {
+            PersistentMapOrderLineage::HamtDynamic
+        };
         drop(loci);
         workspace.finish_bulk_operation();
         drop(pairs);
-        Ok(Self { vm, map })
+        Ok(Self {
+            vm,
+            map,
+            order_lineage,
+        })
     }
 
     #[cfg(test)]
@@ -6894,7 +7384,14 @@ impl PersistentMapStore {
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
         reserve_ordinal: usize,
     ) -> Result<Self, PersistentMapBulkError> {
-        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, Some(reserve_ordinal), None)
+        Self::from_pair_vec(
+            vm,
+            pairs,
+            PutPolicy::LastWins,
+            PersistentMapSourceOrder::HamtDynamic,
+            Some(reserve_ordinal),
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -6903,7 +7400,14 @@ impl PersistentMapStore {
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
         limit_bytes: usize,
     ) -> Result<Self, PersistentMapBulkError> {
-        Self::from_pair_vec(vm, pairs, PutPolicy::LastWins, None, Some(limit_bytes))
+        Self::from_pair_vec(
+            vm,
+            pairs,
+            PutPolicy::LastWins,
+            PersistentMapSourceOrder::HamtDynamic,
+            None,
+            Some(limit_bytes),
+        )
     }
 
     fn len(&self) -> usize {
@@ -7087,6 +7591,174 @@ struct PersistentMapScope<'store, 'vm> {
     vm: &'vm VmIdentityDomain,
 }
 
+impl PersistentMapScope<'_, '_> {
+    fn physical_entry(
+        &self,
+        ordinal: usize,
+    ) -> Result<&OtpHamtEntry<PersistentRoot, PersistentRoot>, PersistentMapRejection> {
+        self.store
+            .map
+            .iter()
+            .nth(ordinal)
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "order lineage physical ordinal is outside the Store",
+            })
+    }
+
+    fn reserve_lineage_slots(
+        len: usize,
+        stage: &'static str,
+    ) -> Result<Vec<usize>, PersistentMapRejection> {
+        let mut slots = Vec::new();
+        #[cfg(test)]
+        lineage_reserve_attempt(stage)?;
+        slots
+            .try_reserve_exact(len)
+            .map_err(|_| PersistentMapRejection::Storage { stage })?;
+        Ok(slots)
+    }
+
+    fn prepare_put_lineage(
+        &self,
+        existing: Option<&Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>>,
+        incoming: &PersistentRoot,
+        workspace: &mut PersistentSemanticWorkspace,
+    ) -> Result<PersistentMapLineageMutationPlan, PersistentMapRejection> {
+        let PersistentMapOrderLineage::Flat(order) = &self.store.order_lineage else {
+            return Ok(PersistentMapLineageMutationPlan::HamtDynamic);
+        };
+        let inserted = existing.is_none();
+        if inserted && order.len() == PERSISTENT_FLAT_MAP_LIMIT {
+            return Ok(PersistentMapLineageMutationPlan::HamtDynamic);
+        }
+        let target_len = order
+            .len()
+            .checked_add(usize::from(inserted))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let mut slots =
+            Self::reserve_lineage_slots(target_len, "persistent put order-lineage transition")?;
+        let replaced = existing.map(|entry| Arc::as_ptr(entry).addr());
+        let mut inserted_marker = false;
+        for physical in order {
+            let entry = self.physical_entry(*physical)?;
+            let address = core::ptr::from_ref(entry).addr();
+            if replaced == Some(address) {
+                slots.push(0);
+                inserted_marker = true;
+                continue;
+            }
+            if inserted
+                && !inserted_marker
+                && workspace.compare_roots(entry.key(), incoming)? != Ordering::Less
+            {
+                slots.push(0);
+                inserted_marker = true;
+            }
+            slots.push(address);
+        }
+        if !inserted_marker {
+            slots.push(0);
+        }
+        if slots.len() != target_len {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "put order-lineage transition is incomplete",
+            });
+        }
+        Ok(PersistentMapLineageMutationPlan::Flat(slots))
+    }
+
+    fn prepare_remove_lineage(
+        &self,
+        removed: Option<&OtpHamtEntry<PersistentRoot, PersistentRoot>>,
+        workspace: &mut PersistentSemanticWorkspace,
+    ) -> Result<PersistentMapLineageMutationPlan, PersistentMapRejection> {
+        match &self.store.order_lineage {
+            PersistentMapOrderLineage::Flat(order) => {
+                let target_len = order.len() - usize::from(removed.is_some());
+                let mut slots = Self::reserve_lineage_slots(
+                    target_len,
+                    "persistent remove retained-flat order-lineage transition",
+                )?;
+                let removed = removed.map(|entry| core::ptr::from_ref(entry).addr());
+                for physical in order {
+                    let entry = self.physical_entry(*physical)?;
+                    let address = core::ptr::from_ref(entry).addr();
+                    if removed != Some(address) {
+                        slots.push(address);
+                    }
+                }
+                Ok(PersistentMapLineageMutationPlan::Flat(slots))
+            }
+            PersistentMapOrderLineage::HamtDynamic
+                if self.store.len() == PERSISTENT_FLAT_MAP_LIMIT + 1 && removed.is_some() =>
+            {
+                let target_len = PERSISTENT_FLAT_MAP_LIMIT;
+                let removed = core::ptr::from_ref(removed.expect("guarded above")).addr();
+                let mut physical = Self::reserve_lineage_slots(
+                    target_len,
+                    "persistent HAMT demotion order-lineage ordinals",
+                )?;
+                for (ordinal, entry) in self.store.map.iter().enumerate() {
+                    if core::ptr::from_ref(entry).addr() != removed {
+                        physical.push(ordinal);
+                    }
+                }
+                let mut scratch = Self::reserve_lineage_slots(
+                    target_len,
+                    "persistent HAMT demotion order-lineage scratch",
+                )?;
+                scratch.resize(target_len, 0);
+                stable_sort_indices(&mut physical, &mut scratch, |left, right| {
+                    workspace.compare_roots(
+                        self.physical_entry(left)?.key(),
+                        self.physical_entry(right)?.key(),
+                    )
+                })?;
+                for ordinal in &mut physical {
+                    *ordinal = core::ptr::from_ref(self.physical_entry(*ordinal)?).addr();
+                }
+                Ok(PersistentMapLineageMutationPlan::Flat(physical))
+            }
+            PersistentMapOrderLineage::HamtDynamic => {
+                Ok(PersistentMapLineageMutationPlan::HamtDynamic)
+            }
+        }
+    }
+
+    fn finish_lineage_mutation(
+        &self,
+        map: &OtpHamtMap<PersistentRoot, PersistentRoot>,
+        plan: PersistentMapLineageMutationPlan,
+    ) -> PersistentMapOrderLineage {
+        let PersistentMapLineageMutationPlan::Flat(mut slots) = plan else {
+            return PersistentMapOrderLineage::HamtDynamic;
+        };
+        let changed = map
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| {
+                let address = core::ptr::from_ref(*candidate).addr();
+                !self
+                    .store
+                    .map
+                    .iter()
+                    .any(|old| core::ptr::from_ref(old).addr() == address)
+            })
+            .map(|(ordinal, _)| ordinal);
+        for slot in &mut slots {
+            if *slot == 0 {
+                *slot = changed.expect("one changed lineage entry survives kernel commit");
+                continue;
+            }
+            *slot = map
+                .iter()
+                .position(|entry| core::ptr::from_ref(entry).addr() == *slot)
+                .expect("retained lineage entry survives kernel path copy");
+        }
+        PersistentMapOrderLineage::Flat(slots)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PersistentBorrowedOrderReserve {
     Materialization {
@@ -7138,6 +7810,7 @@ impl PersistentBorrowedOrderReserve {
 struct PersistentMapBorrowedOrder<'store> {
     entries: Vec<&'store OtpHamtEntry<PersistentRoot, PersistentRoot>>,
     order: Vec<usize>,
+    dynamic: bool,
 }
 
 impl<'store> PersistentMapBorrowedOrder<'store> {
@@ -7158,8 +7831,12 @@ impl<'store> PersistentMapBorrowedOrder<'store> {
         }
         let mut order = Vec::new();
         reserve.reserve(&mut order, len, order_stage, false)?;
-        order.extend(0..len);
-        Ok(Self { entries, order })
+        store.order_lineage.fill_indices(len, &mut order)?;
+        Ok(Self {
+            entries,
+            order,
+            dynamic: store.order_lineage.is_dynamic(),
+        })
     }
 
     fn sort(
@@ -7167,6 +7844,9 @@ impl<'store> PersistentMapBorrowedOrder<'store> {
         scratch: &mut [usize],
         workspace: &mut PersistentSemanticWorkspace,
     ) -> Result<u64, PersistentMapRejection> {
+        if !self.dynamic {
+            return Ok(0);
+        }
         if scratch.len() < self.order.len() {
             return Err(PersistentMapRejection::InvalidHamtInvariant {
                 message: "borrowed order sort scratch is incomplete",
@@ -7411,36 +8091,60 @@ impl PersistentMapScope<'_, '_> {
                     hash,
                     workspace.work(),
                     lookup.report.route_depth,
-                    Some(self.store.map.clone()),
+                    Some((
+                        self.store.map.clone(),
+                        self.store
+                            .order_lineage
+                            .copy_for_version("persistent no-op put order-lineage copy")?,
+                    )),
+                    None,
+                    None,
                 ));
             }
             if key.shares_fragment_backing_with(&value) {
                 return Err(PersistentMapRejection::AliasedIndependentCohorts);
             }
-            match lookup.entry.as_ref() {
+            let retained_flat_key = match lookup.entry.as_ref() {
                 Some(stored) => {
-                    if !stored.key().same_storage(&key) {
-                        ensure_exclusive(&key)?;
+                    if matches!(self.store.order_lineage, PersistentMapOrderLineage::Flat(_)) {
+                        ensure_exclusive(&value)?;
+                        Some(stored.key().clone())
+                    } else {
+                        if !stored.key().same_storage(&key) {
+                            ensure_exclusive(&key)?;
+                        }
+                        ensure_exclusive(&value)?;
+                        None
                     }
-                    ensure_exclusive(&value)?;
                 }
                 None => {
                     ensure_exclusive(&key)?;
                     ensure_exclusive(&value)?;
+                    None
                 }
-            }
+            };
             workspace.hash_root(&FixedMapKeyState, &value)?;
-            Ok((hash, workspace.work(), lookup.report.route_depth, None))
+            let lineage = self.prepare_put_lineage(lookup.entry.as_ref(), &key, &mut workspace)?;
+            Ok((
+                hash,
+                workspace.work(),
+                lookup.report.route_depth,
+                None,
+                Some(lineage),
+                retained_flat_key,
+            ))
         })();
-        let (hash, semantic_work, lookup_depth, no_op_map) = match preflight {
-            Ok(prepared) => prepared,
-            Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
-        };
-        if let Some(map) = no_op_map {
+        let (hash, semantic_work, lookup_depth, no_op_map, lineage_plan, retained_flat_key) =
+            match preflight {
+                Ok(prepared) => prepared,
+                Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
+            };
+        if let Some((map, order_lineage)) = no_op_map {
             return Ok(PersistentMapMutation {
                 store: PersistentMapStore {
                     vm: self.store.vm.clone(),
                     map,
+                    order_lineage,
                 },
                 report: PersistentMapOperationReport {
                     semantic_work,
@@ -7450,6 +8154,7 @@ impl PersistentMapScope<'_, '_> {
                 previous: None,
                 removed: None,
                 unused: Some((key, value)),
+                unused_key: None,
             });
         }
         #[cfg(test)]
@@ -7461,12 +8166,16 @@ impl PersistentMapScope<'_, '_> {
             PutPolicy::RejectDuplicate => InsertPolicy::RejectExisting,
             PutPolicy::UpdateExisting => InsertPolicy::UpdateExisting,
         };
+        let (kernel_key, mut unused_key) = match retained_flat_key {
+            Some(stored) => (stored, Some(key)),
+            None => (key, None),
+        };
         let mutation = self
             .store
             .map
             .insert(
                 MapKeyHash64::from_raw(hash),
-                key,
+                kernel_key,
                 value,
                 insert_policy,
                 &PersistentSemantics,
@@ -7477,7 +8186,7 @@ impl PersistentMapScope<'_, '_> {
                 let (cause, key, value) = error.into_parts();
                 PersistentMapMutationError {
                     cause: map_hamt_error(cause),
-                    key,
+                    key: unused_key.take().unwrap_or(key),
                     value,
                 }
             })?;
@@ -7489,15 +8198,21 @@ impl PersistentMapScope<'_, '_> {
             replaced: parts.previous.is_some(),
             ..PersistentMapOperationReport::default()
         };
+        let order_lineage = self.finish_lineage_mutation(
+            &parts.map,
+            lineage_plan.expect("one mutating put carries its lineage transition"),
+        );
         Ok(PersistentMapMutation {
             store: PersistentMapStore {
                 vm: self.store.vm.clone(),
                 map: parts.map,
+                order_lineage,
             },
             report,
             previous: parts.previous,
             removed: None,
             unused: parts.unused,
+            unused_key,
         })
     }
 
@@ -7510,6 +8225,17 @@ impl PersistentMapScope<'_, '_> {
         }
         let mut workspace = PersistentSemanticWorkspace::default();
         let hash = workspace.hash_root(&FixedMapKeyState, key)?;
+        let lookup = self
+            .store
+            .map
+            .get_ref(
+                MapKeyHash64::from_raw(hash),
+                key,
+                &PersistentSemantics,
+                &mut workspace,
+            )
+            .map_err(map_hamt_error)?;
+        let lineage_plan = self.prepare_remove_lineage(lookup.entry, &mut workspace)?;
         #[cfg(test)]
         inject_fault(PersistentMapFault::BeforeKernelMutation)?;
         let removal = self
@@ -7528,15 +8254,18 @@ impl PersistentMapScope<'_, '_> {
             removed: removal.removed.is_some(),
             ..PersistentMapOperationReport::default()
         };
+        let order_lineage = self.finish_lineage_mutation(&removal.map, lineage_plan);
         Ok(PersistentMapMutation {
             store: PersistentMapStore {
                 vm: self.store.vm.clone(),
                 map: removal.map,
+                order_lineage,
             },
             report,
             previous: None,
             removed: removal.removed,
             unused: None,
+            unused_key: None,
         })
     }
 
@@ -7593,13 +8322,15 @@ impl PersistentMapScope<'_, '_> {
             "persistent exact compare right order",
         )?;
         let mut scratch = Vec::<usize>::new();
-        reserve_exact_compare(
-            &mut scratch,
-            progress.left_len,
-            "persistent exact compare shared sort scratch",
-            4,
-        )?;
-        scratch.resize(progress.left_len, 0);
+        if left.dynamic || right.dynamic {
+            reserve_exact_compare(
+                &mut scratch,
+                progress.left_len,
+                "persistent exact compare shared sort scratch",
+                4,
+            )?;
+            scratch.resize(progress.left_len, 0);
+        }
         progress.shared_sort_scratch_capacity = scratch.capacity();
         let mut workspace = PersistentSemanticWorkspace::default();
 
@@ -7657,9 +8388,10 @@ impl PersistentMapScope<'_, '_> {
 
     /// Materialize this exact VM's entries in BEAM key order for one caller.
     ///
-    /// The immutable store retains no schedule or cache. All fallible storage
-    /// and semantic comparison completes before the sorted key and value roots
-    /// are cloned into the caller-owned result.
+    /// The immutable store retains only its typed representation lineage, not
+    /// an operation-scoped sorted schedule or cache. All fallible storage and
+    /// semantic comparison completes before the key and value roots are cloned
+    /// into the caller-owned result.
     fn materialize_beam_key_order(
         &self,
     ) -> Result<
@@ -7680,8 +8412,15 @@ impl PersistentMapScope<'_, '_> {
             "persistent ordered indices",
         )?;
         let mut scratch = Vec::<usize>::new();
-        reserve_ordered_materialization(&mut scratch, len, "persistent ordered sort scratch", 2)?;
-        scratch.resize(len, 0);
+        if borrowed.dynamic {
+            reserve_ordered_materialization(
+                &mut scratch,
+                len,
+                "persistent ordered sort scratch",
+                2,
+            )?;
+            scratch.resize(len, 0);
+        }
         let mut rows = Vec::<(PersistentRoot, PersistentRoot)>::new();
         reserve_ordered_materialization(&mut rows, len, "persistent ordered result rows", 3)?;
 
@@ -7793,6 +8532,11 @@ impl PersistentMapScope<'_, '_> {
                 .and_then(|bytes| bytes.checked_add(nested.node_inline_bytes))
                 .and_then(|bytes| bytes.checked_add(nested.child_slice_bytes))
                 .and_then(|bytes| bytes.checked_add(nested.collision_slice_bytes))
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        usize::try_from(nested.order_lineage_known_payload_bytes).ok()?,
+                    )
+                })
                 .ok_or(PersistentMapRejection::CounterOverflow)?,
         )?
         .checked_add(nested.fragment_requested_bytes)
@@ -7881,6 +8625,11 @@ pub(super) struct PersistentMapObservation {
     collision_slice_bytes: usize,
     hamt_arc_edges: usize,
     vm_domain_arc_edges: usize,
+    flat_order_lineage_stores: usize,
+    dynamic_order_lineage_stores: usize,
+    order_lineage_capacity: usize,
+    order_lineage_known_payload_bytes: u64,
+    order_lineage_known_allocations: u64,
     fragment_backing_arc_edges: usize,
     unique_fragment_backings: usize,
     nested_store_arc_edges: usize,
@@ -8127,6 +8876,32 @@ impl PersistentMapObservation {
             .vm_domain_arc_edges
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        match &store.order_lineage {
+            PersistentMapOrderLineage::Flat(order) => {
+                self.flat_order_lineage_stores = self
+                    .flat_order_lineage_stores
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.order_lineage_capacity = self
+                    .order_lineage_capacity
+                    .checked_add(order.capacity())
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.order_lineage_known_payload_bytes = self
+                    .order_lineage_known_payload_bytes
+                    .checked_add(payload_bytes(order.capacity(), size_of::<usize>())?)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.order_lineage_known_allocations = self
+                    .order_lineage_known_allocations
+                    .checked_add(u64::from(order.capacity() != 0))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+            PersistentMapOrderLineage::HamtDynamic => {
+                self.dynamic_order_lineage_stores = self
+                    .dynamic_order_lineage_stores
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+        }
         let mut depth = 0_usize;
         let mut events = store.map.physical_events();
         self.physical_event_walker_inline_bytes = self
@@ -8417,11 +9192,13 @@ mod tests {
     use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        ErasedResource, MagicPayload, NativeRecord, NodeIdentityReservation, NodeName, ReprView,
-        ResourceRef, Term, VmIdentityRuntimeOwner,
+        ErasedResource, ExternalNodeLease, MagicPayload, NativeRecord, NodeIdentityReservation,
+        NodeName, Pid, Port, Ref, ReprView, ResourceRef, Term, VmIdentityRuntimeOwner,
     };
 
-    use super::super::fragment_lifecycle::FragmentMagicSourceRejection;
+    use super::super::fragment_lifecycle::{
+        FragmentExternalIdentitySourceGroup, FragmentMagicSourceRejection,
+    };
     use super::super::structural_fragment::{
         FRAGMENT_FUN_METADATA_WORDS, cyclic_tuple_fragment_test_projection,
     };
@@ -8948,6 +9725,17 @@ mod tests {
             starts: Vec<FragmentObjectStart>,
             root_shape: FragmentRootShape,
         ) -> (PersistentRoot, Weak<()>) {
+            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
+            self.root_with_manifest(words, starts, root_shape, manifest)
+        }
+
+        fn root_with_manifest(
+            &self,
+            words: Vec<FragmentStorageWord>,
+            starts: Vec<FragmentObjectStart>,
+            root_shape: FragmentRootShape,
+            manifest: super::super::fragment_lifecycle::LocalFragmentManifest,
+        ) -> (PersistentRoot, Weak<()>) {
             let proof = execution_word_proof();
             let segment = SegmentId::new(1).unwrap();
             let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
@@ -8960,7 +9748,6 @@ mod tests {
             let weak = Arc::downgrade(&drop_probe);
             candidate.install_drop_probe(drop_probe);
             let (storage, _) = candidate.seal().unwrap().into_parts();
-            let manifest = self.fragment_domain.empty_local_manifest().unwrap();
             let shared = self
                 .fragment_domain
                 .begin_local(storage, manifest)
@@ -8973,6 +9760,61 @@ mod tests {
             drop(shared);
             let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
             (root, weak)
+        }
+
+        fn external_identity_root(
+            &self,
+            kind: ObjectKind,
+            source: &FragmentExternalIdentitySourceGroup,
+        ) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut builder = self.fragment_domain.begin_manifest().unwrap();
+            let lease_id = builder
+                .acquire_external_identity(source, segment, WordOffset::new(2).unwrap())
+                .unwrap();
+            let shape = match kind {
+                ObjectKind::Ref => FragmentObjectShape::Ref,
+                ObjectKind::Port => FragmentObjectShape::Port,
+                ObjectKind::Pid => FragmentObjectShape::Pid,
+                _ => panic!("ordinary external identity kind is closed"),
+            };
+            self.root_with_manifest(
+                vec![
+                    proof.fragment_header(kind, 2).unwrap(),
+                    proof.fragment_bigint_limb(
+                        super::super::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER,
+                    ),
+                    proof.fragment_bigint_limb(u64::from(lease_id.get().get())),
+                ],
+                vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+                FragmentRootShape::Boxed,
+                builder.seal(),
+            )
+        }
+
+        fn external_ref(&self, identity: Ref) -> (PersistentRoot, Weak<()>) {
+            let source = self
+                .fragment_domain
+                .begin_external_ref_source(identity)
+                .unwrap();
+            self.external_identity_root(ObjectKind::Ref, &source)
+        }
+
+        fn external_port(&self, identity: Port) -> (PersistentRoot, Weak<()>) {
+            let source = self
+                .fragment_domain
+                .begin_external_port_source(identity)
+                .unwrap();
+            self.external_identity_root(ObjectKind::Port, &source)
+        }
+
+        fn external_pid(&self, identity: Pid) -> (PersistentRoot, Weak<()>) {
+            let source = self
+                .fragment_domain
+                .begin_external_pid_source(identity)
+                .unwrap();
+            self.external_identity_root(ObjectKind::Pid, &source)
         }
 
         fn leased_binary(
@@ -10477,6 +11319,10 @@ mod tests {
         PersistentRoot::inline(PortableImmediate::small(value).unwrap())
     }
 
+    fn raw_hamt_order_lineage() -> PersistentMapOrderLineage {
+        PersistentMapOrderLineage::HamtDynamic
+    }
+
     fn terminal_store_with_value(
         vm: &VmIdentityDomain,
         value: PersistentRoot,
@@ -10494,6 +11340,7 @@ mod tests {
         };
         PersistentMapStore {
             vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         }
     }
@@ -10521,6 +11368,7 @@ mod tests {
         };
         PersistentMapStore {
             vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         }
     }
@@ -10540,6 +11388,7 @@ mod tests {
         };
         PersistentMapStore {
             vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         }
     }
@@ -11009,7 +11858,7 @@ mod tests {
             local_term.cmp(&longer_env_term)
         );
 
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(local, small(11)), (external, small(13))],
         )
@@ -11043,13 +11892,13 @@ mod tests {
             8
         );
         assert_eq!(size_of::<PersistentMapCursor>(), 584);
-        assert_eq!(size_of::<PersistentMapStore>(), 24);
+        assert_eq!(size_of::<PersistentMapStore>(), 48);
     }
 
     #[test]
     fn immediate_put_lookup_replace_remove_and_old_versions_are_exact() {
         let vm = VmIdentityDomain::new();
-        let empty = PersistentMapStore::new(vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(vm.clone());
         assert!(empty.is_empty());
 
         let first = empty.scope(&vm).unwrap().put(small(1), small(10)).unwrap();
@@ -11111,7 +11960,7 @@ mod tests {
     #[test]
     fn duplicate_policies_and_update_existing_are_atomic() {
         let vm = VmIdentityDomain::new();
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(1), small(10)), (small(1), small(20))],
         )
@@ -11125,7 +11974,7 @@ mod tests {
         assert_small(found.value(), 20);
 
         assert_eq!(
-            PersistentMapStore::from_pairs_reject_duplicates(
+            PersistentMapStore::from_hamt_pairs_reject_duplicates(
                 vm.clone(),
                 vec![(small(1), small(10)), (small(1), small(20))]
             )
@@ -11179,9 +12028,11 @@ mod tests {
         );
         let expected = Term::binary(bytes);
         assert_root_matches_current_term(&key, &expected);
-        let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(7))])
-                .expect("manifest-joined leased Binary roots are admitted");
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(7))],
+        )
+        .expect("manifest-joined leased Binary roots are admitted");
         assert_eq!(store.len(), 1);
         let found = store.scope(&domains.vm).unwrap().get(&query).unwrap().0;
         assert!(found.is_some());
@@ -11254,7 +12105,7 @@ mod tests {
         let (tuple_binary, tuple_binary_probe) = domains.tuple_with_inline_binary(0xa5);
         let tuple_current = Term::tuple(vec![Term::binary(vec![0xa5])]);
         assert_root_matches_current_term(&tuple_binary, &tuple_current);
-        let tuple_store = PersistentMapStore::from_pairs_last_wins(
+        let tuple_store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(tuple_binary, small(101))],
         )
@@ -11285,7 +12136,7 @@ mod tests {
 
         let (sibling_only_root, sibling_only_probe) = domains
             .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
-        let sibling_only = PersistentMapStore::from_pairs_last_wins(
+        let sibling_only = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(sibling_only_root, small(99))],
         )
@@ -11301,7 +12152,7 @@ mod tests {
         assert!(sibling_only_probe.upgrade().is_none());
         let (sibling, sibling_probe) = domains
             .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(sibling, offset_bits), (leased_byte, inline_byte)],
         )
@@ -11355,7 +12206,7 @@ mod tests {
         assert_root_matches_current_term(&repacked, &current);
         assert!(semantic_equal(&native, &native_query).unwrap().0);
 
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), native), (small(2), repacked)],
         )
@@ -11393,7 +12244,7 @@ mod tests {
         let domains = TestDomains::new();
         let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[1]);
         let (stored_value, stored_value_probe) = domains.tuple_of_smalls(&[2]);
-        let store = PersistentMapStore::new(domains.vm.clone())
+        let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(stored_key, stored_value)
@@ -11459,7 +12310,7 @@ mod tests {
         let domains = TestDomains::new();
         let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[7]);
         let (stored_value, stored_value_probe) = domains.tuple_of_smalls(&[70]);
-        let source = PersistentMapStore::new(domains.vm.clone())
+        let source = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(stored_key, stored_value)
@@ -11521,7 +12372,7 @@ mod tests {
         assert!(incoming_key_probe.upgrade().is_none());
         assert!(incoming_value_probe.upgrade().is_none());
 
-        let base = PersistentMapStore::new(domains.vm.clone())
+        let base = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(domains.tuple_of_smalls(&[9]).0, small(90))
@@ -11579,11 +12430,76 @@ mod tests {
     }
 
     #[test]
+    fn flat_replacement_retains_stored_key_and_returns_incoming_owner() {
+        let domains = TestDomains::new();
+        let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[17, 19]);
+        let stored_key_identity = stored_key.fragment_storage_identity().unwrap();
+        let (stored_value, stored_value_probe) = domains.tuple_of_smalls(&[23]);
+        let source = PersistentMapStore::from_flat_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(stored_key, stored_value)],
+        )
+        .unwrap();
+
+        let (incoming_key, incoming_key_probe) = domains.tuple_of_smalls(&[17, 19]);
+        let incoming_key_identity = incoming_key.fragment_storage_identity().unwrap();
+        let incoming_witness = incoming_key.clone();
+        let (incoming_value, incoming_value_probe) = domains.tuple_of_smalls(&[29]);
+        let mutation = source
+            .scope(&domains.vm)
+            .unwrap()
+            .put(incoming_key, incoming_value)
+            .expect("flat replacement does not require the unused incoming key to be exclusive");
+        let PersistentMapMutation {
+            store,
+            previous,
+            unused,
+            unused_key,
+            ..
+        } = mutation;
+        assert!(unused.is_none());
+        let unused_key = unused_key.expect("flat replacement returns the incoming key unused");
+        assert_eq!(
+            unused_key.fragment_storage_identity(),
+            Some(incoming_key_identity)
+        );
+
+        let (query, query_probe) = domains.tuple_of_smalls(&[17, 19]);
+        let entry = store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&query)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            entry.key().fragment_storage_identity(),
+            Some(stored_key_identity)
+        );
+        assert_ne!(
+            entry.key().fragment_storage_identity(),
+            Some(incoming_key_identity)
+        );
+
+        drop((query, entry, incoming_witness));
+        assert!(query_probe.upgrade().is_none());
+        assert!(incoming_key_probe.upgrade().is_some());
+        drop(unused_key);
+        assert!(incoming_key_probe.upgrade().is_none());
+        drop((source, previous));
+        assert!(stored_key_probe.upgrade().is_some());
+        assert!(stored_value_probe.upgrade().is_none());
+        drop(store);
+        assert!(stored_key_probe.upgrade().is_none());
+        assert!(incoming_value_probe.upgrade().is_none());
+    }
+
+    #[test]
     fn semantic_workspace_faults_return_exact_point_and_bulk_sources() {
         let domains = TestDomains::new();
         let mut point_finished = false;
         for ordinal in 0..32 {
-            let store = PersistentMapStore::new(domains.vm.clone());
+            let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
             let (key, key_probe) = domains.tuple_of_smalls(&[1, 2, 3]);
             let (value, value_probe) = domains.tuple_of_smalls(&[4, 5, 6]);
             arm_semantic_reserve_fault(ordinal);
@@ -11621,7 +12537,7 @@ mod tests {
             let source_ptr = pairs.as_ptr();
             let source_capacity = pairs.capacity();
             arm_semantic_reserve_fault(ordinal);
-            match PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs) {
+            match PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs) {
                 Err(error) => {
                     let (cause, pairs) = error.into_parts();
                     assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
@@ -11651,13 +12567,87 @@ mod tests {
     }
 
     #[test]
+    fn order_lineage_reserve_faults_return_bulk_input_and_preserve_point_source() {
+        let vm = VmIdentityDomain::new();
+        for ordinal in 0..=2 {
+            let pairs = vec![(small(2), small(20)), (small(1), small(10))];
+            let pointer = pairs.as_ptr();
+            let capacity = pairs.capacity();
+            arm_lineage_reserve_fault(ordinal);
+            match PersistentMapStore::from_flat_pairs_last_wins(vm.clone(), pairs) {
+                Err(error) => {
+                    let (cause, returned) = error.into_parts();
+                    assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
+                    assert_eq!(returned.as_ptr(), pointer);
+                    assert_eq!(returned.capacity(), capacity);
+                    assert_eq!(clear_lineage_reserve_fault(), (false, ordinal + 1));
+                }
+                Ok(store) => {
+                    assert_eq!(ordinal, 2);
+                    assert_eq!(clear_lineage_reserve_fault(), (true, 2));
+                    assert_eq!(store.len(), 2);
+                }
+            }
+        }
+
+        let flat = PersistentMapStore::from_flat_pairs_last_wins(
+            vm.clone(),
+            vec![(small(1), small(10)), (small(3), small(30))],
+        )
+        .unwrap();
+        let before = flat.observe().unwrap();
+        for (key, value) in [
+            (small(2), small(20)),
+            (small(3), small(300)),
+            (small(3), small(30)),
+        ] {
+            arm_lineage_reserve_fault(0);
+            let error = flat
+                .scope(&vm)
+                .unwrap()
+                .put(key, value)
+                .err()
+                .expect("each Flat put lineage reserve is fallible");
+            assert!(matches!(
+                error.cause(),
+                PersistentMapRejection::Storage { .. }
+            ));
+            assert_eq!(clear_lineage_reserve_fault(), (false, 1));
+            assert_eq!(flat.observe().unwrap(), before);
+        }
+        arm_lineage_reserve_fault(0);
+        assert!(matches!(
+            flat.scope(&vm).unwrap().remove(&small(1)),
+            Err(PersistentMapRejection::Storage { .. })
+        ));
+        assert_eq!(clear_lineage_reserve_fault(), (false, 1));
+        assert_eq!(flat.observe().unwrap(), before);
+
+        for ordinal in 0..=1 {
+            let hamt = PersistentMapStore::from_hamt_pairs_last_wins(
+                vm.clone(),
+                (0..33).map(|key| (small(key), small(key))).collect(),
+            )
+            .unwrap();
+            let before = hamt.observe().unwrap();
+            arm_lineage_reserve_fault(ordinal);
+            assert!(matches!(
+                hamt.scope(&vm).unwrap().remove(&small(32)),
+                Err(PersistentMapRejection::Storage { .. })
+            ));
+            assert_eq!(clear_lineage_reserve_fault(), (false, ordinal + 1));
+            assert_eq!(hamt.observe().unwrap(), before);
+        }
+    }
+
+    #[test]
     fn empty_bulk_is_inert_and_leaves_fault_selectors_armed() {
         let vm = VmIdentityDomain::new();
 
         arm_semantic_reserve_fault(0);
-        let empty = PersistentMapStore::from_pairs_last_wins(vm.clone(), Vec::new()).unwrap();
+        let empty = PersistentMapStore::from_hamt_pairs_last_wins(vm.clone(), Vec::new()).unwrap();
         assert!(empty.is_empty());
-        let error = PersistentMapStore::from_pairs_last_wins(
+        let error = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(1), small(2)), (small(3), small(4))],
         )
@@ -11671,9 +12661,9 @@ mod tests {
 
         arm_bulk_semantic_contract_fault();
         let empty =
-            PersistentMapStore::from_pairs_reject_duplicates(vm.clone(), Vec::new()).unwrap();
+            PersistentMapStore::from_hamt_pairs_reject_duplicates(vm.clone(), Vec::new()).unwrap();
         assert!(empty.is_empty());
-        let error = PersistentMapStore::from_pairs_last_wins(
+        let error = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(1), small(2)), (small(3), small(4))],
         )
@@ -11684,7 +12674,7 @@ mod tests {
             PersistentMapRejection::SemanticContract { .. }
         ));
         assert_eq!(
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 vec![(small(5), small(6)), (small(7), small(8))],
             )
@@ -11779,7 +12769,7 @@ mod tests {
         let source_ptr = pairs.as_ptr();
         let source_capacity = pairs.capacity();
         arm_bulk_semantic_contract_fault();
-        let error = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs)
+        let error = PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs)
             .err()
             .unwrap();
         let (cause, pairs) = error.into_parts();
@@ -11797,7 +12787,7 @@ mod tests {
             assert!(probe.upgrade().is_none());
         }
         assert_eq!(
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(51), small(61)), (small(52), small(62))],
             )
@@ -11808,13 +12798,63 @@ mod tests {
     }
 
     #[test]
+    fn bulk_last_wins_retains_the_last_equal_key_and_value_owners() {
+        let domains = TestDomains::new();
+        for source_order in [
+            PersistentMapSourceOrder::Flat,
+            PersistentMapSourceOrder::HamtDynamic,
+        ] {
+            let (first_key, first_key_probe) = domains.tuple_of_smalls(&[71, 73]);
+            let (first_value, first_value_probe) = domains.tuple_of_smalls(&[79]);
+            let (last_key, last_key_probe) = domains.tuple_of_smalls(&[71, 73]);
+            let last_key_identity = last_key.fragment_storage_identity().unwrap();
+            let (last_value, last_value_probe) = domains.tuple_of_smalls(&[83]);
+            let last_value_identity = last_value.fragment_storage_identity().unwrap();
+            let store = PersistentMapStore::from_pair_vec(
+                domains.vm.clone(),
+                vec![(first_key, first_value), (last_key, last_value)],
+                PutPolicy::LastWins,
+                source_order,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(first_key_probe.upgrade().is_none());
+            assert!(first_value_probe.upgrade().is_none());
+            assert!(last_key_probe.upgrade().is_some());
+            assert!(last_value_probe.upgrade().is_some());
+
+            let (query, query_probe) = domains.tuple_of_smalls(&[71, 73]);
+            let entry = store
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&query)
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(
+                entry.key().fragment_storage_identity(),
+                Some(last_key_identity)
+            );
+            assert_eq!(
+                entry.value().fragment_storage_identity(),
+                Some(last_value_identity)
+            );
+            drop((query, entry, store));
+            assert!(query_probe.upgrade().is_none());
+            assert!(last_key_probe.upgrade().is_none());
+            assert!(last_value_probe.upgrade().is_none());
+        }
+    }
+
+    #[test]
     fn bulk_planner_handles_one_hundred_thousand_reverse_unique_rows() {
         let vm = VmIdentityDomain::new();
         let pairs: Vec<_> = (0_i64..100_000)
             .rev()
             .map(|value| (small(value), small(value + 1)))
             .collect();
-        let store = PersistentMapStore::from_pairs_last_wins(vm.clone(), pairs).unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(vm.clone(), pairs).unwrap();
         assert_eq!(store.len(), 100_000);
         for key in [0, 50_000, 99_999] {
             let found = store
@@ -11839,7 +12879,7 @@ mod tests {
         assert_eq!(shared_hash, duplicated_hash);
         assert!(semantic_equal(&shared, &duplicated).unwrap().0);
 
-        let inserted = PersistentMapStore::new(domains.vm.clone())
+        let inserted = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(shared, small(9))
@@ -12167,7 +13207,7 @@ mod tests {
         let mixed_wide_value = domains.tuple_of_smalls(&wide_values).0;
         let mixed_wide_key = domains.tuple_of_smalls(&wide_right_values).0;
         let _ = clear_pair_latch_reserve_attempts();
-        let mixed = PersistentMapStore::from_pairs_last_wins(
+        let mixed = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![
                 (mixed_deep_key, mixed_wide_value),
@@ -12180,7 +13220,7 @@ mod tests {
 
         let very_deep_values: Vec<_> = (0_i64..2_048).collect();
         let very_deep_value = domains.proper_list(&very_deep_values).0;
-        let value_only_depth = PersistentMapStore::from_pairs_last_wins(
+        let value_only_depth = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(501), very_deep_value), (small(502), small(503))],
         )
@@ -12266,7 +13306,7 @@ mod tests {
         assert_eq!(empty.prepared_pair_seen.capacity(), 0);
 
         let domains = TestDomains::new();
-        let inner = PersistentMapStore::from_pairs_last_wins(
+        let inner = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -12286,14 +13326,14 @@ mod tests {
         assert_eq!(workspace.work().nested_store_edge_peak, first_edge_peak);
 
         let nested_key = |seed: i64| {
-            let leaf = PersistentMapStore::from_pairs_last_wins(
+            let leaf = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(seed), small(seed * 10))],
             )
             .unwrap()
             .into_nested_root(&domains.vm)
             .unwrap();
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(0), leaf), (small(1), small(seed))],
             )
@@ -12347,7 +13387,7 @@ mod tests {
             );
         }
         assert_eq!(clear_semantic_reserve_fault(), (true, 0));
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             keys.into_iter()
                 .enumerate()
@@ -12482,7 +13522,7 @@ mod tests {
         assert!(second_key_probe.upgrade().is_none());
         assert!(second_value_probe.upgrade().is_none());
 
-        let normal = PersistentMapStore::from_pairs_last_wins(
+        let normal = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(2)), (small(3), small(4))],
         )
@@ -12618,7 +13658,7 @@ mod tests {
             exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
         );
 
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, small(1))],
         )
@@ -12674,7 +13714,7 @@ mod tests {
             exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
         );
 
-        let first = PersistentMapStore::from_pairs_last_wins(
+        let first = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, small(1))],
         )
@@ -12773,9 +13813,11 @@ mod tests {
             semantic_hash(&FixedMapKeyState, &ordinary).unwrap().0
         );
 
-        let first =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
-                .unwrap();
+        let first = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(1))],
+        )
+        .unwrap();
         assert_small(
             first
                 .scope(&domains.vm)
@@ -12817,7 +13859,7 @@ mod tests {
             .unwrap()
             .0;
         let (peer_key, peer_probe) = domains.local_ref(identity.ids());
-        let peer = PersistentMapStore::from_pairs_last_wins(
+        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(peer_key, small(2))],
         )
@@ -12972,7 +14014,7 @@ mod tests {
             .into_iter()
             .map(|root| root.retained_fragment_requested_allocations())
             .sum::<u64>();
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(tuple, cons), (record, direct)],
         )
@@ -13044,10 +14086,12 @@ mod tests {
             domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(0x84_u8)));
         let (ordinary, ordinary_probe) = domains.local_ref(identity.ids());
         let current = Term::magic_reference(identity, MagicPayload::new(Arc::new(0x99_u8)));
-        let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
-                .unwrap();
-        let peer = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(1))],
+        )
+        .unwrap();
+        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(ordinary, small(1))],
         )
@@ -13123,7 +14167,7 @@ mod tests {
     #[test]
     fn persistent_map_local_magic_external_foreign_and_collision_boundaries_are_exact() {
         let domains = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let external_drops = Arc::new(AtomicUsize::new(0));
         let external_saves = Arc::new(AtomicUsize::new(0));
         let (external_payload, external_program) =
@@ -13183,7 +14227,7 @@ mod tests {
             deferred_payload,
         );
         let (fault_value, fault_value_probe) = domains.native_record_with_binary_value();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         arm_fault(PersistentMapFault::BeforeKernelMutation);
         let failure = empty
             .scope(&domains.vm)
@@ -13226,6 +14270,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("forced MagicRef collision store must build"));
         let collision = PersistentMapStore {
             vm: domains.vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         };
         assert_eq!(collision.observe().unwrap().maximum_collision_width, 3);
@@ -13252,7 +14297,7 @@ mod tests {
     #[test]
     fn persistent_map_local_magic_miri_fault_and_retirement_matrix() {
         let domains = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let key_drops = Arc::new(AtomicUsize::new(0));
         let key_saves = Arc::new(AtomicUsize::new(0));
         let value_drops = Arc::new(AtomicUsize::new(0));
@@ -13300,9 +14345,11 @@ mod tests {
             tracked_magic_payload(Arc::clone(&retained_drops), Arc::clone(&retained_saves));
         let identity = domains.vm.mint_ref_words(&[127, 131, 137]).unwrap();
         let (key, key_probe) = domains.magic_ref(identity, retained_payload);
-        let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
-                .unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(1))],
+        )
+        .unwrap();
         let retained = store.clone();
         let cursor = store.cursor().unwrap();
         let materialization = store
@@ -13338,9 +14385,11 @@ mod tests {
                 &hostile_drops,
             )))),
         );
-        let hostile_store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(hostile, small(1))])
-                .unwrap();
+        let hostile_store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(hostile, small(1))],
+        )
+        .unwrap();
         let outcome = catch_unwind(AssertUnwindSafe(|| drop(hostile_store)));
         assert!(outcome.is_ok());
         assert!(hostile_probe.upgrade().is_none());
@@ -13432,7 +14481,7 @@ mod tests {
         assert!(first.is_closed());
         assert!(semantic_equal(&first_root, &same_root).unwrap().0);
         let (tuple_query, tuple_query_probe) = domains.tuple_with_resource(first.clone());
-        let nested_store = PersistentMapStore::from_pairs_last_wins(
+        let nested_store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(tuple, cons), (small(9), record), (small(10), same_root)],
         )
@@ -13465,7 +14514,7 @@ mod tests {
         );
         let retained_first_edges = first.strong_count();
         let retained_second_edges = second.strong_count();
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(second_root, small(2)), (first_root, small(1))],
         )
@@ -13544,7 +14593,7 @@ mod tests {
     fn persistent_map_resource_fault_collision_foreign_and_hostile_retirement_are_exact() {
         let domains = TestDomains::new();
         let foreign = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let foreign_drops = Arc::new(AtomicUsize::new(0));
         let (foreign_root, foreign_probe) =
             foreign.resource(counted_resource(Arc::clone(&foreign_drops)));
@@ -13636,6 +14685,7 @@ mod tests {
         };
         let collision_store = PersistentMapStore {
             vm: domains.vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         };
         assert_eq!(
@@ -13665,7 +14715,8 @@ mod tests {
             (domains.resource(resource.clone()).0, small(1)),
             (domains.resource(resource.clone()).0, small(2)),
         ];
-        let store = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs).unwrap();
+        let store =
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs).unwrap();
         assert_eq!(store.len(), 1);
         let (query, query_probe) = domains.resource(resource.clone());
         assert_small(
@@ -13688,10 +14739,12 @@ mod tests {
             (domains.resource(resource.clone()).0, small(3)),
             (domains.resource(resource.clone()).0, small(4)),
         ];
-        let duplicate =
-            PersistentMapStore::from_pairs_reject_duplicates(domains.vm.clone(), duplicate_pairs)
-                .err()
-                .unwrap();
+        let duplicate = PersistentMapStore::from_hamt_pairs_reject_duplicates(
+            domains.vm.clone(),
+            duplicate_pairs,
+        )
+        .err()
+        .unwrap();
         assert_eq!(duplicate.cause(), &PersistentMapRejection::DuplicateKey);
         drop(duplicate);
 
@@ -13732,9 +14785,11 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = counted_resource(Arc::clone(&drops));
         let (key, key_probe) = domains.resource(resource.clone());
-        let first =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
-                .unwrap();
+        let first = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(1))],
+        )
+        .unwrap();
         let retained = first.clone();
         let (replacement, replacement_probe) = domains.resource(resource.clone());
         arm_fault(PersistentMapFault::BeforeKernelMutation);
@@ -13958,9 +15013,11 @@ mod tests {
             )],
         });
         assert_root_matches_current_term(&record, &current);
-        let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(record, small(1))])
-                .unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(record, small(1))],
+        )
+        .unwrap();
         let (query, query_probe) = domains.native_record_with_binary_value();
         assert!(
             store
@@ -14126,7 +15183,7 @@ mod tests {
         assert!(fun_probe.upgrade().is_none());
 
         let (stored_key, stored_key_probe) = domains.local_ref(&[7, 11, 3, 0]);
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, small(1))],
         )
@@ -14181,7 +15238,7 @@ mod tests {
                 .is_none()
         );
 
-        let ordered = PersistentMapStore::from_pairs_last_wins(
+        let ordered = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(pid, small(10)), (port, small(20)), (ordinary, small(30))],
         )
@@ -14345,6 +15402,134 @@ mod tests {
     }
 
     #[test]
+    fn flat_lineage_mutations_and_hamt_transitions_are_exact() {
+        let vm = VmIdentityDomain::new();
+        let flat = PersistentMapStore::from_flat_pairs_last_wins(
+            vm.clone(),
+            vec![
+                (small(3), small(30)),
+                (small(1), small(10)),
+                (small(2), small(20)),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            flat.order_lineage,
+            PersistentMapOrderLineage::Flat(_)
+        ));
+        let flat_observation = flat.observe().unwrap();
+        assert_eq!(flat_observation.flat_order_lineage_stores, 1);
+        assert_eq!(flat_observation.dynamic_order_lineage_stores, 0);
+        assert!(flat_observation.order_lineage_capacity >= flat.len());
+        assert_eq!(
+            flat_observation.order_lineage_known_payload_bytes,
+            u64::try_from(flat_observation.order_lineage_capacity * size_of::<usize>()).unwrap()
+        );
+        assert_eq!(flat_observation.order_lineage_known_allocations, 1);
+        let inserted = flat
+            .scope(&vm)
+            .unwrap()
+            .put(small(0), small(0))
+            .unwrap()
+            .store;
+        let inserted_rows = inserted
+            .scope(&vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert_eq!(
+            inserted_rows
+                .rows()
+                .iter()
+                .map(|(key, _)| key.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        let replaced = inserted
+            .scope(&vm)
+            .unwrap()
+            .put(small(2), small(200))
+            .unwrap()
+            .store;
+        let removed = replaced
+            .scope(&vm)
+            .unwrap()
+            .remove(&small(1))
+            .unwrap()
+            .store;
+        assert_eq!(
+            removed
+                .scope(&vm)
+                .unwrap()
+                .materialize_beam_key_order()
+                .unwrap()
+                .0
+                .rows()
+                .iter()
+                .map(|(key, _)| key.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
+
+        let flat32 = PersistentMapStore::from_flat_pairs_last_wins(
+            vm.clone(),
+            (0..32).map(|key| (small(key), small(key))).collect(),
+        )
+        .unwrap();
+        let hamt33 = flat32
+            .scope(&vm)
+            .unwrap()
+            .put(small(32), small(32))
+            .unwrap()
+            .store;
+        assert!(matches!(
+            hamt33.order_lineage,
+            PersistentMapOrderLineage::HamtDynamic
+        ));
+        let demoted32 = hamt33.scope(&vm).unwrap().remove(&small(31)).unwrap().store;
+        assert!(matches!(
+            demoted32.order_lineage,
+            PersistentMapOrderLineage::Flat(_)
+        ));
+        assert_eq!(
+            demoted32
+                .scope(&vm)
+                .unwrap()
+                .materialize_beam_key_order()
+                .unwrap()
+                .0
+                .rows()
+                .iter()
+                .map(|(key, _)| key.as_inline().unwrap().as_small().unwrap())
+                .collect::<Vec<_>>(),
+            (0..31).chain(core::iter::once(32)).collect::<Vec<_>>()
+        );
+
+        let flat33 = PersistentMapStore::from_flat_pairs_last_wins(
+            vm.clone(),
+            (0..33).map(|key| (small(key), small(key))).collect(),
+        )
+        .unwrap();
+        assert!(matches!(
+            flat33.order_lineage,
+            PersistentMapOrderLineage::HamtDynamic
+        ));
+        let hamt1 =
+            PersistentMapStore::from_hamt_pairs_last_wins(vm, vec![(small(1), small(1))]).unwrap();
+        assert!(matches!(
+            hamt1.order_lineage,
+            PersistentMapOrderLineage::HamtDynamic
+        ));
+        let hamt_observation = hamt1.observe().unwrap();
+        assert_eq!(hamt_observation.flat_order_lineage_stores, 0);
+        assert_eq!(hamt_observation.dynamic_order_lineage_stores, 1);
+        assert_eq!(hamt_observation.order_lineage_capacity, 0);
+        assert_eq!(hamt_observation.order_lineage_known_payload_bytes, 0);
+        assert_eq!(hamt_observation.order_lineage_known_allocations, 0);
+    }
+
+    #[test]
     fn vm_local_identity_store_is_stable_across_distribution_activation() {
         let domains = TestDomains::new();
         let runtime_owner = VmIdentityRuntimeOwner::new(domains.vm.clone());
@@ -14352,7 +15537,7 @@ mod tests {
         let (port, port_probe) = domains.local_port(41);
         let (pid, pid_probe) = domains.local_pid(43, 47);
         let before_hash = semantic_hash(&FixedMapKeyState, &key).unwrap().0;
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(pid, small(3)), (port, small(2)), (key, small(1))],
         )
@@ -14404,7 +15589,7 @@ mod tests {
         let (peer_ref, peer_ref_probe) = domains.local_ref(&[31, 17, 9]);
         let (peer_port, peer_port_probe) = domains.local_port(41);
         let (peer_pid, peer_pid_probe) = domains.local_pid(43, 47);
-        let peer = PersistentMapStore::from_pairs_last_wins(
+        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![
                 (peer_ref, small(1)),
@@ -14472,10 +15657,391 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_external_identity_manifest_join_matches_store_and_current_term() {
+        let domains = TestDomains::new();
+        let node = Atom::known("peer@fragment-external.test");
+        let creation = 7;
+        let lease = ExternalNodeLease::acquire_atom(node.clone(), creation);
+        let external_ref = Ref::external_with_lease(
+            erly_symbols::Ref::new(node.clone(), creation, &[17, 19, 23]).unwrap(),
+            lease.clone(),
+        );
+        let external_port = Port::external_with_lease(
+            erly_symbols::Port::new(node.clone(), 29, creation),
+            lease.clone(),
+        );
+        let external_pid = Pid::external_with_lease(
+            erly_symbols::Pid::new(node, 31, 37, creation),
+            lease.clone(),
+        );
+
+        let (left_ref, left_ref_probe) = domains.external_ref(external_ref.clone());
+        let (right_ref, right_ref_probe) = domains.external_ref(external_ref.clone());
+        let (port, port_probe) = domains.external_port(external_port.clone());
+        let (pid, pid_probe) = domains.external_pid(external_pid.clone());
+        assert!(semantic_equal(&left_ref, &right_ref).unwrap().0);
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &left_ref).unwrap().0,
+            semantic_hash(&FixedMapKeyState, &right_ref).unwrap().0
+        );
+        assert_eq!(
+            semantic_compare(&left_ref, &port).unwrap().0,
+            Term::from(external_ref.clone()).cmp(&Term::from(external_port.clone()))
+        );
+        assert_eq!(
+            semantic_compare(&port, &pid).unwrap().0,
+            Term::from(external_port.clone()).cmp(&Term::from(external_pid.clone()))
+        );
+
+        let compare_fragment_to_term =
+            |left: &PersistentRoot, right: &PersistentRoot, left_term: Term, right_term: Term| {
+                assert_eq!(
+                    semantic_compare(left, right).unwrap().0,
+                    left_term.cmp(&right_term)
+                );
+            };
+        let node_early = Atom::known("aaaa@identity-order.test");
+        let node_late = Atom::known("zzzz@identity-order.test");
+        let ref_early =
+            Ref::external(erly_symbols::Ref::new(node_early.clone(), 3, &[999, 7]).unwrap());
+        let ref_late = Ref::external(erly_symbols::Ref::new(node_late.clone(), 1, &[1]).unwrap());
+        let ref_early_root = domains.external_ref(ref_early.clone()).0;
+        let ref_late_root = domains.external_ref(ref_late.clone()).0;
+        compare_fragment_to_term(
+            &ref_early_root,
+            &ref_late_root,
+            Term::from(ref_early),
+            Term::from(ref_late),
+        );
+
+        let port_early = Port::external(erly_symbols::Port::new(node_early.clone(), 999, 3));
+        let port_late = Port::external(erly_symbols::Port::new(node_late.clone(), 1, 1));
+        let port_early_root = domains.external_port(port_early.clone()).0;
+        let port_late_root = domains.external_port(port_late.clone()).0;
+        compare_fragment_to_term(
+            &port_early_root,
+            &port_late_root,
+            Term::from(port_early),
+            Term::from(port_late),
+        );
+
+        let pid_early = Pid::external(erly_symbols::Pid::new(node_early.clone(), 999, 9, 3));
+        let pid_late = Pid::external(erly_symbols::Pid::new(node_late.clone(), 1, 7, 1));
+        let pid_early_root = domains.external_pid(pid_early.clone()).0;
+        let pid_late_root = domains.external_pid(pid_late.clone()).0;
+        compare_fragment_to_term(
+            &pid_early_root,
+            &pid_late_root,
+            Term::from(pid_early),
+            Term::from(pid_late),
+        );
+
+        let same_numeric_early =
+            Ref::external(erly_symbols::Ref::new(node_early, 3, &[41, 43, 47]).unwrap());
+        let same_numeric_late =
+            Ref::external(erly_symbols::Ref::new(node_late, 1, &[41, 43, 47]).unwrap());
+        let same_numeric_early_root = domains.external_ref(same_numeric_early.clone()).0;
+        let same_numeric_late_root = domains.external_ref(same_numeric_late.clone()).0;
+        assert_eq!(
+            semantic_hash(&FixedMapKeyState, &same_numeric_early_root)
+                .unwrap()
+                .0,
+            semantic_hash(&FixedMapKeyState, &same_numeric_late_root)
+                .unwrap()
+                .0
+        );
+        let current_hash = |term: &Term| {
+            let mut hasher = MapKeyHasher64::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(
+            current_hash(&Term::from(same_numeric_early)),
+            current_hash(&Term::from(same_numeric_late))
+        );
+
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(left_ref, port)],
+        )
+        .unwrap();
+        let found = store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&right_ref)
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(
+            semantic_equal(found.value(), &domains.external_port(external_port).0)
+                .unwrap()
+                .0
+        );
+        drop(found);
+        drop((
+            store,
+            right_ref,
+            pid,
+            ref_early_root,
+            ref_late_root,
+            port_early_root,
+            port_late_root,
+            pid_early_root,
+            pid_late_root,
+            same_numeric_early_root,
+            same_numeric_late_root,
+        ));
+        assert!(left_ref_probe.upgrade().is_none());
+        assert!(right_ref_probe.upgrade().is_none());
+        assert!(port_probe.upgrade().is_none());
+        assert!(pid_probe.upgrade().is_none());
+        drop(lease);
+    }
+
+    #[test]
+    fn retained_flat_and_dynamic_hamt_identity_order_survive_vm_rebinding() {
+        let domains = TestDomains::new();
+        let local_term = Term::from(domains.vm.mint_ref_words(&[101, 103, 107]).unwrap());
+        let peer_atom = Atom::known("peer@lineage.test");
+        let peer_creation = 11;
+        let peer_lease = ExternalNodeLease::acquire_atom(peer_atom.clone(), peer_creation);
+        let peer_identity = Ref::external_with_lease(
+            erly_symbols::Ref::new(peer_atom, peer_creation, &[101, 103, 107]).unwrap(),
+            peer_lease.clone(),
+        );
+        let peer_term = Term::from(peer_identity.clone());
+        assert_eq!(local_term.cmp(&peer_term), Ordering::Less);
+
+        let flat_local = domains.local_ref(&[101, 103, 107]).0;
+        let flat_peer = domains.external_ref(peer_identity.clone()).0;
+        let flat_peer_storage = flat_peer.fragment_storage_identity().unwrap();
+        let flat = PersistentMapStore::from_flat_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(flat_local, small(1)), (flat_peer, small(2))],
+        )
+        .unwrap();
+        let hamt_local = domains.local_ref(&[101, 103, 107]).0;
+        let hamt_peer = domains.external_ref(peer_identity.clone()).0;
+        let hamt = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(hamt_local, small(1)), (hamt_peer, small(2))],
+        )
+        .unwrap();
+        let (local, _) = domains.local_ref(&[101, 103, 107]);
+        let (peer, _) = domains.external_ref(peer_identity.clone());
+        let flat_nested = flat.clone().into_nested_root(&domains.vm).unwrap();
+        let hamt_nested = hamt.clone().into_nested_root(&domains.vm).unwrap();
+        let hash_nested = |root: &PersistentRoot| {
+            PersistentSemanticWorkspace::default()
+                .hash_root(&FixedMapKeyState, root)
+                .unwrap()
+        };
+        let flat_nested_hash = hash_nested(&flat_nested);
+        let hamt_nested_hash = hash_nested(&hamt_nested);
+        assert_eq!(flat_nested_hash, hamt_nested_hash);
+        let outer = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(hamt_nested.clone(), flat_nested.clone())],
+        )
+        .unwrap();
+
+        let token = domains.vm.begin_distribution_incarnation().unwrap();
+        let mut reservation =
+            NodeIdentityReservation::select(NodeName::parse("zzzz@lineage.test").unwrap(), 13);
+        domains
+            .vm
+            .activate_distribution(&token, &mut reservation)
+            .unwrap();
+        assert_eq!(local_term.cmp(&peer_term), Ordering::Greater);
+
+        let flat_rows = flat
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert!(semantic_equal(&flat_rows.rows()[0].0, &local).unwrap().0);
+        assert!(semantic_equal(&flat_rows.rows()[1].0, &peer).unwrap().0);
+        let hamt_rows = hamt
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert!(semantic_equal(&hamt_rows.rows()[0].0, &peer).unwrap().0);
+        assert!(semantic_equal(&hamt_rows.rows()[1].0, &local).unwrap().0);
+        assert_eq!(hash_nested(&hamt_nested), hamt_nested_hash);
+        let outer_value = outer
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&hamt_nested)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            PersistentSemanticWorkspace::default()
+                .compare_roots(outer_value.value(), &flat_nested)
+                .unwrap(),
+            Ordering::Equal
+        );
+        drop(outer_value);
+
+        let middle_atom = Atom::known("qqqq@lineage.test");
+        let middle_lease = ExternalNodeLease::acquire_atom(middle_atom.clone(), 17);
+        let middle_identity = Ref::external_with_lease(
+            erly_symbols::Ref::new(middle_atom, 17, &[109]).unwrap(),
+            middle_lease.clone(),
+        );
+        let inserted_middle = domains.external_ref(middle_identity.clone()).0;
+        let (middle, _) = domains.external_ref(middle_identity);
+        let inserted = flat
+            .scope(&domains.vm)
+            .unwrap()
+            .put(inserted_middle, small(3))
+            .unwrap()
+            .store;
+        let inserted_rows = inserted
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert!(
+            semantic_equal(&inserted_rows.rows()[0].0, &middle)
+                .unwrap()
+                .0
+        );
+        assert!(
+            semantic_equal(&inserted_rows.rows()[1].0, &local)
+                .unwrap()
+                .0
+        );
+        assert!(semantic_equal(&inserted_rows.rows()[2].0, &peer).unwrap().0);
+
+        let (replacement, replacement_probe) = domains.external_ref(peer_identity.clone());
+        let replacement_storage = replacement.fragment_storage_identity().unwrap();
+        let mut replaced = flat
+            .scope(&domains.vm)
+            .unwrap()
+            .put(replacement, small(4))
+            .unwrap();
+        assert_eq!(
+            replaced
+                .unused_key
+                .as_ref()
+                .unwrap()
+                .fragment_storage_identity(),
+            Some(replacement_storage)
+        );
+        let retained = replaced
+            .store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&peer)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            retained.key().fragment_storage_identity(),
+            Some(flat_peer_storage)
+        );
+        drop(retained);
+        drop(replaced.unused_key.take());
+        assert!(replacement_probe.upgrade().is_none());
+
+        let removed = flat
+            .scope(&domains.vm)
+            .unwrap()
+            .remove(&peer)
+            .unwrap()
+            .store;
+        let removed_rows = removed
+            .scope(&domains.vm)
+            .unwrap()
+            .materialize_beam_key_order()
+            .unwrap()
+            .0;
+        assert_eq!(removed_rows.rows().len(), 1);
+        assert!(semantic_equal(&removed_rows.rows()[0].0, &local).unwrap().0);
+
+        let fresh_local = domains.local_ref(&[101, 103, 107]).0;
+        let fresh_peer = domains.external_ref(peer_identity.clone()).0;
+        let fresh = PersistentMapStore::from_flat_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(fresh_local, small(1)), (fresh_peer, small(2))],
+        )
+        .unwrap();
+        assert_ne!(
+            flat.scope(&domains.vm)
+                .unwrap()
+                .compare_store_exact(&fresh)
+                .unwrap()
+                .0,
+            Ordering::Equal
+        );
+        let fresh_nested = fresh.into_nested_root(&domains.vm).unwrap();
+        assert_eq!(hash_nested(&fresh_nested), flat_nested_hash);
+
+        domains.vm.finish_distribution_stop(token).unwrap();
+        assert_eq!(local_term.cmp(&peer_term), Ordering::Less);
+        assert_eq!(hash_nested(&hamt_nested), hamt_nested_hash);
+        assert!(
+            outer
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&hamt_nested)
+                .unwrap()
+                .0
+                .is_some()
+        );
+
+        let second_token = domains.vm.begin_distribution_incarnation().unwrap();
+        let mut second_reservation =
+            NodeIdentityReservation::select(NodeName::parse("zzzy@lineage.test").unwrap(), 19);
+        domains
+            .vm
+            .activate_distribution(&second_token, &mut second_reservation)
+            .unwrap();
+        assert_eq!(local_term.cmp(&peer_term), Ordering::Greater);
+        assert!(
+            outer
+                .scope(&domains.vm)
+                .unwrap()
+                .get(&hamt_nested)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        domains.vm.finish_distribution_stop(second_token).unwrap();
+
+        drop((
+            inserted_rows,
+            removed_rows,
+            flat_rows,
+            hamt_rows,
+            inserted,
+            removed,
+            replaced,
+            outer,
+            flat_nested,
+            hamt_nested,
+            fresh_nested,
+            flat,
+            hamt,
+            local,
+            peer,
+            middle,
+            local_term,
+            peer_term,
+        ));
+        drop((peer_identity, peer_lease, middle_lease));
+    }
+
+    #[test]
     fn vm_local_identity_foreign_fault_collision_and_retirement_are_exact() {
         let domains = TestDomains::new();
         let foreign = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let (foreign_key, foreign_probe) = foreign.local_pid(1, 2);
         arm_semantic_reserve_fault(0);
         let error = empty
@@ -14509,7 +16075,7 @@ mod tests {
         let source_ptr = pairs.as_ptr();
         let source_capacity = pairs.capacity();
         arm_semantic_reserve_fault(0);
-        let error = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs)
+        let error = PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs)
             .err()
             .unwrap();
         let (cause, pairs) = error.into_parts();
@@ -14559,6 +16125,7 @@ mod tests {
         };
         let collision_store = PersistentMapStore {
             vm: domains.vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         };
         assert_eq!(
@@ -14588,7 +16155,7 @@ mod tests {
     #[test]
     fn persistent_map_local_identity_miri_fault_and_retirement_matrix() {
         let domains = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let (fault_key, fault_key_probe) = domains.tuple_with_local_ref(&[89, 97]);
         let (fault_value, fault_value_probe) = domains.native_record_with_local_pid(101, 103);
         arm_fault(PersistentMapFault::BeforeKernelMutation);
@@ -14613,7 +16180,7 @@ mod tests {
         let (key, key_probe) = domains.native_record_with_local_pid(101, 103);
         let (value, value_probe) = domains.cons_with_local_port(107);
         let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
                 .unwrap();
         let (query, query_probe) = domains.native_record_with_local_pid(101, 103);
         assert!(
@@ -14767,7 +16334,7 @@ mod tests {
         );
 
         let rebuilt_big: NumBigInt = big.to_string().parse().expect("canonical decimal bignum");
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![
                 (domains.boxed_float(-0.0).0, small(10)),
@@ -14830,7 +16397,7 @@ mod tests {
             );
         }
 
-        let store = PersistentMapStore::new(domains.vm.clone())
+        let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(shared, small(9))
@@ -15015,7 +16582,7 @@ mod tests {
         let (improper, _) = domains.improper_list(1, 2);
         let (dag_shared, dag_shared_probe) = domains.dag_tuple(true);
         let (dag_duplicated, dag_duplicate_probe) = domains.dag_tuple(false);
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![
                 (small(1), small(10)),
@@ -15112,7 +16679,7 @@ mod tests {
     fn foreign_vm_shared_and_aliased_cohorts_are_rejected_before_publication() {
         let domains = TestDomains::new();
         let foreign = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let (foreign_key, _) = foreign.tuple_of_smalls(&[1]);
         assert_eq!(
             empty
@@ -15333,7 +16900,7 @@ mod tests {
                 )
             })
             .collect();
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             semantic_rows
                 .into_iter()
@@ -15473,7 +17040,7 @@ mod tests {
     #[test]
     fn ordered_materialization_empty_single_repeated_and_version_lifetimes_are_exact() {
         let domains = TestDomains::new();
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let (empty_rows, empty_report) = empty
             .scope(&domains.vm)
             .unwrap()
@@ -15492,9 +17059,9 @@ mod tests {
         let (key, key_probe) = domains.tuple_of_smalls(&[1, 2]);
         let (value, value_probe) = domains.proper_list(&[3, 4]);
         let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
                 .unwrap();
-        let cursor_store = PersistentMapStore::from_pairs_last_wins(
+        let cursor_store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -15538,7 +17105,7 @@ mod tests {
         let domains = TestDomains::new();
         let (stored_key, stored_key_probe) = domains.tuple_of_smalls(&[7, 8]);
         let (stored_value, stored_value_probe) = domains.proper_list(&[9, 10]);
-        let first = PersistentMapStore::from_pairs_last_wins(
+        let first = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, stored_value)],
         )
@@ -15610,7 +17177,7 @@ mod tests {
         let expected_values: Vec<_> = (0..10).map(|key| 90 - key).collect();
         let mut saw_nonsemantic_physical_order = false;
         for order in orders {
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 order
                     .into_iter()
@@ -15652,6 +17219,7 @@ mod tests {
         };
         let collision_store = PersistentMapStore {
             vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         };
         assert_eq!(
@@ -15689,7 +17257,7 @@ mod tests {
             second_key_probe,
             second_value_probe,
         ];
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(first_key, first_value), (second_key, second_value)],
         )
@@ -15755,7 +17323,7 @@ mod tests {
         let pairs = (0..256)
             .map(|value| (small(value), small(value * 10)))
             .collect();
-        let store = PersistentMapStore::from_pairs_last_wins(vm, pairs).unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(vm, pairs).unwrap();
         let mut cursor = store.cursor().unwrap();
         let mut seen = HashSet::new();
         while let Some((key, value)) = cursor.current() {
@@ -15778,7 +17346,7 @@ mod tests {
     fn replacement_and_removal_retire_only_unreferenced_value_cohorts() {
         let domains = TestDomains::new();
         let (old_value, old_probe) = domains.tuple_of_smalls(&[10]);
-        let first = PersistentMapStore::new(domains.vm.clone())
+        let first = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(small(1), old_value)
@@ -15822,7 +17390,7 @@ mod tests {
         let domains = TestDomains::new();
         let (key, key_probe) = domains.tuple_of_smalls(&[1]);
         let (value, value_probe) = domains.proper_list(&[2, 3]);
-        let store = PersistentMapStore::new(domains.vm.clone())
+        let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(key, value)
@@ -15864,7 +17432,7 @@ mod tests {
         let domains = TestDomains::new();
         {
             let fault = PersistentMapFault::BeforeKernelMutation;
-            let store = PersistentMapStore::new(domains.vm.clone());
+            let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
             let (key, key_probe) = domains.tuple_of_smalls(&[1]);
             let (value, value_probe) = domains.tuple_of_smalls(&[2]);
             arm_fault(fault);
@@ -15882,7 +17450,7 @@ mod tests {
             assert!(value_probe.upgrade().is_none());
         }
 
-        let base = PersistentMapStore::from_pairs_last_wins(
+        let base = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -15939,7 +17507,7 @@ mod tests {
         let flat_pairs = (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>();
         let (hamt, hamt_probe) = domains.hamt_map_of_small_pairs(&hamt_pairs);
         let (flat, flat_probe) = domains.flat_map_of_small_pairs(&flat_pairs);
-        let direct = PersistentMapStore::from_pairs_last_wins(
+        let direct = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             flat_pairs
                 .iter()
@@ -16059,14 +17627,14 @@ mod tests {
             } else {
                 domains.flat_map_of_small_pairs(&right_pairs)
             };
-            let left_direct = PersistentMapStore::from_pairs_last_wins(
+            let left_direct = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 left_pairs
                     .iter()
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap().into_nested_root(&domains.vm).unwrap();
-            let right_direct = PersistentMapStore::from_pairs_last_wins(
+            let right_direct = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 right_pairs
                     .iter()
@@ -16193,14 +17761,14 @@ mod tests {
             right_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
         ) {
             let vm = VmIdentityDomain::new();
-            let left = PersistentMapStore::from_pairs_last_wins(
+            let left = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 left_pairs
                     .iter()
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap().into_nested_root(&vm).unwrap();
-            let right = PersistentMapStore::from_pairs_last_wins(
+            let right = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 right_pairs
                     .iter()
@@ -16251,7 +17819,7 @@ mod tests {
             }
             let (query, query_probe) = domains.inline_binary(&query_bytes, bit_len);
             prop_assert!(semantic_equal(&key, &query).unwrap().0);
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(key, small(1))],
             ).unwrap();
@@ -16276,7 +17844,7 @@ mod tests {
             if reverse {
                 indices.reverse();
             }
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 indices
                     .into_iter()
@@ -16335,7 +17903,7 @@ mod tests {
 
             let (port, port_probe) = domains.local_port(port_id);
             let (pid, pid_probe) = domains.local_pid(pid_id, pid_serial);
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(pid, small(3)), (port, small(2)), (reference, small(1))],
             ).unwrap();
@@ -16398,7 +17966,7 @@ mod tests {
                 exact_semantic_hash(&FixedMapKeyState, &current_source).unwrap().0
             );
 
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(magic, small(1)), (ordinary, small(2))],
             ).unwrap();
@@ -16429,7 +17997,7 @@ mod tests {
             pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..128)
         ) {
             let vm = VmIdentityDomain::new();
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 pairs
                     .iter()
@@ -16470,14 +18038,14 @@ mod tests {
             right_pairs in prop::collection::vec((-100_i64..100, -100_i64..100), 0..64),
         ) {
             let vm = VmIdentityDomain::new();
-            let left = PersistentMapStore::from_pairs_last_wins(
+            let left = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 left_pairs
                     .iter()
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap();
-            let right = PersistentMapStore::from_pairs_last_wins(
+            let right = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 right_pairs
                     .iter()
@@ -16510,7 +18078,7 @@ mod tests {
             pairs in prop::collection::vec((-1000_i64..1000, -1000_i64..1000), 0..200)
         ) {
             let vm = VmIdentityDomain::new();
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 vm.clone(),
                 pairs
                     .iter()
@@ -16538,7 +18106,7 @@ mod tests {
                 semantic_hash(&routing, &stored_key).unwrap().0,
                 semantic_hash(&routing, &query_key).unwrap().0
             );
-            let store = PersistentMapStore::new(domains.vm.clone())
+            let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
                 .scope(&domains.vm)
                 .unwrap()
                 .put(stored_key, small(1))
@@ -16633,7 +18201,7 @@ mod tests {
         let domains = TestDomains::new();
         let (key, key_probe) = domains.proper_list(&[1, 2, 3]);
         let (value, value_probe) = domains.dag_tuple(true);
-        let first = PersistentMapStore::new(domains.vm.clone())
+        let first = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(key, value)
@@ -16662,7 +18230,7 @@ mod tests {
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
 
-        let empty = PersistentMapStore::new(domains.vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
         let (faulted_record, faulted_probe) = domains.native_record_dag(true);
         arm_fault(PersistentMapFault::BeforeKernelMutation);
         assert_eq!(
@@ -16709,9 +18277,11 @@ mod tests {
             520,
             0,
         );
-        let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, small(1))])
-                .unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(key, small(1))],
+        )
+        .unwrap();
         let retained = store.clone();
         let (replacement, replacement_probe) = domains.leased_binary(
             BinaryStorage::ordinary(Arc::from(bytes.clone())),
@@ -16792,7 +18362,7 @@ mod tests {
         let (key, key_probe) = domains.nested_native_record();
         let (value, value_probe) = domains.native_record_dag(true);
         let store =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), vec![(key, value)])
                 .unwrap();
 
         arm_fault(PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal: 2 });
@@ -16852,12 +18422,12 @@ mod tests {
         let (left_second, left_second_probe) = domains.resource(second.clone());
         let (right_first, right_first_probe) = domains.resource(first.clone());
         let (right_second, right_second_probe) = domains.resource(second.clone());
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(left_second, small(2)), (left_first, small(1))],
         )
         .unwrap();
-        let right = PersistentMapStore::from_pairs_last_wins(
+        let right = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(right_first, small(1)), (right_second, small(2))],
         )
@@ -16908,12 +18478,12 @@ mod tests {
         let resource = hostile_resource(Arc::clone(&drops));
         let left_root = domains.resource(resource.clone()).0;
         let right_root = domains.resource(resource.clone()).0;
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(left_root, small(1))],
         )
         .unwrap();
-        let right = PersistentMapStore::from_pairs_last_wins(
+        let right = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(right_root, small(1))],
         )
@@ -16937,12 +18507,12 @@ mod tests {
     #[test]
     fn persistent_map_exact_compare_matches_current_term_and_is_scope_bound() {
         let vm = VmIdentityDomain::new();
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(2), small(20)), (small(1), small(10))],
         )
         .unwrap();
-        let right = PersistentMapStore::from_pairs_last_wins(
+        let right = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(1), small(10)), (small(2), small(21))],
         )
@@ -16963,10 +18533,10 @@ mod tests {
             .unwrap();
         assert_eq!(ordering, current_left.cmp(&current_right));
 
-        // Pinned OTP 29 compares maps by size, then the complete sorted key
-        // sequence, then corresponding values. Small integers avoid OTP's
+        // This dynamic-HAMT fixture compares size, then its current semantic
+        // key sequence, then corresponding values. Small integers avoid OTP's
         // exact-mode flat-map atom-index shortcut, so this independent model
-        // pins that law without sharing the production semantic workspace.
+        // pins that leg without sharing the production semantic workspace.
         let independent = {
             let left: std::collections::BTreeMap<_, _> =
                 [(2_i64, 20_i64), (1, 10)].into_iter().collect();
@@ -16992,9 +18562,10 @@ mod tests {
         right_rows.reverse();
         let current_left = Term::map_from_pairs(left_terms);
         let current_right = Term::map_from_pairs(right_terms);
-        let left = PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), left_rows).unwrap();
+        let left =
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), left_rows).unwrap();
         let right =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), right_rows).unwrap();
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), right_rows).unwrap();
         let stored_resource_edges = resource.strong_count();
 
         let (ordering, report) = left
@@ -17024,9 +18595,9 @@ mod tests {
     #[test]
     fn persistent_map_exact_compare_size_key_value_and_accounting_are_exact() {
         let vm = VmIdentityDomain::new();
-        let empty = PersistentMapStore::new(vm.clone());
+        let empty = PersistentMapStore::new_hamt_dynamic(vm.clone());
         let one =
-            PersistentMapStore::from_pairs_last_wins(vm.clone(), vec![(small(1), small(100))])
+            PersistentMapStore::from_hamt_pairs_last_wins(vm.clone(), vec![(small(1), small(100))])
                 .unwrap();
         let (size_ordering, size_report) =
             empty.scope(&vm).unwrap().compare_store_exact(&one).unwrap();
@@ -17038,12 +18609,12 @@ mod tests {
         assert_eq!(size_report.key_comparisons, 0);
         assert_eq!(size_report.value_comparisons, 0);
 
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(3), small(-100)), (small(1), small(100))],
         )
         .unwrap();
-        let right_key = PersistentMapStore::from_pairs_last_wins(
+        let right_key = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(4), small(-100)), (small(1), small(-100))],
         )
@@ -17057,7 +18628,7 @@ mod tests {
         assert_eq!(key_report.key_comparisons, 2);
         assert_eq!(key_report.value_comparisons, 0);
 
-        let right_value = PersistentMapStore::from_pairs_last_wins(
+        let right_value = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             vec![(small(3), small(-99)), (small(1), small(100))],
         )
@@ -17123,12 +18694,12 @@ mod tests {
         let (left_value, left_value_probe) = domains.native_record_dag(true);
         let (right_key, right_key_probe) = domains.proper_list(&[1, 2, 3]);
         let (right_value, right_value_probe) = domains.native_record_dag(false);
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(left_key, left_value), (small(9), small(90))],
         )
         .unwrap();
-        let right = PersistentMapStore::from_pairs_last_wins(
+        let right = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(right_key, right_value), (small(9), small(90))],
         )
@@ -17196,17 +18767,17 @@ mod tests {
     fn persistent_map_exact_compare_foreign_and_size_precede_faultable_work() {
         let local = TestDomains::new();
         let foreign = TestDomains::new();
-        let left = PersistentMapStore::from_pairs_last_wins(
+        let left = PersistentMapStore::from_hamt_pairs_last_wins(
             local.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
         .unwrap();
-        let foreign_right = PersistentMapStore::from_pairs_last_wins(
+        let foreign_right = PersistentMapStore::from_hamt_pairs_last_wins(
             foreign.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
         .unwrap();
-        let local_right = PersistentMapStore::from_pairs_last_wins(
+        let local_right = PersistentMapStore::from_hamt_pairs_last_wins(
             local.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -17228,9 +18799,11 @@ mod tests {
             PersistentMapRejection::FaultInjected(fault)
         );
 
-        let shorter =
-            PersistentMapStore::from_pairs_last_wins(local.vm.clone(), vec![(small(1), small(10))])
-                .unwrap();
+        let shorter = PersistentMapStore::from_hamt_pairs_last_wins(
+            local.vm.clone(),
+            vec![(small(1), small(10))],
+        )
+        .unwrap();
         arm_fault(fault);
         assert_eq!(
             shorter
@@ -17253,7 +18826,7 @@ mod tests {
     #[test]
     fn persistent_map_exact_compare_ignores_routes_collisions_and_versions() {
         let vm = VmIdentityDomain::new();
-        let normal = PersistentMapStore::from_pairs_last_wins(
+        let normal = PersistentMapStore::from_hamt_pairs_last_wins(
             vm.clone(),
             (0..16)
                 .rev()
@@ -17269,6 +18842,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("forced exact-compare collision store must build"));
         let collision = PersistentMapStore {
             vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
             map,
         };
         assert_eq!(collision.observe().unwrap().maximum_collision_width, 16);
@@ -17319,7 +18893,7 @@ mod tests {
         let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(3_u8);
         {
             let fault = PersistentMapFault::BeforeKernelMutation;
-            let store = PersistentMapStore::new(domains.vm.clone());
+            let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
             let (key, key_probe) = domains.boxed_bigint(&integer);
             let (value, value_probe) = domains.boxed_float(-0.0);
             arm_fault(fault);
@@ -17337,7 +18911,7 @@ mod tests {
             assert!(value_probe.upgrade().is_none());
         }
 
-        let base = PersistentMapStore::from_pairs_last_wins(
+        let base = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -17366,7 +18940,7 @@ mod tests {
 
         let (key, key_probe) = domains.boxed_bigint(&integer);
         let (value, value_probe) = domains.boxed_float(-0.0);
-        let first = PersistentMapStore::new(domains.vm.clone())
+        let first = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
             .put(key, value)
@@ -17395,28 +18969,28 @@ mod tests {
     fn persistent_map_nested_store_roots_match_current_term_and_drive_store_versions() {
         let domains = TestDomains::new();
         let make_chain = || {
-            let key_leaf = PersistentMapStore::from_pairs_last_wins(
+            let key_leaf = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(2), small(20)), (small(1), small(10))],
             )
             .unwrap()
             .into_nested_root(&domains.vm)
             .unwrap();
-            let value_leaf = PersistentMapStore::from_pairs_last_wins(
+            let value_leaf = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(1), small(10)), (small(2), small(20))],
             )
             .unwrap()
             .into_nested_root(&domains.vm)
             .unwrap();
-            let middle = PersistentMapStore::from_pairs_last_wins(
+            let middle = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(key_leaf, small(30)), (small(0), value_leaf)],
             )
             .unwrap()
             .into_nested_root(&domains.vm)
             .unwrap();
-            let outer_value = PersistentMapStore::from_pairs_last_wins(
+            let outer_value = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(small(1), small(10)), (small(2), small(20))],
             )
@@ -17436,7 +19010,7 @@ mod tests {
         let current = Term::map_from_pairs(vec![(middle_term.clone(), leaf_term.clone())]);
 
         let (stored_key, stored_value) = make_chain();
-        let base = PersistentMapStore::from_pairs_last_wins(
+        let base = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, stored_value)],
         )
@@ -17462,7 +19036,7 @@ mod tests {
         );
 
         let (peer_key, peer_value) = make_chain();
-        let peer = PersistentMapStore::from_pairs_last_wins(
+        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(peer_key, peer_value)],
         )
@@ -17476,7 +19050,7 @@ mod tests {
             current.cmp(&current)
         );
 
-        let replacement_value = PersistentMapStore::from_pairs_last_wins(
+        let replacement_value = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(11))],
         )
@@ -17550,11 +19124,11 @@ mod tests {
     fn persistent_map_nested_store_constructor_accepts_empty_and_returns_foreign_store() {
         let local = VmIdentityDomain::new();
         let foreign = VmIdentityDomain::new();
-        let empty = PersistentMapStore::new(local.clone())
+        let empty = PersistentMapStore::new_hamt_dynamic(local.clone())
             .into_nested_root(&local)
             .unwrap();
         let mut workspace = PersistentSemanticWorkspace::default();
-        let peer = PersistentMapStore::new(local.clone())
+        let peer = PersistentMapStore::new_hamt_dynamic(local.clone())
             .into_nested_root(&local)
             .unwrap();
         assert_eq!(
@@ -17562,9 +19136,11 @@ mod tests {
             Ordering::Equal
         );
 
-        let store =
-            PersistentMapStore::from_pairs_last_wins(local.clone(), vec![(small(1), small(10))])
-                .unwrap();
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
+            local.clone(),
+            vec![(small(1), small(10))],
+        )
+        .unwrap();
         let before = store.observe().unwrap();
         let error = match store.into_nested_root(&foreign) {
             Ok(_) => panic!("foreign nested root construction must reject"),
@@ -17580,7 +19156,7 @@ mod tests {
     fn persistent_map_nested_store_order_and_representation_match_current_term() {
         let domains = TestDomains::new();
         let nested = |pairs: &[(i64, i64)]| {
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 pairs
                     .iter()
@@ -17655,14 +19231,14 @@ mod tests {
         );
 
         let shared_leaf = nested(&[(7, 70)]);
-        let shared = PersistentMapStore::from_pairs_last_wins(
+        let shared = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), shared_leaf.clone()), (small(2), shared_leaf)],
         )
         .unwrap()
         .into_nested_root(&domains.vm)
         .unwrap();
-        let duplicated = PersistentMapStore::from_pairs_last_wins(
+        let duplicated = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![
                 (small(1), nested(&[(7, 70)])),
@@ -17709,14 +19285,14 @@ mod tests {
     #[test]
     fn persistent_map_nested_store_census_dedupes_aliases_and_shared_hamt_allocations() {
         let domains = TestDomains::new();
-        let alias = PersistentMapStore::from_pairs_last_wins(
+        let alias = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10))],
         )
         .unwrap()
         .into_nested_root(&domains.vm)
         .unwrap();
-        let aliases = PersistentMapStore::from_pairs_last_wins(
+        let aliases = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), alias.clone()), (small(2), alias)],
         )
@@ -17739,7 +19315,7 @@ mod tests {
         base_pairs.push((small(0), first_binary));
         base_pairs.extend((1_i64..64).map(|value| (small(value), small(value * 10))));
         let base =
-            PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), base_pairs).unwrap();
+            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), base_pairs).unwrap();
         let base_physical_event_visits = base.map.physical_events().count();
         let changed = base
             .scope(&domains.vm)
@@ -17750,7 +19326,7 @@ mod tests {
         let changed_physical_event_visits = changed.map.physical_events().count();
         let base_root = base.into_nested_root(&domains.vm).unwrap();
         let changed_root = changed.into_nested_root(&domains.vm).unwrap();
-        let outer = PersistentMapStore::from_pairs_last_wins(
+        let outer = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), base_root), (small(2), changed_root)],
         )
@@ -17838,20 +19414,20 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = counted_resource(Arc::clone(&drops));
         let (leaf, leaf_probe) = domains.resource(resource.clone());
-        let stored_key = PersistentMapStore::from_pairs_last_wins(
+        let stored_key = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), leaf), (small(2), small(20))],
         )
         .unwrap()
         .into_nested_root(&domains.vm)
         .unwrap();
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, small(90))],
         )
         .unwrap();
         let (query_leaf, query_probe) = domains.resource(resource.clone());
-        let query = PersistentMapStore::from_pairs_last_wins(
+        let query = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), query_leaf), (small(2), small(20))],
         )
@@ -17859,7 +19435,7 @@ mod tests {
         .into_nested_root(&domains.vm)
         .unwrap();
         let (mutation_leaf, mutation_key_probe) = domains.resource(resource.clone());
-        let mutation_key = PersistentMapStore::from_pairs_last_wins(
+        let mutation_key = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), mutation_leaf), (small(2), small(20))],
         )
@@ -17871,7 +19447,7 @@ mod tests {
             .expect("mutation key is a nested Store")
             .identity();
         let (candidate_leaf, candidate_probe) = domains.tuple_of_smalls(&[7, 8, 9]);
-        let candidate = PersistentMapStore::from_pairs_last_wins(
+        let candidate = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(7), candidate_leaf)],
         )
@@ -18000,7 +19576,7 @@ mod tests {
         let nested = terminal_store_with_value(&domains.vm, leaf)
             .into_nested_root(&domains.vm)
             .unwrap();
-        let shared = PersistentMapStore::from_pairs_last_wins(
+        let shared = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), nested.clone()), (small(2), nested)],
         )
@@ -18136,7 +19712,7 @@ mod tests {
             (0..40_i64).rev().map(|key| (key, key * 10)).collect(),
         ] {
             let (fragment, probe) = domains.flat_map_of_small_pairs(&pairs);
-            let direct = PersistentMapStore::from_pairs_last_wins(
+            let direct = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 pairs
                     .iter()
@@ -18184,7 +19760,7 @@ mod tests {
             ));
             let (left, left_probe) = domains.flat_map_of_small_pairs(&left_pairs);
             let (right, right_probe) = domains.flat_map_of_small_pairs(&right_pairs);
-            let left_direct = PersistentMapStore::from_pairs_last_wins(
+            let left_direct = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 left_pairs
                     .iter()
@@ -18194,7 +19770,7 @@ mod tests {
             .unwrap()
             .into_nested_root(&domains.vm)
             .unwrap();
-            let right_direct = PersistentMapStore::from_pairs_last_wins(
+            let right_direct = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 right_pairs
                     .iter()
@@ -18259,7 +19835,7 @@ mod tests {
         assert!(record_probe.upgrade().is_none());
 
         let (fragment, fragment_probe) = domains.flat_map_of_small_pairs(&[(2, 20), (1, 10)]);
-        let direct = PersistentMapStore::from_pairs_last_wins(
+        let direct = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10)), (small(2), small(20))],
         )
@@ -18276,7 +19852,7 @@ mod tests {
             Ordering::Equal
         );
 
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(fragment, small(77))],
         )
@@ -18293,7 +19869,7 @@ mod tests {
         assert!(fragment_probe.upgrade().is_none());
 
         let (duplicate, duplicate_probe) = domains.hamt_map_of_small_pairs(&[(1, 10), (1, 20)]);
-        let error = match PersistentMapStore::from_pairs_last_wins(
+        let error = match PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(duplicate, small(1))],
         ) {
@@ -18315,7 +19891,7 @@ mod tests {
         let duplicate_identity = duplicate_loser.fragment_storage_identity().unwrap();
         let (transitive_map, transitive_probe) = domains.flat_map_of_small_pairs(&[(2, 20)]);
         let transitive_identity = transitive_map.fragment_storage_identity().unwrap();
-        let selected_nested = PersistentMapStore::from_pairs_last_wins(
+        let selected_nested = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(0), transitive_map)],
         )
@@ -18441,7 +20017,7 @@ mod tests {
                 workspace.hash_root(&FixedMapKeyState, &stored).unwrap(),
                 workspace.hash_root(&FixedMapKeyState, &query).unwrap()
             );
-            let store = PersistentMapStore::from_pairs_last_wins(
+            let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(stored, small(77))],
             )
@@ -18466,19 +20042,19 @@ mod tests {
         let domains = TestDomains::new();
         let (stored_key, stored_key_probe) = domains.hamt_map_of_small_pairs(&[(1, 10)]);
         let (stored_value, stored_value_probe) = domains.hamt_map_of_small_pairs(&[(2, 20)]);
-        let first = PersistentMapStore::from_pairs_last_wins(
+        let first = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(stored_key, stored_value)],
         )
         .unwrap();
-        let direct_key = PersistentMapStore::from_pairs_last_wins(
+        let direct_key = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(1), small(10))],
         )
         .unwrap()
         .into_nested_root(&domains.vm)
         .unwrap();
-        let direct_value = PersistentMapStore::from_pairs_last_wins(
+        let direct_value = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(2), small(20))],
         )
@@ -18606,7 +20182,7 @@ mod tests {
         let (baseline_key, baseline_probe) =
             domains.flat_map_of_small_pairs(&[(3, 30), (1, 10), (2, 20)]);
         arm_semantic_reserve_fault(usize::MAX);
-        let baseline = PersistentMapStore::from_pairs_last_wins(
+        let baseline = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(baseline_key, small(99))],
         )
@@ -18623,10 +20199,11 @@ mod tests {
             let source_ptr = pairs.as_ptr();
             let source_capacity = pairs.capacity();
             arm_semantic_reserve_fault(ordinal);
-            let error = match PersistentMapStore::from_pairs_last_wins(domains.vm.clone(), pairs) {
-                Ok(_) => panic!("Fragment schedule reserve ordinal {ordinal} must reject"),
-                Err(error) => error,
-            };
+            let error =
+                match PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs) {
+                    Ok(_) => panic!("Fragment schedule reserve ordinal {ordinal} must reject"),
+                    Err(error) => error,
+                };
             let (cause, pairs) = error.into_parts();
             assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
             assert_eq!(pairs.as_ptr(), source_ptr);
@@ -18655,7 +20232,7 @@ mod tests {
         let sibling = counted_resource(Arc::clone(&normal_sibling_drops));
         let (hostile_root, hostile_probe) = normal_domains.resource(hostile.clone());
         let (sibling_root, sibling_probe) = normal_domains.resource(sibling.clone());
-        let inner = PersistentMapStore::from_pairs_last_wins(
+        let inner = PersistentMapStore::from_hamt_pairs_last_wins(
             normal_domains.vm.clone(),
             vec![(small(1), hostile_root), (small(2), sibling_root)],
         )

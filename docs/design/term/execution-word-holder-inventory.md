@@ -92,11 +92,12 @@ legacy heap authorities with this owner; no optional or parallel sidecar is
 allowed.
 
 The inactive term-only owner now has one private Fragment copy transaction for
-portable immediates, tuple, cons, finite float, canonical bignum, VM-local
-`Ref`/`Port`/`Pid`, self-describing NativeRecord, structurally sealed flat-map,
-and validated Binary/BitBinary, Resource, and MagicRef graphs. Flat maps copy
-through the shared key schedule into canonical-at-build resident children of
-any checked size. Inline binary windows remain direct.
+portable immediates, tuple, cons, finite float, canonical bignum, dormant Fun,
+VM-local and ordinary External `Ref`/`Port`/`Pid`, self-describing NativeRecord,
+structurally sealed flat-map and topology-neutral raw-HAMT pair carriers, and
+validated Binary/BitBinary, Resource, and MagicRef graphs. Both Fragment map
+forms copy through the shared semantic schedule into canonical-at-build
+resident children of any checked size. Inline binary windows remain direct.
 Each joined leased locus receives one fresh B5 support slot without pointer
 deduplication.
 Each joined Resource locus receives one fresh cold `0x87` descriptor and
@@ -112,10 +113,11 @@ Magic-specific incident attribution. A restricted manifest join also lets the
 private Store copy only a same-VM Internal MagicRef numeric shell into ordinary
 reference semantics. It adds no direct or additional per-Magic payload edge
 beyond the existing retained Fragment manifest and invokes no save or recovery.
-External MagicRef provenance rejects during complete semantic validation before
-hashing, comparison, or publication. This record has no production holder
-consumer.
-The inactive Binary/Resource/MagicRef Fragment copy builds a complete
+Ordinary External identities retain an exact same-locus node-incarnation owner
+through copy, relocation, collection, rollback, and retirement. External
+MagicRef provenance rejects during complete semantic validation before hashing,
+comparison, or publication. This record has no production holder consumer.
+The inactive Binary/Resource/MagicRef/ordinary-External Fragment copy builds a complete
 replacement B5 allocation and rewrites only the explicitly supplied
 destination and exported roots. That proves full-locus alias preservation,
 consuming transfer retirement, inhabited-space replacement, and failure
@@ -123,13 +125,13 @@ identity for this closed family cohort. The evidence does not prove that
 `RootInventory` supplied every runtime root and has no process, mailbox,
 holder, or other production consumer.
 The atomic holder conversion and exhaustive root join therefore remain open.
-PersistentRoot now admits same-VM local identity shells, joined local MagicRef
-shells, NativeRecord, structurally sealed flat-map, and Binary/BitBinary through its private
-representation-neutral semantic
-kernel. It retains only identity numeric fields, mints no identity or map
-authority, leaves ordinary external identity provenance unrepresentable,
-rejects external MagicRef provenance and foreign-VM roots, and rejects a
-deferred record descendant.
+PersistentRoot now admits same-VM local identity shells, manifest-joined
+ordinary External identity shells, joined local MagicRef shells, NativeRecord,
+structurally sealed flat-map and topology-neutral raw-HAMT pair carriers, and
+Binary/BitBinary through its private semantic kernel. It retains only local
+identity numeric fields or an exact Fragment owner edge, mints no identity or
+map authority, rejects external MagicRef provenance and foreign-VM roots, and
+rejects a deferred record descendant.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
 `ImmutableChildren::Literal`; Fragment ranges contain
@@ -140,8 +142,9 @@ contain `Term`, `OffHeapTerm`, `Any`, or a direct process pointer. HAMT maps use
 a detached-only `PersistentMapStore` whose keys and values retain portable
 immediates, independently retireable sealed Fragment roots including flat
 maps, or opaque direct same-VM nested Store roots. Its semantic
-adapter admits joined legacy Resource identity through a pointer-only borrow
-and joined local MagicRef identity through a copied numeric-only view. A
+adapter admits joined legacy Resource identity through a pointer-only borrow,
+joined local MagicRef identity through a copied numeric-only view, and ordinary
+External identity through a lifetime-bound metadata view. A
 bit-only joined binary view and neutral complete-manifest lease census expose
 neither the binary owner nor generation policy; the B5 HAMT descriptor supplies
 that policy. The Store adds
@@ -150,13 +153,15 @@ retains each only through its existing Fragment backing and manifest. External
 MagicRef provenance rejects during complete semantic validation before
 hashing, comparison, or publication. The Resource and MagicRef Fragment
 sources remain test-only, and production holder integration remains open.
-Default
-iteration uses a bounded cursor; caller-owned ordered materialization retains
-only roots or positions. Private whole-Store comparison and mixed direct or
-Fragment map-key semantics use one iterative operation-scoped engine. It
-prepares each map key schedule once, accounts and clears transient Store and
-Fragment edges, retains only selected-key ownerless schedules across the bulk
-latch, and retains no schedule, Store, or VM edge after returning. One shared transitive census
+Default iteration uses a bounded cursor; caller-owned ordered materialization
+retains only roots or positions. Each immutable Store version owns an
+ownerless representation lineage: Flat versions retain physical ordinals,
+while HAMT versions derive current semantic order. Private whole-Store
+comparison and mixed direct or Fragment map-key semantics use one iterative
+operation-scoped engine. It prepares each transient schedule once, accounts
+and clears transient Store and Fragment edges, retains only selected-key
+ownerless schedules across the bulk latch, and retains no transient schedule,
+Store, or VM edge after returning. One shared transitive census
 deduplicates Store, physical HAMT allocation, and Fragment identities while
 counting independent manifest leases separately. Final nested retirement
 consumes the HAMT graph through one safe worklist and does not recurse through
@@ -262,11 +267,11 @@ or statepoint boundary.
 | `ConsCell { head, tail }` | Per-cell box, slab owner, process arena, or detached atomic cell depending on allocation mode | Two adjacent `ExecutionWord` fields in a process block, or two adjacent `FragmentStorageWord` fields in a Fragment segment | V1a covers all list operations and removes legacy cons admission; V3 deletes slab and address-bit ownership. |
 | `Boxed::Tuple` | Stable boxed owner containing a term vector | One object header plus flat `ExecutionWord` fields in process storage, or `FragmentStorageWord` fields in a Fragment segment | V1a covers all tuple operations and deletes the tuple owner descriptor and ledger seams. |
 | `SortedMap(Vec<(Term, Term)>)` | Stable boxed map plus recursively owned keys and values | `DeferredFlatMapDescriptor` with count and order metadata plus `ResidentChildren` in `key0, value0, ...` order or exact `ImmutableChildren::{Fragment, Literal}` ranges; structurally sealed Fragment flat maps already copy to one canonical-at-build resident descriptor of any checked size | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after public comparison, hash, ETF, mutation, retained-lifecycle input, and forced-GC proof. |
-| `HamtMapStorage`, canonical key schedules, and current iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>` plus an owner-local binary-lease generation; entries use inline portable immediates, independently retireable sealed Fragment roots including flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots; both Fragment map shapes use one iterative semantic schedule and normalize to canonical resident map children; default iteration uses a bounded cursor; caller-owned ordered materialization retains roots or positions; one iterative engine supplies representation-neutral map hash, equality, and order; and one transitive neutral census feeds B5 tracing | V1a deletes all shared `Term` storage and current iteration snapshots, proves independent old-value retirement under retained keys, and closes the production `HamtMapStorage` source-node adapter, public map semantics, attached reads, production holders, and cross-VM recanonicalization without whole-map rebuild. |
+| `HamtMapStorage`, canonical key schedules, and current iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>` plus an owner-local binary-lease generation; entries use inline portable immediates, independently retireable sealed Fragment roots including flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots; ordinary External identities retain one exact manifest owner through those Fragment roots; both Fragment map shapes normalize to canonical resident map children; each Store version retains Flat physical ordinals or derives HAMT current semantic order; default iteration uses a bounded cursor; caller-owned ordered materialization retains roots or positions; one iterative engine supplies representation-neutral map hash and equality plus representation-owned order; and one transitive neutral census feeds B5 tracing | V1a deletes all shared `Term` storage and current iteration snapshots, proves independent old-value retirement under retained keys, and closes the production `HamtMapStorage` source-node adapter, public map semantics, attached reads, production holders, and cross-VM recanonicalization without whole-map rebuild. |
 | `FunClosure::env` | Stable boxed fun with `Vec<Term>` environment | Private structural Fragment Fun metadata plus ordered fields, and a value-only `ResidentFunDescriptor` with `ResidentChildren` in environment order. Neither carrier owns callable, loaded code module, or native authority. | The private Fragment, Store, and B5 boundary is complete for local and external dormant values. V1a still converts production holders and public construction, projection, ETF, and cross-VM rebuilding before deleting the stable owner. Invocation acquires its separate CodeServer lease only at the admitted call route. |
 | `NativeRecord::fields` | Stable boxed record with term fields | `DeferredNativeRecordDescriptor` with metadata and field names plus `ResidentChildren` in definition order or exact `ImmutableChildren::{Fragment, Literal}` ranges | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, atom-order, reload, and forced-GC proofs pass. |
 | Big integer and float | Stable owning box | Header plus inline scalar or digit words | Arithmetic, comparison, formatting, ETF, allocation, and forced-GC evidence delete their descriptors. |
-| Pid, port, ref, and magic-ref shell | Stable box retaining canonical identity or `VmIdentityDomain`; magic values retain a payload | Fixed header words plus exact identity and magic leases where needed | ADR 0040 semantics, terminal domains, hashing, routing, ETF, and two-VM proofs pass. |
+| Pid, port, ref, and magic-ref shell | Stable box retaining canonical identity or `VmIdentityDomain`; magic values retain a payload | Fixed header words plus exact identity and magic leases where needed. The private Fragment, Store, and B5 path is complete for ordinary External Pid, Port, and Ref identities, while External MagicRef remains rejected. | V1a still converts production holders and public construction, ETF, routing, and cross-VM rebuilding before deleting the stable owner. |
 | Binary, bit binary, and match context | Stable shell retaining shared backing and windows; match context is mutable | Shallow header plus exact binary lease; match context remains unique or pinned | Window, sub-binary, matching, suspension, final-release, and forced-GC proofs pass. |
 | Resource | Stable shell retaining `ResourceRef` or native generation lease | Shallow header plus exact resource manifest lease | Close, finalizer, panic, reload-generation, and destructor-once proofs pass. |
 

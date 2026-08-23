@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
-    JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection, JoinedFragmentResourceProjection,
+    B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection,
+    JoinedFragmentResourceProjection,
 };
 #[cfg(test)]
 use crate::execution_word::persistent_map_store::CanonicalFragmentMapScheduleReport;
@@ -422,10 +423,18 @@ impl FragmentCopyPlan {
                 }
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterMagicPrepared)?;
             } else {
-                source
-                    .storage()
-                    .identity_projection(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                if !matches!(
+                    frame.root.shape(),
+                    FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid
+                ) || !source
+                    .has_joined_external_identity(frame.root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                {
+                    source
+                        .storage()
+                        .identity_projection(frame.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                }
             }
         }
 
@@ -575,12 +584,41 @@ impl FragmentCopyPlan {
                         FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid => {
-                            match source
-                                .storage()
-                                .identity_projection(root)
-                                .map_err(FragmentHeapCopyRejection::Projection)?
-                                .materialize(source.vm())
+                            let materialized = match source
+                                .clone_external_identity_for_b5(root)
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
                             {
+                                Some(B5ExternalIdentityHandoff::Ref(identity))
+                                    if root.shape() == FragmentObjectShape::Ref =>
+                                {
+                                    LocalIdentityMaterialization::Ref(identity)
+                                }
+                                Some(B5ExternalIdentityHandoff::Port(identity))
+                                    if root.shape() == FragmentObjectShape::Port =>
+                                {
+                                    LocalIdentityMaterialization::Port(identity)
+                                }
+                                Some(B5ExternalIdentityHandoff::Pid(identity))
+                                    if root.shape() == FragmentObjectShape::Pid =>
+                                {
+                                    LocalIdentityMaterialization::Pid(identity)
+                                }
+                                Some(
+                                    B5ExternalIdentityHandoff::Ref(_)
+                                    | B5ExternalIdentityHandoff::Port(_)
+                                    | B5ExternalIdentityHandoff::Pid(_),
+                                ) => {
+                                    return Err(FragmentHeapCopyRejection::Projection(
+                                        FragmentProjectionRejection::MalformedObject,
+                                    ));
+                                }
+                                None => source
+                                    .storage()
+                                    .identity_projection(root)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?
+                                    .materialize(source.vm()),
+                            };
+                            match materialized {
                                 LocalIdentityMaterialization::Ref(identity)
                                     if root.shape() == FragmentObjectShape::Ref =>
                                 {

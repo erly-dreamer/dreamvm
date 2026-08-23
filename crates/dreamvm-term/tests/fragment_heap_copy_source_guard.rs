@@ -450,7 +450,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert_eq!(
         persistent_map.matches(".identity_projection(").count(),
-        3,
+        2,
         "the shared semantic adapters project same-VM identity leaves"
     );
     assert_eq!(
@@ -710,6 +710,207 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         Some("#[cfg(test)]"),
         "legacy MagicRef Fragment construction must remain test-only"
     );
+
+    let external_owner = lifecycle_production
+        .split_once("enum FragmentExternalIdentityOwner {")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("impl FragmentExternalIdentityOwner")
+                .map(|(body, _)| body)
+        })
+        .expect("one private ordinary External identity owner");
+    for required in ["Ref(Ref)", "Port(Port)", "Pid(Pid)"] {
+        assert!(external_owner.contains(required));
+    }
+    for forbidden in [
+        "pub ",
+        "pub(super)",
+        "derive(Clone",
+        "ExternalNodeLease",
+        "Arc<",
+        "cache",
+    ] {
+        assert!(
+            !external_owner.contains(forbidden),
+            "the whole ordinary External identity owner must not expose {forbidden}"
+        );
+    }
+    let external_view = lifecycle_production
+        .split_once("pub(super) struct JoinedFragmentExternalIdentitySemantic<'backing>")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("pub(super) enum B5ExternalIdentityHandoff")
+                .map(|(body, _)| body)
+        })
+        .expect("one lifetime-bound ordinary External semantic view");
+    assert!(external_view.contains("owner: &'backing FragmentExternalIdentityOwner"));
+    assert!(external_view.contains("vm: &'backing VmIdentityDomain"));
+    let external_view_fields = external_view
+        .split_once('{')
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("\n}").map(|(fields, _)| fields))
+        .expect("ordinary External semantic view fields");
+    for forbidden in [
+        "Atom",
+        "Ref",
+        "Port",
+        "Pid",
+        "ExternalNodeLease",
+        "Arc<",
+        "cache",
+    ] {
+        assert!(
+            !external_view_fields.contains(forbidden),
+            "the borrowed ordinary External view must not store {forbidden}"
+        );
+    }
+    for forbidden in [
+        "ExternalNodeLease",
+        "clone_exact",
+        "to_erly",
+        "materialize",
+        "cache",
+    ] {
+        assert!(
+            !external_view.contains(forbidden),
+            "the borrowed ordinary External view must not carry {forbidden}"
+        );
+    }
+    assert_eq!(
+        lifecycle_production
+            .matches("fn has_joined_external_identity(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        planner
+            .matches(".has_joined_external_identity(frame.root)")
+            .count(),
+        1
+    );
+    assert_eq!(
+        lifecycle_production
+            .matches("fn joined_external_identity_semantic_for_store(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        persistent_map_production
+            .matches(".joined_external_identity_semantic_for_store(resolved)")
+            .count(),
+        1
+    );
+    assert_eq!(
+        lifecycle_production
+            .matches("fn clone_external_identity_for_b5(")
+            .count(),
+        2
+    );
+    assert_eq!(
+        planner
+            .matches(".clone_external_identity_for_b5(root)")
+            .count(),
+        1
+    );
+    for variant in ["Ref", "Port", "Pid"] {
+        let qualified = format!("B5ExternalIdentityHandoff::{variant}");
+        let lifecycle_mints = lifecycle_production.matches(&qualified).count();
+        let sibling_roles = crate_production.matches(&qualified).count();
+        assert_eq!(
+            lifecycle_mints + sibling_roles,
+            3,
+            "{variant} handoff has one lifecycle mint and two exhaustive planner matches"
+        );
+        assert_eq!(
+            lifecycle_mints, 1,
+            "{variant} handoff is minted only by the exact lifecycle join"
+        );
+        assert_eq!(
+            sibling_roles, 2,
+            "{variant} handoff has no sibling role beyond the planner matches"
+        );
+        assert_eq!(
+            planner
+                .matches(&format!(
+                    "Some(B5ExternalIdentityHandoff::{variant}(identity))"
+                ))
+                .count(),
+            1,
+            "{variant} handoff has one successful planner consumption"
+        );
+        assert_eq!(
+            planner
+                .matches(&format!("B5ExternalIdentityHandoff::{variant}(_)"))
+                .count(),
+            1,
+            "{variant} handoff participates once in the shape-mismatch rejection"
+        );
+    }
+    assert!(
+        lifecycle.contains("#[cfg(test)]\npub(super) struct FragmentExternalIdentitySourceGroup")
+    );
+    for constructor in [
+        "begin_external_ref_source",
+        "begin_external_port_source",
+        "begin_external_pid_source",
+    ] {
+        let start = lifecycle
+            .find(&format!("pub(super) fn {constructor}("))
+            .expect("ordinary External proof constructor");
+        let preceding = lifecycle[..start]
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty());
+        assert_eq!(
+            preceding.map(str::trim),
+            Some("#[cfg(test)]"),
+            "ordinary External constructor {constructor} must stay proof-only"
+        );
+    }
+    let external_handoff = lifecycle_production
+        .split_once("pub(super) enum B5ExternalIdentityHandoff {")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("/// Why a joined MagicRef")
+                .map(|(body, _)| body)
+        })
+        .expect("one move-only ordinary External B5 handoff");
+    for required in ["Ref(Ref)", "Port(Port)", "Pid(Pid)"] {
+        assert!(external_handoff.contains(required));
+    }
+    for forbidden in [
+        "derive(Clone",
+        "impl Clone",
+        "ExternalNodeLease",
+        "route",
+        "registry",
+        "cache",
+    ] {
+        assert!(
+            !external_handoff.contains(forbidden),
+            "the move-only B5 handoff must not acquire {forbidden}"
+        );
+    }
+    assert_eq!(crate_production.matches(".with_parts(").count(), 4);
+    assert_eq!(
+        crate_production
+            .matches(".with_local_node_creation(")
+            .count(),
+        1
+    );
+    for forbidden in [
+        "ExternalNodeLease",
+        "Ref::external",
+        "Port::external",
+        "Pid::external",
+        "external_with_lease",
+        "to_erly",
+    ] {
+        assert!(
+            !persistent_map_production.contains(forbidden),
+            "Store semantics must not reconstruct ordinary External authority {forbidden}"
+        );
+    }
     for deleted_attachment in [
         "transition_for_fragment_attachment",
         "into_transit(",
@@ -747,6 +948,37 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     }
     for source_path in sources {
         let source = fs::read_to_string(&source_path).expect("Rust source");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production prefix");
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path
+                != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+        {
+            for caller in [
+                ".has_joined_external_identity(",
+                ".clone_external_identity_for_b5(",
+                "B5ExternalIdentityHandoff",
+            ] {
+                assert!(
+                    !production.contains(caller),
+                    "ordinary External B5 capability {caller} escaped into {}",
+                    source_path.display()
+                );
+            }
+        }
+        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
+            && source_path != manifest.join("src/execution_word/persistent_map_store.rs")
+        {
+            for caller in [".with_parts(", ".with_local_node_creation("] {
+                assert!(
+                    !production.contains(caller),
+                    "complete borrowed External semantic view {caller} escaped into {}",
+                    source_path.display()
+                );
+            }
+        }
         for (symbol, owner) in [
             (
                 "FragmentFunProjection",

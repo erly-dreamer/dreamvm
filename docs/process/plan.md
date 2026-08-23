@@ -219,8 +219,10 @@ Canonical shared Fragment roots and the closed admitted-universe
 `PersistentMapStore` are also implemented. The
 inactive private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
-`Ref`/`Port`/`Pid`, self-describing NativeRecord, structurally sealed flat-map,
-Binary/BitBinary, Resource, and MagicRef cohort. Flat-map copy validates keys
+`Ref`/`Port`/`Pid`, manifest-joined ordinary External `Ref`/`Port`/`Pid`,
+self-describing NativeRecord, structurally sealed flat-map and topology-neutral
+raw-HAMT pair carriers, Binary/BitBinary, Resource, and MagicRef cohort.
+Structural-map copy validates keys
 through the shared iterative schedule, rejects duplicates, and emits
 canonical-at-build alternating children for every checked size. It builds a complete replacement B5 allocation
 and rewrites its explicitly supplied roots. Inline binary values remain direct,
@@ -248,32 +250,39 @@ through the existing Fragment manifest, and invokes no save or recovery. Both
 Fragment sources remain test-only, and production Resource and MagicRef holder
 integration remains open.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
-external identity provenance remains unrepresentable, external MagicRef
-provenance rejects during complete semantic validation before hashing,
-comparison, or publication, and foreign-VM roots reject before semantic work.
+External identities join an exact Fragment-manifest node-incarnation owner;
+equality, hash, and order observe only their canonical metadata while the
+manifest retains provenance. External MagicRef provenance still rejects during
+complete semantic validation before hashing, comparison, or publication, and
+foreign-VM roots reject before semantic work.
 A NativeRecord whose value reaches a deferred family rejects before
 publication, while an admitted binary descendant uses the same iterative
 semantic workspace. Direct nested Stores, Fragment flat-map carriers, and
 topology-neutral raw-HAMT pair carriers share map rank,
 representation-neutral hash, exact equality, and size, all keys, then all
 values ordering. The operation discovers each immutable graph iteratively,
-prepares each key schedule once, accounts and clears transient Store and
-Fragment edges, prunes schedules from values and duplicate-loser keys, and
+prepares each transient key schedule once, accounts and clears transient Store
+and Fragment edges, prunes schedules from values and duplicate-loser keys, and
 pre-reserves the complete selected two-key union before the bulk workspace
-latch. Its
+latch. Each immutable Store version separately owns one representation lineage:
+Flat sources retain their build-time physical ordinals through exact Flat
+mutation transitions, while HAMT sources derive current semantic order and
+demote to a fresh current-canonical Flat lineage at the threshold. The routing
+hash remains pair-order-independent across both representations. Its
 transitive observation and binary-lease census share one physical walker that
 deduplicates Store, HAMT allocation, and Fragment identities while preserving
 independent manifest leases. Final nested retirement drains one safe consuming
 HAMT worklist without recursive Store drop. Its VM-bound scope can also produce
 one caller-owned BEAM-key-ordered root-pair sequence without changing the store
 or default cursor. The same borrowed-order authority compares two Stores in
-DREAM's exact admitted-universe order without cloning roots or retaining a
-schedule. It orders size, every sorted key, then corresponding values and
+DREAM's exact admitted-universe order without cloning roots or retaining an
+additional schedule. It orders size, every lineage-selected key, then
+corresponding values and
 returns only an ordering plus detached transient accounting. The 64-bit root
 and direct-root entry layouts are now 40 and 88 bytes. Public comparison,
 production observable ordering, the production `HamtMapStorage` adapter,
-retained-lifecycle map input, production map holders, ETF, public hashes,
-and cross-VM rebuilding remain open.
+production retained-map input adapters, production map holders, ETF, public
+hashes, and cross-VM rebuilding remain open.
 The private physical B5 HAMT join now adds one exact detached store edge and
 one owner-local binary-lease generation, qualified projection, stopped
 relocation, rollback, and neutral complete-manifest lease scanning. Fresh

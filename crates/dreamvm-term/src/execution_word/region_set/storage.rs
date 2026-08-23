@@ -8519,7 +8519,8 @@ mod tests {
     use crate::atom_registry;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        FragmentStorageWord, NodeIdentityReservation, VmIdentityDomain, VmIdentityRuntimeOwner,
+        ExternalNodeLease, FragmentStorageWord, NodeIdentityReservation, Pid, Port,
+        VmIdentityDomain, VmIdentityRuntimeOwner,
     };
 
     trait AmbiguousIfSend<Marker> {
@@ -10246,6 +10247,136 @@ mod tests {
                 .unwrap()
                 .seal()
                 .unwrap()
+        }
+
+        fn sealed_external_identity_graph(
+            &self,
+        ) -> (
+            SealedUniqueFragment,
+            Weak<()>,
+            ExternalNodeLease,
+            NodeName,
+            u32,
+        ) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let node = NodeName::parse("fragment-b5-external@identity.test").unwrap();
+            let creation = 53;
+            let lease = ExternalNodeLease::acquire(node.clone(), creation);
+            let reference = Ref::external_with_lease(
+                erly_symbols::Ref::new(Atom::known(node.as_str()), creation, &[59, 61, 67])
+                    .unwrap(),
+                lease.clone(),
+            );
+            let port = Port::external_with_lease(
+                erly_symbols::Port::new(Atom::known(node.as_str()), 71, creation),
+                lease.clone(),
+            );
+            let pid = Pid::external_with_lease(
+                erly_symbols::Pid::new(Atom::known(node.as_str()), 73, 79, creation),
+                lease.clone(),
+            );
+            let ref_source = self
+                .fragment_domain
+                .begin_external_ref_source(reference)
+                .unwrap();
+            let port_source = self
+                .fragment_domain
+                .begin_external_port_source(port)
+                .unwrap();
+            let pid_source = self.fragment_domain.begin_external_pid_source(pid).unwrap();
+            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
+            let ref_id = manifest
+                .acquire_external_identity(&ref_source, segment, WordOffset::new(7).unwrap())
+                .unwrap();
+            let port_id = manifest
+                .acquire_external_identity(&port_source, segment, WordOffset::new(10).unwrap())
+                .unwrap();
+            let pid_id = manifest
+                .acquire_external_identity(&pid_source, segment, WordOffset::new(13).unwrap())
+                .unwrap();
+            drop((ref_source, port_source, pid_source));
+            let marker =
+                super::super::super::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER;
+            let words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 4).unwrap(),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(5).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(5).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(8).unwrap(),
+                ),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(11).unwrap(),
+                ),
+                proof.fragment_header(ObjectKind::Ref, 2).unwrap(),
+                proof.fragment_bigint_limb(marker),
+                proof.fragment_bigint_limb(u64::from(ref_id.get().get())),
+                proof.fragment_header(ObjectKind::Port, 2).unwrap(),
+                proof.fragment_bigint_limb(marker),
+                proof.fragment_bigint_limb(u64::from(port_id.get().get())),
+                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                proof.fragment_bigint_limb(marker),
+                proof.fragment_bigint_limb(u64::from(pid_id.get().get())),
+            ];
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                vec![
+                    proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(5).unwrap(),
+                        FragmentObjectShape::Ref,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(8).unwrap(),
+                        FragmentObjectShape::Port,
+                    ),
+                    proof.fragment_object_start(
+                        WordOffset::new(11).unwrap(),
+                        FragmentObjectShape::Pid,
+                    ),
+                ],
+            );
+            let roots = [
+                (FragmentRootShape::Boxed, 0),
+                (FragmentRootShape::Boxed, 0),
+                (FragmentRootShape::Boxed, 5),
+                (FragmentRootShape::Boxed, 8),
+                (FragmentRootShape::Boxed, 11),
+            ]
+            .into_iter()
+            .map(|(shape, offset)| {
+                proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
+            })
+            .collect();
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+            let probe = Arc::new(());
+            let weak = Arc::downgrade(&probe);
+            candidate.install_drop_probe(probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let fragment = self
+                .fragment_domain
+                .begin_local(storage, manifest.seal())
+                .unwrap()
+                .seal()
+                .unwrap();
+            (fragment, weak, lease, node, creation)
         }
 
         fn sealed_reference_shape_graph(&self) -> SealedUniqueFragment {
@@ -15077,6 +15208,148 @@ mod tests {
     }
 
     #[test]
+    fn fragment_heap_copy_external_identities_alias_relocate_collect_and_release_one_incarnation() {
+        fn descriptor<'owner>(
+            owner: &'owner RegionSetOwner,
+            root: ExecutionWord,
+        ) -> ResidentDescriptorView<'owner> {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("an ordinary External identity must remain cold");
+            };
+            owner
+                .project_descriptor(
+                    owner
+                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+        }
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, fragment_probe, lease, node, creation) =
+            fragments.sealed_external_identity_graph();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = owner
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .ok()
+            .expect("the exact ordinary External identity graph installs");
+        assert!(fragment_probe.upgrade().is_none());
+        assert_eq!(success.exported_roots.len(), 5);
+        assert_eq!(success.exported_roots[0], success.exported_roots[1]);
+
+        match descriptor(&success.owner, success.exported_roots[2]) {
+            ResidentDescriptorView::Ref(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+                assert_eq!(value.identity.ids(), [59, 61, 67]);
+            }
+            _ => panic!("the reference must retain its exact descriptor"),
+        }
+        match descriptor(&success.owner, success.exported_roots[3]) {
+            ResidentDescriptorView::Port(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+                assert_eq!(value.identity.id(), 71);
+            }
+            _ => panic!("the port must retain its exact descriptor"),
+        }
+        match descriptor(&success.owner, success.exported_roots[4]) {
+            ResidentDescriptorView::Pid(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+                assert_eq!((value.identity.id(), value.identity.serial()), (73, 79));
+            }
+            _ => panic!("the pid must retain its exact descriptor"),
+        }
+
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 3);
+        let DecodedExecutionWord::Direct(tuple) = success.exported_roots[0].decode().unwrap()
+        else {
+            panic!("the aliasing parent tuple must remain direct");
+        };
+        let (space, tuple_index, _) = source
+            .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(
+            source
+                .word(space, tuple_index + 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            success.exported_roots[2]
+        );
+        assert_eq!(
+            source
+                .word(space, tuple_index + 2)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            success.exported_roots[2]
+        );
+        let growth = B5Growth {
+            young_capacity: source.descriptor.young_capacity + 2,
+            old_capacity: source.descriptor.old_capacity + 2,
+            cold_capacity: source.descriptor.cold_capacity + 2,
+        };
+        drop(source);
+        let grown = success
+            .owner
+            .grow_stopped(success.exported_roots, growth)
+            .ok()
+            .expect("ordinary External identity descriptors relocate");
+        assert_eq!(grown.roots[0], grown.roots[1]);
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("ordinary External identity descriptors collect");
+        assert_eq!(collected.roots[0], collected.roots[1]);
+        assert_eq!(
+            LiveB5Source::open(&collected.owner)
+                .unwrap()
+                .descriptor
+                .cold_len,
+            3
+        );
+
+        drop(lease);
+        assert!(NodeIdentityReservation::exact(node.clone(), creation).is_err());
+        collected.owner.close();
+        assert!(NodeIdentityReservation::exact(node, creation).is_ok());
+
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let destination_before = owner_projection_state(&owner);
+        let (fragment, fragment_probe, lease, node, creation) =
+            fragments.sealed_external_identity_graph();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let failure = owner
+            .install_fragment_copy_with_fault(
+                &domain.lease,
+                Box::new([]),
+                transit,
+                FragmentHeapCopyFaultPoint::BeforeSwap,
+            )
+            .err()
+            .expect("the late injected fault rejects before publication");
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::Injected(FragmentHeapCopyFaultPoint::BeforeSwap)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), destination_before);
+        assert!(fragment_probe.upgrade().is_none());
+        drop(lease);
+        assert!(NodeIdentityReservation::exact(node.clone(), creation).is_ok());
+        failure.owner.close();
+    }
+
+    #[test]
     fn fragment_heap_copy_preserves_native_record_metadata_values_and_aliases() {
         fn descriptor(
             owner: &RegionSetOwner,
@@ -16281,7 +16554,7 @@ mod tests {
 
     fn persistent_store(domain: &Domain) -> Arc<PersistentMapStore> {
         Arc::new(
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domain.vm.clone(),
                 vec![(persistent_small(1), persistent_small(10))],
             )
@@ -16294,7 +16567,7 @@ mod tests {
         fragments: &HamtFragmentDomain,
     ) -> (Arc<PersistentMapStore>, Weak<()>) {
         let (key, backing_probe) = fragments.tuple_root(&[1, 2, 3]);
-        let store = PersistentMapStore::from_pairs_last_wins(
+        let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domain.vm.clone(),
             vec![(key, persistent_small(10))],
         )
@@ -17124,6 +17397,7 @@ mod tests {
     fn b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement() {
         fragment_heap_copy_preserves_aliases_and_numeric_payloads();
         fragment_heap_copy_preserves_vm_local_identity_semantics_and_aliases();
+        fragment_heap_copy_external_identities_alias_relocate_collect_and_release_one_incarnation();
         fragment_heap_copy_preserves_exact_reference_shells_through_relocation();
         fragment_heap_copy_identity_faults_are_import_relative_on_inhabited_owner();
         fragment_heap_copy_preserves_native_record_metadata_values_and_aliases();
@@ -18592,7 +18866,7 @@ mod tests {
             0,
         );
         let binary_store = Arc::new(
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domain.vm.clone(),
                 vec![(binary, persistent_small(1))],
             )
@@ -18708,7 +18982,7 @@ mod tests {
                     binary_lease_generation: BinaryLeaseGeneration::Young,
                     store_arc_edges: 1,
                     store_allocations: 1,
-                    known_store_payload_bytes: 24,
+                    known_store_payload_bytes: size_of::<PersistentMapStore>(),
                     arc_header_bytes_unavailable: true,
                     allocator_header_bytes_unavailable: true,
                     rss_unavailable: true,
@@ -18776,7 +19050,7 @@ mod tests {
             0,
         );
         let store = Arc::new(
-            PersistentMapStore::from_pairs_last_wins(
+            PersistentMapStore::from_hamt_pairs_last_wins(
                 domain.vm.clone(),
                 vec![(binary, persistent_small(1))],
             )

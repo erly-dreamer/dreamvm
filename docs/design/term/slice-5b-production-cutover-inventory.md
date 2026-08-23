@@ -237,12 +237,12 @@ Slice 4 and Slice 5a are necessary but insufficient:
   It still cannot allocate production process objects or install arbitrary
   valid graphs, and no production holder supplies its exhaustive root set.
 - Portable immediates, tuple, cons, finite float, canonical bignum, and VM-local
-  `Ref`/`Port`/`Pid`, plus self-describing NativeRecord and structurally sealed
-  flat-map, have the closed
+  or ordinary External `Ref`/`Port`/`Pid`, plus self-describing NativeRecord and
+  structurally sealed flat-map, have the closed
   Fragment storage and scanner forms used by
   the inactive copy cohort. Local identity payloads retain numeric shells only
-  and materialize against the exact same VM. Ordinary External `Ref`, `Port`,
-  and `Pid` identities remain open.
+  and materialize against the exact same VM. Ordinary External identities use
+  a reserved shell joined to one exact same-locus Fragment-manifest owner.
   NativeRecord retains ordered canonical field-name atoms, export, and its
   values-only child range in the existing resident descriptor. The private
   `PersistentMapStore` now admits local identity numeric shells, joined local
@@ -250,16 +250,16 @@ Slice 4 and Slice 5a are necessary but insufficient:
   Binary/BitBinary through sealed projections. Ordinary and MagicRef reference
   words normalize trailing
   zeros and compare high to low, ports compare by id, and pids compare serial
-  then id. The identity order stays stable across distribution activation and
-  terminalization. The MagicRef projection retains its opaque payload only
+  then id. Ordinary External identity comparison borrows exact canonical node,
+  creation, and numeric metadata from the manifest owner without cloning or
+  reconstructing that owner. The MagicRef projection retains its opaque payload only
   through the Fragment manifest and grants the Store no `Ref`, payload, save,
   recovery, or materialization authority. Records match pinned OTP 29 module,
   name, export, arity,
   all-names, then all-values ordering. Only values enter iterative DAG tasks,
   and a deferred descendant rejects atomically. Resource equality uses exact
   Arc allocation identity through an opaque pointer-only projection; the Store
-  creates no owner edge or close authority. External ordinary identity
-  provenance remains unrepresentable. External MagicRef provenance rejects
+  creates no owner edge or close authority. External MagicRef provenance rejects
   during complete semantic validation before hashing, comparison, or
   publication, and foreign-VM roots reject before semantic work. Binary
   semantics expose only significant bits and length, independent of inline or
@@ -268,31 +268,34 @@ Slice 4 and Slice 5a are necessary but insufficient:
   without exposing binary owner or materialization authority.
   A root-only consuming constructor also admits an opaque direct same-VM Store
   as a nested map. The same iterative semantic engine discovers direct Store
-  maps and Fragment flat maps at any admitted depth, prepares sorted key
-  schedules once, and supplies representation-independent map hash, equality,
-  and size, all keys, then all values order. It accounts and clears transient
+  maps and Fragment flat maps at any admitted depth, prepares each transient
+  key schedule once, and supplies representation-independent map hash,
+  equality, and size. Each immutable Store version owns its ordering lineage:
+  Flat versions retain physical ordinals while HAMT versions derive current
+  semantic order. It accounts and clears transient
   Store and Fragment edges, prunes nonselected schedules, and reserves the full
   selected two-key graph union before bulk semantic growth is disabled. One transitive census deduplicates
   Store, physical HAMT allocation, and Fragment identities while counting
   independent manifest leases separately. Final nested retirement drains a
   safe consuming HAMT worklist without recursive Store drop. The 64-bit root
   and entry layouts are 40 and 88 bytes.
-  A VM-bound scope can now borrow the immutable entries, stably sort indices
-  with one semantic workspace, and publish caller-owned ordered root pairs only
-  after all buffers and comparisons succeed. It clones each key and value once,
-  retains no store or cache, leaves the default cursor unchanged, and reports
+  A VM-bound scope can now borrow the immutable entries, follow Flat ordinals or
+  stably sort a dynamic HAMT schedule with one semantic workspace, and publish
+  caller-owned ordered root pairs only after all buffers and comparisons
+  succeed. It clones each key and value once, retains no Store or transient
+  cache, leaves the default cursor unchanged, and reports
   the retained 24-byte vector control and row payload separately from transient
   capacity. This remains private prerequisite evidence with no public
   iteration, ETF, cross-VM, or production holder consumer.
   The same borrowed-order authority serves a private scope-bound whole-Store
   comparator. It rejects a foreign right Store before length observation,
-  compares size without allocation, then compares every sorted key before any
-  corresponding value. It clones no root or owner and returns only DREAM's
+  compares size without allocation, then compares every representation-owned
+  key before any corresponding value. It clones no root or owner and returns only DREAM's
   exact admitted-universe ordering plus detached transient accounting. The
   pinned OTP 29 size, key, then value operator law is preserved without
   claiming OTP exact-mode `cmp_term/2`'s flat-map atom-index shortcut. Public
   comparison, arithmetic ordering, the production `HamtMapStorage` adapter,
-  retained-lifecycle flat-map input, ETF, production map holders, and cross-VM
+  production retained-map input, ETF, production map holders, and cross-VM
   rebuilding remain open.
   The Resource Fragment source remains test-only and inactive; production
   Resource holders and root integration remain open. The private B5
@@ -334,8 +337,8 @@ The descriptor closure is:
 | --- | --- |
 | Tuple and cons | Flat process storage and compact unique Fragment build, seal, move, and heap-copy install |
 | Flat map, fun, and native record | Typed descriptor with either `ResidentChildren` mutable words or one exact immutable Fragment or literal range; structurally sealed Fragment flat maps copy to canonical-at-build resident children through the shared semantic schedule, while private local and external dormant Funs copy complete value metadata and ordered environments into a value-only resident descriptor |
-| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, one iterative representation-neutral map engine, canonical B5 resident-map rebuilding, safe consuming final retirement, and one transitive neutral binary-lease census carried under an owner-local B5 generation; production `HamtMapStorage` source-node admission remains open |
-| Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload |
+| HAMT map | Detached-only `PersistentMapStore`, independently retireable immediate, Fragment including sealed flat-map and topology-neutral raw-HAMT pair carriers, or direct same-VM nested Store roots, bounded iteration cursor, VM-scoped caller-owned BEAM-order root-pair materialization, immutable Flat physical-order lineage or dynamic HAMT semantic order, one iterative representation-neutral equality and hash engine, canonical B5 resident-map rebuilding, safe consuming final retirement, one transitive neutral storage census, and an owner-local binary-lease generation; production `HamtMapStorage` source-node admission remains open |
+| Float, bignum, pid, port, and ordinary reference | Flat object storage with no owning Rust term payload. The private ordinary External identity path retains one exact node-incarnation owner in the Fragment manifest and B5 descriptor lifecycle. |
 | Binary, bit binary, match context, resource, magic reference, external identity, and literal | Flat shell plus an exact concrete external lease in the co-located manifest |
 
 No descriptor may contain `Term`, `OffHeapTerm`, `Any`, a callback owner, or a

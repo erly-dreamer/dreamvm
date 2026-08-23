@@ -389,9 +389,10 @@ for the direct 5b cutover.
 
 The feature-gated term kernel also contains one inactive private 5b heap-copy
 transaction for the closed portable-immediate, tuple, cons, finite-float,
-canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing `NativeRecord`,
-structurally sealed flat-map, and validated Binary/BitBinary, Resource, and
-MagicRef cohort. It consumes a
+canonical-bignum, VM-local and ordinary External `Ref`/`Port`/`Pid`, dormant
+Fun, self-describing `NativeRecord`, structurally sealed flat-map and
+topology-neutral raw-HAMT pair carriers, and validated Binary/BitBinary,
+Resource, and MagicRef cohort. It consumes a
 separate move-only heap-copy transit and copies the Fragment into a complete
 replacement B5 allocation. Inline binaries become direct windows with no cold
 owner. A
@@ -438,10 +439,14 @@ payloads retain their exact one-to-five-word length, including ordinary
 shells, three-word marker fallbacks, and valid five-word pid-reference aliases.
 Materialization binds the shell to the Fragment's exact source VM only after
 same-VM destination admission, so node and creation continue to follow that
-live VM identity. Structural copy for ordinary External `Ref`, `Port`, and
-`Pid` identities remains outside this closed copy cohort; an External
-provenance inside the owner-bearing MagicRef family follows the MagicRef law
-above.
+live VM identity. Ordinary External `Ref`, `Port`, and `Pid` identities use one
+reserved tagged shell joined to an exact same-locus Fragment-manifest owner.
+Store semantics borrow only canonical scalar metadata. B5 copy clones the
+whole wrapper during operation-scoped planning and holds it through placement
+or rollback. Copy, relocation, collection, rollback, and retirement preserve
+one exact node-incarnation lease. External provenance inside the owner-bearing
+MagicRef family follows the separate MagicRef law above and remains invalid as
+a Store key.
 
 The inactive B5 owner nevertheless closes the private physical MagicRef record
 itself. One private cold `0x84` descriptor retains an exact `Ref` plus its
@@ -481,9 +486,10 @@ rejects the complete candidate without publication.
 
 The private store can also materialize one caller-owned sequence in exact BEAM
 key order, but only through `PersistentMapScope` for the store's VM. It borrows
-the immutable HAMT entries, stably sorts indices with one fallible semantic
-workspace, and reserves every input, index, scratch, and output buffer before
-cloning each sorted key and value root once. The result owns only root pairs.
+the immutable HAMT entries, follows retained Flat ordinals or stably sorts a
+HAMT schedule with one fallible semantic workspace, and reserves every input,
+index, scratch, and output buffer before cloning each key and value root once.
+The result owns only root pairs.
 It is neither a store cache nor the default cursor, and it survives source
 replacement, removal, and retirement until its caller drops it. Its detached
 report separates the retained 24-byte vector control, 80-byte row payload, and
@@ -497,10 +503,11 @@ a public map-ordering, ETF, formatting, cross-VM, or production-holder adapter.
 
 The same VM-bound scope also compares two Stores without cloning roots. One
 shared borrowed-order authority reserves both entry-reference and index
-schedules, reuses one merge scratch buffer, and drives one fallible semantic
-workspace. Comparison rejects a foreign right Store before observing lengths,
-orders unequal sizes without allocation, then compares the complete sorted key
-sequences before corresponding values. The result contains only `Ordering`
+schedules, reuses one merge scratch buffer when dynamic ordering needs it, and
+drives one fallible semantic workspace. Comparison rejects a foreign right
+Store before observing lengths, orders unequal sizes without allocation, then
+compares each representation-owned key sequence before corresponding values.
+The result contains only `Ordering`
 and a detached report. The report separates all five transient vector
 capacities and semantic work while recording zero retained known heap payload
 bytes, Store or VM edges, and root or owner clones. The detached scalar report
@@ -692,10 +699,12 @@ The owning cursor uses a fixed 17-frame stack and no O(n) entry snapshot.
 
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
 Fragment capability, 40 bytes for `PersistentRoot`, 88 bytes for a direct-root
-entry, 16 bytes for a child, 24 bytes for the store, and 584 bytes for the
-owning cursor. Store observations separate HAMT `Arc` edges, the VM-domain
-edge, Fragment-backing edges, portable-atom edges, child and collision slices,
-and Fragment requested storage. Transitive observation deduplicates Store,
+entry, 16 bytes for a child, 48 bytes for the store, and 584 bytes for the
+owning cursor. The Store includes one representation lineage: retained Flat
+physical ordinals or a zero-allocation dynamic HAMT marker. Store observations
+separate that lineage allocation, HAMT `Arc` edges, the VM-domain edge,
+Fragment-backing edges, portable-atom edges, child and collision slices, and
+Fragment requested storage. Transitive observation deduplicates Store,
 physical HAMT allocation, and Fragment identities across nested versions while
 counting independent manifest leases separately. It reports three
 identity-table controls, one borrowed Store-worklist control, their
@@ -717,7 +726,7 @@ allocation attempt.
 Qualified projection revalidates owner generation, scope epoch, slot
 generation, kind, record locus, and VM. Raw B5 requested bytes exclude the
 detached store allocation; descriptor observation reports the one known
-24-byte store payload, one `Arc` edge, generation, and neutral lease totals
+48-byte store payload, one `Arc` edge, generation, and neutral lease totals
 separately while leaving the `Arc` header, allocator header, and RSS typed
 unavailable.
 
@@ -749,13 +758,17 @@ no production adapter and weakens none of the new store's provenance coverage.
 The implemented iterative semantic seam supplies `=:=` equality and one
 private equality-consistent routing hash for small integers, canonical boxed
 bignums, exact finite-float bits, canonical atoms, same-VM local identities,
-legacy resources, binaries, bit binaries, nil, tuples, native records, and cons
+manifest-joined ordinary External identities, legacy resources, binaries, bit
+binaries, nil, tuples, native records, and cons
 cells, plus structurally sealed Fragment flat-map and raw-HAMT pair carriers
 and direct same-VM nested Stores at map rank. One map engine discovers all
-three representations at every admitted graph depth, prepares each sorted key
-schedule once, and applies size,
-every key, then every value order without recursively calling whole-Store
-comparison or hash. Fragment physical pair order is never semantic authority.
+three representations at every admitted graph depth. Flat Store versions use
+their retained physical-order lineage, HAMT versions derive current semantic
+key order, and Fragment maps prepare one transient sorted schedule. Comparison
+and materialization apply size, every selected key, then every value without
+recursively calling whole-Store operations. Map routing hash folds pair digests
+independently of every representation order. Fragment physical pair order is
+never semantic authority.
 Operation-scoped Store and Fragment edge clones, ownerless schedules, and every
 workspace capacity are reported. Point operations clear all logical edges,
 schedules, tasks, and table contents on success or error while reusable vector
@@ -763,8 +776,9 @@ and table capacity remains workspace-owned. Within one bulk transaction only,
 preparation retains schedules and validated no-map sentinels reachable from
 selected stored keys through the no-growth latch, prunes duplicate-loser and
 value-only backings, reserves the complete two-key union, and clears retained
-schedules at the bulk terminal. No owner edge or schedule becomes a cache
-across transactions. Safe construction is immutable and
+schedules at the bulk terminal. The immutable Flat lineage is separately
+accounted semantic state, not a recomputable cache or root owner. No transient
+owner edge or schedule survives a transaction. Safe construction is immutable and
 consuming, so a cyclic Store graph cannot be constructed through this API. It
 uses typed
 root, borrowed object-header metadata, and indexed value projection rather
@@ -781,8 +795,8 @@ Signed-zero bits remain distinct. The routing hash does not reuse `phash` or
 
 `PersistentRoot` is the sole production adapter for Store-root admission. It
 projects selected finite floats, canonical bignums, same-VM local identity
-shells, joined local MagicRef shells, joined legacy resource identities, and
-validated binary windows,
+shells, manifest-joined ordinary External identity shells, joined local
+MagicRef shells, joined legacy resource identities, and validated binary windows,
 including admitted descendants anywhere in the selected Fragment DAG, without
 allocating or creating a second owner. Its direct nested-map arm projects only
 the private opaque Store edge. The root sibling may clone that opaque edge only
@@ -801,13 +815,15 @@ and a little-endian `u64` limb stream across both Fragment and `NumBigInt`
 sources before equality or routing. Local references normalize trailing zero
 words and compare the remaining words from high to low; ports compare by id,
 and pids compare serial then id. Test-only exact-VM current-`Term` and
-independent typed adapters prove the production workspace is
-representation-neutral over the implemented scalar and compound families,
-including retained local and MagicRef identities after VM terminalization,
-independently owned records, nested records, and shared or duplicated
-record-value DAGs, arbitrary Fragment flat-map pair order, and direct-Store
-versus Fragment-map equality, hash, and ordering. Ordinary external identity
-provenance remains unrepresentable. External MagicRef provenance rejects
+independent typed adapters prove representation-neutral equality and hashing
+over the implemented scalar and compound families, including retained local
+and MagicRef identities after VM terminalization, independently owned records,
+nested records, and shared or duplicated record-value DAGs. Ordering follows
+the immutable Store version's representation lineage after identity
+activation: Flat versions retain physical order while HAMT versions derive
+current semantic order. The same engine covers arbitrary Fragment map pair
+order and direct-Store versus Fragment-map semantics. Ordinary External provenance remains owned by the exact Fragment
+manifest and is never reconstructed by Store semantics. External MagicRef provenance rejects
 during complete semantic validation before hashing, comparison, or
 publication, and foreign-VM roots reject before semantic work. Legacy Resource
 and MagicRef Fragment
@@ -815,8 +831,8 @@ construction remains test-only and inactive; production Resource and MagicRef
 holders and root integration remain open. The production `HamtMapStorage`
 source-node adapter and holder cutover, production current-`Term` and
 scoped-execution adapters, public and production observable ordering,
-retained-lifecycle map input, public hashes, and cross-VM rebuilding remain
-open.
+production retained-map input adapters, public hashes, and cross-VM rebuilding
+remain open.
 Routing hash seeds and node layout are store-private and rebuildable. Every
 hash collision exact-compares keys.
 

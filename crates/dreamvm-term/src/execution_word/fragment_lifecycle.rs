@@ -1,12 +1,15 @@
 //! Local immutable `fragment-v1` ownership joined to the structural proof.
 //!
-//! This packet admits tuple, cons, flat-map, numeric, VM-local identity,
-//! NativeRecord, and Binary/BitBinary scanners. Flat maps preserve checked
-//! alternating physical fields without asserting semantic order. Leased binary loci bind bijectively to
-//! private frozen-owner manifest entries; every other admitted family keeps
-//! the manifest empty. Unique ownership can enter the private B5 heap-copy
-//! precursor or irreversibly become immutable shared ownership. A shared root
-//! capability always carries the exact shared owner and its opaque [`RootId`].
+//! This packet admits tuple, cons, flat-map and topology-neutral raw-HAMT pair
+//! maps, dormant Fun, numeric, VM-local and manifest-joined ordinary External
+//! identity, NativeRecord, Binary/BitBinary, Resource, and MagicRef scanners.
+//! Flat maps preserve checked alternating physical fields without asserting
+//! semantic order. Binary, Resource, MagicRef, and ordinary External identity
+//! loci bind bijectively to private frozen-owner manifest entries; every other
+//! admitted family keeps the manifest empty. Unique ownership can enter the
+//! private B5 heap-copy precursor or irreversibly become immutable shared
+//! ownership. A shared root capability always carries the exact shared owner
+//! and its opaque [`RootId`].
 //!
 //! There is exactly one transfer path. The private B5 heap-copy transfer
 //! consumes unique backing into a destination-bound transit which retires on
@@ -38,7 +41,7 @@ use crate::external_manifest::{
 use crate::vm_identity::{
     FragmentGenerationMintError, LocalReferenceProjectionRejection, ValidatedLocalIdentityPayload,
 };
-use crate::{MagicPayload, Ref, ResourceRef, VmIdentityDomain};
+use crate::{MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDomain};
 
 #[cfg(test)]
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
@@ -88,6 +91,8 @@ std::thread_local! {
     static RESOURCE_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
     static MAGIC_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
     static MAGIC_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
+    static EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
     static CONTAINED_BINARY_OWNER_DROP_FAULT: std::cell::RefCell<Option<Arc<AtomicU64>>> = const {
         std::cell::RefCell::new(None)
     };
@@ -162,6 +167,26 @@ fn arm_magic_owner_box_capacity_fault() {
 }
 
 #[cfg(test)]
+fn arm_external_identity_owner_box_reserve_fault() {
+    EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "external identity owner box reserve fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn arm_external_identity_owner_box_capacity_fault() {
+    EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "external identity owner box capacity fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
 fn arm_post_join_lifecycle_fault() {
     POST_JOIN_LIFECYCLE_FAULT.with(|armed| {
         assert!(!armed.replace(true), "post-join fault already armed");
@@ -205,6 +230,36 @@ enum FragmentLeaseOwner {
     Binary(BinaryOwnerLease),
     Resource(Box<[ResourceRef]>),
     Magic(Box<[FragmentMagicOwner]>),
+    ExternalIdentity(Box<[FragmentExternalIdentityOwner]>),
+}
+
+#[allow(
+    dead_code,
+    reason = "proof-only external identity sources are erased from production"
+)]
+#[derive(Debug)]
+enum FragmentExternalIdentityOwner {
+    Ref(Ref),
+    Port(Port),
+    Pid(Pid),
+}
+
+impl FragmentExternalIdentityOwner {
+    fn kind(&self) -> ObjectKind {
+        match self {
+            Self::Ref(_) => ObjectKind::Ref,
+            Self::Port(_) => ObjectKind::Port,
+            Self::Pid(_) => ObjectKind::Pid,
+        }
+    }
+
+    fn clone_exact(&self) -> Self {
+        match self {
+            Self::Ref(identity) => Self::Ref(identity.clone()),
+            Self::Port(identity) => Self::Port(identity.clone()),
+            Self::Pid(identity) => Self::Pid(identity.clone()),
+        }
+    }
 }
 
 #[allow(
@@ -240,11 +295,21 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::Magic(owner)))
     }
 
+    #[cfg(test)]
+    fn external_identity(owner: Box<[FragmentExternalIdentityOwner]>) -> Self {
+        assert_eq!(
+            owner.len(),
+            1,
+            "one external identity locus owns one manifest entry"
+        );
+        Self(Some(FragmentLeaseOwner::ExternalIdentity(owner)))
+    }
+
     fn binary_owner(&self) -> Option<&BinaryOwnerLease> {
         match self.0.as_ref().expect("live contained Fragment owner") {
             FragmentLeaseOwner::Binary(owner) => Some(owner),
             FragmentLeaseOwner::Resource(_) => None,
-            FragmentLeaseOwner::Magic(_) => None,
+            FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
         }
     }
 
@@ -257,19 +322,35 @@ impl ContainedFragmentLeaseOwner {
                 };
                 Some(owner)
             }
-            FragmentLeaseOwner::Magic(_) => None,
+            FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
         }
     }
 
     fn magic_owner(&self) -> Option<&FragmentMagicOwner> {
         match self.0.as_ref().expect("live contained Fragment owner") {
-            FragmentLeaseOwner::Binary(_) | FragmentLeaseOwner::Resource(_) => None,
+            FragmentLeaseOwner::Binary(_)
+            | FragmentLeaseOwner::Resource(_)
+            | FragmentLeaseOwner::ExternalIdentity(_) => None,
             FragmentLeaseOwner::Magic(owners) => {
                 let [owner] = owners.as_ref() else {
                     panic!("one MagicRef locus owns one manifest entry");
                 };
                 Some(owner)
             }
+        }
+    }
+
+    fn external_identity_owner(&self) -> Option<&FragmentExternalIdentityOwner> {
+        match self.0.as_ref().expect("live contained Fragment owner") {
+            FragmentLeaseOwner::ExternalIdentity(owners) => {
+                let [owner] = owners.as_ref() else {
+                    panic!("one external identity locus owns one manifest entry");
+                };
+                Some(owner)
+            }
+            FragmentLeaseOwner::Binary(_)
+            | FragmentLeaseOwner::Resource(_)
+            | FragmentLeaseOwner::Magic(_) => None,
         }
     }
 
@@ -288,6 +369,15 @@ impl ContainedFragmentLeaseOwner {
                 };
                 Some((
                     u64::try_from(core::mem::size_of::<FragmentMagicOwner>()).ok()?,
+                    1,
+                ))
+            }
+            FragmentLeaseOwner::ExternalIdentity(owners) => {
+                let [_] = owners.as_ref() else {
+                    return None;
+                };
+                Some((
+                    u64::try_from(core::mem::size_of::<FragmentExternalIdentityOwner>()).ok()?,
                     1,
                 ))
             }
@@ -560,6 +650,45 @@ impl FragmentManifestBuilder {
         })
     }
 
+    pub(super) fn acquire_external_identity(
+        &mut self,
+        source: &FragmentExternalIdentitySourceGroup,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<ManifestLeaseId, FragmentManifestAcquireRejection> {
+        if source
+            .domain
+            .upgrade()
+            .is_none_or(|domain| !Arc::ptr_eq(&domain, &self.domain.0))
+        {
+            return Err(FragmentManifestAcquireRejection::ForeignDomain);
+        }
+        let owner =
+            exact_external_identity_owner_box(source.owner.clone_exact()).map_err(|owner| {
+                drop(owner);
+                FragmentManifestAcquireRejection::Storage
+            })?;
+        let carrier = FragmentLeaseCarrier {
+            owner: ContainedFragmentLeaseOwner::external_identity(owner),
+            owner_generation: source.owner_generation,
+            segment,
+            lease_word_offset,
+        };
+        let metadata = ManifestLeaseMetadata::new(
+            ExternalLeaseKind::ExternalIdentity,
+            source.owner_generation,
+            ManifestSegment::new(segment.get() - 1),
+        );
+        self.inner.acquire(metadata, carrier).map_err(|error| {
+            let reason = match error.reason() {
+                ManifestAcquireFailure::EntryLimit => FragmentManifestAcquireRejection::EntryLimit,
+                ManifestAcquireFailure::Storage => FragmentManifestAcquireRejection::Storage,
+            };
+            drop(error.into_carrier());
+            reason
+        })
+    }
+
     pub(super) fn seal(self) -> LocalFragmentManifest {
         LocalFragmentManifest {
             inner: self.inner.seal(),
@@ -594,6 +723,13 @@ pub(super) struct FragmentResourceSourceGroup {
 #[cfg(test)]
 pub(super) struct FragmentMagicSourceGroup {
     owner: ContainedFragmentMagicOwner,
+    owner_generation: ExternalOwnerGeneration,
+    domain: Weak<FragmentDomainState>,
+}
+
+#[cfg(test)]
+pub(super) struct FragmentExternalIdentitySourceGroup {
+    owner: FragmentExternalIdentityOwner,
     owner_generation: ExternalOwnerGeneration,
     domain: Weak<FragmentDomainState>,
 }
@@ -634,6 +770,29 @@ pub(super) enum FragmentMagicSourceRejection {
     VmTerminal,
     GenerationExhausted,
     ForeignInternal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) enum FragmentExternalIdentitySourceRejection {
+    DomainClosed,
+    VmTerminal,
+    GenerationExhausted,
+    InternalIdentity,
+}
+
+#[derive(Debug)]
+#[cfg(test)]
+pub(super) struct FragmentExternalIdentitySourceFailure {
+    owner: FragmentExternalIdentityOwner,
+    pub(super) rejection: FragmentExternalIdentitySourceRejection,
+}
+
+#[cfg(test)]
+impl FragmentExternalIdentitySourceFailure {
+    fn into_owner(self) -> FragmentExternalIdentityOwner {
+        self.owner
+    }
 }
 
 #[cfg(test)]
@@ -711,6 +870,32 @@ fn exact_magic_owner_box(
         "one MagicRef locus owns one manifest entry"
     );
     assert_eq!(owners.capacity(), 1, "exact MagicRef owner box stays exact");
+    Ok(owners.into_boxed_slice())
+}
+
+#[cfg(test)]
+fn exact_external_identity_owner_box(
+    owner: FragmentExternalIdentityOwner,
+) -> Result<Box<[FragmentExternalIdentityOwner]>, FragmentExternalIdentityOwner> {
+    let mut owners = Vec::new();
+    if EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || owners.try_reserve_exact(1).is_err()
+        || EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
+        || owners.capacity() != 1
+    {
+        return Err(owner);
+    }
+    owners.push(owner);
+    assert_eq!(
+        owners.len(),
+        1,
+        "one external identity locus owns one manifest entry"
+    );
+    assert_eq!(
+        owners.capacity(),
+        1,
+        "exact external identity owner box stays exact"
+    );
     Ok(owners.into_boxed_slice())
 }
 
@@ -840,6 +1025,92 @@ impl JoinedFragmentLocalMagicIdentity {
     }
 }
 
+/// Borrowed scalar shell of one exact manifest-joined External identity.
+///
+/// The private owner and its `ExternalNodeLease` remain in the Fragment
+/// manifest. This view cannot outlive that owner and carries no owner, lease,
+/// clone, route, or registry operation. A strict source guard confines its
+/// complete borrowed scalar projection to the Store semantic kernel.
+pub(super) struct JoinedFragmentExternalIdentitySemantic<'backing> {
+    owner: &'backing FragmentExternalIdentityOwner,
+    vm: &'backing VmIdentityDomain,
+}
+
+impl<'backing> JoinedFragmentExternalIdentitySemantic<'backing> {
+    fn new(owner: &'backing FragmentExternalIdentityOwner, vm: &'backing VmIdentityDomain) -> Self {
+        Self { owner, vm }
+    }
+
+    pub(super) fn with_parts<R>(
+        &self,
+        f: impl FnOnce(
+            ObjectKind,
+            &erly_symbols::Atom,
+            u32,
+            JoinedFragmentExternalIdentityNumericRef<'_>,
+        ) -> R,
+    ) -> R {
+        match self.owner {
+            FragmentExternalIdentityOwner::Ref(identity) => {
+                identity.with_erly_parts(|node, creation, ids| {
+                    f(
+                        ObjectKind::Ref,
+                        node,
+                        creation,
+                        JoinedFragmentExternalIdentityNumericRef::Ref(ids),
+                    )
+                })
+            }
+            FragmentExternalIdentityOwner::Port(identity) => {
+                identity.with_erly_parts(|node, id, creation| {
+                    f(
+                        ObjectKind::Port,
+                        node,
+                        creation,
+                        JoinedFragmentExternalIdentityNumericRef::Port(id),
+                    )
+                })
+            }
+            FragmentExternalIdentityOwner::Pid(identity) => {
+                identity.with_erly_parts(|node, id, serial, creation| {
+                    f(
+                        ObjectKind::Pid,
+                        node,
+                        creation,
+                        JoinedFragmentExternalIdentityNumericRef::Pid { id, serial },
+                    )
+                })
+            }
+        }
+    }
+
+    pub(super) fn kind(&self) -> ObjectKind {
+        self.owner.kind()
+    }
+
+    pub(super) fn with_local_node_creation<R>(
+        &self,
+        f: impl FnOnce(&erly_symbols::Atom, u32) -> R,
+    ) -> R {
+        self.vm
+            .with_wire_identity(|wire| f(wire.atom(), wire.creation()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum JoinedFragmentExternalIdentityNumericRef<'backing> {
+    Ref(&'backing [u32]),
+    Port(u64),
+    Pid { id: u32, serial: u32 },
+}
+
+/// Move-only whole-owner handoff used only by Fragment-to-B5 copy planning.
+pub(super) enum B5ExternalIdentityHandoff {
+    Ref(Ref),
+    Port(Port),
+    Pid(Pid),
+}
+
 /// Why a joined MagicRef locus cannot become one local semantic shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JoinedFragmentLocalMagicIdentityRejection {
@@ -868,7 +1139,13 @@ fn validate_fragment_manifest(
             if rejection.is_some() {
                 return Ok(());
             }
-            let (lease_id, lease_word_offset, expected_kind, binary_window) = match projection {
+            let (
+                lease_id,
+                lease_word_offset,
+                expected_kind,
+                binary_window,
+                external_identity_kind,
+            ) = match projection {
                 FragmentManifestProjection::Binary(FragmentBinaryProjection::Inline { .. }) => {
                     return Ok(());
                 }
@@ -883,11 +1160,13 @@ fn validate_fragment_manifest(
                     lease_word_offset,
                     ExternalLeaseKind::Binary,
                     Some((kind, bit_len, bit_start)),
+                    None,
                 ),
                 FragmentManifestProjection::Resource(projection) => (
                     projection.lease_id,
                     projection.lease_word_offset.get(),
                     ExternalLeaseKind::Resource,
+                    None,
                     None,
                 ),
                 FragmentManifestProjection::Magic(projection) => (
@@ -895,6 +1174,14 @@ fn validate_fragment_manifest(
                     projection.lease_word_offset.get(),
                     ExternalLeaseKind::Magic,
                     None,
+                    None,
+                ),
+                FragmentManifestProjection::ExternalIdentity(projection) => (
+                    projection.lease_id,
+                    projection.lease_word_offset.get(),
+                    ExternalLeaseKind::ExternalIdentity,
+                    None,
+                    Some(projection.kind),
                 ),
             };
             let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
@@ -971,6 +1258,23 @@ fn validate_fragment_manifest(
                                     .is_none_or(|source| source.same_vm(vm))
                             })
                         }
+                        ExternalLeaseKind::ExternalIdentity => carrier
+                            .owner
+                            .external_identity_owner()
+                            .is_some_and(|owner| {
+                                external_identity_kind == Some(owner.kind())
+                                    && match owner {
+                                        FragmentExternalIdentityOwner::Ref(identity) => identity
+                                            .internal_domain()
+                                            .is_none(),
+                                        FragmentExternalIdentityOwner::Port(identity) => identity
+                                            .internal_domain()
+                                            .is_none(),
+                                        FragmentExternalIdentityOwner::Pid(identity) => identity
+                                            .internal_domain()
+                                            .is_none(),
+                                    }
+                            }),
                         _ => false,
                     };
                     if !correct_owner {
@@ -1589,6 +1893,79 @@ impl FragmentVmDomain {
     }
 
     #[cfg(test)]
+    fn begin_external_identity_source(
+        &self,
+        owner: FragmentExternalIdentityOwner,
+    ) -> Result<FragmentExternalIdentitySourceGroup, FragmentExternalIdentitySourceFailure> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentExternalIdentitySourceFailure {
+                owner,
+                rejection: FragmentExternalIdentitySourceRejection::DomainClosed,
+            });
+        }
+        let external = match &owner {
+            FragmentExternalIdentityOwner::Ref(identity) => identity.internal_domain().is_none(),
+            FragmentExternalIdentityOwner::Port(identity) => identity.internal_domain().is_none(),
+            FragmentExternalIdentityOwner::Pid(identity) => identity.internal_domain().is_none(),
+        };
+        if !external {
+            return Err(FragmentExternalIdentitySourceFailure {
+                owner,
+                rejection: FragmentExternalIdentitySourceRejection::InternalIdentity,
+            });
+        }
+        let owner_generation = match self.0.vm.mint_fragment_external_owner_generation() {
+            Ok(generation) => generation,
+            Err(FragmentGenerationMintError::Terminal) => {
+                return Err(FragmentExternalIdentitySourceFailure {
+                    owner,
+                    rejection: FragmentExternalIdentitySourceRejection::VmTerminal,
+                });
+            }
+            Err(FragmentGenerationMintError::Exhausted) => {
+                return Err(FragmentExternalIdentitySourceFailure {
+                    owner,
+                    rejection: FragmentExternalIdentitySourceRejection::GenerationExhausted,
+                });
+            }
+        };
+        Ok(FragmentExternalIdentitySourceGroup {
+            owner,
+            owner_generation,
+            domain: Arc::downgrade(&self.0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_external_ref_source(
+        &self,
+        identity: Ref,
+    ) -> Result<FragmentExternalIdentitySourceGroup, FragmentExternalIdentitySourceFailure> {
+        self.begin_external_identity_source(FragmentExternalIdentityOwner::Ref(identity))
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_external_port_source(
+        &self,
+        identity: Port,
+    ) -> Result<FragmentExternalIdentitySourceGroup, FragmentExternalIdentitySourceFailure> {
+        self.begin_external_identity_source(FragmentExternalIdentityOwner::Port(identity))
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_external_pid_source(
+        &self,
+        identity: Pid,
+    ) -> Result<FragmentExternalIdentitySourceGroup, FragmentExternalIdentitySourceFailure> {
+        self.begin_external_identity_source(FragmentExternalIdentityOwner::Pid(identity))
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_manifest(&self) -> Result<FragmentManifestBuilder, FragmentBuildRejection> {
         let admission_open = self
             .0
@@ -1613,10 +1990,11 @@ impl FragmentVmDomain {
 
     /// Consume a structural proof and exact manifest into real Building state.
     ///
-    /// Private proof-only builders may populate Binary, Resource, and MagicRef owner
-    /// entries. This join proves their complete locus-to-entry bijection and
-    /// exact bound manifest domain before registering storage. The structural
-    /// attempt report remains with the caller and never enters this lifecycle.
+    /// Private proof-only builders may populate Binary, Resource, MagicRef,
+    /// and ordinary External identity owner entries. This join proves their
+    /// complete locus-to-entry bijection and exact bound manifest domain before
+    /// registering storage. The structural attempt report remains with the
+    /// caller and never enters this lifecycle.
     ///
     /// # Errors
     ///
@@ -2155,6 +2533,67 @@ impl SealedFragmentBacking {
         })
     }
 
+    fn external_identity_owner(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<&FragmentExternalIdentityOwner>, FragmentBuildRejection> {
+        let Some(projection) = self
+            .fragment_storage
+            .external_identity_projection(resolved)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+        else {
+            return Ok(None);
+        };
+        let id = ManifestLeaseId::from_raw_for_fragment_join(projection.lease_id);
+        let lease = self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.inner.lease(id))
+            .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+        let carrier = lease.carrier();
+        if lease.metadata().kind() != ExternalLeaseKind::ExternalIdentity
+            || carrier.segment.get() != resolved.segment()
+            || carrier.lease_word_offset != projection.lease_word_offset
+        {
+            return Err(FragmentBuildRejection::ManifestMetadata);
+        }
+        let owner = carrier
+            .owner
+            .external_identity_owner()
+            .filter(|owner| owner.kind() == projection.kind)
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        Ok(Some(owner))
+    }
+
+    pub(super) fn joined_external_identity_semantic(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        Ok(self
+            .external_identity_owner(resolved)?
+            .map(|owner| JoinedFragmentExternalIdentitySemantic::new(owner, self.vm())))
+    }
+
+    fn clone_external_identity_for_b5(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
+        Ok(match self.external_identity_owner(resolved)? {
+            Some(owner) => Some(match owner.clone_exact() {
+                FragmentExternalIdentityOwner::Ref(identity) => {
+                    B5ExternalIdentityHandoff::Ref(identity)
+                }
+                FragmentExternalIdentityOwner::Port(identity) => {
+                    B5ExternalIdentityHandoff::Port(identity)
+                }
+                FragmentExternalIdentityOwner::Pid(identity) => {
+                    B5ExternalIdentityHandoff::Pid(identity)
+                }
+            }),
+            None => None,
+        })
+    }
+
     pub(super) fn retained_binary_lease_observation(
         &self,
     ) -> Result<FragmentBinaryLeaseObservation, FragmentBuildRejection> {
@@ -2685,6 +3124,15 @@ impl SharedFragmentRoot {
         self.fragment.backing.joined_local_magic_identity(resolved)
     }
 
+    pub(super) fn joined_external_identity_semantic(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        self.fragment
+            .backing
+            .joined_external_identity_semantic(resolved)
+    }
+
     #[allow(
         dead_code,
         reason = "VM admission is consumed only by the private persistent store precursor"
@@ -3009,6 +3457,30 @@ impl FragmentHeapCopySource {
         root: ResolvedFragmentRoot,
     ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
         self.backing().joined_local_magic_identity(root)
+    }
+
+    pub(super) fn has_joined_external_identity(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<bool, FragmentBuildRejection> {
+        self.backing()
+            .external_identity_owner(root)
+            .map(|owner| owner.is_some())
+    }
+
+    /// Borrow one manifest-joined ordinary External identity for Store semantics.
+    pub(super) fn joined_external_identity_semantic_for_store(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        self.backing().joined_external_identity_semantic(root)
+    }
+
+    pub(super) fn clone_external_identity_for_b5(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
+        self.backing().clone_external_identity_for_b5(root)
     }
 }
 
@@ -3483,6 +3955,41 @@ mod tests {
             WordCount::new(2).unwrap(),
             words,
             vec![proof.fragment_object_start(offset, FragmentObjectShape::Resource)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn external_identity_structural_proof(
+        kind: ObjectKind,
+        lease_id: u32,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let shape = match kind {
+            ObjectKind::Ref => FragmentObjectShape::Ref,
+            ObjectKind::Port => FragmentObjectShape::Port,
+            ObjectKind::Pid => FragmentObjectShape::Pid,
+            _ => panic!("ordinary External identity kind is closed"),
+        };
+        let words = vec![
+            proof.fragment_header(kind, 2).unwrap(),
+            proof.fragment_bigint_limb(
+                super::super::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER,
+            ),
+            proof.fragment_bigint_limb(u64::from(lease_id)),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(3).unwrap(),
+            words,
+            vec![proof.fragment_object_start(offset, shape)],
         );
         let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
         proof
@@ -4150,6 +4657,139 @@ mod tests {
         assert_eq!(manifest_domain.conservation(), Default::default());
         drop(local_publication);
         drop(foreign_publication);
+    }
+
+    #[test]
+    fn external_identity_owner_box_faults_preserve_source_and_release_exact_incarnation() {
+        use crate::{ExternalNodeLease, NodeIdentityReservation, NodeName};
+
+        for arm in [
+            arm_external_identity_owner_box_reserve_fault as fn(),
+            arm_external_identity_owner_box_capacity_fault as fn(),
+        ] {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm);
+            let node = NodeName::parse("fragment-owner-fault@identity.test").unwrap();
+            let creation = 61;
+            let lease = ExternalNodeLease::acquire(node.clone(), creation);
+            let identity = Ref::external_with_lease(
+                erly_symbols::Ref::new(
+                    erly_symbols::Atom::known(node.as_str()),
+                    creation,
+                    &[7, 11, 13],
+                )
+                .unwrap(),
+                lease.clone(),
+            );
+            let source = domain
+                .begin_external_ref_source(identity)
+                .unwrap_or_else(|_| panic!("ordinary External Ref owner must capture"));
+            let mut builder = domain.begin_manifest().unwrap();
+            arm();
+            assert_eq!(
+                builder.acquire_external_identity(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(2).unwrap(),
+                ),
+                Err(FragmentManifestAcquireRejection::Storage)
+            );
+            assert_eq!(manifest_domain.conservation().acquired.external_identity, 0);
+            drop(builder);
+            drop(lease);
+            assert!(NodeIdentityReservation::exact(node.clone(), creation).is_err());
+            drop(source);
+            assert!(NodeIdentityReservation::exact(node, creation).is_ok());
+        }
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let local = vm.mint_ref_words(&[17, 19]).unwrap();
+        let failure = domain
+            .begin_external_ref_source(local.clone())
+            .err()
+            .expect("Internal identity must not enter the ordinary External family");
+        assert_eq!(
+            failure.rejection,
+            FragmentExternalIdentitySourceRejection::InternalIdentity
+        );
+        match failure.into_owner() {
+            FragmentExternalIdentityOwner::Ref(returned) => assert_eq!(returned, local),
+            FragmentExternalIdentityOwner::Port(_) | FragmentExternalIdentityOwner::Pid(_) => {
+                panic!("the exact rejected identity kind must return")
+            }
+        }
+
+        let node = NodeName::parse("fragment-owner-accounting@identity.test").unwrap();
+        let creation = 67;
+        let lease = ExternalNodeLease::acquire(node.clone(), creation);
+        let identity = Ref::external_with_lease(
+            erly_symbols::Ref::new(
+                erly_symbols::Atom::known(node.as_str()),
+                creation,
+                &[23, 29, 31],
+            )
+            .unwrap(),
+            lease.clone(),
+        );
+        let source = domain.begin_external_ref_source(identity).unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_external_identity(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(2).unwrap(),
+            )
+            .unwrap();
+        let manifest = builder.seal();
+        let base = manifest.inner.retained_storage_report().unwrap();
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                base.requested_bytes
+                    + u64::try_from(core::mem::size_of::<FragmentExternalIdentityOwner>()).unwrap(),
+                base.requested_allocations + 1,
+            ))
+        );
+        assert_eq!(manifest_domain.conservation().acquired.external_identity, 1);
+        drop((manifest, source, lease));
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.released.external_identity, 1);
+        assert_eq!(conservation.outstanding().unwrap().external_identity, 0);
+        assert!(NodeIdentityReservation::exact(node, creation).is_ok());
+    }
+
+    #[test]
+    fn external_identity_manifest_join_rejects_the_wrong_owner_kind() {
+        use crate::{ExternalNodeLease, NodeName};
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let node = NodeName::parse("fragment-owner-kind@identity.test").unwrap();
+        let creation = 71;
+        let lease = ExternalNodeLease::acquire(node.clone(), creation);
+        let port = Port::external_with_lease(
+            erly_symbols::Port::new(erly_symbols::Atom::known(node.as_str()), 37, creation),
+            lease,
+        );
+        let source = domain.begin_external_port_source(port).unwrap();
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire_external_identity(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(2).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            domain
+                .begin_local(
+                    external_identity_structural_proof(ObjectKind::Ref, 1),
+                    builder.seal(),
+                )
+                .unwrap_err(),
+            FragmentBuildRejection::ManifestMetadata
+        );
     }
 
     #[test]

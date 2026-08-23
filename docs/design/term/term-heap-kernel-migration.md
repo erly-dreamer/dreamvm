@@ -488,21 +488,23 @@ owner with every opaque `RootId`; checked reserve, exact retained-root
 validation, accounting exhaustion, and deterministic partial-construction
 failure all return without changing the borrowed shared owner. Only the final
 shared capability retires the backing, root group, validated manifest, and
-registration. Private Binary, Resource, and MagicRef proof builders can
-populate that manifest with one contained owner per exact object locus;
-ordinary graphs keep it empty. This is not the full 5b Fragment lifecycle. A
+registration. Private Binary, Resource, MagicRef, and ordinary External
+identity proof builders can populate that manifest with one contained owner per
+exact object locus; other admitted graphs keep it empty. This is not the full
+5b Fragment lifecycle. A
 separate inactive private
 `HeapCopyTransit` now consumes the portable immediate, tuple, cons,
-finite-float, canonical-bignum, VM-local `Ref`/`Port`/`Pid`, self-describing
-NativeRecord, structurally sealed flat-map, and joined Binary/BitBinary,
+finite-float, canonical-bignum, dormant Fun, VM-local and ordinary External
+`Ref`/`Port`/`Pid`, self-describing NativeRecord, structurally sealed flat-map
+and topology-neutral raw-HAMT pair carriers, and joined Binary/BitBinary,
 Resource, and MagicRef cohort into a complete replacement B5 allocation and
-rewrites its explicitly supplied roots. Flat-map keys pass the shared semantic
-schedule and exact duplicate check before allocation; every checked size emits
-one canonical-at-build `ResidentFlatMapDescriptor`. Local identity shells preserve their
-numeric shape and bind to the exact Fragment VM during same-VM admission;
-structural Fragment copy for ordinary External `Ref`, `Port`, and `Pid`
-identities remains deferred. External provenance inside MagicRef follows the
-full-shell MagicRef law.
+rewrites its explicitly supplied roots. Fragment map keys pass the shared
+semantic schedule and exact duplicate check before allocation; every checked
+size emits one canonical-at-build `ResidentFlatMapDescriptor`. Local identity
+shells preserve their numeric shape and bind to the exact Fragment VM during
+same-VM admission. Ordinary External identities retain one exact same-locus
+node-incarnation owner through copy and retirement. External provenance inside
+MagicRef follows the full-shell MagicRef law.
 Each joined Resource locus becomes one fresh cold `0x87` descriptor and
 qualified `INITIAL` slot. Same-locus aliases share an Arc edge, pointer-equal
 distinct loci remain distinct, and rollback preserves state without invoking
@@ -847,29 +849,36 @@ module, name, export,
 arity, every canonical field-name atom in definition order, then every value,
 matching pinned OTP 29. Only values enter iterative graph tasks, and sealed
 indexed metadata and value access stays O(1) without a cache or another owner.
-Direct nested Stores and Fragment flat maps use map rank,
-representation-independent hash and exact equality, then size, every sorted
-key, and every corresponding value order. One operation-scoped iterative
+Direct nested Stores and Fragment maps use map rank,
+representation-independent hash and exact equality, then size, every key, and
+every corresponding value. Flat Store versions use retained physical lineage;
+dynamic HAMT Store versions and Fragment maps use a current semantic schedule.
+One operation-scoped iterative
 engine discovers both representations at any admitted depth, prepares every
 key schedule once, and never recursively calls whole-Store hash or comparison.
 It reports and unconditionally clears every transient Store or Fragment edge
 and workspace buffer. Bulk preparation prunes value-only and duplicate-loser
 schedules, retains only selected-key ownerless schedules, and reserves the
-complete two-key graph union before disabling semantic growth.
-Ordinary external identity provenance remains unrepresentable, external
-MagicRef provenance rejects during complete semantic validation before hashing,
-comparison, or publication, and foreign-VM roots reject before semantic work.
+complete two-key graph union before disabling semantic growth. Ordinary
+External `Ref`, `Port`, and `Pid` shells join exact Fragment-manifest
+node-incarnation owners. The semantic engine borrows only their canonical
+metadata and hashes only their numeric shells; external MagicRef provenance
+still rejects during complete semantic validation before hashing, comparison,
+or publication, and foreign-VM roots reject before semantic work.
 The current-`Term` and scoped-execution production adapters and the remaining
 deferred families remain open. This does not close the complete
 representation-neutral semantic-kernel row. The routing seed and node layout
 are private and rebuildable.
 
 One VM-bound `PersistentMapScope` now provides the corresponding private
-caller-owned ordered materialization. It collects borrowed entry references,
-stably sorts indices by the reusable `PersistentSemanticWorkspace`, then
-clones every sorted key and value root exactly once after all four vector
-reserves and the complete sort succeed. The result contains only root pairs;
-the store retains no order schedule or cache and its bounded default cursor is
+caller-owned ordered materialization. Flat Store versions retain their
+build-time physical ordinals through exact Flat insertion, replacement, and
+removal transitions. HAMT versions derive current semantic order and demote at
+the threshold into a fresh current-canonical Flat lineage. Materialization
+collects borrowed entry references, follows that representation lineage, then
+clones every selected key and value root exactly once after all reserves and
+semantic work succeed. The result contains only root pairs; the store retains
+no additional order schedule or cache and its bounded default cursor is
 unchanged. Its report names retained row length and capacity, the 24-byte
 vector control, 80-byte row payload, root and Fragment, nested-Store, or
 portable-atom edges,
@@ -879,35 +888,37 @@ workspace peaks. Clone operations split exactly into one key and one value per
 row, then into Fragment, nested-Store, portable-atom, and inert-immediate edges.
 Allocator
 headers, hash-table bucket storage, and RSS stay explicitly unavailable.
-Faults at every reserve, semantic workspace growth, and every partial root
-clone leave the immutable store and its owners unchanged. Materialized roots
+Faults at every transient or lineage reserve, semantic workspace growth, and
+every partial root clone leave the immutable store and its owners unchanged.
+Materialized roots
 outlive replacement, removal, and source-store retirement, then retire when
 the caller drops the result. This closes no public ordered-map surface,
-external-identity family, production `HamtMapStorage` source-node adapter,
-retained-lifecycle map input, deterministic ETF path, or production holder.
+production `HamtMapStorage` source-node adapter, production retained-map input
+adapter, deterministic ETF path, or production holder.
 
 The same borrowed-order authority also serves one private VM-scoped exact
 whole-Store comparator. A foreign right Store rejects before length
 observation. Unequal lengths return without allocation; equal nonempty Stores
 reserve two borrowed-entry vectors, two order vectors, and one shared merge
-scratch, then reuse one fallible semantic workspace for both sorts and the
-comparison. Every key is compared before any value, and the first difference
+scratch when either side is dynamic, then reuse one fallible semantic
+workspace for ordering and comparison. Flat lineage requires zero sort
+comparisons. Every key is compared before any value, and the first difference
 returns immediately. No root, owner, Store, or VM edge is cloned or retained.
-The detached report separates both sort comparison counts, key and value
+The detached report separates both ordering comparison counts, key and value
 counts, five vector capacities, semantic work, and the known transient peak.
 Allocator headers, hash-table bucket and control storage, and RSS remain typed
 unavailable.
 This implements DREAM's exact admitted-universe map total order under the
-pinned OTP 29 size, sorted-keys, then values operator law. It does not expose a
+pinned OTP 29 size, representation-owned keys, then values operator law. It does not expose a
 public comparator or reproduce OTP exact-mode `cmp_term/2`'s flat-map
-atom-index shortcut. The production `HamtMapStorage` adapter,
-retained-lifecycle map input, arithmetic ordering, ETF, formatting, public hash,
+atom-index shortcut. The production `HamtMapStorage` adapter, production
+retained-map input adapter, arithmetic ordering, ETF, formatting, public hash,
 and cross-VM rebuilding remain open.
 
 The 64-bit store evidence pins 40-byte roots, 88-byte direct-root entries,
-16-byte children,
-a 24-byte store, and a 584-byte owning cursor. Observations split
-HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
+16-byte children, a 48-byte store, and a 584-byte owning cursor. Observations
+split retained lineage allocation, HAMT, VM-domain, Fragment-backing, and
+portable-atom `Arc` edges. Semantic work
 reports visit counts, peak task, digest, memo, equality-stack and equality-set
 lengths and capacities, plus only the known scratch payload lower bound.
 Hash-table bucket and control bytes and allocator headers are explicitly
@@ -992,16 +1003,18 @@ semantic domain and sealed owners and permits typed projection failure. Store
 nodes contain roots, routing hashes, and positions, never `Term`,
 `OffHeapTerm`, `ExecutionWord`, or a process borrow.
 
-One iterative representation-neutral semantic kernel currently projects
-persistent roots in production and current `Term` plus an independent arena in
-tests. `exact map-key equality` is its
+One iterative semantic kernel currently projects persistent roots in
+production and current `Term` plus an independent arena in tests. `exact
+map-key equality` is its
 named key operation and always means `=:=`. Numeric types remain distinct,
 positive and negative float zero remain distinct by bits, compound keys recurse
-exactly, and nonfinite floats fail store admission. Nested map equality, hash,
-and ordering do not depend on HAMT topology or insertion order. Valid DAG
-sharing remains valid. Safe immutable consuming construction cannot form a
-cycle; the private iterative engine rejects a synthetic or corrupt `Visiting`
-state instead of recursing.
+exactly, and nonfinite floats fail store admission. Nested map equality and
+hash do not depend on HAMT topology or insertion order. Ordering follows the
+immutable Store version's representation lineage: Flat versions retain
+physical order across identity activation, while HAMT versions derive current
+semantic order. Valid DAG sharing remains valid. Safe immutable consuming
+construction cannot form a cycle; the private iterative engine rejects a
+synthetic or corrupt `Visiting` state instead of recursing.
 
 The internal routing hash is local to the VM or store. Exact-equal keys hash
 equally, numeric type and signed-zero bits participate, nested map hashing is
@@ -2431,8 +2444,9 @@ work.
   their payload only through the Fragment manifest; the Store invokes no save
   or recovery. Resource equality uses exact Arc allocation identity and its
   private routing hash uses the strict-provenance address without retaining
-  another edge. External identities and external MagicRef provenance, the
-  production `HamtMapStorage` adapter, retained-lifecycle map input, and public,
+  another edge. Ordinary External identities now join exact Fragment-manifest
+  owners and B5 descriptors; external MagicRef provenance, the production
+  `HamtMapStorage` adapter, production retained-map input adapter, and public,
   production, or cross-VM map boundaries must close before
   arbitrary nested values can cross.
   Persistent keys and independently replaceable
