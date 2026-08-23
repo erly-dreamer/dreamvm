@@ -154,8 +154,9 @@ pub enum Operand {
     FloatReg(u32),
     /// `z=3`: stack/heap allocation list.
     AllocList(Vec<Alloc>),
-    /// `z=4`: literal-table reference, resolved to its term.
-    Literal(Term),
+    /// `z=4`: literal-table reference, retaining its exact table index
+    /// alongside the resolved term.
+    Literal { index: LiteralIndex, value: Term },
     /// `z=5`: type-annotated register. The raw Type-table index is
     /// preserved and the external Type-table summary is resolved.
     TypedReg { reg: Box<Operand>, type_index: u32, typ: BeamType },
@@ -172,6 +173,9 @@ pub enum Operand {
 
 pub struct Alloc { pub kind: AllocKind, pub value: u64 }   // Words|Floats|Funs
 pub enum AllocKind { Words, Floats, Funs }
+/// Module-relative LitT ordinal. `new` does not validate table membership;
+/// `disassemble` validates before constructing decoded operands.
+pub struct LiteralIndex(u32); // new(u32), get() -> u32
 pub struct Lambda {
     pub module: Atom, pub function: Atom, pub arity: u32,
     pub label: u32, pub index: u32, pub old_index: u32,
@@ -213,7 +217,8 @@ pub enum BeamTypeBound {
 /// sources a `BeamError`, `DisasmError::MalformedCompileInfo` carries a
 /// `TermDescription`, `Operand::{BigInteger, UOverflow}` carry `BigInt`,
 /// `Operand::Literal` carries `Term`, and `Disassembly::module` is an
-/// `Atom`.
+/// `Atom`. `LiteralIndex` is defined by this crate because it names a
+/// compact-term reference into the module's `LitT` table.
 pub use erly_beam_format::{BeamError, ParsedBeam};
 pub use erly_etf::{BigInt, Term, TermDescription};
 pub use erly_symbols::Atom;
@@ -257,7 +262,10 @@ static data covering the full supported OTP 29 range, opcodes 1-191.
 (`get_function_chunks` in the reference).
 
 **Resolve pass.** Atom, literal, float, fp-reg, alloc-list, and list
-operands resolve uniformly (no opcode knowledge). Three resolutions
+operands resolve uniformly (no opcode knowledge). A literal retains its
+zero-based `LitT` index alongside the resolved term, including when it
+appears inside a nested operand list. Equal terms at different table
+positions remain distinguishable. Three resolutions
 need a bounded per-opcode table: import index -> `ExtFunc` (the
 `call_ext*` / `bif*` / `gc_bif*` family), string offset+len ->
 `String` (`bs_put_string`, `bs_match_string`, and the `{atom,string}`
@@ -423,7 +431,7 @@ required at v0.1.
   `source` shape (undecodable payload, non-proplist payload,
   non-string value, improper list, out-of-range code point) plus the
   tolerated no-`source`-key case.
-- **Inline unit tests**: `src/operand.rs` (29 tests,
+- **Inline unit tests**: `src/operand.rs` (30 tests,
   size-encoding boundary cases for all operand tag families --
   4-bit, 11-bit, multi-byte, `n==7` nested-length; extended-tag
   decoding; `i`-tag `i64`/`BigInteger` boundary at exactly

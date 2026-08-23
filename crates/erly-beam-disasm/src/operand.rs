@@ -92,8 +92,14 @@ pub enum Operand {
     FloatReg(u32),
     /// `z=3`: stack/heap allocation list.
     AllocList(Vec<Alloc>),
-    /// `z=4`: literal-table reference, resolved to its [`Term`].
-    Literal(Term),
+    /// `z=4`: literal-table reference, retaining its exact table index
+    /// alongside the resolved [`Term`].
+    Literal {
+        /// Zero-based index into the module's `LitT` table.
+        index: LiteralIndex,
+        /// Term resolved from the indexed `LitT` entry.
+        value: Term,
+    },
     /// `z=5`: type-annotated register. The annotation is resolved
     /// through the `Type` chunk while retaining the raw table index.
     TypedReg {
@@ -120,6 +126,30 @@ pub enum Operand {
     /// Resolve-pass upgrade of a `u` lambda index in a
     /// `make_fun2/3` / `call_fun2` position, via `FunT`.
     Lambda(Lambda),
+}
+
+/// Module-relative zero-based index into a `LitT` table.
+///
+/// The index identifies the source table entry independently of the resolved
+/// term's value. Two equal terms at different positions therefore retain
+/// distinct indices. It carries no module identity on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LiteralIndex(u32);
+
+impl LiteralIndex {
+    /// Construct an index from a decoded `LitT` ordinal.
+    ///
+    /// This does not validate that the index belongs to a particular table.
+    /// [`disassemble`](crate::disassemble) performs that membership check
+    /// before constructing decoded operands.
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// Return the zero-based `LitT` ordinal.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
 }
 
 /// The kind of a single allocation-list entry (`z=3`).
@@ -361,7 +391,13 @@ impl<'a> Cursor<'a> {
             .ok()
             .filter(|&i| i < self.literals.len())
             .ok_or(DisasmError::LiteralIndexOutOfRange { index })?;
-        Ok(Operand::Literal(self.literals[idx].clone()))
+        let literal_index = u32::try_from(index)
+            .map(LiteralIndex::new)
+            .map_err(|_| DisasmError::LiteralIndexOutOfRange { index })?;
+        Ok(Operand::Literal {
+            index: literal_index,
+            value: self.literals[idx].clone(),
+        })
     }
 
     fn decode_alloc_list(&mut self) -> Result<Operand, DisasmError> {
@@ -903,7 +939,42 @@ mod tests {
         let b0 = 0b0100_0_111;
         let bytes = [b0, tag4(0, 1)];
         let mut c = cursor(&bytes, &[], &lits);
-        assert_eq!(c.decode_operand().unwrap(), Operand::Literal(Term::Nil));
+        assert_eq!(
+            c.decode_operand().unwrap(),
+            Operand::Literal {
+                index: LiteralIndex::new(1),
+                value: Term::Nil,
+            }
+        );
+    }
+
+    #[test]
+    fn nested_literals_preserve_distinct_equal_value_indices() {
+        let lits = vec![Term::Nil, Term::Nil];
+        // z sub=1 (list), count 2, then z=4 references to equal-valued
+        // LitT entries 0 and 1.
+        let bytes = [
+            0b0001_0_111,
+            tag4(0, 2),
+            0b0100_0_111,
+            tag4(0, 0),
+            0b0100_0_111,
+            tag4(0, 1),
+        ];
+        let mut c = cursor(&bytes, &[], &lits);
+        assert_eq!(
+            c.decode_operand().unwrap(),
+            Operand::List(vec![
+                Operand::Literal {
+                    index: LiteralIndex::new(0),
+                    value: Term::Nil,
+                },
+                Operand::Literal {
+                    index: LiteralIndex::new(1),
+                    value: Term::Nil,
+                },
+            ])
+        );
     }
 
     #[test]

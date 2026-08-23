@@ -117,10 +117,11 @@ pub use error::DisasmError;
 // `disassemble` takes a `ParsedBeam`, `DisasmError::ChunkDecode` sources
 // a `BeamError`, `Operand::{BigInteger, UOverflow}` carry `BigInt`,
 // `Operand::Literal` carries `Term`, and `Disassembly::module` is an
-// `Atom`.
+// `Atom`. `LiteralIndex` is defined by this crate because it names a
+// compact-term reference into the BEAM module's `LitT` table.
 pub use erly_beam_format::{BeamError, ParsedBeam};
 pub use erly_etf::{BigInt, Term, TermDescription};
 pub use erly_symbols::Atom;
 pub use opcodes::Opcode;
-pub use operand::{Alloc, AllocKind, Lambda, Operand};
+pub use operand::{Alloc, AllocKind, Lambda, LiteralIndex, Operand};
 pub use types::{BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange};

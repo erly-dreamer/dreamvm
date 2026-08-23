@@ -184,8 +184,11 @@ fn our_operand(op: &Operand) -> Cmp {
         // decoder keeps it as Literal(Term::Float). Normalise a
         // float-valued literal to Cmp::Float so the two views agree;
         // every other literal compares by ETF encoding.
-        Operand::Literal(Term::Float(f)) => Cmp::Float(f.value().to_bits()),
-        Operand::Literal(t) => Cmp::Literal(encode_term(t)),
+        Operand::Literal {
+            value: Term::Float(f),
+            ..
+        } => Cmp::Float(f.value().to_bits()),
+        Operand::Literal { value, .. } => Cmp::Literal(encode_term(value)),
         Operand::TypedReg { reg, typ, .. } => {
             Cmp::TypedReg(Box::new(our_operand(reg)), typ.clone())
         }
