@@ -388,13 +388,11 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
                     "r3_install_release_driver",
                     dreamvm_test_fixtures::fixture_bytes("r3_install_release_driver"),
                 );
-                for fixture in ["r3_relup_server", "r3_relup_sup", "r3_relup_app"] {
-                    preload_bytes(
-                        &mut sched,
-                        fixture,
-                        dreamvm_test_fixtures::fixture_bytes(fixture),
-                    );
-                }
+                // Let application startup resolve the v1 release modules from
+                // `v1_ebin`. The relup evaluator asks `code:which/1` for the
+                // running version's filename before `code_change/3`; manually
+                // registering these modules would truthfully classify them as
+                // source-less preloads and erase that release metadata.
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
                 let entry = sched.spawn(
                     driver_mod,

@@ -2,11 +2,11 @@
 //! and the stale-fun edges.
 //!
 //! This is the code-lifetime half of the R1 "freeze semantic fixtures" package
-//! in `docs/plans/rust-beam-process-convergence.md`. ADR 0045's design
-//! requires a local fun to retain EXACT generation identity while dormant and
-//! to acquire a callable-generation lease at invocation, while an external
-//! `fun M:F/A` resolves the LATEST exported generation. Those rules are only
-//! meaningful against real pinned-OTP behaviour, which this test establishes.
+//! in `docs/plans/rust-beam-process-convergence.md`. A local fun retains
+//! logical `ErlFunEntry` identity while dormant and acquires the selected
+//! callable-generation lease at invocation, while an external `fun M:F/A`
+//! resolves the latest exported generation. Those rules are meaningful only
+//! against real pinned-OTP behaviour, which this test establishes.
 //!
 //! It runs through the CLI rather than the in-process `Vm` because the probe
 //! needs a real `code` server (`code:load_binary/3`, `soft_purge/1`,
@@ -101,13 +101,11 @@ fn eval_dream(otp_root: &Path, expression: &str) -> Transcript {
 /// resolve to after a second generation is loaded, who counts as "running old
 /// code", and when a soft purge is refused.
 ///
-/// The load-bearing row is `after_reload`. A dormant LOCAL fun created by
-/// generation 1 keeps calling generation 1 after the reload, while the
-/// external fun and a direct call follow generation 2. That is the exact
-/// callable-generation identity ADR 0045's R5 package builds on, and DREAM
-/// reproduces it by resolving a local closure against the generation whose
-/// `beam_lib:md5/1` digest created it rather than against whichever generation
-/// is current.
+/// The load-bearing row is `after_reload`. The dormant LOCAL fun's logical
+/// identity is owned only by the distinct generation 1 fixture after the
+/// reload, while the external fun and a direct call follow generation 2.
+/// DREAM reproduces that result by checking whether current owns the logical
+/// `ErlFunEntry` identity, then consulting old only when current does not.
 #[test]
 fn local_fun_reload_generation_semantics_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -128,8 +126,8 @@ fn local_fun_reload_generation_semantics_match_pinned_otp() {
         otp.rows.contains(
             &"after_reload|{{value,{local_from_generation,1}},{value,2},{value,2}}".to_string()
         ),
-        "pinned OTP must keep a dormant local fun on its creating generation \
-         while the external fun and a direct call follow the latest:\n{:#?}",
+        "pinned OTP must keep the v1-only local fun on v1 while the external \
+         fun and a direct call follow v2:\n{:#?}",
         otp.rows
     );
     assert!(

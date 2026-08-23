@@ -81,6 +81,14 @@ fn export_ext_binary_literal(module: &str, function: &str, arity: u8) -> String 
     )
 }
 
+fn beam_binary_literal(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
@@ -365,6 +373,329 @@ fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     ]);
     assert_eq!(value, expected);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_binary_auto_purge_preserves_metadata_and_validation_precedence() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-auto-purge-metadata");
+    let mut versions = Vec::new();
+    for version in 1..=4 {
+        compile(
+            &erlc,
+            &dir,
+            "load_binary_policy_target",
+            &format!(
+                "-module(load_binary_policy_target).\n\
+                 -export([value/0]).\n\
+                 value() -> {version}.\n"
+            ),
+        );
+        versions.push(
+            std::fs::read(dir.join("load_binary_policy_target.beam"))
+                .expect("read policy target version"),
+        );
+    }
+    let base = dir.join("load_binary_policy_target");
+    let caller = format!(
+        "-module(load_binary_policy_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B1 = <<{}>>, B2 = <<{}>>, B3 = <<{}>>, B4 = <<{}>>,\n\
+             {{module, load_binary_policy_target}} =\n\
+                 code:load_binary(load_binary_policy_target, \"one.beam\", B1),\n\
+             {{module, load_binary_policy_target}} =\n\
+                 code:load_binary(load_binary_policy_target, two_compiled, B2),\n\
+             {{error, badfile}} =\n\
+                 code:load_binary(load_binary_policy_target, malformed, <<0,1,2,3>>),\n\
+             true = erlang:check_old_code(load_binary_policy_target),\n\
+             2 = load_binary_policy_target:value(),\n\
+             {{error, not_purged}} = code:load_file(load_binary_policy_target),\n\
+             {{error, not_purged}} = code:load_abs(\"{}\"),\n\
+             {{module, load_binary_policy_target}} =\n\
+                 code:load_binary(load_binary_policy_target, \"three.beam\", B3),\n\
+             \"three.beam\" = code:which(load_binary_policy_target),\n\
+             {{file, \"three.beam\"}} = code:is_loaded(load_binary_policy_target),\n\
+             {{module, load_binary_policy_target}} =\n\
+                 code:load_binary(load_binary_policy_target, four_compiled, B4),\n\
+             four_compiled = code:which(load_binary_policy_target),\n\
+             {{file, four_compiled}} = code:is_loaded(load_binary_policy_target),\n\
+             4 = load_binary_policy_target:value(),\n\
+             ok.\n",
+        beam_binary_literal(&versions[0]),
+        beam_binary_literal(&versions[1]),
+        beam_binary_literal(&versions[2]),
+        beam_binary_literal(&versions[3]),
+        base.display(),
+    );
+    compile(&erlc, &dir, "load_binary_policy_caller", &caller);
+
+    let value = drive_caller(&dir, "load_binary_policy_caller");
+    assert!(
+        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
+        "load-binary policy/metadata matrix failed: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-auto-purge-on-load");
+    let sources = [
+        "-module(load_binary_hook_target).\n-export([value/0]).\nvalue() -> 0.\n",
+        "-module(load_binary_hook_target).\n-export([value/0]).\nvalue() -> 1.\n",
+        "-module(load_binary_hook_target).\n\
+         -on_load(init/0).\n-export([value/0]).\n\
+         init() ->\n\
+             Count = persistent_term:get({load_binary_hook_target, count}, 0),\n\
+             persistent_term:put({load_binary_hook_target, count}, Count + 1), ok.\n\
+         value() -> 2.\n",
+        "-module(load_binary_hook_target).\n\
+         -on_load(init/0).\n-export([value/0]).\n\
+         init() -> persistent_term:put({load_binary_hook_target, failed}, ran), failed.\n\
+         value() -> 3.\n",
+    ];
+    let mut versions = Vec::new();
+    for source in sources {
+        compile(&erlc, &dir, "load_binary_hook_target", source);
+        versions.push(
+            std::fs::read(dir.join("load_binary_hook_target.beam"))
+                .expect("read hook target version"),
+        );
+    }
+    let caller = format!(
+        "-module(load_binary_hook_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B0 = <<{}>>, B1 = <<{}>>, B2 = <<{}>>, B3 = <<{}>>,\n\
+             {{module, load_binary_hook_target}} =\n\
+                 code:load_binary(load_binary_hook_target, \"zero.beam\", B0),\n\
+             {{module, load_binary_hook_target}} =\n\
+                 code:load_binary(load_binary_hook_target, \"one.beam\", B1),\n\
+             {{module, load_binary_hook_target}} =\n\
+                 code:load_binary(load_binary_hook_target, \"success.beam\", B2),\n\
+             1 = persistent_term:get({{load_binary_hook_target, count}}),\n\
+             {{error, on_load_failure}} =\n\
+                 code:load_binary(load_binary_hook_target, failed_compiled, B3),\n\
+             ran = persistent_term:get({{load_binary_hook_target, failed}}),\n\
+             1 = persistent_term:get({{load_binary_hook_target, count}}),\n\
+             2 = load_binary_hook_target:value(),\n\
+             \"success.beam\" = code:which(load_binary_hook_target),\n\
+             {{file, \"success.beam\"}} = code:is_loaded(load_binary_hook_target),\n\
+             ok.\n",
+        beam_binary_literal(&versions[0]),
+        beam_binary_literal(&versions[1]),
+        beam_binary_literal(&versions[2]),
+        beam_binary_literal(&versions[3]),
+    );
+    compile(&erlc, &dir, "load_binary_hook_caller", &caller);
+
+    let value = drive_caller(&dir, "load_binary_hook_caller");
+    assert!(
+        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
+        "load-binary on_load terminal matrix failed: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_binary_self_old_holder_dies_only_after_retained_candidate_publishes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-self-old-holder");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_self_target",
+        "-module(load_binary_self_target).\n\
+         -export([value/0, hold/1]).\n\
+         value() -> 1.\n\
+         hold(Parent) ->\n\
+             Parent ! {ready, self()},\n\
+             receive {upgrade, Bin} ->\n\
+                 Result = code:load_binary(load_binary_self_target, \"three.beam\", Bin),\n\
+                 Parent ! {after_load, self(), Result},\n\
+                 survived\n\
+             end.\n",
+    );
+    let v1 = std::fs::read(dir.join("load_binary_self_target.beam")).expect("read self v1");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_self_target",
+        "-module(load_binary_self_target).\n-export([value/0]).\nvalue() -> 2.\n",
+    );
+    let v2 = std::fs::read(dir.join("load_binary_self_target.beam")).expect("read self v2");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_self_target",
+        "-module(load_binary_self_target).\n-export([value/0]).\nvalue() -> 3.\n",
+    );
+    let v3 = std::fs::read(dir.join("load_binary_self_target.beam")).expect("read self v3");
+    let caller = format!(
+        "-module(load_binary_self_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B1 = <<{}>>, B2 = <<{}>>, B3 = <<{}>>,\n\
+             {{module, load_binary_self_target}} =\n\
+                 code:load_binary(load_binary_self_target, \"one.beam\", B1),\n\
+             Parent = self(),\n\
+             {{Holder, Ref}} = spawn_monitor(fun() -> load_binary_self_target:hold(Parent) end),\n\
+             receive {{ready, Holder}} -> ok end,\n\
+             {{module, load_binary_self_target}} =\n\
+                 code:load_binary(load_binary_self_target, \"two.beam\", B2),\n\
+             Holder ! {{upgrade, B3}},\n\
+             Reason = receive {{'DOWN', Ref, process, Holder, Why}} -> Why end,\n\
+             After = receive {{after_load, Holder, _}} -> sent after 0 -> none end,\n\
+             3 = load_binary_self_target:value(),\n\
+             {{Reason, After}}.\n",
+        beam_binary_literal(&v1),
+        beam_binary_literal(&v2),
+        beam_binary_literal(&v3),
+    );
+    compile(&erlc, &dir, "load_binary_self_caller", &caller);
+
+    let value = drive_caller(&dir, "load_binary_self_caller");
+    assert!(
+        matches!(value.view(), ReprView::Tuple(fields) if fields.len() == 2
+            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "killed")
+            && matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "none")),
+        "self-old load published or resumed in the wrong order: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_code() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-external-fatal");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_exit_target",
+        "-module(load_binary_exit_target).\n\
+         -export([value/0, hold/1]).\n\
+         value() -> 1.\n\
+         hold(Parent) -> Parent ! holder_ready, receive stop -> ok end.\n",
+    );
+    let v1 = std::fs::read(dir.join("load_binary_exit_target.beam")).expect("read exit v1");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_exit_target",
+        "-module(load_binary_exit_target).\n-export([value/0]).\nvalue() -> 2.\n",
+    );
+    let v2 = std::fs::read(dir.join("load_binary_exit_target.beam")).expect("read exit v2");
+    compile(
+        &erlc,
+        &dir,
+        "load_binary_exit_target",
+        "-module(load_binary_exit_target).\n-export([value/0]).\nvalue() -> 3.\n",
+    );
+    let v3 = std::fs::read(dir.join("load_binary_exit_target.beam")).expect("read exit v3");
+    let caller = format!(
+        "-module(load_binary_exit_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B1 = <<{}>>, B2 = <<{}>>, B3 = <<{}>>,\n\
+             {{module, load_binary_exit_target}} =\n\
+                 code:load_binary(load_binary_exit_target, \"one.beam\", B1),\n\
+             Parent = self(),\n\
+             spawn(fun() -> load_binary_exit_target:hold(Parent) end),\n\
+             receive holder_ready -> ok end,\n\
+             {{module, load_binary_exit_target}} =\n\
+                 code:load_binary(load_binary_exit_target, \"two.beam\", B2),\n\
+             {{Worker, Ref}} = spawn_monitor(fun() ->\n\
+                 Result = code:load_binary(load_binary_exit_target, \"three.beam\", B3),\n\
+                 Parent ! {{after_load, Result}}\n\
+             end),\n\
+             Reason = receive {{'DOWN', Ref, process, Worker, Why}} -> Why end,\n\
+             After = receive {{after_load, _}} -> sent after 0 -> none end,\n\
+             {{Reason, After, load_binary_exit_target:value()}}.\n",
+        beam_binary_literal(&v1),
+        beam_binary_literal(&v2),
+        beam_binary_literal(&v3),
+    );
+    compile(&erlc, &dir, "load_binary_exit_caller", &caller);
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+    let bytes = std::fs::read(dir.join("load_binary_exit_caller.beam")).expect("read caller");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    sched.register_module(Arc::new(module.clone()));
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let supervisor = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut injected = false;
+    let value = (0..10_000).find_map(|_| {
+        let result = sched.run_one();
+        if !injected {
+            let requester = sched.test_resident_pids().into_iter().find(|pid| {
+                sched
+                    .test_with_resident(pid, |process| {
+                        process
+                            .rare_opt()
+                            .and_then(|rare| rare.pending_purge_scan.as_ref())
+                            .is_some_and(|scan| {
+                                scan.is_hard
+                                    && scan.purpose
+                                        == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                            })
+                    })
+                    .unwrap_or(false)
+            });
+            if let Some(requester) = requester {
+                sched.test_with_resident_ops(|residents| {
+                    residents.kill_old_code_holders(std::slice::from_ref(&requester));
+                    residents.queue_wakeup(requester);
+                });
+                injected = true;
+            }
+        }
+        match result {
+            RunResult::Exited(pid, _, value) if pid == supervisor => Some(value),
+            RunResult::Exception(pid, error) if pid == supervisor => {
+                panic!("external-fatal supervisor raised: {error:?}")
+            }
+            RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
+            _ => None,
+        }
+    });
+    let value = value.expect("external-fatal supervisor did not terminate in 10,000 slots");
+    assert!(
+        injected,
+        "fixture must kill the requester during its hard scan"
+    );
+    assert!(
+        matches!(value.view(), ReprView::Tuple(fields) if fields.len() == 3
+            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "killed")
+            && matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "none")
+            && matches!(fields[2].view(), ReprView::Int(3))),
+        "external fatal exit overtook publication or post-call drain: {value:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1009,16 +1009,18 @@ Local calls within old code remain in the exact old generation. External and
 dynamic calls resolve through the VM-local current-export state. Cross-
 artifact direct calls require a common lifetime lease or a stable trampoline.
 
-A dormant local fun retains VM and generation identity, never an
-`Arc<TextArtifact>`, and pins neither a callable-generation execution lease nor
-a native binding lease. Invocation first acquires an exact
-callable-generation execution lease which proves the retained generation is
-callable through suspension. Interpreter and feature-off execution use only
-that lease. Generated execution additionally asks the service for one
-`BindingOpen`, minted only from the exact code-server capability when
-publication is needed. Each active activation or suspended continuation owns
-its `CodeBindingLease`. Artifact or store miss, native refusal, or abandoned
-publication falls back to the interpreter without a partial native binding.
+A dormant local fun retains VM provenance and logical ErlFunEntry identity,
+never an exact CodeServer generation record or `Arc<TextArtifact>`. It pins
+neither a callable-generation execution lease nor a native binding lease.
+Invocation checks current first, including identical-byte reload, and consults
+old only when a distinct current does not own the logical identity. The chosen
+CodeServer record then mints the exact callable-generation lease retained
+through suspension. Interpreter and feature-off execution use only that lease.
+Generated execution additionally asks the service for one `BindingOpen`,
+minted only from the exact code-server capability when publication is needed.
+Each active activation or suspended continuation owns its `CodeBindingLease`.
+Artifact or store miss, native refusal, or abandoned publication falls back to
+the interpreter without a partial native binding.
 
 Raw source identity finds VM-neutral candidates but never identifies a module
 generation. Each successful code-server load transaction creates a distinct

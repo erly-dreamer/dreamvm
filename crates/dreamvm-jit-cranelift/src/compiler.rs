@@ -27147,13 +27147,13 @@ mod tests {
             if index + 1 == frame_count {
                 process.ip = activation.resume_ip;
             } else {
-                process.call_stack.push(dreamvm_interp::ReturnFrame {
-                    return_ip: activation.resume_ip,
-                    return_module: None,
-                    caller_y_top: process.y_top,
-                    caller_stack_words: process.stack_words,
-                    return_trace: None,
-                });
+                process
+                    .call_stack
+                    .push(dreamvm_interp::ReturnFrame::native_local(
+                        activation.resume_ip,
+                        process.y_top,
+                        process.stack_words,
+                    ));
             }
         }
     }

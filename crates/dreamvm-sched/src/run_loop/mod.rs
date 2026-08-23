@@ -276,6 +276,36 @@ fn should_collect_at_boundary(
     young_full || allocation_pressure || explicit_gc || heap_capacity_request || binary_vheap_full
 }
 
+#[cfg(feature = "unsafe-arena")]
+fn detach_slot_escape_from_arena(
+    result: Result<Term, InterpError>,
+) -> Result<Term, InterpError> {
+    match result {
+        Ok(value) => Ok(value.copy_into(&mut dreamvm_term::Arena::off_heap())),
+        Err(InterpError::Exception(mut exception)) => {
+            exception.detach_from_arena();
+            Err(InterpError::Exception(exception))
+        }
+        Err(InterpError::ApplyFunRequested {
+            mut execution,
+            resume_ip,
+            mut cont,
+        }) => {
+            // The scheduler has not installed either value in the resident
+            // root inventory yet. Detach both before slot-boundary collection,
+            // including the original fun and arguments of AdmissionPending.
+            cont.detach_off_heap();
+            execution.detach_off_heap();
+            Err(InterpError::ApplyFunRequested {
+                execution,
+                resume_ip,
+                cont,
+            })
+        }
+        other => other,
+    }
+}
+
 struct RunningGcSnapshot {
     heap_before_gc: usize,
     young_limit: usize,
@@ -2141,9 +2171,8 @@ impl Scheduler {
             {
                 let module = task
                     .interp
-                    .dispatch_module
-                    .as_deref()
-                    .unwrap_or(&*task.module);
+                    .current_dispatch_module()
+                    .unwrap_or(&task.module);
                 let where_term = mfa_term_at_ip(module, task.interp.ip, &slot.env.atom_table);
                 let vm_registries = &slot.env.vm_registries;
                 active_kernel.with_resident_ops(|residents| {
@@ -2355,9 +2384,8 @@ impl Scheduler {
                 // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
                 // On resume slots the dispatcher already saved its Arc into
                 // `dispatch_module` on park, so this is a no-op.
-                if task.interp.dispatch_module.is_none() {
-                    task.interp.dispatch_module = Some(Arc::clone(&task.module));
-                }
+                task.interp
+                    .seed_direct_dispatch_module(Arc::clone(&task.module));
                 // Pre-seed the process's BIF-table handle with a clone of the
                 // scheduler's single shared `Arc<BifTable>` (an O(1) refcount bump).
                 // Without this, `Dispatcher::new` would deep-clone the whole
@@ -2412,8 +2440,14 @@ impl Scheduler {
             let post_slot_ip = task.interp.ip;
             let post_sched_trace_module =
                 (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
-            let post_long_schedule_module = long_schedule_timing_on
-                .then(|| Arc::clone(task.interp.dispatch_module.as_ref().unwrap_or(&task.module)));
+            let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
+                task.interp
+                    .current_dispatch_module()
+                    .map(|module| {
+                        mfa_term_at_ip(module, post_slot_ip, &slot.env.atom_table)
+                    })
+                    .unwrap_or_else(|| atom_undefined_from_table(&slot.env.atom_table))
+            });
             // A module reloaded THIS slot wins over a delete this slot, so register
             // the loads first, then remove only the deleted modules that were not
             // reloaded. This keeps a same-slot `code:delete(M)` + auto-reload (the
@@ -2536,9 +2570,8 @@ impl Scheduler {
                     task.profile_runnable = false;
                     let module = task
                         .interp
-                        .dispatch_module
-                        .as_deref()
-                        .unwrap_or(&*task.module);
+                        .current_dispatch_module()
+                        .unwrap_or(&task.module);
                     let where_term = mfa_term_at_ip(module, task.interp.ip, &slot.env.atom_table);
                     let vm_registries = &slot.env.vm_registries;
                     active_kernel.with_resident_ops(|residents| {
@@ -2638,11 +2671,9 @@ impl Scheduler {
                     if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
                         || snap.long_schedule_ms > 0 && slot_elapsed > threshold
                     {
-                        let in_mfa_term = post_long_schedule_module
-                            .as_deref()
-                            .map(|module| {
-                                mfa_term_at_ip(module, post_slot_ip, &slot.env.atom_table)
-                            })
+                        let in_mfa_term = post_long_schedule_mfa
+                            .as_ref()
+                            .cloned()
                             .unwrap_or_else(|| atom_undefined_from_table(&slot.env.atom_table));
                         let elapsed_ms = slot_elapsed.as_millis() as u64;
                         let pid_term = Term::pid(erl_pid.clone());
@@ -2977,37 +3008,7 @@ impl Scheduler {
             // lockstep). The exit arms below re-detach idempotently (off-heap copy
             // of an already-off-heap term is a no-op-shaped deep copy).
             #[cfg(feature = "unsafe-arena")]
-            let result = match result {
-                Ok(v) => Ok(v.copy_into(&mut dreamvm_term::Arena::off_heap())),
-                Err(InterpError::Exception(mut exc)) => {
-                    exc.detach_from_arena();
-                    Err(InterpError::Exception(exc))
-                }
-                // A higher-order BIF can park with a
-                // continuation snapshot (`lists:filtermap`'s `input`/`out`, etc.).
-                // That continuation lives in this `result` error value -- NOT yet on
-                // `pending_apply_fun` and so NOT in the rootset -- when the
-                // slot-boundary GC below fires. Its snapshot terms share this
-                // process's young arena cells (the BIF built them by word-copy), so
-                // the GC would reclaim them out from under the un-installed
-                // continuation (measured: a filtermap `input` element poisoned at
-                // park, before any closure ran). Detach it off-heap here, ahead of
-                // the GC, exactly as the normal-return and exception arms do for
-                // their escaping terms at the slot boundary.
-                Err(InterpError::ApplyFunRequested {
-                    execution,
-                    resume_ip,
-                    mut cont,
-                }) => {
-                    cont.detach_off_heap();
-                    Err(InterpError::ApplyFunRequested {
-                        execution,
-                        resume_ip,
-                        cont,
-                    })
-                }
-                other => other,
-            };
+            let result = detach_slot_escape_from_arena(result);
 
             {
                 // Collect live register values as roots. x_regs and y_stack are the
@@ -4044,6 +4045,20 @@ impl Scheduler {
                     task.interp.ip = resume_ip;
                     RunResult::Waiting(erl_pid)
                 }
+                Err(InterpError::CallablePurgePending { resume_ip }) => {
+                    // Callable admission is closed while an exact old-generation
+                    // purge attempt is pending. Park on that attempt's wakeable
+                    // resolution and re-run the original call after slot entry
+                    // restores its saved terms.
+                    let future = task
+                        .interp
+                        .take_callable_admission_future()
+                        .expect("callable admission park retains one retry receiver");
+                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                    active_kernel.install_pending_trap(&erl_pid, future);
+                    task.interp.ip = resume_ip;
+                    RunResult::Waiting(erl_pid)
+                }
                 Err(InterpError::AwaitingMailbox { resume_ip, spec }) => {
                     // A native body returned `NativeOutcome::AwaitMailbox`.
                     // Install the await STATE on the process (watermark 0 -- the
@@ -4359,15 +4374,29 @@ impl Scheduler {
                     // sole continuation owner in `pending_apply_fun` so that
                     // handle_sentinel_with_pending_apply_fun can find it during the
                     // next slot.
-                    if let dreamvm_error::ApplyFunExecution::Bytecode { entry_ip } = execution {
-                        task.interp.ip = entry_ip;
+                    if let dreamvm_error::ApplyFunExecution::Bytecode { entry_ip } = &execution {
+                        task.interp.ip = *entry_ip;
                     }
+                    let admission_pending = matches!(
+                        &execution,
+                        dreamvm_error::ApplyFunExecution::AdmissionPending { .. }
+                    );
                     task.interp.pending_apply_fun.push(PendingApplyFun {
                         continuation: *cont,
                         execution,
                         resume_ip,
                     });
-                    RunResult::Yielded(erl_pid)
+                    if admission_pending {
+                        let future = task
+                            .interp
+                            .take_callable_admission_future()
+                            .expect("pending higher-order callback retains a retry receiver");
+                        slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        active_kernel.install_pending_trap(&erl_pid, future);
+                        RunResult::Waiting(erl_pid)
+                    } else {
+                        RunResult::Yielded(erl_pid)
+                    }
                 }
                 Err(InterpError::HaltCalled) => {
                     // The halt-caller process
@@ -4407,19 +4436,14 @@ impl Scheduler {
                     // Fail fast per docs/stewardship/resilience.md.
                     let dispatch_module = task
                         .interp
-                        .dispatch_module
-                        .as_ref()
+                        .current_dispatch_module()
                         .map(|module| module.name.atom().as_str().to_string());
                     let entry_module = task
                         .interp
                         .module
                         .as_ref()
                         .map(|module| module.name.atom().as_str().to_string());
-                    let active_module = task
-                        .interp
-                        .dispatch_module
-                        .as_ref()
-                        .or(task.interp.module.as_ref());
+                    let active_module = task.interp.current_dispatch_module();
                     let instr_desc = active_module
                         .and_then(|module| module.instructions.get(task.interp.ip))
                         .map(|instruction| format!("{instruction:?}"))
@@ -5337,6 +5361,66 @@ mod gc_boundary_tests {
     #[test]
     fn a_full_binary_virtual_heap_collects_on_its_own() {
         assert!(should_collect_at_boundary(false, false, false, false, true));
+    }
+}
+
+#[cfg(all(test, feature = "unsafe-arena"))]
+mod apply_fun_slot_escape_tests {
+    use super::*;
+    use dreamvm_error::{ApplyFunContinuation, ApplyFunExecution};
+
+    fn singleton(value: i64) -> Term {
+        Term::cons(Term::int(value), Term::nil())
+    }
+
+    fn assert_singleton(term: &Term, expected: i64) {
+        let (head, tail) = term.as_cons().expect("term remains a singleton list");
+        assert_eq!(head.as_int(), Some(expected));
+        assert!(tail.is_nil());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn initial_admission_pending_detaches_before_slot_boundary_collection() {
+        let mut heap = dreamvm_gc::ProcessHeap::new();
+        // SAFETY: the heap outlives the guard, this test performs no collection
+        // before the escape value is detached, and the guard drops before heap
+        // teardown.
+        let arena = unsafe { heap.install_arena() };
+        let result = Err(InterpError::ApplyFunRequested {
+            execution: ApplyFunExecution::AdmissionPending {
+                fun_term: singleton(101),
+                args: vec![singleton(102)],
+            },
+            resume_ip: 7,
+            cont: Box::new(ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(singleton(103), singleton(104))],
+                key: singleton(105),
+                idx: 0,
+            }),
+        });
+
+        let escaped = detach_slot_escape_from_arena(result);
+        let mut no_roots = dreamvm_gc::Rootset::with_capacity(0);
+        heap.gc_major_roots(&mut no_roots, None);
+
+        let Err(InterpError::ApplyFunRequested {
+            execution: ApplyFunExecution::AdmissionPending { fun_term, args },
+            cont,
+            resume_ip: 7,
+        }) = escaped
+        else {
+            panic!("the exact admission wait must survive the boundary");
+        };
+        assert_singleton(&fun_term, 101);
+        assert_singleton(&args[0], 102);
+        let ApplyFunContinuation::MapsUpdateWith3 { pairs, key, .. } = *cont else {
+            panic!("the higher-order continuation shape is preserved");
+        };
+        assert_singleton(&pairs[0].0, 103);
+        assert_singleton(&pairs[0].1, 104);
+        assert_singleton(&key, 105);
+        drop(arena);
     }
 }
 

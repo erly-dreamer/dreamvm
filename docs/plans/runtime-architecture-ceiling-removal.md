@@ -468,8 +468,22 @@ RegionSet convergence uses these review boundaries:
   ownership tests prove exact retirement. This adds no `ProcessHeap` placement,
   production holder, resident flight, C3 consumer, representation selector,
   allocation, or aggregate unsafe implementation.
+- [x] Give fun invocation its exact code-server-issued callable-generation
+  execution lease. Private CodeServer records are keyed by nonwrapping server
+  and generation identity. Local fun admission checks current logical
+  ErlFunEntry identity first, including identical-byte reload, then old only
+  when distinct current does not own it. External fun admission selects exact
+  current. The bytecode, apply/2, higher-order, and interpreter-backed callback
+  routes retain the lease through structural active, return, catch, and
+  higher-order holders. `PurgePending` closes entry before CPC, hard purge
+  claims `PurgeKilling`, and abnormal claimed teardown remains
+  `PurgeRetiring` until admitted leases drain. Spawn(Fun),
+  `HostOp::ApplyFunNative`, generated binding, and universal MFA leasing remain
+  outside this cut. The native `BindingOpen` and `CodeBindingLease` half stays
+  C4/C5 work, and the structural Fun carrier remains separate.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
-  collector integration, the callable-generation and code lease for funs,
+  collector integration, the structural Fun carrier that retains logical
+  entry identity without holding a callable-generation lease,
   production Resource holders and exhaustive root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
   complete and structurally sealed Fragment flat maps are admitted, but raw
@@ -1233,13 +1247,18 @@ admission count caps, pre-build mapped-byte and metadata-byte declarations,
 and checked aggregate reservation arithmetic remain inert while C3 cuts
 resident, queue, and run authority to production `RunLease`. Only after C1,
 C3, and the minimum C5 packet may the new product consume a P4 `BindingOpen`.
-Fun terms retain VM and generation identity, never an
-`Arc<TextArtifact>`; dormant clone and drop pin neither callable-generation nor
-native binding leases. Invocation acquires the callable-generation execution
-lease universally. Service publication consumes P4 `BindingOpen`. Only
-admitted generated execution additionally acquires an activation-owned
-`CodeBindingLease` and consumes production `RunLease`; miss or refusal uses the
-interpreter without a partial binding.
+Fun terms retain VM and logical `ErlFunEntry` identity, never an
+`Arc<TextArtifact>` or a callable-generation owner. Dormant clone and drop pin
+neither callable-generation nor native binding leases. At invocation, the
+selected bytecode, `apply/2`, higher-order, and interpreter-backed callback
+routes ask the code server to choose current first and old only when a distinct
+current generation does not own that logical entry. Their structural execution
+owner retains the returned lease. `spawn(Fun)`, `HostOp::ApplyFunNative`,
+generated binding, and universal MFA leasing remain outside C1. Service
+publication consumes P4 `BindingOpen`. Only admitted generated execution
+additionally acquires an activation-owned `CodeBindingLease` and consumes
+production `RunLease`; miss or refusal uses the interpreter without a partial
+binding.
 
 ### C5: complete one production native semantic vertical
 

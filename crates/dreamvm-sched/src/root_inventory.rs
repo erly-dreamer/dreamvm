@@ -1014,7 +1014,9 @@ impl RootCountPlan {
                     .iter()
                     .map(dreamvm_process::PendingApplyFun::term_root_count)
                     .try_fold(0usize, usize::checked_add)
-                    .expect("pending apply root count overflowed");
+                    .expect("pending apply root count overflowed")
+                    .checked_add(interp.pending_callable_admission_root_count())
+                    .expect("callable admission root count overflowed");
                 self.counts.record_n(RootCategory::PendingApply, count);
             }
             ExecutionLifecycle::Hibernate3 { .. } => assert!(
@@ -1926,6 +1928,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 pending.visit_term_roots_mut(|slot| {
                     sink.root(RootCategory::PendingApply, slot);
                 });
+            }
+            if let Some(slot) = interp.pending_callable_admission_root.as_mut() {
+                sink.root(RootCategory::PendingApply, slot);
             }
         }
         ExecutionLifecycle::Hibernate3 { .. } => {
@@ -3592,7 +3597,6 @@ mod tests {
             })
             .expect("resident process");
         harness.with_task_mut(|task| {
-            let caller_module = Arc::clone(&task.module);
             // H0's lifecycle contract requires the literal atom `ok` in X0;
             // that immediate cannot relocate. Mutable X-prefix relocation is
             // exercised by running and H3, while H0 exercises its full caller
@@ -3601,16 +3605,18 @@ mod tests {
             task.interp.y_stack = vec![heap_term(82), heap_term(83)];
             task.interp.pdict.push((heap_term(84), heap_term(85)));
             task.interp.caught_stacktrace = heap_term(86);
-            task.interp.pending_apply_fun.push(PendingApplyFun {
-                continuation: ApplyFunContinuation::MapsUpdateWith3 {
-                    pairs: vec![(heap_term(87), heap_term(88))],
-                    key: heap_term(89),
-                    idx: 0,
+            task.interp.install_pending_apply_fun_root_fixture(
+                Arc::clone(&task.module),
+                PendingApplyFun {
+                    continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                        pairs: vec![(heap_term(87), heap_term(88))],
+                        key: heap_term(89),
+                        idx: 0,
+                    },
+                    execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+                    resume_ip: 1,
                 },
-                execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
-                resume_ip: 1,
-            });
-            task.interp.ho_caller_modules.push(caller_module);
+            );
         });
         let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
         let root_plan = harness

@@ -681,7 +681,7 @@ impl SslHoBifTable {
         process: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[dreamvm_term::Term],
-    ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         match idx {
             0 => ssl_filter_cipher_suites_2_ho(process, ctx, args),
             _ => panic!(

@@ -101,6 +101,9 @@ fn strict_registration_returns_actionable_context_without_overwriting_peer_state
     let error = vm_a
         .try_register_module(Arc::new(import_target_module(&vm_a, false)))
         .expect_err("strict mode rejects a generation missing required/1");
+    let dreamvm_sched::SchedulerModuleRegistrationError::StrictImport(error) = error else {
+        panic!("strict native import validation must precede callable admission");
+    };
     assert_eq!(error.module, "isolation_import_target");
     assert_eq!(error.missing.len(), 1);
     assert_eq!(error.missing[0].function, "required");

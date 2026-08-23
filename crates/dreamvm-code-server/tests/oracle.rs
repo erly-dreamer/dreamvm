@@ -27,11 +27,23 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{BootInstruction, CodePath, CodeServer, LoadResult, parse_boot_script};
+use dreamvm_code_server::{
+    BootInstruction, CodePath, CodeServer, LoadResult, PrepareCallablePurge, parse_boot_script,
+};
 use dreamvm_ir::{DreamModule, FunctionIr, Label};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};
 use erly_symbols::Atom;
+
+fn complete_old(server: &mut CodeServer, module: &Atom) {
+    match server.prepare_old_callable_purge(module) {
+        PrepareCallablePurge::Prepared(token) => server
+            .complete_old_callable_purge(token)
+            .expect("the exact prepared purge completes"),
+        PrepareCallablePurge::NoOldGeneration => {}
+        other => panic!("the oracle purge cannot start: {other:?}"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Oracle file schema
@@ -350,7 +362,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             let mut cs = CodeServer::new();
             // No old generation -> nothing to remove (no-op); OTP `soft_purge`
             // returns `true` for an unknown module.
-            cs.remove_old(&make_atom("ghost"));
+            complete_old(&mut cs, &make_atom("ghost"));
             "true".to_string()
         }
 
@@ -362,7 +374,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             }
             // No consumers -> the orchestrator's verdict is "purge"; the registry
             // removes the old generation.
-            cs.remove_old(&make_atom("m"));
+            complete_old(&mut cs, &make_atom("m"));
             let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
             if old_gone { "true" } else { "false" }.to_string()
         }
@@ -373,7 +385,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
                 let (dm, repr) = make_module("m");
                 cs.load_module(dm, repr);
             }
-            cs.remove_old(&make_atom("m"));
+            complete_old(&mut cs, &make_atom("m"));
             // Verify old is gone.
             let old_gone = cs.entry(&make_atom("m")).unwrap().old.is_none();
             if old_gone { "true" } else { "false" }.to_string()

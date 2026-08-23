@@ -1292,20 +1292,17 @@ impl Scheduler {
                 .code_server
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
+            guard.old_code_scan_identity(name_idx.atom())
         };
         let Some(old) = old else {
             return (false_atom(), process_code_lookup_reductions());
         };
         self.kernel
             .with_beam_task(pid, |task| {
-                let cur_module = task
+                let current_ip_matches_old = task
                     .interp
-                    .dispatch_module
-                    .as_ref()
-                    .or(task.interp.module.as_ref())
-                    .unwrap_or(&task.module);
-                let scan = scan_process_code(&task.interp, cur_module, &old);
+                    .current_dispatch_matches_old_code(&task.module, &old);
+                let scan = scan_process_code(&task.interp, current_ip_matches_old, &old);
                 if scan.has_live_frame {
                     (true_atom(), scan.reductions)
                 } else {

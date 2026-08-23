@@ -354,26 +354,30 @@ the service a message and waits through the process-call protocol.
 ### Local fun
 
 A local fun owns captured values, callable arity, VM provenance, module
-identity, and exact generation identity. Holding it does not execute code and
-pins neither a callable-generation execution lease nor a native code-binding
-or artifact lease. The fun term never retains an `Arc<TextArtifact>` or another
+identity, and logical ErlFunEntry identity. It does not own an exact CodeServer
+generation. Holding it does not execute code and pins neither a
+callable-generation execution lease nor a native code-binding or artifact
+lease. The fun term never retains an `Arc<TextArtifact>` or another
 physical-text owner. Cloning or dropping a dormant fun therefore changes no
 lease count. Calling it performs these steps:
 
 1. validate VM provenance and arity;
-2. acquire an exact callable-generation execution lease which proves that the
-   retained generation is still callable;
-3. run interpreter or feature-off execution directly under that lease, or
+2. resolve current first, including identical-byte reload, and consult old only
+   when a distinct current does not own the logical identity;
+3. acquire an exact callable-generation execution lease from the selected
+   CodeServer record;
+4. run interpreter or feature-off execution directly under that lease, or
    enter P4 only for generated execution;
-4. for generated execution, consume a `BindingOpen` when publication is still
+5. for generated execution, consume a `BindingOpen` when publication is still
    needed and acquire a `CodeBindingLease` joining the same generation to its
    `TextArtifact`;
-5. publish the parent and run the child as the applying pid; and
-6. retain the callable-generation lease, plus the native binding lease when
+6. publish the parent and run the child as the applying pid; and
+7. retain the callable-generation lease, plus the native binding lease when
    generated, across yield, migration, exception, and parent resume.
 
-If the generation has been purged, invocation raises the pinned OTP stale-fun
-exception. It cannot silently resolve a local closure against latest code.
+If no current or old record owns the logical identity, invocation raises the
+pinned OTP stale-fun exception. Identical-byte current code is intentionally a
+match, not a distinct callable record for this logical entry.
 Artifact or store miss, native refusal, or abandoned P4 publication falls back
 to the interpreter under the callable-generation lease without a partial
 native binding.

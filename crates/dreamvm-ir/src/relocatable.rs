@@ -549,27 +549,7 @@ pub fn decode_relocatable_module(
 }
 
 fn symbolic_loaded_info(module: &DreamModule) -> LoadedModuleInfo {
-    let on_load = module
-        .functions
-        .iter()
-        .enumerate()
-        .find_map(|(index, function)| {
-            let start = module.label_offsets.get(&function.entry).copied()?;
-            let end = module
-                .functions
-                .get(index + 1)
-                .and_then(|next| module.label_offsets.get(&next.entry).copied())
-                .unwrap_or(module.instructions.len());
-            module.instructions[start..end]
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::OnLoad))
-                .then(|| Mfa::new(module.name.atom().clone(), function.name.atom().clone(), 0))
-        });
-    LoadedModuleInfo {
-        name: module.name.atom().clone(),
-        md5: module.metadata.md5,
-        on_load,
-    }
+    module.loaded_info()
 }
 
 fn function_entry_offsets(

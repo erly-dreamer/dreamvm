@@ -456,11 +456,7 @@ impl Scheduler {
             .filter_map(|pid| {
                 self.kernel
                     .with_beam_task(pid, |task| {
-                        let module = task
-                            .interp
-                            .dispatch_module
-                            .as_ref()
-                            .or(task.interp.module.as_ref())?;
+                        let module = task.interp.current_dispatch_module()?;
                         let function = module.function_at_ip(task.interp.ip)?;
                         Some((
                             pid.to_string(),

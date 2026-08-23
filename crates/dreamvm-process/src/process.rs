@@ -591,7 +591,13 @@ impl PendingApplyFun {
     /// Panics if the continuation's combined retained collections cannot be
     /// represented by a `usize`.
     pub fn term_root_count(&self) -> usize {
-        self.continuation.term_root_count()
+        let execution = match &self.execution {
+            dreamvm_error::ApplyFunExecution::AdmissionPending { args, .. } => 1 + args.len(),
+            _ => 0,
+        };
+        self.continuation
+            .term_root_count()
+            .saturating_add(execution)
     }
 
     /// Visit every mutable collectable `Term` slot the parked HO-BIF
@@ -601,8 +607,12 @@ impl PendingApplyFun {
     /// collection between park and resume unless the trace reaches them here.
     /// OTP roots NIF/BIF trap state the same way (`erl_gc.c`
     /// `setup_rootset` -> `erts_setup_nif_export_rootset`).
-    pub fn visit_term_roots_mut<'a>(&'a mut self, visit: impl FnMut(&'a mut dreamvm_term::Term)) {
-        self.continuation.visit_term_roots_mut(visit);
+    pub fn visit_term_roots_mut<'a>(
+        &'a mut self,
+        mut visit: impl FnMut(&'a mut dreamvm_term::Term),
+    ) {
+        self.continuation.visit_term_roots_mut(&mut visit);
+        self.execution.visit_term_roots_mut(visit);
     }
 }
 
@@ -776,12 +786,8 @@ pub struct PendingPurgeScan {
     /// `true` for a hard `purge` (kills processes with live old frames); `false`
     /// for a `soft_purge` (refuses if any live old frame exists).
     pub is_hard: bool,
-    /// Whether the calling BIF wants the bare `boolean()` shape (`code:purge/1`,
-    /// `code:soft_purge/1`) or the `{WasOld, DidKill}` 2-tuple
-    /// (`erts_code_purger:purge/1`). `WasOld` reflects whether an old generation
-    /// existed when the purge started. Soft purge has no tuple form: both
-    /// `code:soft_purge/1` and `erts_code_purger:soft_purge/1` return `boolean()`.
-    pub return_shape: PurgeReturnShape,
+    /// Typed terminal consumer of this one purge lifecycle.
+    pub purpose: PendingPurgePurpose,
     /// Whether an old generation existed when the scan was fanned out. Captured
     /// at fan-out time because the resume path removes the old generation before
     /// it can be re-observed; `erts_code_purger:purge/1`'s `WasOld` element
@@ -808,18 +814,18 @@ impl PendingPurgeScan {
         let Self {
             module,
             is_hard,
-            return_shape,
+            purpose,
             had_old,
             replies,
             completion,
         } = self;
         let _: &AtomIndex = module;
         let _: &bool = is_hard;
-        let _: &PurgeReturnShape = return_shape;
+        let _: &PendingPurgePurpose = purpose;
         let _: &bool = had_old;
         let _: &Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)> = replies;
         let _: &Option<PendingPurgeCompletion> = completion;
-        let _: fn(&PurgeReturnShape) = PurgeReturnShape::assert_gc_field_contract;
+        let _: fn(&PendingPurgePurpose) = PendingPurgePurpose::assert_gc_field_contract;
         let _: fn(&PendingPurgeCompletion) = PendingPurgeCompletion::assert_gc_field_contract;
         let _: fn(&dreamvm_resources::cross_sched::IntrospectReply) =
             dreamvm_resources::cross_sched::IntrospectReply::assert_detached_root_contract;
@@ -872,6 +878,24 @@ pub enum PurgeReturnShape {
     Boolean,
     /// `erts_code_purger:purge/1`: `{WasOld :: boolean(), DidKill :: boolean()}`.
     HardPurgeTuple,
+}
+
+/// Terminal consumer coupled to one parked purge scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPurgePurpose {
+    /// Return the ordinary purge BIF result to BEAM.
+    Return(PurgeReturnShape),
+    /// Continue one validated, lane-retained `code:load_binary/3` candidate.
+    ResumeLoadBinary,
+}
+
+impl PendingPurgePurpose {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Return(shape) => shape.assert_gc_field_contract(),
+            Self::ResumeLoadBinary => {}
+        }
+    }
 }
 
 impl PurgeReturnShape {

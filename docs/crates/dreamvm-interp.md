@@ -387,45 +387,57 @@ it shares both BEAM module and Rust crate with a Rustler declaration.
 
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
 The scheduler resolves the module through the VM's code path, installs it in the
-code server and dispatch table, and retries. Nested higher-order calls that
-cannot leave their synchronous continuation use the same loader and lowering
-rules through the inline path.
+code server and dispatch table, and retries. Interpreter-backed higher-order
+callbacks use the staged continuation protocol. A synchronous inline path
+remains only for bounded serverless and test-only callers.
 
 Each VM owns a `CodeLoadEpoch`. Export-call caches compare the epoch and table
 snapshot before reuse. Writers publish the new table before bumping the epoch;
 readers use the matching acquire ordering. Code deletion and purge also consult
 live frames across processes before removing an old generation.
 
-### Local-fun generation identity
+### Callable-generation execution leases
 
-A local closure calls the generation that created it, not whichever generation
-is current. That is the defining difference between a local fun and an external
-`fun M:F/A`, and it is what makes a closure's `fun_label` meaningful, since
-labels are per-generation. `resolve_local_fun_generation` is the single
-place all four dispatch paths decide which generation runs: the `call_fun` /
-`call_fun2` opcodes and their tail forms, the `erlang:apply/2` intercept,
-`apply_fun_inner`, and the higher-order BIF `setup_closure_entry` trampoline.
-The `apply/2` route matters as much as the opcodes: `erl_eval` applies every fun
-it evaluates through it, so the shell and `-eval` expressions reach a local fun
-that way rather than through `call_fun`.
+The production bytecode and interpreter-backed higher-order routes in this
+boundary share the CodeServer admission seam: `call_fun` and `call_fun2`
+including tail forms, `erlang:apply/2`, higher-order setup and resume, and
+callbacks such as the staged SSL cipher-suite filter. Local-fun admission
+matches the closure's logical ErlFunEntry identity against current first. An
+identical-byte reload therefore selects current. Old is consulted only when a
+distinct current generation does not own that identity. An external
+`fun M:F/A` always admits the exact current record.
 
-Resolution offers the ordinary current-generation lookup as a candidate; when
-that generation created the closure, which is the common case, a digest
-comparison ends it and nothing else runs. Otherwise the code server supplies the
-old and current generations and the creating one is chosen from them.
+Admission returns a move-only `CallableGenerationLease`, never a raw module
+owner. The interpreter places it inside one private `ExecutionModuleOwner`
+record shared only by typed active, return, higher-order, catch, and bottom
+continuation handles. Non-tail calls move the caller owner to the return frame.
+Tail calls replace or release the active owner. Higher-order callbacks move the
+caller owner beside their continuation, and catch entries keep an exact owner
+through same-name generation switches. Suspension preserves these holders;
+return, unwind, `hibernate/3`, and process teardown release them at the
+corresponding activation terminal. CPC scans the same holders by exact
+code-server and generation identity. Direct/serverless execution retains a
+separate module-pointer comparison fallback.
 
-When no callable generation created the closure the outcome splits, matching
-OTP's `beam_unloaded_fun` arms in `beam_common.c`'s `call_fun`. A module that
-is loaded and current but does not define the fun raises `badfun`; a module
-with no current generation autoloads first and raises `undef` when that fails,
-which is where `error_handler:undefined_lambda/3` ends up. That `undef` carries
-OTP's `crash(Fun, Args)` frame, `{Fun, Args, []}`, rather than a synthesised
-MFA. A freshly autoloaded generation still has to own the closure before it runs
-it.
+Preparing old purge changes admission to `PurgePending` before CPC fanout. A
+matching direct or higher-order call roots its fun and arguments, parks on a
+wakeable retry, and re-resolves at slot entry. Abort restores `Old`; completion
+makes the old entry unavailable. Hard purge claims `PurgeKilling` before the
+first kill. If its coordinator disappears after that claim, the generation is
+`PurgeRetiring`: entry stays closed and CPC still sees admitted holders. After
+every lease drains, observations treat old as absent and a later applicable
+CodeServer mutation clears the physical slot.
 
-A local closure decoded off the wire is resolved by digest against the current
-generation only, so one whose creating generation has been superseded is not
-found. See the parity register.
+When neither current nor old owns a local fun identity, the result follows
+OTP's `beam_unloaded_fun` split. A loaded current module yields `badfun`; no
+current module tries autoload and then reaches `undefined_lambda/3` and `undef`.
+A dormant fun term owns no lease. A wire-decoded local fun is normalized
+against the receiver's current logical fun table before admission.
+
+This is deliberately not a universal module-execution lease. Ordinary MFA
+routes stay Direct, and spawn(Fun), `HostOp::ApplyFunNative`, native binding,
+and generated callable-generation binding remain outside this C1 boundary.
+Callable bodies run interpreted when the `unsafe-jit` feature is enabled.
 
 ## Scheduling and reductions
 
@@ -881,6 +893,10 @@ interpreter is adapting the owning subsystem to live process state.
 - Standalone `call_function*` helpers are useful for focused tests and tools but
   do not install the full scheduler, code-path, trap, or distribution runtime.
   Application-facing embedding should use `Vm` and `Node`.
+- A hard-purge coordinator that disappears after `PurgeKilling` leaves an
+  irreversible `PurgeRetiring` generation until admitted leases drain. Entry
+  remains closed and ordinary purge prepare does not re-arm it. A distinct
+  recovery coordinator for that rare terminal is deferred.
 
 Confirmed BEAM-visible differences belong in the
 [backlog](../process/backlog.md) and differential suites. Historical buildout

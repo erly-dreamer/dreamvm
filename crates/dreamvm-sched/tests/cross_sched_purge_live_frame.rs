@@ -36,14 +36,10 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn lower_fixture(
-    atoms: &AtomTable,
-    bifs: &BifTable,
-) -> (DreamModule, Arc<dreamvm_loader::ModuleRepr>) {
+fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
-    let module = lower(&repr, &TableLowerer(atoms), bifs).expect("lower purge fixture");
-    (module, Arc::new(repr))
+    lower(&repr, &TableLowerer(atoms), bifs).expect("lower purge fixture")
 }
 
 fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
@@ -92,15 +88,15 @@ fn stage_old_frame_on_sibling() -> Scenario {
 fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize) -> Scenario {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
-    let (module_v1, repr_v1) = lower_fixture(&atoms, &bifs);
+    let module_v1 = lower_fixture(&atoms, &bifs);
     let module_name = module_v1.name.clone();
     let arc_v1 = Arc::new(module_v1.clone());
 
     let mut primary = Scheduler::new(atoms, bifs);
+    // Public registration joins this exact Arc to both CodeServer and
+    // dispatch. A second direct CodeServer load would falsely demote v1
+    // before the fixture publishes v2 below.
     primary.register_module(Arc::clone(&arc_v1));
-    primary
-        .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
@@ -207,23 +203,20 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
 
     // Loading a distinct Arc demotes the exact generation held by the worker's
     // live frames to `old`.
-    let (module_v2, repr_v2) =
-        lower_fixture(schedulers[PURGER_HOME].atom_table(), &BifTable::new());
+    let module_v2 = lower_fixture(schedulers[PURGER_HOME].atom_table(), &BifTable::new());
+    let arc_v2 = Arc::new(module_v2);
+    schedulers[PURGER_HOME]
+        .try_register_module(Arc::clone(&arc_v2))
+        .expect("joined v2 registration must demote v1");
     {
-        let mut code = schedulers[PURGER_HOME].code_server();
-        assert_eq!(
-            code.load_module(Arc::new(module_v2), repr_v2.loaded_info()),
-            dreamvm_code_server::LoadResult::Upgraded
+        let code = schedulers[PURGER_HOME].code_server();
+        let entry = code.entry(module_name.atom()).expect("module entry");
+        assert!(
+            Arc::ptr_eq(entry.curr.as_ref().expect("current generation"), &arc_v2),
+            "joined dispatch and CodeServer current must retain the exact v2 Arc"
         );
         assert!(
-            Arc::ptr_eq(
-                code.entry(module_name.atom())
-                    .expect("module entry")
-                    .old
-                    .as_ref()
-                    .expect("old generation"),
-                &arc_v1,
-            ),
+            Arc::ptr_eq(entry.old.as_ref().expect("old generation"), &arc_v1),
             "the parked holder must reference the generation demoted to old"
         );
     }

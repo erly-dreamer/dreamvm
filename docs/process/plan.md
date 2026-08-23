@@ -282,8 +282,17 @@ descriptor. Full-family adapters and semantic HAMT admission remain open.
 These precursors remain unreachable from `ProcessHeap` and grant no production
 constructor.
 
-The next C1 train closes unrestricted valid graphs, the callable-generation
-and code lease and Fun family, production Resource
+The selected bytecode and interpreter-backed higher-order Fun routes now hold
+an exact CodeServer-issued callable-generation lease. Local admission checks
+current logical ErlFunEntry identity first, including identical-byte reload,
+then old only when distinct current does not own it. Structural execution
+owners retain that lease across return, catch, suspension, and higher-order
+resume. Purge closes entry before CPC and has typed pending, killing, and
+retiring terminals. Spawn(Fun), `HostOp::ApplyFunNative`, universal MFA
+leasing, and native generation binding remain explicit later boundaries.
+
+The next C1 train closes unrestricted valid graphs, the structural Fun family
+carrier and its native code lease, production Resource
 holders and root integration, full-HAMT semantic adapters, cross-owner binary
 transfer, production collection, five binary-vheap policy words, and
 current-main density before the direct 5b switch.

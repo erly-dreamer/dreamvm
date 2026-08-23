@@ -176,6 +176,20 @@ pub enum SortPost {
     },
 }
 
+/// Cipher-suite field selected by one SSL user-filter callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SslFilterComponent {
+    /// `key_exchange` suite field.
+    KeyExchange,
+    /// `cipher` suite field.
+    Cipher,
+    /// `mac` suite field.
+    Mac,
+    /// `prf` suite field.
+    Prf,
+}
+
 /// Typed continuation for a higher-order BIF that has called `apply_fun` and
 /// needs to resume after the closure parks (receive / yield / async trap).
 ///
@@ -336,6 +350,19 @@ pub enum ApplyFunContinuation {
         /// The combiner fun.
         fun_term: dreamvm_term::Term,
     },
+    /// `ssl:filter_cipher_suites/2` user-filter pipeline.
+    SslFilterCipherSuites {
+        /// Input suites in source order.
+        suites: Vec<dreamvm_term::Term>,
+        /// Suite whose filter callback is in flight.
+        suite_idx: usize,
+        /// Suites retained so far.
+        kept: Vec<dreamvm_term::Term>,
+        /// Ordered component filters, each with its callable fun term.
+        filters: Vec<(SslFilterComponent, dreamvm_term::Term)>,
+        /// Filter index following the in-flight callback.
+        next_filter: usize,
+    },
 }
 
 impl DedupState {
@@ -433,6 +460,12 @@ impl ApplyFunContinuation {
                 result.len().checked_mul(2).expect("root count overflowed"),
                 1,
             ]),
+            Self::SslFilterCipherSuites {
+                suites,
+                kept,
+                filters,
+                ..
+            } => sum([suites.len(), kept.len(), filters.len()]),
         }
     }
 
@@ -597,6 +630,22 @@ impl ApplyFunContinuation {
                 }
                 visit(fun_term);
             }
+            ApplyFunContinuation::SslFilterCipherSuites {
+                suites,
+                kept,
+                filters,
+                ..
+            } => {
+                for suite in suites {
+                    visit(suite);
+                }
+                for suite in kept {
+                    visit(suite);
+                }
+                for (_, fun) in filters {
+                    visit(fun);
+                }
+            }
         }
     }
 
@@ -627,7 +676,7 @@ impl ApplyFunContinuation {
 /// staged whenever its static registry entry resolves; the interpreter
 /// transitions it to `NativeInFlight` before invoking the ordinary MFA
 /// dispatcher so a parked or yielding body cannot be dispatched twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ApplyFunExecution {
     /// Run a BEAM closure from its resolved instruction pointer.
@@ -644,6 +693,39 @@ pub enum ApplyFunExecution {
     },
     /// The native body has been invoked; only its completion may resume.
     NativeInFlight,
+    /// Old-generation callable admission is waiting for a purge terminal.
+    /// The original call is retained here so slot entry can re-resolve it
+    /// before consuming the trap-result placeholder in X0.
+    AdmissionPending {
+        /// Original fun term supplied to the higher-order BIF.
+        fun_term: dreamvm_term::Term,
+        /// Exact callback arguments supplied by that BIF iteration.
+        args: Vec<dreamvm_term::Term>,
+    },
+}
+
+impl ApplyFunExecution {
+    /// Visit every collectable term retained by a pending admission retry.
+    pub fn visit_term_roots_mut<'a>(
+        &'a mut self,
+        mut visit: impl FnMut(&'a mut dreamvm_term::Term),
+    ) {
+        if let Self::AdmissionPending { fun_term, args } = self {
+            visit(fun_term);
+            for arg in args {
+                visit(arg);
+            }
+        }
+    }
+
+    /// Detach pending admission terms before a slot-boundary arena collection.
+    #[cfg(feature = "unsafe-arena")]
+    pub fn detach_off_heap(&mut self) {
+        let mut off = dreamvm_term::Arena::off_heap();
+        self.visit_term_roots_mut(|slot| {
+            *slot = slot.copy_into(&mut off);
+        });
+    }
 }
 
 /// The interpreter's outcome protocol for native BIF dispatch.

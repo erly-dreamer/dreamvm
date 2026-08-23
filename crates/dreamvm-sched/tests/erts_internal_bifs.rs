@@ -1,19 +1,14 @@
-//! v0.5 Phase 2 batch 5: end-to-end proof of the new
-//! `erts_internal:purge_module/2` runtime interception.
+//! End-to-end proof of the `erts_internal:purge_module/2` runtime
+//! interception.
 //!
 //! Drives the BIF from real interpreted Erlang (so the test exercises
 //! the full CallExt + CallExtOnly dispatch path, not the function in
 //! isolation). Skips cleanly when the `mise`-pinned OTP `erlc` is absent.
 //!
-//! Expected return values per the v0.5 simplification documented in
-//! `dispatch_erts_internal_bif`:
-//! Wired to the two-version code-server model (no longer the v0.5 stub):
-//! - `prepare`          -> `has_old_code` (false when there is no old generation)
-//! - `prepare_on_load`  -> same
-//! - `abort`            -> `false` (OTP `am_abort` returns am_false; the old
-//!   generation is left in place)
-//! - `complete`         -> `true` iff an old generation existed (then removed);
-//!   `false` when there was none
+//! The two-version code-server model returns `false` from either prepare mode
+//! when there is no old generation. No purge token exists in that case, so a
+//! following `abort` or `complete` raises `badarg`, matching OTP's process-local
+//! purge protocol.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -103,10 +98,9 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 /// `erts_internal:purge_module/2` returns the correct atom for each Op.
 ///
 /// Wired to the two-version model; for a never-loaded module (no old
-/// generation) all four ops report `false`:
+/// generation), prepare reports `false` and terminal operations have no token:
 /// - `prepare` / `prepare_on_load` -> `false` (no old generation)
-/// - `abort`                       -> `false` (OTP am_abort -> am_false)
-/// - `complete`                    -> `false` (nothing to remove)
+/// - `abort` / `complete`          -> `badarg` (no prepared token)
 #[test]
 fn erts_internal_purge_module_returns_correct_op_shapes() {
     let Some(erlc) = erlc_path() else {
@@ -124,8 +118,16 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
          run() ->\n\
              Prepare        = erts_internal:purge_module(some_module, prepare),\n\
              PrepOnLoad     = erts_internal:purge_module(some_module, prepare_on_load),\n\
-             Abort          = erts_internal:purge_module(some_module, abort),\n\
-             Complete       = erts_internal:purge_module(some_module, complete),\n\
+             Abort = try erts_internal:purge_module(some_module, abort) of\n\
+                         AbortValue -> {unexpected, AbortValue}\n\
+                     catch\n\
+                         error:badarg -> caught_badarg\n\
+                     end,\n\
+             Complete = try erts_internal:purge_module(some_module, complete) of\n\
+                            CompleteValue -> {unexpected, CompleteValue}\n\
+                        catch\n\
+                            error:badarg -> caught_badarg\n\
+                        end,\n\
              {Prepare, PrepOnLoad, Abort, Complete}.\n",
     );
 
@@ -145,26 +147,25 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
     assert_eq!(
         atom_str(&elems[0]),
         "false",
-        "purge_module(_, prepare) must return false at v0.5"
+        "purge_module(_, prepare) must return false without an old generation"
     );
     // prepare_on_load -> false
     assert_eq!(
         atom_str(&elems[1]),
         "false",
-        "purge_module(_, prepare_on_load) must return false at v0.5"
+        "purge_module(_, prepare_on_load) must return false without an old generation"
     );
-    // abort -> false (OTP `am_abort` returns am_false; beam_bif_load.c:2218)
+    // abort -> badarg because a failed prepare left no process-local token.
     assert_eq!(
         atom_str(&elems[2]),
-        "false",
-        "purge_module(_, abort) returns false per OTP (am_abort -> am_false)"
+        "caught_badarg",
+        "purge_module(_, abort) must reject a missing prepared token"
     );
-    // complete -> false: some_module has no old generation, so there is
-    // nothing to remove (the two-version `has_old_code` check is false).
+    // complete -> badarg for the same absent-token protocol violation.
     assert_eq!(
         atom_str(&elems[3]),
-        "false",
-        "purge_module(_, complete) returns false when there is no old generation"
+        "caught_badarg",
+        "purge_module(_, complete) must reject a missing prepared token"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

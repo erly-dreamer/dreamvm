@@ -327,24 +327,35 @@ the service may bind it.
 - Frontier: `TRIGGER`.
 - Evidence: [`ModuleRegistry::register`, `ModuleRegistry::remove`, and
   `commit_etf_entries_for_modules`](../../../crates/dreamvm-sched/src/module_registry.rs),
-  plus [`Scheduler::register_module`, `try_register_module_inner`,
-  `register_module_mirror`, and `unregister_module`](../../../crates/dreamvm-sched/src/beam.rs).
-- Current authority: `ModuleRegistry` publishes an `Arc<HashMap>` dispatch
-  snapshot. Public scheduler registration is an initial-assembly path with no
-  code-server producer; it updates module generation and `CodeLoadEpoch`
-  counters directly.
-- Identity: product none; source exact or synthetic in the module; text none;
-  VM/generation is scheduler environment plus counter values, with no durable
-  code-server generation record.
-- C4/C5 destination: direct assembly must either enter the complete
-  scheduler-coordinated transaction whose code-server owner creates
-  `CommittedGenerationSeal` or be statically incapable of native publication.
-  N03 alone is insufficient. Registry mirrors consume sealed generation
-  authority but never mint it.
-- Fail closed: bare `Arc<DreamModule>`, ETF registration, or epoch bump cannot
-  create a seal or produce `BindingOpen`.
-- Deletion prerequisite: narrow public registration after all VM assembly uses
-  a generation-owning builder. Keep snapshot publication for bytecode dispatch.
+  plus [`Scheduler::register_module`, `try_register_module`,
+  `try_register_dispatch_only_module`, and
+  `unregister_module`](../../../crates/dreamvm-sched/src/beam.rs), and the
+  construction-only embedded-support join in
+  [`Environment::new`](../../../crates/dreamvm-sched/src/environment.rs).
+- Current authority: scheduler construction admits the fixed BEAM-visible
+  embedded support set into its fresh CodeServer with the exact dispatch
+  `Arc`s before publication. Public scheduler registration likewise first
+  admits the exact lowered module into the CodeServer callable-generation
+  registry, then publishes the same `Arc` into the ETF and dispatch mirrors
+  while retaining the registry lock. Transactional runtime loading consumes
+  the sole private mirror only after its CodeServer commit. The internal
+  `dreamvm_fiber` trampoline remains the sole non-CodeServer dispatch-only
+  module. Module generation and `CodeLoadEpoch` counters follow successful
+  mirror publication.
+- Identity: callable VM/generation identity is the CodeServer's nonwrapping
+  record and dispatch retains its exact module `Arc`; source identity remains
+  exact or synthetic in the module. Native product and text identity remain
+  absent because this path does not create a `CommittedGenerationSeal`.
+- C4/C5 destination: a later complete native publication transaction must bind
+  the callable record to `CommittedGenerationSeal` authority or prove direct
+  assembly statically incapable of native publication. Joined callable and
+  dispatch publication does not itself grant `BindingOpen`.
+- Fail closed: strict-import rejection or an occupied old callable slot leaves
+  CodeServer, ETF, and dispatch unchanged. A bare `Arc<DreamModule>`, ETF
+  registration, or epoch bump still cannot create a native seal.
+- Deletion prerequisite: keep the joined public producer and sole private
+  transaction mirror exact until native publication consumes the same
+  generation record. Keep snapshot publication for bytecode dispatch.
 - Multi-VM/density risk: equal modules and equal epoch numbers occur naturally
   in different schedulers and VMs. Duplicating binding state per snapshot would
   scale with scheduler count.
@@ -455,8 +466,9 @@ the service may bind it.
 ### N11: reload, delete, rollback, and purge
 
 - Frontier: `RETIRE`.
-- Evidence: [`CodeServer::delete_current`, `rollback_to_old`, and
-  `remove_old`](../../../crates/dreamvm-code-server/src/registry.rs),
+- Evidence: [`CodeServer::delete_current`, `rollback_to_old`,
+  `prepare_old_callable_purge`, `claim_hard_callable_purge`, and
+  `complete_old_callable_purge`](../../../crates/dreamvm-code-server/src/registry.rs),
   [`PurgerState`, `finish_staged_after_on_load`, and
   `finish_after_on_load`](../../../crates/dreamvm-code-server/src/purger.rs),
   [`Dispatcher::try_purge_orchestrate`, `splice_module_table`,

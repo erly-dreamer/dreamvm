@@ -72,7 +72,6 @@ fn build_fiber_module(sched: &Scheduler) -> DreamModule {
     let boot_trap_fn = atoms
         .intern(FIBER_BOOT_TRAP_FN)
         .expect("atom table cap: fiber boot_trap");
-
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
@@ -104,9 +103,16 @@ fn build_fiber_module(sched: &Scheduler) -> DreamModule {
 /// Build AND register the synthetic fiber module on `sched`, returning it for
 /// [`spawn_fiber`]. Call once after `Scheduler::new` (and after
 /// [`register_fiber_bif`] seeded the BIF table).
+///
+/// # Panics
+///
+/// Panics if the fixed synthetic module violates its construction invariant
+/// and fails strict dispatch-only registration.
 pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
     let module = build_fiber_module(sched);
-    sched.register_module(Arc::new(module.clone()));
+    sched
+        .try_register_dispatch_only_module(Arc::new(module.clone()))
+        .expect("the synthetic fiber module has no fallible linked imports");
     module
 }
 
@@ -324,6 +330,31 @@ mod startup_wait_tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         )
+    }
+
+    #[test]
+    fn synthetic_fiber_module_is_dispatch_only_and_not_loaded_code() {
+        let scheduler = scheduler();
+        let name = scheduler
+            .atom_table()
+            .intern(FIBER_MODULE)
+            .expect("fiber module atom is installed at construction");
+        let dispatch = scheduler
+            .registered_module(&name)
+            .expect("fiber trampoline is dispatchable");
+        let snapshot = scheduler.module_table();
+        assert!(Arc::ptr_eq(
+            &dispatch,
+            snapshot
+                .get(&name)
+                .expect("dispatch snapshot retains the exact fiber Arc")
+        ));
+        let code_server = scheduler.code_server();
+        assert!(code_server.lookup_current(name.atom()).is_none());
+        assert!(
+            !code_server.is_loaded(name.atom()),
+            "code:all_loaded must exclude the internal fiber trampoline"
+        );
     }
 
     fn parked_fiber(

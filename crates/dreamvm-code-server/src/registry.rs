@@ -1,10 +1,10 @@
 //! Module registry with current, old, and non-callable pending generations.
 //!
-//! Each registered module has at most two callable generations and one pending
-//! candidate:
+//! Each registered module has at most two published generations and one
+//! non-callable pending candidate:
 //!
-//! - `curr` (current): the version used for new calls.
-//! - `old`: the previous version, retained while any process has frames in it.
+//! - `curr` (current): the version used for new MFA and external-fun calls.
+//! - `old`: the previous version, retained until the purge protocol retires it.
 //! - `pending`: a replacement awaiting its `on_load` result.
 //!
 //! Staging never changes the callable generations. A successful hook commits
@@ -23,24 +23,25 @@
 //! state, reachable only when the interpreter runs that process's slot. The
 //! purge orchestrator in `dreamvm-interp` therefore asks every process to
 //! perform a `check_process_code` frame scan, traps, and collects the results.
-//! A frame is in the old instance when its module `Arc<DreamModule>` is
-//! `Arc::ptr_eq` to the code server's `old` generation.
-//!
-//! Once the orchestrator has the real set, it drives the registry's
-//! decision-free primitives: [`CodeServer::remove_old`] (drop the old
-//! generation) and [`kill_pids_in_old`] (signal the holders for a hard purge).
-//! `soft_purge` refuses (`false`) when any process holds a live old frame,
-//! matching OTP's `code:soft_purge/1` contract.
+//! Before that scan, the code server changes the old callable record from
+//! `Old` to `PurgePending`. A local-fun call that resolves to it receives a
+//! wakeable retry instead of entering during the scan. Callable holders match
+//! the opaque scan identity by code-server and generation identity; explicit
+//! Direct holders use module object identity. A false soft scan aborts the
+//! exact attempt and reopens old entry. A successful scan completes it. Hard
+//! purge first claims the exact attempt as `PurgeKilling`, then signals the
+//! holders and completes without reopening entry.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::{ExitReason, ProcessTable, Signal};
+use dreamvm_term::FunClosure;
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
 
@@ -445,6 +446,423 @@ struct PreparedStagedCommit {
     opened_pending_resource_types: bool,
 }
 
+// Interpreter callable-generation authority.
+
+/// The lifecycle of one code-server-owned callable generation slot.
+///
+/// This is maintainer observation only. It grants neither the retained module
+/// nor a lease.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallableGenerationLifecycle {
+    /// New local and external fun calls may enter this current generation.
+    Current,
+    /// Local funs with this generation's logical identity may still enter.
+    Old,
+    /// A purge has closed new entry while process-code scanning is in flight.
+    PurgePending,
+    /// A hard purge claimed the exact old slot and may terminate holders.
+    PurgeKilling,
+    /// Hard purge is terminal, but admitted holders still drain the old slot.
+    PurgeRetiring,
+}
+
+/// Detached observation of one code-server-owned callable generation.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallableGenerationSnapshot {
+    /// Code server that minted this generation.
+    pub code_server: NonZeroU64,
+    /// Nonwrapping staged-generation identity.
+    pub generation: NonZeroU64,
+    /// Current, old, pending, killing, or retiring lifecycle projection.
+    pub lifecycle: CallableGenerationLifecycle,
+    /// Activations that currently retain a lease.
+    pub live_leases: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallableGenerationIdentity {
+    code_server: NonZeroU64,
+    generation: NonZeroU64,
+}
+
+/// Immutable owner of one exact callable module generation.
+///
+/// The code server retains the registry Arc. Each admitted activation receives
+/// one additional Arc inside [`CallableGenerationLease`]. A raw module owner,
+/// module name, or digest cannot reconstruct this record.
+struct CallableGenerationRecord {
+    identity: CallableGenerationIdentity,
+    module: Arc<DreamModule>,
+}
+
+impl std::fmt::Debug for CallableGenerationRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CallableGenerationRecord")
+            .field("module", &self.module.name)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One exact callable generation's admission of one activation.
+///
+/// The lease is move-only and never exposes its generation record or registry
+/// owner. Its module projection is borrowed for interpreter dispatch. The
+/// projection does not grant a callable lease, and a source guard keeps it out
+/// of raw-owner construction and caches.
+#[doc(hidden)]
+#[must_use = "an admitted activation must retain its callable-generation lease"]
+pub struct CallableGenerationLease {
+    record: Arc<CallableGenerationRecord>,
+}
+
+impl CallableGenerationLease {
+    /// Borrow the exact module this activation may execute.
+    pub fn module(&self) -> &DreamModule {
+        &self.record.module
+    }
+}
+
+impl std::fmt::Debug for CallableGenerationLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CallableGenerationLease")
+            .field("module", &self.record.module.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Move-only identity used solely to scan process holders for one old module.
+///
+/// The retained module owner and generation identity are private. Callers can
+/// only compare Direct module identity or a callable lease, so this CPC bridge
+/// cannot mint execution authority, expose an `Arc`, or become a module cache.
+#[doc(hidden)]
+pub struct OldCodeScanIdentity {
+    identity: CallableGenerationIdentity,
+    module: Arc<DreamModule>,
+}
+
+impl OldCodeScanIdentity {
+    /// Whether a Direct holder names the exact old module object.
+    pub fn matches_direct_module(&self, module: &DreamModule) -> bool {
+        std::ptr::eq(self.module.as_ref(), module)
+    }
+
+    /// Whether `lease` belongs to this exact code server and generation.
+    pub fn matches_callable_lease(&self, lease: &CallableGenerationLease) -> bool {
+        self.identity == lease.record.identity
+    }
+}
+
+impl std::fmt::Debug for OldCodeScanIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OldCodeScanIdentity")
+            .field("module", &self.module.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of resolving one local closure through the code-server registry.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum CallableGenerationAdmission {
+    /// The exact current or old generation admitted this activation.
+    Callable(CallableGenerationLease),
+    /// Purge scan closed old-generation entry; suspend and retry after wakeup.
+    Pending(CallableGenerationRetry),
+    /// A current module exists but neither callable generation owns this fun.
+    Unloaded,
+    /// The defining module has no current generation.
+    NoModule,
+}
+
+/// Terminal result observed by a fun call suspended on a pending purge.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallablePurgeResolution {
+    /// Soft purge aborted; retry may enter the restored old generation.
+    Aborted,
+    /// Purge completed; retry must resolve again and cannot enter the old slot.
+    Completed,
+}
+
+/// Wakeable retry proof returned instead of a lease during pending purge.
+///
+/// It owns no module or callable record.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CallableGenerationRetry {
+    resolution: tokio::sync::watch::Receiver<Option<CallablePurgeResolution>>,
+    control: Arc<CallablePurgeControl>,
+}
+
+impl CallableGenerationRetry {
+    /// Wait until the purge aborts or completes.
+    pub async fn wait(mut self) -> CallablePurgeResolution {
+        loop {
+            if let Some(resolution) = *self.resolution.borrow_and_update() {
+                return resolution;
+            }
+            if self.resolution.changed().await.is_err() {
+                // The sender lives in the pending registry slot and always
+                // publishes a terminal value before leaving it.
+                return CallablePurgeResolution::Completed;
+            }
+        }
+    }
+
+    /// Observe an already-published terminal without consuming the retry.
+    #[doc(hidden)]
+    pub fn current_resolution(&self) -> Option<CallablePurgeResolution> {
+        *self.resolution.borrow()
+    }
+
+    /// Wake `notify` when this exact purge attempt becomes terminal.
+    #[doc(hidden)]
+    pub fn notify_on_resolution(&self, notify: Arc<tokio::sync::Notify>) {
+        self.control
+            .resolution_waiters
+            .lock()
+            .expect("callable purge waiters are not poisoned")
+            .push(Arc::downgrade(&notify));
+        if self.control.current().is_some() {
+            notify.notify_one();
+        }
+    }
+}
+
+/// Exact non-cloneable token for one old-generation purge attempt.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CallablePurgeToken {
+    module: Atom,
+    code_server: NonZeroU64,
+    generation: NonZeroU64,
+    attempt: NonZeroU64,
+    control: Arc<CallablePurgeControl>,
+}
+
+impl CallablePurgeToken {
+    /// Whether this token names the module argument of a terminal purge call.
+    #[doc(hidden)]
+    pub fn matches_module(&self, module: &Atom) -> bool {
+        &self.module == module
+    }
+}
+
+impl Drop for CallablePurgeToken {
+    fn drop(&mut self) {
+        if !self.control.resolve(CallablePurgeResolution::Aborted) {
+            // Once hard purge claims the slot, reopening admission would let a
+            // new activation enter after holders may already have been killed.
+            // Abandonment therefore closes logically. A later code-server
+            // mutation clears the physical old slot only after every admitted
+            // lease has drained.
+            self.control.resolve(CallablePurgeResolution::Completed);
+        }
+    }
+}
+
+/// Result of preparing an old generation for purge.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum PrepareCallablePurge {
+    /// The module has no old generation.
+    NoOldGeneration,
+    /// Another purge attempt already closed entry to this old generation.
+    AlreadyPending(CallableGenerationRetry),
+    /// Another hard purge already claimed this old generation.
+    AlreadyKilling(CallableGenerationRetry),
+    /// This server exhausted its nonwrapping purge-attempt identity space.
+    AttemptIdentityExhausted,
+    /// New old-generation fun entry is closed until this attempt terminates.
+    Prepared(CallablePurgeToken),
+}
+
+/// Why an old-generation purge token could not drive a terminal transition.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CallablePurgeTokenError {
+    /// The token was issued by another CodeServer.
+    #[error("the callable purge token belongs to another code server")]
+    ForeignCodeServer,
+    /// The old slot no longer carries this exact generation and purge attempt.
+    #[error("the callable purge token is stale")]
+    Stale,
+}
+
+#[derive(Debug)]
+enum CallableOldGeneration {
+    Old(Arc<CallableGenerationRecord>),
+    PurgePending {
+        record: Arc<CallableGenerationRecord>,
+        attempt: NonZeroU64,
+        control: Arc<CallablePurgeControl>,
+    },
+    PurgeKilling {
+        record: Arc<CallableGenerationRecord>,
+        attempt: NonZeroU64,
+        control: Arc<CallablePurgeControl>,
+    },
+}
+
+const CALLABLE_PURGE_PENDING: u8 = 0;
+const CALLABLE_PURGE_KILLING: u8 = 1;
+const CALLABLE_PURGE_ABORTED: u8 = 2;
+const CALLABLE_PURGE_COMPLETED: u8 = 3;
+
+#[derive(Debug)]
+struct CallablePurgeControl {
+    state: AtomicU8,
+    resolution: tokio::sync::watch::Sender<Option<CallablePurgeResolution>>,
+    resolution_waiters: Mutex<Vec<Weak<tokio::sync::Notify>>>,
+}
+
+impl CallablePurgeControl {
+    fn new() -> Self {
+        let (resolution, _) = tokio::sync::watch::channel(None);
+        Self {
+            state: AtomicU8::new(CALLABLE_PURGE_PENDING),
+            resolution,
+            resolution_waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn current(&self) -> Option<CallablePurgeResolution> {
+        match self.state.load(Ordering::Acquire) {
+            CALLABLE_PURGE_PENDING | CALLABLE_PURGE_KILLING => None,
+            CALLABLE_PURGE_ABORTED => Some(CallablePurgeResolution::Aborted),
+            CALLABLE_PURGE_COMPLETED => Some(CallablePurgeResolution::Completed),
+            _ => unreachable!("the private callable purge state is closed"),
+        }
+    }
+
+    fn resolve(&self, resolution: CallablePurgeResolution) -> bool {
+        let terminal = match resolution {
+            CallablePurgeResolution::Aborted => CALLABLE_PURGE_ABORTED,
+            CallablePurgeResolution::Completed => CALLABLE_PURGE_COMPLETED,
+        };
+        let transitioned = match resolution {
+            CallablePurgeResolution::Aborted => self
+                .state
+                .compare_exchange(
+                    CALLABLE_PURGE_PENDING,
+                    terminal,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            CallablePurgeResolution::Completed => {
+                let mut state = self.state.load(Ordering::Acquire);
+                loop {
+                    if !matches!(state, CALLABLE_PURGE_PENDING | CALLABLE_PURGE_KILLING) {
+                        break false;
+                    }
+                    match self.state.compare_exchange(
+                        state,
+                        terminal,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => state = actual,
+                    }
+                }
+            }
+        };
+        if !transitioned {
+            return false;
+        }
+        self.resolution.send_replace(Some(resolution));
+        self.resolution_waiters
+            .lock()
+            .expect("callable purge waiters are not poisoned")
+            .retain(|waiter| {
+                let Some(waiter) = waiter.upgrade() else {
+                    return false;
+                };
+                waiter.notify_one();
+                true
+            });
+        true
+    }
+
+    fn claim_killing(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CALLABLE_PURGE_PENDING,
+                CALLABLE_PURGE_KILLING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+impl CallableOldGeneration {
+    fn record(&self) -> &Arc<CallableGenerationRecord> {
+        match self {
+            Self::Old(record)
+            | Self::PurgePending { record, .. }
+            | Self::PurgeKilling { record, .. } => record,
+        }
+    }
+
+    fn lifecycle(&self) -> CallableGenerationLifecycle {
+        match self {
+            Self::Old(_) => CallableGenerationLifecycle::Old,
+            Self::PurgePending { control, .. }
+                if control.current() == Some(CallablePurgeResolution::Aborted) =>
+            {
+                CallableGenerationLifecycle::Old
+            }
+            Self::PurgePending { .. } => CallableGenerationLifecycle::PurgePending,
+            Self::PurgeKilling { control, .. }
+                if control.current() == Some(CallablePurgeResolution::Completed) =>
+            {
+                CallableGenerationLifecycle::PurgeRetiring
+            }
+            Self::PurgeKilling { .. } => CallableGenerationLifecycle::PurgeKilling,
+        }
+    }
+
+    fn is_retiring(&self) -> bool {
+        matches!(
+            self,
+            Self::PurgeKilling { control, .. }
+                if control.current() == Some(CallablePurgeResolution::Completed)
+        )
+    }
+
+    fn has_live_leases(&self) -> bool {
+        Arc::strong_count(self.record()) > 1
+    }
+
+    fn is_logically_resident(&self) -> bool {
+        !self.is_retiring() || self.has_live_leases()
+    }
+
+    fn restore_to_current(self) -> Arc<CallableGenerationRecord> {
+        match self {
+            Self::Old(record) => record,
+            Self::PurgePending {
+                record, control, ..
+            } => {
+                control.resolve(CallablePurgeResolution::Aborted);
+                record
+            }
+            Self::PurgeKilling { .. } => {
+                unreachable!("a claimed hard purge cannot restore old code to current")
+            }
+        }
+    }
+}
+
 /// Exact non-cloneable receipt retained from code-server commit through the
 /// scheduler's dispatch, generation, and epoch publication steps.
 ///
@@ -596,6 +1014,16 @@ pub struct ModuleEntry {
     native_generation: Option<CommittedGenerationSeal>,
     /// Native generation capability retained with the exact `old` module.
     native_generation_old: Option<CommittedGenerationSeal>,
+    /// Sole callable authority for the exact `curr` generation.
+    ///
+    /// Unlike the native seal this exists in every VM, including one with no
+    /// native-code service: interpreter execution is what it admits. It is
+    /// moved, never re-minted, when the generation changes slot, and
+    /// dropping it retires the generation, so an entry or code server that
+    /// goes away cannot leave callable authority behind.
+    callable: Option<Arc<CallableGenerationRecord>>,
+    /// Callable authority retained with the exact `old` module.
+    callable_old: Option<CallableOldGeneration>,
     /// Candidate generation awaiting an `on_load` decision.
     ///
     /// Kept private so callers cannot publish or discard a candidate without
@@ -619,12 +1047,36 @@ impl ModuleEntry {
             native_generation_record_old: None,
             native_generation: None,
             native_generation_old: None,
+            callable: None,
+            callable_old: None,
             pending: None,
         }
     }
 
     fn has_generation(&self) -> bool {
         self.curr.is_some() || self.old.is_some() || self.pending.is_some()
+    }
+
+    /// Each callable record names exactly the generation in its own slot.
+    ///
+    /// Debug-only and cheap: a slot that drifted out of step with its owner
+    /// would let one generation's retirement close another's authority, which
+    /// is the one way this bookkeeping can go wrong silently.
+    fn debug_assert_callable_pairing(&self) {
+        debug_assert!(
+            self.callable.as_ref().is_none_or(|record| self
+                .curr
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &record.module))),
+            "the current callable record must name the current generation"
+        );
+        debug_assert!(
+            self.callable_old.as_ref().is_none_or(|generation| self
+                .old
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &generation.record().module))),
+            "the old callable record must name the old generation"
+        );
     }
 }
 
@@ -775,6 +1227,28 @@ pub enum StageModuleError {
     },
 }
 
+/// Exact pre-stage state for canonical `code:load_binary/3`.
+///
+/// This classifier exists so only the ordinary two-callable-slot case enters
+/// OTP's destructive auto-purge protocol. A pending candidate and an
+/// irreversible retiring generation remain distinct typed failures.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum LoadBinaryStageState {
+    /// The candidate may proceed to sticky validation and staging.
+    Ready,
+    /// Current and ordinary old generations occupy both callable slots.
+    OccupiedOld,
+    /// Another candidate is awaiting its `on_load` decision.
+    PendingCandidate,
+    /// Another pre-claim purge attempt currently owns the old generation.
+    PurgePending(CallableGenerationRetry),
+    /// Another hard purge has irreversibly claimed the old generation.
+    PurgeKilling(CallableGenerationRetry),
+    /// A claimed purge completed, but admitted leases still retain old code.
+    PurgeRetiring,
+}
+
 /// A staged-module token could not finalize its candidate.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PendingModuleError {
@@ -820,6 +1294,9 @@ pub enum RollbackResult {
     /// old generation was already purged). Nothing was changed; the caller must
     /// treat this as a failed rollback rather than silently proceeding.
     NoPriorGeneration,
+    /// A hard purge has claimed the old generation and may have killed holders.
+    /// Rollback cannot reopen or promote that generation.
+    PurgeInProgress,
 }
 
 /// Outcome of loading a linked, module-keyed Rustler registration.
@@ -1055,16 +1532,14 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// loading flips a single active code index. The mutex is held only for the
 /// operation, never across a scheduler slot.
 ///
-/// Crucially, the code server is **not** on the hot cross-module dispatch path.
-/// Dispatch resolves an MFA through a per-slot lock-free snapshot of the module
-/// table; a load or reload installs into that table with a copy-on-write swap
-/// under a write lock, so the registry mutex never contends with dispatch.
-///
-/// The two-version model composes with this lock-free read path because an
-/// executing frame holds its own `Arc<DreamModule>` (snapshotted at dispatch
-/// time): a concurrent purge that drops `entry.old` only releases the registry's
-/// reference, so the module stays alive until the last live frame drops its
-/// `Arc`. Code a thread is still running is never freed underneath it.
+/// Ordinary MFA dispatch resolves through a per-slot module-table snapshot; a
+/// load or reload installs into that table with a copy-on-write swap. Local and
+/// external fun entry instead locks the code server briefly to admit the exact
+/// current or old generation and move a lease into the interpreter activation.
+/// That lease stays in the structural execution owner across frames, higher-
+/// order continuations, catches, and suspension. Purge admission and terminal
+/// transitions use the same registry mutex, so no scan can race a new old-fun
+/// activation through the pending window.
 pub struct CodeServer {
     /// Map from module name atom to entry (current + old + pending).
     modules: HashMap<Atom, ModuleEntry>,
@@ -1085,6 +1560,9 @@ pub struct CodeServer {
 
     /// Monotonic identity for callbacks that temporarily release this lock.
     next_module_nif_attempt: u64,
+
+    /// Nonwrapping identity for old-generation purge attempts.
+    callable_purge_attempt: CandidateGenerationCursor,
 
     /// Exact construction pairing for this VM's optional native-code service.
     ///
@@ -1133,6 +1611,14 @@ pub struct CodeServer {
 }
 
 impl CodeServer {
+    /// This code server's identity as it is stamped onto every generation it
+    /// publishes.
+    ///
+    /// `NEXT_CODE_SERVER_ID` starts at one, so the identity is always nonzero.
+    fn code_server_identity(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.code_server_id).expect("code server ids start at one")
+    }
+
     /// Create an empty code server.
     ///
     /// # Panics
@@ -1166,9 +1652,14 @@ impl CodeServer {
         Self {
             modules: HashMap::new(),
             native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
-            code_server_id: NEXT_CODE_SERVER_ID.fetch_add(1, Ordering::Relaxed),
+            code_server_id: NEXT_CODE_SERVER_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_add(1)
+                })
+                .expect("code server identity space exhausted"),
             candidate_generation: CandidateGenerationCursor::new(),
             next_module_nif_attempt: 1,
+            callable_purge_attempt: CandidateGenerationCursor::new(),
             native_generation_authority,
             next_native_generation: 1,
             sticky_modules: HashSet::new(),
@@ -1342,6 +1833,12 @@ impl CodeServer {
         started: Option<std::time::Instant>,
     ) -> LoadResult {
         let name = token.module;
+        // The candidate ordinal this transaction consumed is also the exact
+        // committed generation's ordinal: staging issues it once from a
+        // nonwrapping cursor and never reuses it, so two loads of identical
+        // bytes carry distinct callable identities.
+        let generation = token.generation;
+        let code_server = self.code_server_identity();
         let result = {
             let entry = self
                 .modules
@@ -1364,6 +1861,9 @@ impl CodeServer {
                 {
                     record.abandon_prepared();
                 }
+                if let Some(callable) = entry.callable.take() {
+                    entry.callable_old = Some(CallableOldGeneration::Old(callable));
+                }
                 entry.old = entry.curr.take();
                 entry.info_old = entry.info.take();
                 entry.source_path_old = entry.source_path.take();
@@ -1378,6 +1878,13 @@ impl CodeServer {
             } else {
                 LoadResult::Loaded
             };
+            entry.callable = Some(Arc::new(CallableGenerationRecord {
+                identity: CallableGenerationIdentity {
+                    code_server,
+                    generation,
+                },
+                module: Arc::clone(&candidate.module),
+            }));
             entry.curr = Some(candidate.module);
             entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
@@ -1387,6 +1894,7 @@ impl CodeServer {
                 entry.native_generation.is_none(),
                 "a newly committed current generation is unsealed until postcommit"
             );
+            entry.debug_assert_callable_pairing();
             result
         };
 
@@ -1650,6 +2158,108 @@ impl CodeServer {
         .map(|seal| seal.record.snapshot())
     }
 
+    /// The exact callable identity this server stamped onto one of `name`'s
+    /// generations: `(code server, generation ordinal)`.
+    ///
+    /// Maintainer evidence for the generation lifecycle. `None` means the slot
+    /// holds no published generation. Unlike the native seal this exists in
+    /// every VM, because interpreter execution is what the authority admits.
+    #[doc(hidden)]
+    pub fn callable_generation_snapshot(
+        &self,
+        name: &Atom,
+        generation: ModuleGeneration,
+    ) -> Option<CallableGenerationSnapshot> {
+        let entry = self.modules.get(name)?;
+        let (record, lifecycle) = match generation {
+            ModuleGeneration::Current => (
+                entry.callable.as_ref()?,
+                CallableGenerationLifecycle::Current,
+            ),
+            ModuleGeneration::Old => {
+                let generation = entry.callable_old.as_ref()?;
+                if !generation.is_logically_resident() {
+                    return None;
+                }
+                (generation.record(), generation.lifecycle())
+            }
+        };
+        Some(CallableGenerationSnapshot {
+            code_server: record.identity.code_server,
+            generation: record.identity.generation,
+            lifecycle,
+            live_leases: Arc::strong_count(record).saturating_sub(1),
+        })
+    }
+
+    /// Resolve and admit one local closure against this server's exact slots.
+    ///
+    /// Current is checked first by the closure's logical ErlFunEntry identity.
+    /// Old is considered only when a distinct current generation does not own
+    /// that identity. Raw module owners do not enter this authority seam.
+    #[doc(hidden)]
+    pub fn admit_local_fun(&self, closure: &FunClosure) -> CallableGenerationAdmission {
+        let Some(entry) = self.modules.get(closure.module.atom()) else {
+            return CallableGenerationAdmission::NoModule;
+        };
+        let digest = closure.new_uniq.as_deref();
+        if let Some(record) = entry.callable.as_ref()
+            && record.module.owns_local_fun(digest)
+        {
+            return CallableGenerationAdmission::Callable(CallableGenerationLease {
+                record: Arc::clone(record),
+            });
+        }
+        if let Some(old) = entry.callable_old.as_ref()
+            && old.record().module.owns_local_fun(digest)
+        {
+            return match old {
+                CallableOldGeneration::Old(record) => {
+                    CallableGenerationAdmission::Callable(CallableGenerationLease {
+                        record: Arc::clone(record),
+                    })
+                }
+                CallableOldGeneration::PurgePending {
+                    record, control, ..
+                }
+                | CallableOldGeneration::PurgeKilling {
+                    record, control, ..
+                } => match control.current() {
+                    None => CallableGenerationAdmission::Pending(CallableGenerationRetry {
+                        resolution: control.resolution.subscribe(),
+                        control: Arc::clone(control),
+                    }),
+                    Some(CallablePurgeResolution::Aborted) => {
+                        CallableGenerationAdmission::Callable(CallableGenerationLease {
+                            record: Arc::clone(record),
+                        })
+                    }
+                    Some(CallablePurgeResolution::Completed) => {
+                        if entry.curr.is_some() {
+                            CallableGenerationAdmission::Unloaded
+                        } else {
+                            CallableGenerationAdmission::NoModule
+                        }
+                    }
+                },
+            };
+        }
+        if entry.curr.is_some() {
+            CallableGenerationAdmission::Unloaded
+        } else {
+            CallableGenerationAdmission::NoModule
+        }
+    }
+
+    /// Admit a call that resolves by MFA into the exact current generation.
+    #[doc(hidden)]
+    pub fn admit_current_module(&self, name: &Atom) -> Option<CallableGenerationLease> {
+        let record = self.modules.get(name)?.callable.as_ref()?;
+        Some(CallableGenerationLease {
+            record: Arc::clone(record),
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Module loading
     // -----------------------------------------------------------------------
@@ -1680,6 +2290,7 @@ impl CodeServer {
         source_path: Option<LoadedFilename>,
     ) -> Result<StagedModuleToken, StageModuleError> {
         let name = info.name.clone();
+        self.reconcile_abandoned_hard_purge(&name);
         let activates_preloaded_wrapper =
             self.preloaded_set.contains(&name) && !self.is_curr_loaded(&name);
         if self.is_sticky(&name) && !activates_preloaded_wrapper {
@@ -1689,7 +2300,12 @@ impl CodeServer {
             if entry.pending.is_some() {
                 return Err(StageModuleError::PendingCandidate { module: name });
             }
-            if entry.curr.is_some() && entry.old.is_some() {
+            if entry
+                .callable_old
+                .as_ref()
+                .is_some_and(CallableOldGeneration::is_retiring)
+                || entry.curr.is_some() && entry.old.is_some()
+            {
                 return Err(StageModuleError::NotPurged { module: name });
             }
         }
@@ -1933,8 +2549,46 @@ impl CodeServer {
         match self.modules.get(name) {
             None => true,
             Some(entry) => {
-                entry.pending.is_none() && !(entry.curr.is_some() && entry.old.is_some())
+                entry.pending.is_none()
+                    && !entry
+                        .callable_old
+                        .as_ref()
+                        .is_some_and(|old| old.is_retiring() && old.has_live_leases())
+                    && !(entry.curr.is_some() && self.has_old_code(name))
             }
+        }
+    }
+
+    /// Classify canonical load-binary staging before sticky validation.
+    #[doc(hidden)]
+    pub fn load_binary_stage_state(&mut self, name: &Atom) -> LoadBinaryStageState {
+        self.reconcile_abandoned_hard_purge(name);
+        let Some(entry) = self.modules.get(name) else {
+            return LoadBinaryStageState::Ready;
+        };
+        if entry.pending.is_some() {
+            return LoadBinaryStageState::PendingCandidate;
+        }
+        match entry.callable_old.as_ref() {
+            Some(CallableOldGeneration::PurgePending { control, .. })
+                if control.current().is_none() =>
+            {
+                LoadBinaryStageState::PurgePending(CallableGenerationRetry {
+                    resolution: control.resolution.subscribe(),
+                    control: Arc::clone(control),
+                })
+            }
+            Some(CallableOldGeneration::PurgeKilling { control, .. })
+                if control.current().is_none() =>
+            {
+                LoadBinaryStageState::PurgeKilling(CallableGenerationRetry {
+                    resolution: control.resolution.subscribe(),
+                    control: Arc::clone(control),
+                })
+            }
+            Some(old) if old.is_retiring() => LoadBinaryStageState::PurgeRetiring,
+            _ if entry.curr.is_some() && entry.old.is_some() => LoadBinaryStageState::OccupiedOld,
+            _ => LoadBinaryStageState::Ready,
         }
     }
 
@@ -2228,6 +2882,7 @@ impl CodeServer {
     /// Pending candidates are independent and remain staged. Callers map the
     /// typed outcome to `code:delete/1` or raw `erlang:delete_module/1` terms.
     pub fn delete_current(&mut self, name: &Atom) -> DeleteResult {
+        self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get_mut(name) else {
             return DeleteResult::NotLoaded;
         };
@@ -2239,6 +2894,12 @@ impl CodeServer {
         }
         if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading) {
             return DeleteResult::NifLoadInFlight;
+        }
+        if let Some(callable) = entry.callable.take() {
+            // A deleted module keeps running the generation it was deleted
+            // from, so its callable authority follows the module to `old`
+            // rather than closing.
+            entry.callable_old = Some(CallableOldGeneration::Old(callable));
         }
         entry.old = entry.curr.take();
         entry.info_old = entry.info.take();
@@ -2255,19 +2916,29 @@ impl CodeServer {
                 .transition(CommittedGenerationLifecycle::Old)
                 .then_some(seal)
         });
+        entry.debug_assert_callable_pairing();
         DeleteResult::Deleted
     }
 
     /// Discard an immediately committed generation after a failed legacy
     /// `on_load`, restoring the complete old generation when one exists.
     pub(crate) fn discard_failed_current(&mut self, name: &Atom) {
+        self.reconcile_abandoned_hard_purge(name);
         let remove_entry = {
             let Some(entry) = self.modules.get_mut(name) else {
                 return;
             };
+            let hard_purge_claimed = matches!(
+                entry.callable_old,
+                Some(CallableOldGeneration::PurgeKilling { .. })
+            );
             entry.curr = None;
             entry.info = None;
             entry.source_path = None;
+            // A rejected publication retires exactly the generation it
+            // published. Dropping the owner closes it, so no later reload,
+            // rollback, or identical byte sequence can resurrect it.
+            entry.callable = None;
             if let Some(nif) = &mut entry.nif {
                 nif.unlink_resource_types();
             }
@@ -2287,11 +2958,14 @@ impl CodeServer {
                     .transition(CommittedGenerationLifecycle::Retired);
             }
             entry.native_generation_record = None;
-            if entry.old.is_some() {
+            if entry.old.is_some() && !hard_purge_claimed {
                 entry.curr = entry.old.take();
                 entry.info = entry.info_old.take();
                 entry.source_path = entry.source_path_old.take();
                 entry.nif = entry.nif_old.take();
+                if let Some(callable) = entry.callable_old.take() {
+                    entry.callable = Some(callable.restore_to_current());
+                }
                 entry.native_generation_record = entry.native_generation_record_old.take();
                 entry.native_generation = entry.native_generation_old.take().and_then(|seal| {
                     seal.record
@@ -2299,6 +2973,7 @@ impl CodeServer {
                         .then_some(seal)
                 });
             }
+            entry.debug_assert_callable_pairing();
             !entry.has_generation()
         };
         if remove_entry {
@@ -2329,12 +3004,19 @@ impl CodeServer {
     /// previous current version when a load is rejected. DREAM reuses that
     /// restore mechanic for a post-commit cluster rollback.
     pub fn rollback_to_old(&mut self, name: &Atom) -> RollbackResult {
+        self.reconcile_abandoned_hard_purge(name);
         let entry = match self.modules.get_mut(name) {
             Some(e) => e,
             None => return RollbackResult::NoPriorGeneration,
         };
         if entry.old.is_none() {
             return RollbackResult::NoPriorGeneration;
+        }
+        if matches!(
+            entry.callable_old,
+            Some(CallableOldGeneration::PurgeKilling { .. })
+        ) {
+            return RollbackResult::PurgeInProgress;
         }
         // Re-promote old -> curr, discarding the current (rolled-back) version.
         // Symmetric with the on_load Keep=false restore: info and source_path
@@ -2357,16 +3039,24 @@ impl CodeServer {
                 .transition(CommittedGenerationLifecycle::Retired);
         }
         entry.native_generation_record = None;
+        // The rolled-back generation retires here for the same reason a
+        // rejected `on_load` retires its candidate: it was published and is
+        // now being withdrawn.
+        entry.callable = None;
         entry.curr = entry.old.take();
         entry.info = entry.info_old.take();
         entry.source_path = entry.source_path_old.take();
         entry.nif = entry.nif_old.take();
+        if let Some(callable) = entry.callable_old.take() {
+            entry.callable = Some(callable.restore_to_current());
+        }
         entry.native_generation_record = entry.native_generation_record_old.take();
         entry.native_generation = entry.native_generation_old.take().and_then(|seal| {
             seal.record
                 .transition(CommittedGenerationLifecycle::Current)
                 .then_some(seal)
         });
+        entry.debug_assert_callable_pairing();
         RollbackResult::RolledBack
     }
 
@@ -2470,6 +3160,28 @@ impl CodeServer {
         self.modules.get(name)?.curr.clone()
     }
 
+    /// Obtain a move-only exact identity for one logical old-code scan.
+    ///
+    /// A completed hard purge remains visible while admitted callable holders
+    /// drain, then disappears once the registry is the record's sole owner.
+    /// The returned value exposes only borrowed pointer matching.
+    #[doc(hidden)]
+    pub fn old_code_scan_identity(&self, name: &Atom) -> Option<OldCodeScanIdentity> {
+        if !self.has_old_code(name) {
+            return None;
+        }
+        Some(OldCodeScanIdentity {
+            identity: self
+                .modules
+                .get(name)?
+                .callable_old
+                .as_ref()?
+                .record()
+                .identity,
+            module: self.modules.get(name)?.old.clone()?,
+        })
+    }
+
     /// Look up the module entry by name.
     pub fn entry(&self, name: &Atom) -> Option<&ModuleEntry> {
         self.modules.get(name)
@@ -2477,7 +3189,9 @@ impl CodeServer {
 
     /// Whether a module name has any current, old, or pending generation.
     pub fn is_registered(&self, name: &Atom) -> bool {
-        self.modules.contains_key(name)
+        self.modules.get(name).is_some_and(|entry| {
+            entry.curr.is_some() || entry.pending.is_some() || self.has_old_code(name)
+        })
     }
 
     /// Whether a module is currently loaded (has a `curr` generation OR is a
@@ -2523,16 +3237,20 @@ impl CodeServer {
             .unwrap_or(false)
     }
 
-    /// Whether the named module has an `old` generation (a prior version of
-    /// the module is still resident, for example after a hot reload).
+    /// Whether the named module has logically visible old code.
     ///
-    /// Mirrors OTP's `erlang:check_old_code/1`, which returns `true` when the
-    /// module table has an old code index slot for `Module`.
+    /// This normally mirrors physical old-slot residence. A completed
+    /// `PurgeRetiring` slot becomes logically absent after its last admitted
+    /// lease drains, before the next applicable mutation clears the physical
+    /// record.
     pub fn has_old_code(&self, name: &Atom) -> bool {
-        self.modules
-            .get(name)
-            .map(|e| e.old.is_some())
-            .unwrap_or(false)
+        self.modules.get(name).is_some_and(|entry| {
+            entry.old.is_some()
+                && entry
+                    .callable_old
+                    .as_ref()
+                    .is_none_or(CallableOldGeneration::is_logically_resident)
+        })
     }
 
     /// Whether `name` is a sticky module.
@@ -2693,7 +3411,8 @@ impl CodeServer {
     pub fn module_snapshot(&self) -> Vec<ModuleSnapshot> {
         let mut out = Vec::with_capacity(self.modules.len());
         for entry in self.modules.values() {
-            if entry.curr.is_none() && entry.old.is_none() {
+            let old_is_resident = self.has_old_code(&entry.name);
+            if entry.curr.is_none() && !old_is_resident {
                 continue;
             }
             let name = entry.name.as_str().to_owned();
@@ -2703,9 +3422,9 @@ impl CodeServer {
                 .curr
                 .as_ref()
                 .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
-            let old_size_bytes = entry
-                .old
-                .as_ref()
+            let old_size_bytes = old_is_resident
+                .then_some(entry.old.as_ref())
+                .flatten()
                 .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
             out.push(ModuleSnapshot {
                 name,
@@ -2720,22 +3439,326 @@ impl CodeServer {
     // Purge operations
     // -----------------------------------------------------------------------
 
-    /// Remove the old generation of `name` (and its retained metadata / path).
+    /// Close entry to one old callable generation before process-code scan.
     ///
-    /// This is the registry leg of a purge once the decision has been made:
-    /// `soft_purge` cleared (no live old frames) or `purge` killed the holders.
-    /// The interpreter-layer purge orchestrator runs the per-process
-    /// `check_process_code` scan because that is where each process's frames are
-    /// reachable. The registry only performs the already-decided transition.
+    /// The returned token is the sole authority to abort or complete this
+    /// attempt. A local fun resolution that reaches the old logical identity
+    /// while this state is pending receives a wakeable retry instead of a
+    /// lease, matching OTP's pending-purger suspension protocol.
+    #[doc(hidden)]
+    pub fn prepare_old_callable_purge(&mut self, name: &Atom) -> PrepareCallablePurge {
+        self.reconcile_abandoned_hard_purge(name);
+        let Some(entry) = self.modules.get(name) else {
+            return PrepareCallablePurge::NoOldGeneration;
+        };
+        let Some(old) = entry.callable_old.as_ref() else {
+            return PrepareCallablePurge::NoOldGeneration;
+        };
+        match old {
+            CallableOldGeneration::PurgeKilling { control, .. } => {
+                return PrepareCallablePurge::AlreadyKilling(CallableGenerationRetry {
+                    resolution: control.resolution.subscribe(),
+                    control: Arc::clone(control),
+                });
+            }
+            CallableOldGeneration::PurgePending { control, .. } if control.current().is_none() => {
+                return PrepareCallablePurge::AlreadyPending(CallableGenerationRetry {
+                    resolution: control.resolution.subscribe(),
+                    control: Arc::clone(control),
+                });
+            }
+            _ => {}
+        }
+        let Some(attempt) = self.callable_purge_attempt.issue() else {
+            return PrepareCallablePurge::AttemptIdentityExhausted;
+        };
+        let code_server = self.code_server_identity();
+        let entry = self
+            .modules
+            .get_mut(name)
+            .expect("the observed old callable generation remains installed");
+        let old = entry
+            .callable_old
+            .take()
+            .expect("the observed old callable generation remains installed");
+        let record = match old {
+            CallableOldGeneration::Old(record) => record,
+            CallableOldGeneration::PurgePending {
+                record, control, ..
+            } if control.current() == Some(CallablePurgeResolution::Aborted) => record,
+            other => {
+                let pending = match &other {
+                    CallableOldGeneration::PurgePending { control, .. } => {
+                        PrepareCallablePurge::AlreadyPending(CallableGenerationRetry {
+                            resolution: control.resolution.subscribe(),
+                            control: Arc::clone(control),
+                        })
+                    }
+                    CallableOldGeneration::PurgeKilling { control, .. } => {
+                        PrepareCallablePurge::AlreadyKilling(CallableGenerationRetry {
+                            resolution: control.resolution.subscribe(),
+                            control: Arc::clone(control),
+                        })
+                    }
+                    CallableOldGeneration::Old(_) => {
+                        unreachable!("an observed old generation matched above")
+                    }
+                };
+                entry.callable_old = Some(other);
+                return pending;
+            }
+        };
+        let generation = record.identity.generation;
+        let control = Arc::new(CallablePurgeControl::new());
+        entry.callable_old = Some(CallableOldGeneration::PurgePending {
+            record,
+            attempt,
+            control: Arc::clone(&control),
+        });
+        PrepareCallablePurge::Prepared(CallablePurgeToken {
+            module: name.clone(),
+            code_server,
+            generation,
+            attempt,
+            control,
+        })
+    }
+
+    /// Reopen an exact pending old generation after a false process-code scan.
+    #[doc(hidden)]
+    pub fn abort_old_callable_purge(
+        &mut self,
+        token: CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(&token)?;
+        let entry = self
+            .modules
+            .get_mut(&token.module)
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        let pending = entry
+            .callable_old
+            .take()
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        match pending {
+            CallableOldGeneration::PurgePending {
+                record,
+                attempt,
+                control,
+            } if record.identity.generation == token.generation && attempt == token.attempt => {
+                if !Arc::ptr_eq(&control, &token.control) {
+                    entry.callable_old = Some(CallableOldGeneration::PurgePending {
+                        record,
+                        attempt,
+                        control,
+                    });
+                    return Err(CallablePurgeTokenError::Stale);
+                }
+                control.resolve(CallablePurgeResolution::Aborted);
+                entry.callable_old = Some(CallableOldGeneration::Old(record));
+                Ok(())
+            }
+            other => {
+                entry.callable_old = Some(other);
+                Err(CallablePurgeTokenError::Stale)
+            }
+        }
+    }
+
+    /// Retire an exact pending old generation after process-code scan.
+    #[doc(hidden)]
+    pub fn complete_old_callable_purge(
+        &mut self,
+        token: CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(&token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| match old {
+                CallableOldGeneration::PurgePending {
+                    record,
+                    attempt,
+                    control,
+                }
+                | CallableOldGeneration::PurgeKilling {
+                    record,
+                    attempt,
+                    control,
+                } => {
+                    record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                }
+                CallableOldGeneration::Old(_) => false,
+            });
+        if !matches {
+            return Err(CallablePurgeTokenError::Stale);
+        }
+        self.clear_old_generation(&token.module, CallablePurgeResolution::Completed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_old_callable_purge_for_test(&mut self, name: &Atom) {
+        match self.prepare_old_callable_purge(name) {
+            PrepareCallablePurge::Prepared(token) => self
+                .complete_old_callable_purge(token)
+                .expect("a test purge completes its exact prepared attempt"),
+            PrepareCallablePurge::NoOldGeneration => {}
+            other => panic!("a test purge must prepare or find no old slot: {other:?}"),
+        }
+    }
+
+    /// Claim an exact pending attempt before the first hard-purge kill.
     ///
-    /// Idempotent: a `name` with no old generation (or not registered) is a
-    /// no-op. This is the old-generation slot clear OTP's `erts_code_purger`
-    /// performs after its scan.
-    pub fn remove_old(&mut self, name: &Atom) {
+    /// The claim is serialized with rollback and publication under the code
+    /// server mutex. Once claimed, dropping the token cannot reopen admission.
+    #[doc(hidden)]
+    pub fn claim_hard_callable_purge(
+        &mut self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(token)?;
+        let entry = self
+            .modules
+            .get_mut(&token.module)
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        let old = entry
+            .callable_old
+            .take()
+            .ok_or(CallablePurgeTokenError::Stale)?;
+        match old {
+            CallableOldGeneration::PurgePending {
+                record,
+                attempt,
+                control,
+            } if record.identity.generation == token.generation
+                && attempt == token.attempt
+                && Arc::ptr_eq(&control, &token.control)
+                && control.claim_killing() =>
+            {
+                entry.callable_old = Some(CallableOldGeneration::PurgeKilling {
+                    record,
+                    attempt,
+                    control,
+                });
+                Ok(())
+            }
+            other => {
+                entry.callable_old = Some(other);
+                Err(CallablePurgeTokenError::Stale)
+            }
+        }
+    }
+
+    /// Verify that a parked scan still belongs to the exact pending attempt.
+    ///
+    /// This is a non-consuming observation for purge orchestration. It does not
+    /// grant terminal authority and cannot reopen or retire the old slot.
+    #[doc(hidden)]
+    pub fn validate_pending_callable_purge(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgePending {
+                        record,
+                        attempt,
+                        control,
+                    } if record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                )
+            });
+        if matches {
+            Ok(())
+        } else {
+            Err(CallablePurgeTokenError::Stale)
+        }
+    }
+
+    /// Verify that the exact hard-purge claim still owns the old slot.
+    #[doc(hidden)]
+    pub fn validate_killing_callable_purge(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        self.validate_callable_purge_server(token)?;
+        let matches = self
+            .modules
+            .get(&token.module)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgeKilling {
+                        record,
+                        attempt,
+                        control,
+                    } if record.identity.generation == token.generation
+                        && *attempt == token.attempt
+                        && Arc::ptr_eq(control, &token.control)
+                        && control.current().is_none()
+                )
+            });
+        if matches {
+            Ok(())
+        } else {
+            Err(CallablePurgeTokenError::Stale)
+        }
+    }
+
+    fn validate_callable_purge_server(
+        &self,
+        token: &CallablePurgeToken,
+    ) -> Result<(), CallablePurgeTokenError> {
+        if token.code_server != self.code_server_identity() {
+            return Err(CallablePurgeTokenError::ForeignCodeServer);
+        }
+        Ok(())
+    }
+
+    fn reconcile_abandoned_hard_purge(&mut self, name: &Atom) {
+        let completed = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgeKilling { control, .. }
+                        if control.current() == Some(CallablePurgeResolution::Completed)
+                ) && !old.has_live_leases()
+            });
+        if completed {
+            self.clear_old_generation(name, CallablePurgeResolution::Completed);
+        }
+    }
+
+    fn clear_old_generation(&mut self, name: &Atom, resolution: CallablePurgeResolution) {
         let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
             entry.old = None;
             entry.info_old = None;
             entry.source_path_old = None;
+            if let Some(old) = entry.callable_old.take() {
+                match old {
+                    CallableOldGeneration::PurgePending { control, .. }
+                    | CallableOldGeneration::PurgeKilling { control, .. } => {
+                        control.resolve(resolution);
+                    }
+                    CallableOldGeneration::Old(_) => {}
+                }
+            }
             if let Some(nif) = &mut entry.nif_old {
                 nif.unlink_resource_types();
             }
@@ -2755,6 +3778,7 @@ impl CodeServer {
                     .transition(CommittedGenerationLifecycle::Retired);
             }
             entry.native_generation_record_old = None;
+            entry.debug_assert_callable_pairing();
             !entry.has_generation()
         });
         if remove_entry {
@@ -2954,7 +3978,7 @@ mod tests {
         // Build a minimal DreamModule so the registry has something to store.
         let at = AtomTable::default();
         let idx = at.intern(name).expect("intern");
-        let dm = Arc::new(DreamModule::with_defaults(
+        let mut dm = DreamModule::with_defaults(
             idx.clone(),
             vec![FunctionIr {
                 name: idx,
@@ -2963,7 +3987,11 @@ mod tests {
             }],
             vec![],
             dreamvm_ir::LabelOffsets::new(),
-        ));
+        );
+        dm.metadata.md5 = [md5_byte; 16];
+        dm.metadata.source_identity =
+            dreamvm_ir::BeamSourceIdentity::RawBeam(dreamvm_ir::RawBeamSha256::new([md5_byte; 32]));
+        let dm = Arc::new(dm);
         let info = LoadedModuleInfo {
             name: atom,
             md5: [md5_byte; 16],
@@ -3099,7 +4127,7 @@ mod tests {
         assert!(server.has_old_code(&name));
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-        server.remove_old(&name);
+        server.complete_old_callable_purge_for_test(&name);
         assert!(!server.has_old_code(&name));
         assert!(Arc::ptr_eq(
             &server
@@ -3225,6 +4253,511 @@ mod tests {
             server.committed_generation_snapshot(&info.name, ModuleGeneration::Current),
             None,
         );
+    }
+
+    // Callable-generation authority
+
+    fn local_closure(module: &DreamModule, digest: u8) -> FunClosure {
+        FunClosure {
+            module: module.name.clone(),
+            function: module.name.clone(),
+            arity: 0,
+            fun_label: 1,
+            env: Vec::new(),
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: Some(Box::new([digest; 16])),
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        }
+    }
+
+    #[test]
+    fn publication_mints_a_private_callable_record_and_lease() {
+        let mut server = CodeServer::new();
+        let (module, info) = make_module_with_md5("callable_publish", 4);
+        let name = info.name.clone();
+        assert_eq!(
+            server.load_module(Arc::clone(&module), info),
+            LoadResult::Loaded
+        );
+        let snapshot = server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .expect("publication installs one callable record");
+        assert_eq!(snapshot.lifecycle, CallableGenerationLifecycle::Current);
+        assert_eq!(snapshot.live_leases, 0);
+        let lease = match server.admit_local_fun(&local_closure(&module, 4)) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("published local fun must be callable: {other:?}"),
+        };
+        assert!(std::ptr::eq(lease.module(), module.as_ref()));
+        assert_eq!(
+            server
+                .callable_generation_snapshot(&name, ModuleGeneration::Current)
+                .expect("current record survives")
+                .live_leases,
+            1
+        );
+    }
+
+    #[test]
+    fn identical_byte_reload_resolves_current_first_with_distinct_identities() {
+        let mut server = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_identical", 7);
+        let (current, current_info) = make_module_with_md5("callable_identical", 7);
+        let name = old_info.name.clone();
+        server.load_module(Arc::clone(&old), old_info);
+        let old_identity = server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .expect("first publication");
+        server.load_module(Arc::clone(&current), current_info);
+        let current_identity = server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .expect("second publication");
+        assert_eq!(old_identity.code_server, current_identity.code_server);
+        assert_ne!(old_identity.generation, current_identity.generation);
+        let lease = match server.admit_local_fun(&local_closure(&old, 7)) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("identical current bytes must win: {other:?}"),
+        };
+        assert!(std::ptr::eq(lease.module(), current.as_ref()));
+        assert!(!std::ptr::eq(lease.module(), old.as_ref()));
+    }
+
+    #[test]
+    fn old_code_scan_identity_distinguishes_same_arc_and_foreign_callable_records() {
+        let mut server = CodeServer::new();
+        let (shared, first_info) = make_module_with_md5("callable_cpc_identity", 7);
+        let name = first_info.name.clone();
+        server.load_module(Arc::clone(&shared), first_info);
+        let old_lease = match server.admit_local_fun(&local_closure(&shared, 7)) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("first generation must admit: {other:?}"),
+        };
+        let (_, second_info) = make_module_with_md5("callable_cpc_identity", 7);
+        server.load_module(Arc::clone(&shared), second_info);
+        let current_lease = match server.admit_local_fun(&local_closure(&shared, 7)) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("identical current generation must admit first: {other:?}"),
+        };
+        let scan = server
+            .old_code_scan_identity(&name)
+            .expect("the first generation remains the old CPC target");
+        assert!(scan.matches_callable_lease(&old_lease));
+        assert!(
+            !scan.matches_callable_lease(&current_lease),
+            "the same DreamModule Arc does not collapse two generation records",
+        );
+
+        let mut foreign = CodeServer::new();
+        let (_, foreign_info) = make_module_with_md5("callable_cpc_identity", 7);
+        foreign.load_module(Arc::clone(&shared), foreign_info);
+        let foreign_lease = match foreign.admit_local_fun(&local_closure(&shared, 7)) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("foreign server generation must admit locally: {other:?}"),
+        };
+        assert!(
+            !scan.matches_callable_lease(&foreign_lease),
+            "a shared module Arc cannot cross code-server generation authority",
+        );
+    }
+
+    #[test]
+    fn pending_purge_refuses_new_old_leases_then_abort_and_complete_wake_retry() {
+        let mut server = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_purge", 1);
+        let (current, current_info) = make_module_with_md5("callable_purge", 2);
+        let name = old_info.name.clone();
+        server.load_module(Arc::clone(&old), old_info);
+        server.load_module(current, current_info);
+        let closure = local_closure(&old, 1);
+
+        let first = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("old generation must prepare: {other:?}"),
+        };
+        let stale_first = CallablePurgeToken {
+            module: first.module.clone(),
+            code_server: first.code_server,
+            generation: first.generation,
+            attempt: first.attempt,
+            control: Arc::clone(&first.control),
+        };
+        let retry = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Pending(retry) => retry,
+            other => panic!("pending purge must refuse a fresh lease: {other:?}"),
+        };
+        assert_eq!(retry.current_resolution(), None);
+        server
+            .abort_old_callable_purge(first)
+            .expect("the exact attempt aborts");
+        assert_eq!(
+            retry.current_resolution(),
+            Some(CallablePurgeResolution::Aborted)
+        );
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::Callable(_)
+        ));
+
+        let second = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("restored old generation must prepare again: {other:?}"),
+        };
+        assert_eq!(
+            server.complete_old_callable_purge(stale_first),
+            Err(CallablePurgeTokenError::Stale),
+            "the earlier token cannot terminate a later attempt"
+        );
+        let retry = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Pending(retry) => retry,
+            other => panic!("the second attempt closes entry: {other:?}"),
+        };
+        server
+            .complete_old_callable_purge(second)
+            .expect("the exact second attempt completes");
+        assert_eq!(
+            retry.current_resolution(),
+            Some(CallablePurgeResolution::Completed)
+        );
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::Unloaded
+        ));
+    }
+
+    #[test]
+    fn abandoned_pending_purge_token_reopens_admission_without_a_module_owner() {
+        let mut server = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_abandoned_scan", 1);
+        let (current, current_info) = make_module_with_md5("callable_abandoned_scan", 2);
+        let name = old_info.name.clone();
+        server.load_module(Arc::clone(&old), old_info);
+        server.load_module(current, current_info);
+        let closure = local_closure(&old, 1);
+        let token = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("old generation must prepare: {other:?}"),
+        };
+        let retry = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Pending(retry) => retry,
+            other => panic!("scan overlap must suspend: {other:?}"),
+        };
+        drop(token);
+        assert_eq!(
+            retry.current_resolution(),
+            Some(CallablePurgeResolution::Aborted)
+        );
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::Callable(_)
+        ));
+        let reconciled = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("a later attempt reconciles the abandoned scan: {other:?}"),
+        };
+        server
+            .abort_old_callable_purge(reconciled)
+            .expect("the reconciled attempt remains usable");
+    }
+
+    #[test]
+    fn token_drop_races_keep_pending_reopenable_and_hard_claim_closed() {
+        use std::sync::{Barrier, Mutex, mpsc};
+
+        let mut initial = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_drop_race", 1);
+        let (current, current_info) = make_module_with_md5("callable_drop_race", 2);
+        let name = old_info.name.clone();
+        initial.load_module(Arc::clone(&old), old_info);
+        initial.load_module(current, current_info);
+        let closure = local_closure(&old, 1);
+        let server = Arc::new(Mutex::new(initial));
+
+        let pending_token = match server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prepare_old_callable_purge(&name)
+        {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("old generation must prepare: {other:?}"),
+        };
+        let pending_start = Arc::new(Barrier::new(3));
+        let (pending_send, pending_receive) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let start = Arc::clone(&pending_start);
+            scope.spawn(move || {
+                start.wait();
+                drop(pending_token);
+            });
+            let start = Arc::clone(&pending_start);
+            let server = Arc::clone(&server);
+            let old = Arc::clone(&old);
+            scope.spawn(move || {
+                start.wait();
+                let admission = server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit_local_fun(&local_closure(&old, 1));
+                pending_send
+                    .send(admission)
+                    .expect("pending race observation receiver remains live");
+            });
+            pending_start.wait();
+        });
+        match pending_receive
+            .recv()
+            .expect("pending race produces one observation")
+        {
+            CallableGenerationAdmission::Callable(lease) => drop(lease),
+            CallableGenerationAdmission::Pending(retry) => assert_eq!(
+                retry.current_resolution(),
+                Some(CallablePurgeResolution::Aborted),
+                "a retry observed before token drop wakes to the abort terminal",
+            ),
+            other => panic!("pending token drop cannot close old admission: {other:?}"),
+        }
+        assert!(matches!(
+            server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_local_fun(&closure),
+            CallableGenerationAdmission::Callable(_)
+        ));
+
+        let retained = match server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_local_fun(&closure)
+        {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("restored old generation must admit: {other:?}"),
+        };
+        let killing_token = {
+            let mut server = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let token = match server.prepare_old_callable_purge(&name) {
+                PrepareCallablePurge::Prepared(token) => token,
+                other => panic!("restored old generation must prepare: {other:?}"),
+            };
+            server
+                .claim_hard_callable_purge(&token)
+                .expect("the exact attempt claims before the drop race");
+            token
+        };
+        let killing_start = Arc::new(Barrier::new(3));
+        let (killing_send, killing_receive) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let start = Arc::clone(&killing_start);
+            scope.spawn(move || {
+                start.wait();
+                drop(killing_token);
+            });
+            let start = Arc::clone(&killing_start);
+            let server = Arc::clone(&server);
+            let old = Arc::clone(&old);
+            scope.spawn(move || {
+                start.wait();
+                let admission = server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit_local_fun(&local_closure(&old, 1));
+                killing_send
+                    .send(admission)
+                    .expect("hard-claim race observation receiver remains live");
+            });
+            killing_start.wait();
+        });
+        match killing_receive
+            .recv()
+            .expect("hard-claim race produces one observation")
+        {
+            CallableGenerationAdmission::Unloaded => {}
+            CallableGenerationAdmission::Pending(retry) => assert_eq!(
+                retry.current_resolution(),
+                Some(CallablePurgeResolution::Completed),
+                "a retry observed before claimed-token drop wakes terminally closed",
+            ),
+            other => panic!("hard-claimed token drop must never reopen entry: {other:?}"),
+        }
+        assert!(matches!(
+            server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_local_fun(&closure),
+            CallableGenerationAdmission::Unloaded
+        ));
+        drop(retained);
+    }
+
+    #[test]
+    fn abandoned_hard_purge_retires_logically_then_reconciles_after_lease_drain() {
+        let mut server = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_abandoned_kill", 1);
+        let (current, current_info) = make_module_with_md5("callable_abandoned_kill", 2);
+        let name = old_info.name.clone();
+        server.load_module(Arc::clone(&old), old_info);
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/callable_abandoned_kill.beam"));
+        server.set_loaded_filename(&name, old_path.clone());
+        server.load_module(current, current_info);
+        let closure = local_closure(&old, 1);
+        let lease = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("old generation admits before purge: {other:?}"),
+        };
+        let token = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("old generation must prepare: {other:?}"),
+        };
+        let retry = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Pending(retry) => retry,
+            other => panic!("pending generation must return retry: {other:?}"),
+        };
+        server
+            .claim_hard_callable_purge(&token)
+            .expect("the exact attempt claims before any hard action");
+        drop(token);
+
+        assert_eq!(
+            retry.current_resolution(),
+            Some(CallablePurgeResolution::Completed),
+            "coordinator teardown wakes waiters without reopening admission",
+        );
+        let retiring = server
+            .callable_generation_snapshot(&name, ModuleGeneration::Old)
+            .expect("a live lease keeps the retiring generation observable");
+        assert_eq!(
+            retiring.lifecycle,
+            CallableGenerationLifecycle::PurgeRetiring
+        );
+        assert_eq!(retiring.live_leases, 1);
+        assert!(server.has_old_code(&name));
+        assert!(server.old_code_scan_identity(&name).is_some());
+        assert!(!server.can_load(&name));
+        assert!(matches!(
+            server.prepare_old_callable_purge(&name),
+            PrepareCallablePurge::AlreadyKilling(_)
+        ));
+        let (blocked, blocked_info) = make_module_with_md5("callable_abandoned_kill", 3);
+        assert_eq!(
+            server
+                .stage_module(blocked, blocked_info, None)
+                .expect_err("a live retiring generation keeps the old slot occupied"),
+            StageModuleError::NotPurged {
+                module: name.clone(),
+            }
+        );
+        assert_eq!(
+            server.rollback_to_old(&name),
+            RollbackResult::PurgeInProgress
+        );
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::Unloaded
+        ));
+        assert_eq!(
+            server.entry(&name).unwrap().source_path_old.as_ref(),
+            Some(&old_path),
+            "retirement keeps old metadata until the last callable holder drains",
+        );
+        assert!(
+            server
+                .module_snapshot()
+                .iter()
+                .any(|module| module.name == name.as_str() && module.old_size_bytes.is_some())
+        );
+
+        drop(lease);
+        assert!(!server.has_old_code(&name));
+        assert!(server.old_code_scan_identity(&name).is_none());
+        assert!(server.can_load(&name));
+        assert_eq!(
+            server.callable_generation_snapshot(&name, ModuleGeneration::Old),
+            None,
+        );
+        assert!(matches!(
+            server.prepare_old_callable_purge(&name),
+            PrepareCallablePurge::NoOldGeneration
+        ));
+        assert!(server.entry(&name).unwrap().old.is_none());
+        let (replacement, replacement_info) = make_module_with_md5("callable_abandoned_kill", 4);
+        assert_eq!(
+            server.load_module(replacement, replacement_info),
+            LoadResult::Upgraded,
+            "the first later load reconciles and reuses the drained old slot",
+        );
+    }
+
+    #[test]
+    fn abandoned_old_only_hard_purge_never_exposes_physical_retiring_code() {
+        let mut server = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_old_only_retiring", 1);
+        let name = old_info.name.clone();
+        server.load_module(Arc::clone(&old), old_info);
+        let closure = local_closure(&old, 1);
+        let lease = match server.admit_local_fun(&closure) {
+            CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("the current generation admits before deletion: {other:?}"),
+        };
+        assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
+        let token = match server.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("the deleted generation must prepare: {other:?}"),
+        };
+        server
+            .claim_hard_callable_purge(&token)
+            .expect("the exact old-only attempt claims");
+        drop(token);
+
+        assert!(server.has_old_code(&name));
+        assert_eq!(
+            server
+                .callable_generation_snapshot(&name, ModuleGeneration::Old)
+                .expect("the lease keeps retiring code visible to CPC")
+                .lifecycle,
+            CallableGenerationLifecycle::PurgeRetiring,
+        );
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::NoModule
+        ));
+
+        drop(lease);
+        assert!(!server.has_old_code(&name));
+        assert!(matches!(
+            server.admit_local_fun(&closure),
+            CallableGenerationAdmission::NoModule
+        ));
+    }
+
+    #[test]
+    fn raw_module_clones_and_other_code_servers_cannot_resurrect_authority() {
+        let mut first = CodeServer::new();
+        let second = CodeServer::new();
+        let (old, old_info) = make_module_with_md5("callable_isolation", 1);
+        let (current, current_info) = make_module_with_md5("callable_isolation", 2);
+        let name = old_info.name.clone();
+        first.load_module(Arc::clone(&old), old_info);
+        first.load_module(current, current_info);
+        let closure = local_closure(&old, 1);
+        assert!(matches!(
+            second.admit_local_fun(&closure),
+            CallableGenerationAdmission::NoModule
+        ));
+        let token = match first.prepare_old_callable_purge(&name) {
+            PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("old generation must prepare: {other:?}"),
+        };
+        first
+            .complete_old_callable_purge(token)
+            .expect("exact purge completes");
+        assert!(Arc::strong_count(&old) >= 1, "the test retains a raw clone");
+        assert!(matches!(
+            first.admit_local_fun(&closure),
+            CallableGenerationAdmission::Unloaded
+        ));
     }
 
     #[test]
@@ -3627,7 +5160,7 @@ mod tests {
             first_record.snapshot().state,
             Some(CommittedGenerationLifecycle::Old)
         );
-        server.remove_old(&first_info.name);
+        server.complete_old_callable_purge_for_test(&first_info.name);
         assert_eq!(
             first_record.snapshot().state,
             Some(CommittedGenerationLifecycle::Retired)
@@ -4299,7 +5832,7 @@ mod tests {
             occupied_entry.old.as_ref().unwrap(),
             &occupied_old_ptr,
         ));
-        occupied_server.remove_old(&occupied_name);
+        occupied_server.complete_old_callable_purge_for_test(&occupied_name);
         let (occupied_retry, occupied_retry_info) = make_module("final_generation_not_purged");
         let occupied_token = occupied_server
             .stage_module(occupied_retry, occupied_retry_info, None)
@@ -4731,19 +6264,19 @@ mod tests {
     // The DECISION (which processes hold a live frame in the old instance) is
     // made by the interpreter-layer orchestrator over a real frame scan and
     // proven end-to-end by the `purge_live_frame` differential oracle. These
-    // unit tests cover only the registry's decision-free legs: `remove_old`
-    // and `kill_pids_in_old`.
+    // unit tests cover the registry's typed prepare/complete terminal and the
+    // already-decided hard-purge signal set.
 
     #[test]
-    fn remove_old_on_absent_module_is_a_noop() {
+    fn complete_old_purge_on_absent_module_is_a_noop() {
         let mut cs = CodeServer::new();
         // No panic, no entry created.
-        cs.remove_old(&make_atom("ghost"));
+        cs.complete_old_callable_purge_for_test(&make_atom("ghost"));
         assert!(cs.entry(&make_atom("ghost")).is_none());
     }
 
     #[test]
-    fn remove_old_clears_the_old_generation() {
+    fn complete_old_purge_clears_the_old_generation() {
         let mut cs = CodeServer::new();
         // Load twice to create curr + old.
         for _ in 0..2 {
@@ -4751,14 +6284,14 @@ mod tests {
             cs.load_module(dm, repr);
         }
         assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
-        cs.remove_old(&make_atom("m"));
+        cs.complete_old_callable_purge_for_test(&make_atom("m"));
         let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(entry.old.is_none(), "old must be cleared after remove_old");
-        assert!(entry.curr.is_some(), "curr must be untouched by remove_old");
+        assert!(entry.old.is_none(), "old must be cleared after completion");
+        assert!(entry.curr.is_some(), "curr must be untouched by completion");
     }
 
     #[test]
-    fn remove_old_prunes_a_deleted_module_entry() {
+    fn complete_old_purge_prunes_a_deleted_module_entry() {
         let mut cs = CodeServer::new();
         let name = make_atom("m");
         let (module, info) = make_module("m");
@@ -4766,7 +6299,7 @@ mod tests {
         assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
         assert!(cs.is_registered(&name));
 
-        cs.remove_old(&name);
+        cs.complete_old_callable_purge_for_test(&name);
 
         assert!(!cs.is_registered(&name));
         assert!(cs.entry(&name).is_none());

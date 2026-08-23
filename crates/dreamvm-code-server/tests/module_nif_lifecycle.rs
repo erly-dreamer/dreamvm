@@ -9,8 +9,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::nif_interception::{ModuleNifInterception, VerifiedAgainst};
 use dreamvm_code_server::{
-    CodeServer, DeleteResult, LoadResult, ModuleNifLoadResult, OnLoadResult, PurgerState,
-    RollbackResult,
+    CodeServer, DeleteResult, LoadResult, ModuleNifLoadResult, OnLoadResult, PrepareCallablePurge,
+    PurgerState, RollbackResult,
 };
 use dreamvm_error::BifDeclaration;
 use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
@@ -25,6 +25,15 @@ const MODULE: &str = "Elixir.DreamvmNifLifecycle.Native";
 const UNOWNED_MODULE: &str = "Elixir.DreamvmNifLifecycle.Unowned";
 const RESOURCE_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.ResourceOnly";
 const CALLBACK_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.CallbackOnly";
+
+fn complete_old(server: &mut CodeServer, module: &Atom) {
+    let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
+        panic!("the test module must have one old generation to purge");
+    };
+    server
+        .complete_old_callable_purge(token)
+        .expect("the exact prepared purge completes");
+}
 
 struct RegisteredOnly;
 
@@ -289,7 +298,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         .abort_staged_module(token)
         .expect("candidate aborts without touching deleted old code");
 
-    server.remove_old(&name);
+    complete_old(&mut server, &name);
     let (after_purge, after_purge_info) = module(MODULE, 3);
     let token = server
         .stage_module(Arc::clone(&after_purge), after_purge_info, None)
@@ -523,7 +532,7 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     );
     server.abort_staged_module(before_purge_token).unwrap();
 
-    server.remove_old(&resource_only_name);
+    complete_old(&mut server, &resource_only_name);
     assert!(server.module_nif_resources(&resource_only).is_none());
     assert_eq!(
         lease.name(),

@@ -106,6 +106,9 @@ use dreamvm_bif_maps::{
     resume_maps_update_with_4,
 };
 use dreamvm_bif_ssl::SslHoBifTable;
+use dreamvm_code_server::{
+    CallableGenerationAdmission, CallableGenerationLease, CallablePurgeToken, PrepareCallablePurge,
+};
 use dreamvm_error::{
     AppEnvLookupError, ApplyFunContinuation, ApplyFunExecution, EtsFoldKind, Exception,
     NativeOutcome,
@@ -184,6 +187,11 @@ pub use dispatch::runtime_system_info::compiled_emulator_type;
 pub use code_service::{
     AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,
     RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
+};
+#[doc(hidden)]
+pub use code_service::{
+    LOAD_BINARY_PURGE_REQUIRED_MARKER, LoadBinaryPurgeClient, LoadBinaryPurgeDecision,
+    LoadBinaryPurgeService, load_binary_purge_control,
 };
 
 use dispatch_trace::{
@@ -363,7 +371,7 @@ struct InterceptCallEntry {
     /// The argument registers as they stood at the call site.
     args: SmallVec<[Term; 4]>,
     /// The module making the call, for the `{caller}` / `{process_dump}` actions.
-    caller_module: Arc<DreamModule>,
+    caller_module: ExecutionModuleDispatchBorrow,
     /// The call site's instruction pointer within `caller_module`.
     caller_ip: usize,
     /// `true` when the intercepted call was a TAIL call, so `{caller}` names
@@ -498,14 +506,14 @@ impl TraceCallerContext<'_> {
     /// exact because a cross-module TAIL call stamps the pre-call module onto
     /// the top frame first (`stamp_caller_return_module`).
     fn surviving_caller_frame_mfa(&self) -> Option<Term> {
-        let mut active: Option<&Arc<DreamModule>> = None;
+        let mut active: Option<&DreamModule> = None;
         for frame in self.call_stack.iter().rev() {
             let module: &DreamModule = match &frame.return_module {
-                Some(arc) => {
-                    active = Some(arc);
-                    arc
+                Some(owner) => {
+                    active = Some(owner.module());
+                    owner.module()
                 }
-                None => active.map_or(self.cur_module, |arc| arc.as_ref()),
+                None => active.unwrap_or(self.cur_module),
             };
             if let Some(mfa) = Self::mfa_at(module, frame.return_ip) {
                 return Some(mfa);
@@ -1301,7 +1309,8 @@ pub struct ProcessBifCtx<'a> {
     pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
     /// Higher-order `ssl:*` BIF dispatch table.
     ///
-    /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
+    /// Routes `ssl:filter_cipher_suites/2` through the rooted staged apply-fun
+    /// continuation shared by the other interpreter-backed higher-order BIFs.
     /// `None` means HO ssl BIFs are disabled for this slot: the call falls
     /// through to user-module dispatch.
     pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
@@ -2468,6 +2477,15 @@ pub enum InterpError {
         future: DebugFuture,
     },
 
+    /// A local fun reached its old generation while purge scan has closed
+    /// entry. The scheduler waits without advancing IP, then retries the same
+    /// call after abort or completion re-resolves the registry state.
+    #[error("callable generation pending purge (resume ip: {resume_ip})")]
+    CallablePurgePending {
+        /// Instruction to re-execute after the purge attempt resolves.
+        resume_ip: usize,
+    },
+
     /// The process requested either hibernate lifecycle.
     ///
     /// [`HibernateContinuation::ResumeCaller`] preserves the current call
@@ -2764,6 +2782,184 @@ pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
 /// `NativeOutcome::Return` arm.
 pub const APPLY_FUN_TAIL_RETURN: usize = usize::MAX - 1;
 
+/// The one owner of the module currently executing in an activation slot.
+///
+/// The wrapper, variants, and constructors are private. Scheduler observations
+/// use narrow borrowed module or exact old-code predicates. Only interpreter
+/// resolution can turn a code-server lease into an execution owner, and a raw
+/// module Arc cannot be attached to a lease later.
+struct ExecutionModuleOwner {
+    record: Arc<ExecutionModuleOwnerRecord>,
+}
+
+struct ExecutionModuleOwnerRecord {
+    kind: ExecutionModuleOwnerKind,
+}
+
+impl ExecutionModuleOwnerRecord {
+    fn matches_old_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
+        match &self.kind {
+            ExecutionModuleOwnerKind::Direct(module) => old.matches_direct_module(module),
+            ExecutionModuleOwnerKind::Callable(lease) => old.matches_callable_lease(lease),
+        }
+    }
+}
+
+/// Private continuation handle retained by one catch/try frame.
+///
+/// Cloning the opaque owner record keeps its single underlying callable lease
+/// alive without cloning the lease or exposing a raw module owner. The handle
+/// can mint only the move-only execution owner used when unwind enters this
+/// exact handler generation.
+struct ExecutionModuleCatchOwner(Arc<ExecutionModuleOwnerRecord>);
+
+impl ExecutionModuleCatchOwner {
+    fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
+        Arc::ptr_eq(&self.0, &owner.record)
+    }
+
+    fn execution_owner(&self) -> ExecutionModuleOwner {
+        ExecutionModuleOwner {
+            record: Arc::clone(&self.0),
+        }
+    }
+
+    fn references_scan_identity(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
+        self.0.matches_old_code(old)
+    }
+}
+
+struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
+
+impl ExecutionModuleDispatchBorrow {
+    fn module(&self) -> &DreamModule {
+        match &self.0.kind {
+            ExecutionModuleOwnerKind::Direct(module) => module,
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+        }
+    }
+
+    fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
+        Arc::ptr_eq(&self.0, &owner.record)
+    }
+}
+
+impl std::ops::Deref for ExecutionModuleDispatchBorrow {
+    type Target = DreamModule;
+
+    fn deref(&self) -> &Self::Target {
+        self.module()
+    }
+}
+
+struct ActiveExecutionModule(Option<ExecutionModuleOwner>);
+
+impl ActiveExecutionModule {
+    fn new(owner: ExecutionModuleOwner) -> Self {
+        Self(Some(owner))
+    }
+
+    fn owner(&self) -> &ExecutionModuleOwner {
+        self.0
+            .as_ref()
+            .expect("the active execution owner is saved only at slot terminal")
+    }
+
+    fn replace(&mut self, owner: ExecutionModuleOwner) -> ExecutionModuleOwner {
+        self.0
+            .replace(owner)
+            .expect("an executing dispatcher retains one module owner")
+    }
+
+    fn take(&mut self) -> ExecutionModuleOwner {
+        self.0
+            .take()
+            .expect("the active execution owner is saved exactly once")
+    }
+
+    fn as_ref(&self) -> &DreamModule {
+        self.owner().module()
+    }
+}
+
+impl std::ops::Deref for ActiveExecutionModule {
+    type Target = DreamModule;
+
+    fn deref(&self) -> &Self::Target {
+        self.owner().module()
+    }
+}
+
+enum ExecutionModuleOwnerKind {
+    Direct(Arc<DreamModule>),
+    Callable(CallableGenerationLease),
+}
+
+impl ExecutionModuleOwner {
+    fn direct(module: Arc<DreamModule>) -> Self {
+        Self {
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::Direct(module),
+            }),
+        }
+    }
+
+    fn callable(lease: CallableGenerationLease) -> Self {
+        Self {
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::Callable(lease),
+            }),
+        }
+    }
+
+    /// Borrow the executing module without exposing an owner clone.
+    fn module(&self) -> &DreamModule {
+        match &self.record.kind {
+            ExecutionModuleOwnerKind::Direct(module) => module,
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+        }
+    }
+
+    fn is_callable(&self) -> bool {
+        matches!(self.record.kind, ExecutionModuleOwnerKind::Callable(_))
+    }
+
+    fn references_scan_identity(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
+        self.record.matches_old_code(old)
+    }
+
+    fn direct_module(&self) -> Option<&Arc<DreamModule>> {
+        match &self.record.kind {
+            ExecutionModuleOwnerKind::Direct(module) => Some(module),
+            ExecutionModuleOwnerKind::Callable(_) => None,
+        }
+    }
+
+    fn dispatch_borrow(&self) -> ExecutionModuleDispatchBorrow {
+        ExecutionModuleDispatchBorrow(Arc::clone(&self.record))
+    }
+
+    fn catch_owner(&self) -> ExecutionModuleCatchOwner {
+        ExecutionModuleCatchOwner(Arc::clone(&self.record))
+    }
+
+    fn shared_execution_handle(&self) -> Self {
+        Self {
+            record: Arc::clone(&self.record),
+        }
+    }
+}
+
+impl std::fmt::Debug for ExecutionModuleOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecutionModuleOwner")
+            .field("module", &self.module().name)
+            .field("callable", &self.is_callable())
+            .finish()
+    }
+}
+
 /// One entry on the call-return stack.
 ///
 /// Pushed by [`Instruction::Call`]; popped by [`Instruction::Return`].
@@ -2771,7 +2967,10 @@ pub const APPLY_FUN_TAIL_RETURN: usize = usize::MAX - 1;
 /// The `return_ip` field is `pub` so that test helpers can inspect the call
 /// stack directly without needing a dedicated accessor. Callers outside tests
 /// should not construct `ReturnFrame` values; the interpreter owns the stack.
-#[derive(Debug, Clone)]
+/// `ReturnFrame` is deliberately not `Clone`: a callable-generation lease is
+/// granted per invocation, so a cloned frame would be a second activation the
+/// code server never admitted.
+#[derive(Debug)]
 pub struct ReturnFrame {
     /// Instruction-pointer offset to resume at after `Return`.
     pub return_ip: usize,
@@ -2785,7 +2984,7 @@ pub struct ReturnFrame {
     /// implicitly refers to the correct module. DREAM's IP is a slot offset
     /// within a `DreamModule::instructions` Vec, so cross-module returns need
     /// an explicit module tag.
-    pub return_module: Option<Arc<DreamModule>>,
+    return_module: Option<ExecutionModuleOwner>,
     /// Y-register watermark of the *caller* at the moment `Call` was executed.
     ///
     /// Restored on `Return` so that the caller's y-frame is exactly as it was
@@ -2816,14 +3015,14 @@ pub struct ReturnFrame {
     /// that do not participate in the call/return y_top protocol, this field
     /// is `0`. The sentinel check in `op_return` / `tail_return_step` returns
     /// early before the restore, so the value is never used in those paths.
-    pub caller_y_top: usize,
+    caller_y_top: usize,
     /// Logical BEAM-stack occupancy of the caller, including saved CP words.
     ///
     /// DREAM stores return metadata separately from `y_stack`, but heap
     /// capacity and `max_heap_size` follow OTP's combined heap/stack block.
     /// Restoring this alongside `caller_y_top` keeps that accounting exact
     /// across non-tail returns.
-    pub caller_stack_words: usize,
+    caller_stack_words: usize,
     /// Return-trace arming for the CALLEE this frame returns from.
     ///
     /// `Some(mark)` when a `call`-trace match spec for the callee MFA ran the
@@ -2845,7 +3044,30 @@ pub struct ReturnFrame {
     /// call pushes/pops ~40B instead of ~112B; the box allocates only on the
     /// rare traced-call path. Same trade-off `Exception` makes for its rare
     /// optional fields.
-    pub return_trace: Option<Box<ReturnTraceMark>>,
+    return_trace: Option<Box<ReturnTraceMark>>,
+}
+
+impl ReturnFrame {
+    /// Borrow the module owning this cross-module return, if any.
+    #[doc(hidden)]
+    pub fn return_module(&self) -> Option<&DreamModule> {
+        self.return_module
+            .as_ref()
+            .map(ExecutionModuleOwner::module)
+    }
+
+    /// Construct the local frame emitted by the direct-only native unwind.
+    #[cfg(feature = "unsafe-jit")]
+    #[doc(hidden)]
+    pub fn native_local(return_ip: usize, caller_y_top: usize, caller_stack_words: usize) -> Self {
+        Self {
+            return_ip,
+            return_module: None,
+            caller_y_top,
+            caller_stack_words,
+            return_trace: None,
+        }
+    }
 }
 
 /// Records the callee MFA + tracer for a frame that requested a `return_from`
@@ -2986,6 +3208,42 @@ impl InterpreterRootAuthorities {
     }
 }
 
+struct PendingCallableAdmissionRetry {
+    retry: Option<dreamvm_code_server::CallableGenerationRetry>,
+    direct: bool,
+}
+
+/// Opaque process half of one retained `code:load_binary/3` purge handshake.
+///
+/// The code service retains the validated candidate and serialized operation
+/// claim. This move-only sidecar carries no module bytes, filename, prepared
+/// candidate, or code-server authority. It only coordinates the existing CPC
+/// lifecycle with that retained operation and awaits its final result.
+enum PendingLoadBinaryPurge {
+    Initial(code_service::LoadBinaryPurgeClient),
+    AwaitingFinal {
+        control: code_service::LoadBinaryPurgeClient,
+        drain_deferred_hard_signals: bool,
+    },
+}
+
+enum PurgeStart {
+    NoOldGeneration,
+    Busy,
+    ExistingPurge(dreamvm_code_server::CallableGenerationRetry),
+    Trapped(dreamvm_process::TrapFuture),
+}
+
+impl PendingLoadBinaryPurge {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Initial(control) | Self::AwaitingFinal { control, .. } => {
+                let _: &code_service::LoadBinaryPurgeClient = control;
+            }
+        }
+    }
+}
+
 /// Per-process interpreter state, generic over the pool's scheduling policy.
 ///
 /// `ProcessImpl<P>` carries a `PhantomData<P>` so the monomorphized dispatcher
@@ -3082,8 +3340,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// register slot; `c_p->catches` tracks the count. DREAM uses an explicit
     /// side-stack so the dispatch loop can scan it without walking Y registers.
     pub catch_stack: Vec<dreamvm_error::CatchFrame>,
-    /// Parallel stack: the `Arc<DreamModule>` that was active when each catch/try
-    /// frame was pushed. Entries map 1:1 to `catch_stack` entries.
+    /// Parallel stack: the exact continuation owner that was active when each
+    /// catch/try frame was pushed. Entries map 1:1 to `catch_stack` entries.
     ///
     /// Cross-module exception unwinding: when an exception is raised inside a
     /// callee that was entered via a cross-module call (e.g. `gen:init_it2` calls
@@ -3095,8 +3353,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     ///
     /// OTP: the C BEAM carries the handler IP as an absolute pointer so
     /// module-switching is transparent. DREAM uses module-relative label offsets,
-    /// so the module must be captured at frame-push time.
-    pub module_catch_stack: Vec<Arc<DreamModule>>,
+    /// so the exact generation owner must be recoverable at unwind time.
+    module_catch_stack: Vec<ExecutionModuleCatchOwner>,
     /// Shared reference to the current module, set by `dispatch_loop` at entry.
     ///
     /// Needed by `BifProcess::apply_fun` which is called from BIF code (e.g.
@@ -3175,7 +3433,26 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: the C BEAM uses absolute code pointers so there is no
     /// "current module" to persist; the IP implicitly identifies the module.
     /// DREAM's module-relative IP requires an explicit save.
-    pub dispatch_module: Option<Arc<DreamModule>>,
+    dispatch_module: Option<ExecutionModuleOwner>,
+    /// Move-only coordination for a retained `code:load_binary/3` operation.
+    ///
+    /// Installed only for an actual code-service submission. A private marker
+    /// starts the existing hard-purge scan after candidate validation; normal
+    /// completion or any exception clears this sidecar before BEAM resumes.
+    pending_load_binary_purge: Option<PendingLoadBinaryPurge>,
+    /// Exact old-generation terminal authority for the one purge scan owned by
+    /// this process. The token contains no `Term`. Drop aborts an unclaimed
+    /// scan, while Drop after a hard claim closes admission permanently and
+    /// leaves physical retirement to lease drain. It is installed before CPC
+    /// fanout and consumed only by the matching abort or complete transition.
+    callable_purge_token: Option<CallablePurgeToken>,
+    /// Wakeable old-generation admission wait owned by this process.
+    /// Higher-order call terms live in `PendingApplyFun`; direct opcodes retain
+    /// only X0 because trap completion overwrites that register.
+    pending_callable_admission: Option<PendingCallableAdmissionRetry>,
+    /// Direct callable-admission term retained across the trap placeholder.
+    #[doc(hidden)]
+    pub pending_callable_admission_root: Option<Term>,
     /// Nested-`apply_fun` recursion depth.
     ///
     /// `BifProcess::apply_fun` can re-enter `dispatch_loop` on the Rust/C
@@ -3388,7 +3665,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// final value. Interp-private (the scheduler does not touch it): a HO BIF
     /// that parks is re-entered on the same interp via the dispatch loop, so the
     /// stack survives across slots alongside `pending_apply_fun`.
-    pub ho_caller_modules: Vec<Arc<DreamModule>>,
+    ho_caller_modules: Vec<ExecutionModuleOwner>,
 
     /// Stacktrace of the last caught exception.
     ///
@@ -4255,7 +4532,7 @@ fn resolve_hibernate3(
 /// scheduler uses to derive the live X-register prefix.
 fn do_hibernate3<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    cur_module: &mut Arc<DreamModule>,
+    cur_module: &mut ActiveExecutionModule,
     entry_ip: usize,
     target_mod: Arc<DreamModule>,
     args: &[Term],
@@ -4263,7 +4540,10 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process.assert_hibernate_entry_quiescent();
 
     // Discard the call stack, locals, and catch/try frames (the OTP
-    // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard).
+    // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard). The
+    // discarded return and catch owners carry the callable-generation records
+    // of every continuation `hibernate/3` promises never to resume. The active
+    // owner is replaced with the direct resume module below.
     process.call_stack.clear();
     process.y_stack.clear();
     process.y_top = 0;
@@ -4278,6 +4558,8 @@ fn do_hibernate3<P: SchedulingPolicy>(
     // and could incorrectly resume the old BIF after the target MFA returns.
     process.pending_apply_fun.clear();
     process.ho_caller_modules.clear();
+    process.pending_callable_admission = None;
+    process.pending_callable_admission_root = None;
 
     // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
     if args.len() > process.x_regs.len() {
@@ -4289,8 +4571,8 @@ fn do_hibernate3<P: SchedulingPolicy>(
 
     // Switch to the resume module and point at its entry. Persist
     // `dispatch_module` so the parked process resumes in the right module.
-    *cur_module = Arc::clone(&target_mod);
-    process.dispatch_module = Some(target_mod);
+    drop(cur_module.replace(ExecutionModuleOwner::direct(target_mod)));
+    process.dispatch_module = Some(cur_module.take());
     process.ip = entry_ip;
 
     // Mark the hibernate-parked state so a cross-process introspect served
@@ -6656,13 +6938,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
-            // If the old slot is occupied, drop it first so the new load can
-            // promote curr -> old and install new curr. OTP does a hard purge
-            // here; DREAM drops the old Arc (processes still executing it hold
-            // their own Arc and run to completion -- single-tenant degradation).
-            if !server.can_load(&m) {
-                server.remove_old(&m);
-            }
             if server.load_module(std::sync::Arc::new(dream_module), prepared.info)
                 == dreamvm_code_server::LoadResult::NotPurged
             {
@@ -7316,9 +7591,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // orchestrator (`try_purge_orchestrate`), which fans a real
         // `check_process_code` `is_CP` frame scan out to every process, traps,
         // collects the verdicts, and then drives the registry's decision-free
-        // primitives (`remove_old` / `kill_pids_in_old`). The old synchronous
-        // arms here used a `spawn_intent` proxy that was a FALSE NEGATIVE
-        // (silently broke Phoenix rolling reload); they are gone.
+        // prepare, abort, hard-claim, and complete protocol plus the decided
+        // `kill_pids_in_old` holder set. The old synchronous arms here used a
+        // `spawn_intent` proxy that was a false negative; they are gone.
 
         // code:delete(Module) -> boolean()
         //
@@ -7451,29 +7726,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
-            // Register in the two-version model.
-            //
-            // `code:load_binary/3` calls `code:load_module(Mod, File, Bin,
-            // Purge=true)` (`lib/kernel/src/code.erl:670`). OTP's `code_server`
-            // honours that `Purge=true` flag by running `do_purge(Mod)` BEFORE
-            // the load whenever the module is already loaded
-            // (`code_server.erl:323-329`): it frees the OLD generation so the
-            // demote-current-to-old load can proceed. Without that step the
-            // SECOND in-place reload of a module would hit `NotPurged` (both
-            // generation slots full) and OTP would never get there -- so DREAM
-            // must mirror the auto-purge here. Previously this arm skipped it and
-            // returned `{error, not_purged}`, which silently broke every repeated
-            // reload (meck-style mocking, `Code.compile_string` redefinition,
-            // ExUnit's per-test module swaps): the new code never installed and
-            // dispatch kept serving the stale generation.
-            //
-            // The purge is a HARD purge in OTP (it kills processes lingering in
-            // the old code). DREAM drops the old generation; a process still
-            // executing it holds its own `Arc<DreamModule>` frame, so it runs to
-            // completion on the orphaned code rather than being killed -- a
-            // graceful single-tenant degradation, not a crash. The live-frame
-            // hard-kill belongs to the trapping `code:purge/1` orchestration; a
-            // synchronous BIF arm cannot run the cross-process frame scan.
+            // Register in the two-version model. A third load remains
+            // `not_purged` until the explicit purge protocol scans live code
+            // holders and consumes its prepared generation token. Loading must
+            // never bypass callable admission by deleting the old slot.
             // Sticky-directory guard. OTP's `code_server.erl` `do_load_binary/4`
             // checks `is_sticky(Mod, Db)` before the load and answers
             // `{error, sticky_directory}` for a sticky-flagged, already-loaded
@@ -7496,16 +7752,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
-            if !server.can_load(&m) {
-                // Both slots full: free the old generation (OTP `do_purge`),
-                // then the load demotes current -> old and installs the new code.
-                server.remove_old(&m);
-            }
             if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
                 == dreamvm_code_server::LoadResult::NotPurged
             {
-                // Unreachable after the `remove_old` above, but keep the
-                // BEAM-faithful return shape as a defensive floor.
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
             // Record the advisory filename (term type preserved) so that
@@ -8801,6 +9050,8 @@ struct RuntimeBifCaller<'a> {
     /// distinguish pending, current, and old generations. Dynamic apply paths
     /// deliberately pass `None`, matching OTP's rejecting BIF stub.
     direct_module: Option<&'a DreamModule>,
+    /// Process-owned token slot for the direct purge prepare/terminal pair.
+    callable_purge_token: Option<&'a mut Option<CallablePurgeToken>>,
     /// Live caller budget for a direct Rustler load callback.
     timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
 }
@@ -8852,7 +9103,12 @@ fn dispatch_runtime_bif(
     // Route erts_internal:* to its own handler; fall through for erlang:*.
     if module_name == "erts_internal" {
         return dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            func_name, arity, args, ctx, caller.pid,
+            func_name,
+            arity,
+            args,
+            ctx,
+            caller.pid,
+            caller.callable_purge_token,
         )
         .map(RuntimeBifDispatch::baseline);
     }
@@ -9546,6 +9802,141 @@ fn jit_rearm_slots() -> u16 {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn park_direct_callable_admission(
+        &mut self,
+        retry: dreamvm_code_server::CallableGenerationRetry,
+    ) {
+        self.pending_callable_admission = Some(PendingCallableAdmissionRetry {
+            retry: Some(retry),
+            direct: true,
+        });
+        self.pending_callable_admission_root = self.x_regs.first().cloned();
+    }
+
+    fn park_higher_order_callable_admission(
+        &mut self,
+        retry: dreamvm_code_server::CallableGenerationRetry,
+    ) {
+        self.pending_callable_admission = Some(PendingCallableAdmissionRetry {
+            retry: Some(retry),
+            direct: false,
+        });
+        self.pending_callable_admission_root = None;
+    }
+
+    /// Move the one pending callable-admission wait into the scheduler trap
+    /// slot. The original direct X0 or higher-order fun/args remain rooted by
+    /// interpreter state until the resumed slot re-resolves admission.
+    #[doc(hidden)]
+    pub fn take_callable_admission_future(&mut self) -> Option<dreamvm_process::TrapFuture> {
+        let state = self.pending_callable_admission.as_mut()?;
+        let retry = state.retry.take()?;
+        if !state.direct && self.dispatch_module.is_none() {
+            let caller = self.ho_caller_modules.last()?;
+            self.dispatch_module = Some(caller.shared_execution_handle());
+        }
+        Some(Box::pin(async move {
+            let _ = retry.wait().await;
+            Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+            ))
+        }))
+    }
+
+    fn restore_direct_callable_admission(&mut self) {
+        let restore = self
+            .pending_callable_admission
+            .as_ref()
+            .is_some_and(|state| state.retry.is_none() && state.direct);
+        if !restore {
+            return;
+        }
+        self.pending_callable_admission
+            .take()
+            .expect("checked pending callable admission");
+        if let Some(x0) = self.pending_callable_admission_root.take() {
+            self.ensure_x(0);
+            self.x_regs[0] = x0;
+        }
+    }
+
+    fn settle_higher_order_callable_admission(&mut self) {
+        let state = self
+            .pending_callable_admission
+            .take()
+            .expect("higher-order admission retry retains its wait state");
+        debug_assert!(state.retry.is_none());
+        debug_assert!(!state.direct);
+        debug_assert!(self.pending_callable_admission_root.is_none());
+    }
+
+    /// Number of direct-call terms retained while callable admission waits.
+    #[doc(hidden)]
+    pub fn pending_callable_admission_root_count(&self) -> usize {
+        usize::from(self.pending_callable_admission_root.is_some())
+    }
+
+    /// Borrow the module that owns the current instruction pointer.
+    ///
+    /// Scheduler observations receive no execution-owner or callable-lease
+    /// capability through this projection.
+    #[doc(hidden)]
+    pub fn current_dispatch_module(&self) -> Option<&DreamModule> {
+        self.dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::module)
+            .or(self.module.as_deref())
+    }
+
+    /// Match the saved instruction-pointer owner against one exact old slot.
+    ///
+    /// Callable owners use the code-server generation identity. The raw task
+    /// module is consulted only when no typed dispatch owner exists, which is
+    /// the explicit Direct/serverless seed case.
+    #[doc(hidden)]
+    pub fn current_dispatch_matches_old_code(
+        &self,
+        direct_fallback: &DreamModule,
+        old: &dreamvm_code_server::OldCodeScanIdentity,
+    ) -> bool {
+        if let Some(owner) = self.dispatch_module.as_ref() {
+            return owner.references_scan_identity(old);
+        }
+        if let Some(module) = self.module.as_deref() {
+            return old.matches_direct_module(module);
+        }
+        old.matches_direct_module(direct_fallback)
+    }
+
+    /// Seed a fresh process with its direct entry-module owner.
+    ///
+    /// Callable entry and resume paths install their move-only owner inside
+    /// the interpreter and never call this scheduler-only direct boundary.
+    #[doc(hidden)]
+    pub fn seed_direct_dispatch_module(&mut self, module: Arc<DreamModule>) {
+        if self.dispatch_module.is_none() {
+            self.dispatch_module = Some(ExecutionModuleOwner::direct(module));
+        }
+    }
+
+    /// Install one structurally complete higher-order continuation fixture.
+    ///
+    /// The unsafe-arena scheduler test must exercise relocation of the
+    /// continuation's term roots, but its parallel execution owner is private
+    /// to this crate. Production paths construct the same pair at the HO BIF
+    /// dispatch sites.
+    #[cfg(feature = "unsafe-arena")]
+    #[doc(hidden)]
+    pub fn install_pending_apply_fun_root_fixture(
+        &mut self,
+        caller: Arc<DreamModule>,
+        pending: dreamvm_process::PendingApplyFun,
+    ) {
+        self.ho_caller_modules
+            .push(ExecutionModuleOwner::direct(caller));
+        self.pending_apply_fun.push(pending);
+    }
+
     /// Mint the interpreter-owned zero-root segment authorities.
     ///
     /// The public-call segment has no storage apart from roots already present
@@ -9576,6 +9967,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code_load_epoch: _code_load_epoch,
             pdict: _pdict,
             dispatch_module: _dispatch_module,
+            pending_load_binary_purge: _pending_load_binary_purge,
+            callable_purge_token: _callable_purge_token,
+            pending_callable_admission: _pending_callable_admission,
+            pending_callable_admission_root: _pending_callable_admission_root,
             apply_fun_depth: _apply_fun_depth,
             fr_regs: _fr_regs,
             failed_autoload: _failed_autoload,
@@ -9609,6 +10004,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _policy,
         } = self;
         let _ = _policy;
+        let _: &Option<CallablePurgeToken> = _callable_purge_token;
+        let _: &Option<PendingLoadBinaryPurge> = _pending_load_binary_purge;
+        if let Some(purge) = _pending_load_binary_purge.as_ref() {
+            purge.assert_detached_root_contract();
+        }
+        let _: &Option<PendingCallableAdmissionRetry> = _pending_callable_admission;
+        let _: &Option<Term> = _pending_callable_admission_root;
         let _: fn(&NativeRecursionContinuation) =
             NativeRecursionContinuation::assert_detached_root_contract;
         #[cfg(feature = "unsafe-jit")]
@@ -9735,6 +10137,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             module_table: None,
             code_load_epoch: None,
             dispatch_module: None,
+            pending_load_binary_purge: None,
+            callable_purge_token: None,
+            pending_callable_admission: None,
+            pending_callable_admission_root: None,
             pdict: Vec::new(),
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
@@ -11023,7 +11429,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // Fun)` fix). No-op for external funs and locally-minted closures.
         let closure = resolve_wire_decoded_local_fun(
             closure,
-            self.module.as_ref(),
+            self.module.as_deref(),
             self.module_table.as_ref(),
         );
 
@@ -11138,6 +11544,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             };
 
+            // An external fun runs the LATEST current generation. The
+            // candidate above may be the home module a process was spawned in,
+            // which is never refreshed, so admission re-selects through the
+            // code server whenever the candidate is no longer current.
+            let Some(target_owner) = acquire_external_fun_generation(
+                &closure.module,
+                target_module,
+                self.module_table.as_ref(),
+                ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+            ) else {
+                return Ok(None);
+            };
+            let target_module = target_owner.module();
+
             // Resolve the export by name + arity (external funs carry no
             // label). Export-gated: a `fun M:F/A` external fun reaches only
             // EXPORTED functions -- `fun M:Priv/A` invoked raises OTP `undef`,
@@ -11161,13 +11581,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if self.trace_flags != 0
                 && let Some(c) = ctx
             {
-                let caller_module = self
-                    .module
-                    .as_ref()
-                    .map_or_else(|| Arc::clone(&target_module), Arc::clone);
+                let caller_module = self.module.as_deref().unwrap_or(target_module);
                 let cur_pid = self.pid.clone();
                 let trace_ctx = TraceCallerContext {
-                    cur_module: &caller_module,
+                    cur_module: caller_module,
                     cur_ip: self.ip,
                     call_stack: &self.call_stack,
                     // A native higher-order BIF applying this fun pushed no frame of
@@ -11195,17 +11612,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             self.call_stack.push(ReturnFrame {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
-                return_module: Some(Arc::clone(&target_module)),
+                return_module: None,
                 caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
                 caller_stack_words: 0,
                 return_trace: None,
             });
             self.ip = entry_ip;
-            self.dispatch_module = Some(Arc::clone(&target_module));
+            self.dispatch_module = Some(target_owner);
             return Ok(Some(ApplyFunExecution::Bytecode { entry_ip }));
         }
 
-        // Regular closure: resolve the generation that created it.
+        // Regular closure: resolve its logical ErlFunEntry identity.
         let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
         let mut ctx = ctx;
         let Some(home_module) = self.module.as_ref() else {
@@ -11219,15 +11636,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .and_then(|mt| mt.get(&closure.module))
                 .map(Arc::clone)
         };
-        // A local fun calls the generation that CREATED it; the current
-        // generation is only a candidate. See `resolve_local_fun_generation`.
-        let generation = resolve_local_fun_generation(
+        // Current wins when it owns this logical fun identity, including an
+        // identical-byte reload. Old is considered only for a distinct current
+        // generation that does not own it. See `acquire_local_fun_generation`.
+        let generation = acquire_local_fun_generation(
             &closure,
             candidate,
             ctx.as_deref().and_then(|c| c.code_server.as_deref()),
         );
-        let module = match generation {
-            LocalFunGeneration::Callable(module) => module,
+        let owner = match generation {
+            LocalFunGeneration::Callable(owner) => owner,
+            LocalFunGeneration::Pending(retry) => {
+                self.park_higher_order_callable_admission(retry);
+                return Ok(Some(ApplyFunExecution::AdmissionPending {
+                    fun_term: fun_term.clone(),
+                    args: args.to_vec(),
+                }));
+            }
             LocalFunGeneration::Unloaded => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
                     fun_term.clone(),
@@ -11257,7 +11682,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
                 match loaded {
                     Ok(Some(dm)) => {
-                        if let Err(error) = self.splice_autoloaded_module(ctx, Arc::clone(&dm)) {
+                        if let Err(error) =
+                            self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                        {
                             tracing::error!(%error, "strict native import validation rejected autoload");
                             return Err(dreamvm_error::Exception::badfun_no_interner(
                                 fun_term.clone(),
@@ -11268,7 +11695,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 fun_term.clone(),
                             ));
                         }
-                        dm
+                        // The autoloaded generation was published by the code
+                        // server a moment ago, so it admits this invocation
+                        // exactly as the ordinary candidate path would.
+                        match acquire_local_fun_generation(
+                            &closure,
+                            Some(dm),
+                            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+                        ) {
+                            LocalFunGeneration::Callable(owner) => owner,
+                            LocalFunGeneration::Pending(_) | LocalFunGeneration::Unloaded => {
+                                return Err(dreamvm_error::Exception::badfun_no_interner(
+                                    fun_term.clone(),
+                                ));
+                            }
+                            LocalFunGeneration::NoModule => {
+                                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                                    fun_term.clone(),
+                                    args.iter().rev().fold(Term::nil(), |acc, term| {
+                                        Term::cons(term.clone(), acc)
+                                    }),
+                                ));
+                            }
+                        }
                     }
                     // As above: no current generation means OTP's
                     // `undefined_lambda/3` reaches `crash(Fun, Args)`.
@@ -11285,6 +11734,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         };
+
+        let module = owner.module();
 
         // Resolve entry label.
         let entry_ip = module
@@ -11305,10 +11756,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (i, env_term) in closure.env.iter().enumerate() {
             self.x_regs[expected_arity + i] = env_term.clone();
         }
-        // Push APPLY_FUN_RETURN_SENTINEL and set ip to closure entry.
+        // Push APPLY_FUN_RETURN_SENTINEL and set ip to closure entry. The
+        // sentinel frame is this closure activation's frame, so it is where the
+        // lease lives until the closure body returns or unwinds.
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
-            return_module: Some(Arc::clone(&module)),
+            return_module: None,
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
             caller_stack_words: 0,
             return_trace: None,
@@ -11318,7 +11771,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // to it before running the closure body (the closure may live in a
         // different module than the HO BIF's caller). Consumed by the
         // dispatch-site / sentinel-handler closure-entry wiring.
-        self.dispatch_module = Some(Arc::clone(&module));
+        self.dispatch_module = Some(owner);
 
         Ok(Some(ApplyFunExecution::Bytecode { entry_ip }))
     }
@@ -11349,7 +11802,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // fix). No-op for external funs and locally-minted closures.
         let closure = resolve_wire_decoded_local_fun(
             closure,
-            self.module.as_ref(),
+            self.module.as_deref(),
             self.module_table.as_ref(),
         );
 
@@ -11454,6 +11907,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // An external fun / apply reaches the ordinary BIF stub,
                         // not OTP's generation-aware load_nif instruction.
                         direct_module: None,
+                        callable_purge_token: None,
                         timeslice: None,
                     },
                 )
@@ -11773,6 +12227,75 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
             };
+            // An external fun runs the LATEST current generation, so a
+            // candidate that is no longer current, most often the
+            // never-refreshed home module after a reload, re-selects through
+            // the code server. A module with no current generation falls back
+            // to the established `undef` path below.
+            let admitted = acquire_external_fun_generation(
+                &closure.module,
+                target_module,
+                self.module_table.as_ref(),
+                ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+            );
+            let external_owner = match admitted {
+                Some(owner) => owner,
+                None => {
+                    // No generation of the module is current, which is where
+                    // OTP's `undefined_lambda/3` calls `ensure_loaded` before
+                    // giving up. The `erlang:apply/2` route signals autoload
+                    // here, so this one must try the same reload rather than
+                    // raising `undef` on a module a disk copy could restore.
+                    let reloaded = match ctx.as_deref_mut() {
+                        Some(c) => {
+                            let mut server_guard =
+                                c.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                            let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
+                            match (server_guard.as_deref_mut(), path_guard.as_deref()) {
+                                (Some(server), Some(path)) => inline_load_module(
+                                    server,
+                                    path,
+                                    c.atom_table,
+                                    bif_table.as_ref(),
+                                    closure.module.atom(),
+                                    c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
+                                ),
+                                _ => Ok(None),
+                            }
+                        }
+                        None => Ok(None),
+                    };
+                    let restored = match reloaded {
+                        Ok(Some(dm)) => {
+                            if let Err(error) =
+                                self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                            {
+                                tracing::error!(%error, "strict native import validation rejected autoload");
+                                None
+                            } else {
+                                acquire_external_fun_generation(
+                                    &closure.module,
+                                    dm,
+                                    self.module_table.as_ref(),
+                                    ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+                                )
+                            }
+                        }
+                        Ok(None) | Err(()) => None,
+                    };
+                    match restored {
+                        Some(owner) => owner,
+                        None => {
+                            return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                Term::atom_indexed(closure.module.clone()),
+                                Term::atom_indexed(closure.function.clone()),
+                                args_list_from_slice(args),
+                            ));
+                        }
+                    }
+                }
+            };
+            let target_module = external_owner.module();
             // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
             // functions; `fun M:Priv/A` invoked raises undef, exactly like a
             // remote call (a LOCAL `fun secret/1` capture resolves via the
@@ -11842,16 +12365,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // pattern below; kept local so the regular path stays untouched).
             let saved_ip = self.ip;
             let saved_call_stack_len = self.call_stack.len();
+            let saved_catch_stack_len = self.catch_stack.len();
+            let saved_module_catch_stack_len = self.module_catch_stack.len();
+            let saved_pending_apply_fun_len = self.pending_apply_fun.len();
+            let saved_ho_caller_modules_len = self.ho_caller_modules.len();
             let saved_y_top = self.y_top;
             let saved_stack_words = self.stack_words;
+            let saved_dispatch_module = self.dispatch_module.take();
             self.ip = entry_ip;
+            // The sentinel frame is this external-fun activation's frame, so
+            // it carries the lease for as long as the body can run.
             self.call_stack.push(ReturnFrame {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
-                return_module: Some(Arc::clone(&target_module)),
+                return_module: None,
                 caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
                 caller_stack_words: 0,
                 return_trace: None,
             });
+            let target_module = external_owner.dispatch_borrow();
+            self.dispatch_module = Some(external_owner);
             let result = loop {
                 match dispatch_loop::<P>(
                     self,
@@ -11906,7 +12438,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             };
             self.ip = saved_ip;
+            drop(self.dispatch_module.take());
+            self.dispatch_module = saved_dispatch_module;
             self.call_stack.truncate(saved_call_stack_len);
+            self.catch_stack.truncate(saved_catch_stack_len);
+            self.module_catch_stack
+                .truncate(saved_module_catch_stack_len);
+            self.pending_apply_fun.truncate(saved_pending_apply_fun_len);
+            self.ho_caller_modules.truncate(saved_ho_caller_modules_len);
             self.y_top = saved_y_top;
             self.restore_stack_words(saved_stack_words);
             return result.map_err(|err| match err {
@@ -11949,15 +12488,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .and_then(|mt| mt.get(&closure.module))
                 .map(Arc::clone)
         };
-        // A local fun calls the generation that CREATED it; the current
-        // generation is only a candidate. See `resolve_local_fun_generation`.
-        let generation = resolve_local_fun_generation(
+        // Current wins when it owns this logical fun identity, including an
+        // identical-byte reload. Old is considered only when current does not
+        // own it. See `acquire_local_fun_generation`.
+        let generation = acquire_local_fun_generation(
             &closure,
             candidate,
             ctx.as_deref().and_then(|c| c.code_server.as_deref()),
         );
-        let module = match generation {
-            LocalFunGeneration::Callable(module) => module,
+        let owner = match generation {
+            LocalFunGeneration::Callable(owner) => owner,
+            LocalFunGeneration::Pending(_) => {
+                return Err(inline_apply_suspended_exception(
+                    &closure.module,
+                    &closure.function,
+                    closure.arity,
+                ));
+            }
             // A current generation exists but does not define this fun:
             // `badfun`, and autoloading cannot change that.
             LocalFunGeneration::Unloaded => {
@@ -12001,17 +12548,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 fun_term.clone(),
                             ));
                         }
-                        // The freshly loaded generation only runs the fun when
-                        // it is the one that created it -- OTP's
+                        // The freshly loaded current generation runs the fun
+                        // only when it owns the same logical identity. OTP's
                         // `undefined_lambda/3` re-applies and lands back in
-                        // `call_fun`, which raises `badfun` for a current
-                        // module that does not define the fun.
+                        // `call_fun`, which raises `badfun` otherwise.
                         if !dm.owns_local_fun(closure.new_uniq.as_deref()) {
                             return Err(dreamvm_error::Exception::badfun_no_interner(
                                 fun_term.clone(),
                             ));
                         }
-                        dm
+                        // The autoloaded generation was published by the code
+                        // server a moment ago, so it admits this invocation
+                        // exactly as the ordinary candidate path would.
+                        match acquire_local_fun_generation(
+                            &closure,
+                            Some(dm),
+                            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
+                        ) {
+                            LocalFunGeneration::Callable(owner) => owner,
+                            LocalFunGeneration::Pending(_) | LocalFunGeneration::Unloaded => {
+                                return Err(dreamvm_error::Exception::badfun_no_interner(
+                                    fun_term.clone(),
+                                ));
+                            }
+                            LocalFunGeneration::NoModule => {
+                                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                                    fun_term.clone(),
+                                    args_list_from_slice(args),
+                                ));
+                            }
+                        }
                     }
                     // No generation of the module can be made current, so OTP
                     // reaches `crash(Fun, Args)` and raises `undef` above a
@@ -12029,6 +12595,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         };
+
+        let module = owner.module();
 
         // Set up X-registers: args in X[0..arity], env in X[arity..arity+num_free].
         let top = expected_arity + closure.env.len();
@@ -12073,11 +12641,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             );
         }
 
+        let bif_table = match self.bif_table.as_ref() {
+            Some(b) => Arc::clone(b),
+            None => {
+                return Err(dreamvm_error::Exception::badarg_no_interner());
+            }
+        };
+
         // Save and reset interpreter state for the recursive call.
         let saved_ip = self.ip;
         let saved_call_stack_len = self.call_stack.len();
+        let saved_catch_stack_len = self.catch_stack.len();
+        let saved_module_catch_stack_len = self.module_catch_stack.len();
+        let saved_pending_apply_fun_len = self.pending_apply_fun.len();
+        let saved_ho_caller_modules_len = self.ho_caller_modules.len();
         let saved_y_top = self.y_top;
         let saved_stack_words = self.stack_words;
+        let saved_dispatch_module = self.dispatch_module.take();
         self.ip = entry_ip;
 
         // Push the apply_fun return-stack barrier so that the inner
@@ -12091,9 +12671,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // dispatch_loop checks `frame.return_module` on pop (it does, for
         // cross-module Return), the cur_module restore is a no-op (we set
         // it to the same module we're already in).
+        // The sentinel frame is this closure activation's frame, so it also
+        // carries the lease until the body returns or the synchronous re-entry
+        // truncates the stack back.
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
-            return_module: Some(Arc::clone(&module)),
+            return_module: None,
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
             caller_stack_words: 0,
             return_trace: None,
@@ -12112,12 +12695,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         //
         // We need a bif_table here. Store it alongside the module.
         // For v0.4: use the bif_table stored on the process (added below).
-        let bif_table = match self.bif_table.as_ref() {
-            Some(b) => Arc::clone(b),
-            None => {
-                return Err(dreamvm_error::Exception::badarg_no_interner());
-            }
-        };
+        let module = owner.dispatch_borrow();
+        self.dispatch_module = Some(owner);
 
         // The `ctx` arrives as a concrete `&mut ProcessBifCtx<'_>` (the
         // `BifProcess::Ctx<'_>` GAT), threaded down from the calling HO BIF.
@@ -12213,7 +12792,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // Restore y_top (the watermark) without truncating y_stack, so any
         // data preserved by inner-catch frames stays latent in the buffer.
         self.ip = saved_ip;
+        drop(self.dispatch_module.take());
+        self.dispatch_module = saved_dispatch_module;
         self.call_stack.truncate(saved_call_stack_len);
+        self.catch_stack.truncate(saved_catch_stack_len);
+        self.module_catch_stack
+            .truncate(saved_module_catch_stack_len);
+        self.pending_apply_fun.truncate(saved_pending_apply_fun_len);
+        self.ho_caller_modules.truncate(saved_ho_caller_modules_len);
         self.y_top = saved_y_top;
         self.restore_stack_words(saved_stack_words);
 
@@ -12654,8 +13240,8 @@ enum Apply2Setup {
     /// `trace_dispatch` is emitted inside `prepare_apply2_dispatch` before
     /// returning this variant, so the caller needs no MFA fields here.
     UserCall {
-        /// The module hosting the closure body.
-        target_module: Arc<DreamModule>,
+        /// The sole owner of the module hosting the closure body.
+        target_module: ExecutionModuleOwner,
         /// The bytecode entry IP for the closure body.
         entry_ip: usize,
     },
@@ -12691,6 +13277,10 @@ enum Apply2Setup {
         target_function: AtomIndex,
         /// The effective arity.
         eff_arity: u32,
+    },
+    /// The matching old generation is closed while purge scanning runs.
+    PurgePending {
+        retry: dreamvm_code_server::CallableGenerationRetry,
     },
 }
 
@@ -12738,7 +13328,7 @@ enum Apply2Setup {
 /// `apply/2` and `apply_fun` paths do.
 pub fn resolve_wire_decoded_local_fun<'a>(
     closure: &'a FunClosure,
-    home_module: Option<&Arc<DreamModule>>,
+    home_module: Option<&DreamModule>,
     module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
 ) -> Cow<'a, FunClosure> {
     // Only wire-decoded LOCAL funs need resolution. An external `fun M:F/A`
@@ -12753,7 +13343,9 @@ pub fn resolve_wire_decoded_local_fun<'a>(
     // downstream sync path already reproduces faithfully.
     let module = match home_module {
         Some(home) if home.name == closure.module => Some(home),
-        _ => module_table.and_then(|mt| mt.get(&closure.module)),
+        _ => module_table
+            .and_then(|mt| mt.get(&closure.module))
+            .map(Arc::as_ref),
     };
     let Some(module) = module else {
         return Cow::Borrowed(closure);
@@ -12780,20 +13372,22 @@ pub fn resolve_wire_decoded_local_fun<'a>(
 
 /// Which callable generation a local closure dispatches into.
 ///
-/// This is DREAM's shape of OTP's fun-entry dispatch address. OTP reads
-/// `funp->entry.disp->addresses[code_ix]`, which the loader pointed at the
-/// generation that created the fun and which `erts_fun_purge_prepare` rewrites
-/// to `beam_unloaded_fun` when that generation is purged
-/// (`erts/emulator/beam/erl_fun.c`). `call_fun` then splits the unloaded case
-/// in two (`erts/emulator/beam/beam_common.c`): a module that is loaded and
-/// current but does not define the fun raises `EXC_BADFUN`, while a module with
-/// no current generation reaches `error_handler:undefined_lambda/3` and so
-/// `undef`.
+/// DREAM resolves the closure's logical ErlFunEntry identity against current
+/// first. This deliberately makes an identical-byte reload current even when
+/// old has the same identity. Old is consulted only when a distinct current
+/// generation does not own the fun. This models OTP's code-indexed fun-entry
+/// dispatch without inventing a hidden creator serial. Purge closes that old
+/// entry before process-code scanning. `call_fun` then splits an unavailable
+/// entry into `badfun` when current code exists and `undefined_lambda/3` when
+/// no current generation exists (`erts/emulator/beam/beam_common.c`).
 #[derive(Debug)]
 pub(crate) enum LocalFunGeneration {
-    /// The generation that created the closure is still callable. Its
-    /// `fun_label` addresses this module and nothing else.
-    Callable(Arc<DreamModule>),
+    /// The matching current or old generation admitted this invocation. The
+    /// lease proves that admission and remains with the activation or its
+    /// resumable continuation.
+    Callable(ExecutionModuleOwner),
+    /// The matching old generation is closed while purge scanning runs.
+    Pending(dreamvm_code_server::CallableGenerationRetry),
     /// No callable generation defines the fun, but some generation of its
     /// module is current: OTP's `beam_unloaded_fun` + `modp->curr.code_hdr !=
     /// NULL` arm, which raises `badfun`.
@@ -12804,29 +13398,19 @@ pub(crate) enum LocalFunGeneration {
     NoModule,
 }
 
-/// Resolve the exact generation a local closure was created by.
+/// Admit one local-closure invocation through the CodeServer's exact current
+/// and old records.
 ///
-/// `candidate` is whatever the ordinary current-generation lookup produced (the
-/// caller's home module or the module-table snapshot). When it owns the closure
-/// -- the overwhelmingly common case, since a fun is normally called while its
-/// defining generation is still current -- this is a digest comparison and
-/// nothing else. Only a genuine generation mismatch pays for the code-server
-/// lookup, which is the only place DREAM's `old` generation is reachable.
+/// With a code server, raw module candidates are hints only and never enter
+/// the authority seam. The registry checks current first by logical fun
+/// identity, then checks old only when a distinct current does not own it. It
+/// mints a move-only lease while holding the same mutex that serializes purge
+/// admission, so an old call either enters before `PurgePending` or receives a
+/// wakeable retry after it.
 ///
-/// The `old` generation is consulted before `curr` because that is where a
-/// mismatched closure almost always belongs: `curr` is re-checked because the
-/// module-table snapshot the caller read can lag a load that already committed.
-///
-/// Without a code server there is no generation authority at all, so a
-/// candidate that does not own the closure can only be reported as `Unloaded`.
-/// Every such VM loads a module at most once, and synthetic modules mint
-/// closures with no digest, so this cannot reject a fun a test built by hand.
-///
-/// The candidate is taken BY VALUE and moved into the answer: every caller
-/// already owns the handle it looked up, and a redundant refcount bump and drop
-/// pair would be two atomic read-modify-writes on a per-call path. The
-/// generation-mismatch half lives in a separate `#[cold]` function so this one
-/// inlines down to the digest comparison at each call site.
+/// Without a code server, the candidate remains the explicit Direct/serverless
+/// fallback and owns no callable-generation authority. A candidate that does
+/// not own the logical fun identity is reported as `Unloaded`.
 ///
 /// # Panics
 ///
@@ -12835,54 +13419,66 @@ pub(crate) enum LocalFunGeneration {
 /// server was being mutated leaves generation bookkeeping torn, and running a
 /// fun against it is worse than stopping.
 #[inline]
-pub(crate) fn resolve_local_fun_generation(
+pub(crate) fn acquire_local_fun_generation(
     closure: &FunClosure,
     candidate: Option<Arc<DreamModule>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
 ) -> LocalFunGeneration {
+    if let Some(server) = code_server {
+        let guard = server.lock().expect("code server lock poisoned");
+        return match guard.admit_local_fun(closure) {
+            CallableGenerationAdmission::Callable(lease) => {
+                LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))
+            }
+            CallableGenerationAdmission::Pending(retry) => LocalFunGeneration::Pending(retry),
+            CallableGenerationAdmission::Unloaded => LocalFunGeneration::Unloaded,
+            CallableGenerationAdmission::NoModule => LocalFunGeneration::NoModule,
+        };
+    }
     match candidate {
         Some(module) if module.owns_local_fun(closure.new_uniq.as_deref()) => {
-            LocalFunGeneration::Callable(module)
+            LocalFunGeneration::Callable(ExecutionModuleOwner::direct(module))
         }
-        other => resolve_superseded_local_fun_generation(closure, other, code_server),
+        Some(_) => LocalFunGeneration::Unloaded,
+        None => LocalFunGeneration::NoModule,
     }
 }
 
-/// The half of [`resolve_local_fun_generation`] that runs only when the current
-/// generation did not create the closure, which happens only after a reload,
-/// delete, or purge.
-#[cold]
-fn resolve_superseded_local_fun_generation(
-    closure: &FunClosure,
-    candidate: Option<Arc<DreamModule>>,
+/// Admit one external `fun M:F/A` invocation into the module's latest current
+/// generation.
+///
+/// An external fun always calls the latest code for its module
+/// (`erts/preloaded/src/erlang.erl`'s `fun_info/1` documentation; OTP resolves
+/// it through the export entry, which the loader repoints on every load). The
+/// code server is authoritative whenever present and admits its exact current
+/// record. Raw candidate and snapshot owners are used only by the explicit
+/// Direct/serverless fallback.
+///
+/// `None` means no generation of the module is current, which leaves the
+/// caller's existing autoload or `undef` handling in charge.
+///
+/// # Panics
+///
+/// Panics when the code-server mutex is poisoned, for the same reason
+/// [`acquire_local_fun_generation`] does.
+#[inline]
+fn acquire_external_fun_generation(
+    module: &AtomIndex,
+    candidate: Arc<DreamModule>,
+    snapshot: Option<&Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
-) -> LocalFunGeneration {
-    let digest = closure.new_uniq.as_deref();
-    let Some(server) = code_server else {
-        return match candidate {
-            Some(_) => LocalFunGeneration::Unloaded,
-            None => LocalFunGeneration::NoModule,
-        };
-    };
-    // Clone the two generation handles out under a short lock: the caller may
-    // go on to autoload, which takes the same lock.
-    let (curr, old) = {
+) -> Option<ExecutionModuleOwner> {
+    if let Some(server) = code_server {
         let guard = server.lock().expect("code server lock poisoned");
-        match guard.entry(closure.module.atom()) {
-            Some(entry) => (entry.curr.clone(), entry.old.clone()),
-            None => (None, None),
-        }
-    };
-    for generation in [old.as_ref(), curr.as_ref()].into_iter().flatten() {
-        if generation.owns_local_fun(digest) {
-            return LocalFunGeneration::Callable(Arc::clone(generation));
-        }
+        return guard
+            .admit_current_module(module.atom())
+            .map(ExecutionModuleOwner::callable);
     }
-    if curr.is_some() || candidate.is_some() {
-        LocalFunGeneration::Unloaded
-    } else {
-        LocalFunGeneration::NoModule
-    }
+    let selected = snapshot
+        .and_then(|table| table.get(module))
+        .map(Arc::clone)
+        .unwrap_or(candidate);
+    Some(ExecutionModuleOwner::direct(selected))
 }
 
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
@@ -12905,14 +13501,14 @@ fn resolve_superseded_local_fun_generation(
 ///   (the caller signals autoload; if that fails, `error:undef` with the
 ///   `{M, F, Args}` top frame -- OTP semantics, verified on OTP 29)
 /// - external fun's `M:F/A` export missing -> `error:undef`
-/// - local closure whose creating generation is gone but whose module is still
-///   current -> `error:{badfun, Fun}`
+/// - local closure whose logical identity is absent from current and old while
+///   its module is current -> `error:{badfun, Fun}`
 /// - local closure whose module has no current generation -> `AutoloadNeeded`,
 ///   then `error:undef` on autoload failure, over OTP's `{Fun, Args, []}` frame
 fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
-    cur_module: &Arc<DreamModule>,
+    cur_module: &DreamModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     trace_label: &str,
 ) -> Result<Apply2Setup, Exception> {
@@ -13003,7 +13599,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // post-autoload-failure re-run -- x_regs[0] held the first argument,
     // so `apply(fun erlang:system_info/1, [process_count])` surfaced as
     // `badfun(process_count)` instead of dispatching (or raising undef).
-    let (target_module, entry_ip) = if closure.fun_label == u32::MAX {
+    let (target_owner, entry_ip) = if closure.fun_label == u32::MAX {
         // External fun (make_fun/3 form): closure.module:closure.function/arity
         // is the callable target -- look it up by name in the module table.
         // (BIF priority was checked above; reaching here means the MFA is
@@ -13021,11 +13617,29 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 eff_arity,
             });
         };
+        // An external fun runs the LATEST current generation, so the table
+        // snapshot above is only a candidate: admission re-selects through the
+        // code server whenever it is no longer current.
+        let Some(owner) = acquire_external_fun_generation(
+            &closure.module,
+            target,
+            // The candidate is the snapshot entry, so re-reading it would only
+            // refuse the same handle again.
+            None,
+            proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
+        ) else {
+            return Ok(Apply2Setup::AutoloadNeeded {
+                target_module: closure.module.clone(),
+                target_function: closure.function.clone(),
+                eff_arity,
+            });
+        };
         // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
         // functions; a private target raises undef, exactly like a remote
         // call (a LOCAL `fun secret/1` capture resolves via the lambda
         // label, not here, so it stays reachable).
-        let entry = target
+        let entry = owner
+            .module()
             .resolve_exported_function(&closure.function, eff_arity)
             .ok_or_else(|| {
                 // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
@@ -13038,15 +13652,18 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                     args_list_from_slice(&expanded),
                 )
             })?;
-        (target, entry)
+        (owner, entry)
     } else {
         // Regular closure: resolve the closure's defining module via
         // ctx.module_table (with process.module_table fallback for the
         // non-scheduler call paths). Iter 32 surface: erlang:apply/2 in
         // erlang.beam tail-calling a closure built in another module --
         // `cur_module` is the wrong instruction stream.
-        let candidate: Option<Arc<DreamModule>> = if closure.module == cur_module.name {
-            Some(Arc::clone(cur_module))
+        let code_server = proc_ctx.and_then(|ctx| ctx.code_server.as_deref());
+        let candidate: Option<Arc<DreamModule>> = if code_server.is_some() {
+            None
+        } else if closure.module == cur_module.name {
+            Some(Arc::new(cur_module.clone()))
         } else {
             proc_ctx
                 .and_then(|ctx| ctx.module_table.as_ref())
@@ -13059,17 +13676,16 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 })
                 .map(Arc::clone)
         };
-        // A local fun calls the generation that CREATED it; the current
-        // generation is only a candidate. `erl_eval` applies every fun it
-        // evaluates through here, so this arm carries the shell, `-eval`, and
-        // `erlang:apply/2` routes to the same rule the `call_fun` opcodes take.
-        let generation = resolve_local_fun_generation(
-            &closure,
-            candidate,
-            proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
-        );
-        let target_mod: Arc<DreamModule> = match generation {
-            LocalFunGeneration::Callable(module) => module,
+        // Code-server resolution checks current logical fun identity first and
+        // old only when current does not own it. `erl_eval` applies every fun
+        // through here, so shell, `-eval`, and `erlang:apply/2` share the same
+        // rule as the `call_fun` opcodes.
+        let generation = acquire_local_fun_generation(&closure, candidate, code_server);
+        let owner = match generation {
+            LocalFunGeneration::Callable(owner) => owner,
+            LocalFunGeneration::Pending(retry) => {
+                return Ok(Apply2Setup::PurgePending { retry });
+            }
             // A current generation exists but does not define this fun.
             LocalFunGeneration::Unloaded => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
@@ -13086,12 +13702,13 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 });
             }
         };
-        let entry_ip = target_mod
+        let entry_ip = owner
+            .module()
             .label_offsets
             .get(&Label(closure.fun_label))
             .copied()
             .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
-        (target_mod, entry_ip)
+        (owner, entry_ip)
     };
 
     // Lay out args + env into x_regs (the `call_fun` calling convention).
@@ -13121,7 +13738,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     }
 
     Ok(Apply2Setup::UserCall {
-        target_module,
+        target_module: target_owner,
         entry_ip,
     })
 }
@@ -14089,7 +14706,7 @@ pub fn fast_resume_scheduler_quiet() -> bool {
 /// the shared `dispatch_resolved_mfa` choke-point.
 pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     process: &'a mut ProcessImpl<P>,
-    cur_module: Arc<DreamModule>,
+    cur_module: ActiveExecutionModule,
     bif_table: &'a dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     preemptible: bool,
@@ -14109,20 +14726,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `process.dispatch_module` (resume after park) or clones the entry
     /// module (fresh entry), populates `process.module` / `bif_table` /
     /// `module_table`, and sets the dispatch-trace pid thread-local.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a callable resume needs to seed `process.module` but its
+    /// direct home module was not already installed.
     pub fn new(
         process: &'a mut ProcessImpl<P>,
         module: &DreamModule,
         bif_table: &'a dreamvm_bif_erlang::BifTable,
         proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     ) -> Self {
-        let cur_module: Arc<DreamModule> = match process.dispatch_module.take() {
-            Some(saved) => saved,
-            None => Arc::new(module.clone()),
+        let cur_module = match process.dispatch_module.take() {
+            Some(saved) => ActiveExecutionModule::new(saved),
+            None => {
+                ActiveExecutionModule::new(ExecutionModuleOwner::direct(Arc::new(module.clone())))
+            }
         };
 
-        process
-            .module
-            .get_or_insert_with(|| Arc::clone(&cur_module));
+        if process.module.is_none() {
+            let direct = cur_module
+                .owner()
+                .direct_module()
+                .expect("a callable dispatch resumes with its direct home module already seeded");
+            process.module = Some(Arc::clone(direct));
+        }
         // Fallback for the single-call / test entry points (`run_function`,
         // `call_function`) that do NOT pre-seed `process.bif_table`: deep-clone
         // the table into a fresh `Arc` so recursive BIF re-entry has a table.
@@ -14274,6 +14902,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
         let pending_hard_purge = self.has_pending_hard_purge();
+        let drain_load_binary_hard_signals = self
+            .process
+            .pending_load_binary_purge
+            .as_ref()
+            .is_some_and(|pending| {
+                matches!(
+                    pending,
+                    PendingLoadBinaryPurge::AwaitingFinal {
+                        drain_deferred_hard_signals: true,
+                        ..
+                    }
+                )
+            });
 
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some()
@@ -14328,6 +14969,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resume_ip: self.process.ip,
                 future: DebugFuture(future),
             });
+        }
+        if let Some(future) = self.finish_pending_load_binary_purge() {
+            // The validated candidate and VM-wide code-operation claim remain
+            // in the code service. This process owns only the purge handshake,
+            // so park at the already-advanced call IP while either the exact
+            // old-generation attempt or the retained operation completes.
+            self.save_dispatch_module();
+            return Err(InterpError::Trapped {
+                resume_ip: self.process.ip,
+                future: DebugFuture(future),
+            });
+        }
+        if drain_load_binary_hard_signals {
+            // Every fatal signal is deferred while this process owns the hard
+            // auto-purge scan, including external exits and the coordinator's
+            // own old-code kill. The scan is gone by this final completion
+            // slot, so carry one exact drain obligation through the private
+            // handshake and never execute post-load bytecode first.
+            let caller = self.process.pid.clone();
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                drain_signals(ctx, &caller)?;
+            }
         }
         if pending_hard_purge {
             // A hard-purge caller may have received an exit while its barrier
@@ -14599,8 +15262,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // ordinary MFA funnel before fetching an instruction. The state becomes
         // NativeInFlight before the body runs, so a trap, yield, or await cannot
         // dispatch it twice.
+        self.process.restore_direct_callable_admission();
+        self.resume_pending_callable_admission()?;
         while matches!(
-            self.process.pending_apply_fun.last().map(|p| p.execution),
+            self.process.pending_apply_fun.last().map(|p| &p.execution),
             Some(ApplyFunExecution::NativePending { .. })
         ) {
             if self.preemptible
@@ -14619,8 +15284,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.exception = Some(exc);
                     break;
                 }
-                Err(e @ InterpError::ApplyFunRequested { execution, .. }) => {
-                    if matches!(execution, ApplyFunExecution::NativePending { .. }) {
+                Err(e @ InterpError::ApplyFunRequested { .. }) => {
+                    if matches!(
+                        &e,
+                        InterpError::ApplyFunRequested {
+                            execution: ApplyFunExecution::NativePending { .. },
+                            ..
+                        }
+                    ) {
                         self.save_dispatch_module();
                     }
                     return Err(e);
@@ -14643,18 +15314,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // instead of a normal termination or sentinel return.
             self.process.terminate_on_resume = false;
             self.process.resume_via_sentinel_return = false;
+            let current_owner = self.cur_module.owner();
             let cur = &*self.cur_module;
-            let raise_res = raise_exception(self.process, cur, exc);
+            let raise_res = raise_exception(self.process, cur, current_owner, exc);
             // Emit any `exception_from` events the unwind staged before acting
             // on the verdict (the Err arm returns, so flush first).
             self.flush_pending_exception_from();
             match raise_res {
                 Ok((handler_ip, handler_mod)) => {
-                    self.cur_module = handler_mod;
+                    if let Some(handler_owner) = handler_mod {
+                        drop(self.cur_module.replace(handler_owner));
+                    }
                     self.process.ip = handler_ip;
                 }
                 Err(e) => {
-                    self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                    self.save_dispatch_module();
                     return Err(e);
                 }
             }
@@ -14708,7 +15382,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // opcode body reassigns `self.cur_module`; we detect that with a cheap
         // pointer compare and re-clone the `Arc` only on an actual switch, not
         // once per instruction.
-        let mut module_arc = Arc::clone(&self.cur_module);
+        let mut module_arc = self.cur_module.owner().dispatch_borrow();
         // STATE-RESIDENCY EXPERIMENT. The two hottest pieces of dispatch state --
         // `ip` and `fcalls` -- live behind the `self.process: &mut ProcessImpl`
         // pointer, so the compiler reloads them from `[process + off]` (a double
@@ -14753,8 +15427,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // active module (cross-module call/return, exception unwind into a
             // handler module). `Arc::ptr_eq` is a non-atomic pointer compare; the
             // `Arc::clone` (atomic increment) runs only on a real switch.
-            if !Arc::ptr_eq(&module_arc, &self.cur_module) {
-                module_arc = Arc::clone(&self.cur_module);
+            if !module_arc.same_owner(self.cur_module.owner()) {
+                module_arc = self.cur_module.owner().dispatch_borrow();
             }
             let instr = match module_arc.instructions.get(ip) {
                 Some(i) => i,
@@ -14802,7 +15476,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let caller_erl_pid = self.process.pid.clone();
                     drain_signals(ctx, &caller_erl_pid)?;
                 }
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                self.save_dispatch_module();
                 return Err(InterpError::Yielded { resume_ip: ip });
             }
 
@@ -14845,7 +15519,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // Boundary: flush so `resume_ip` is the post-GC-call ip.
                         self.process.ip = ip;
                         self.process.fcalls = fcalls;
-                        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                        self.save_dispatch_module();
                         return Err(InterpError::Yielded { resume_ip: ip });
                     }
                     let system_task = self.preemptible
@@ -14856,7 +15530,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if system_task {
                         self.process.ip = ip;
                         self.process.fcalls = fcalls;
-                        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                        self.save_dispatch_module();
                         return Err(InterpError::Yielded { resume_ip: ip });
                     }
                     // Synchronous self-exit: `exit(self(), Reason)` armed the
@@ -14899,14 +15573,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // / y_top / call_stack, so flush the live position first.
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
+                    let current_owner = self.cur_module.owner();
                     let cur = &*self.cur_module;
-                    let raise_res = raise_exception(self.process, cur, exc);
+                    let raise_res = raise_exception(self.process, cur, current_owner, exc);
                     // Emit any staged `exception_from` events before acting on
                     // the verdict (the Err arm returns, so flush first).
                     self.flush_pending_exception_from();
                     match raise_res {
                         Ok((handler_ip, handler_mod)) => {
-                            self.cur_module = handler_mod;
+                            if let Some(handler_owner) = handler_mod {
+                                drop(self.cur_module.replace(handler_owner));
+                            }
                             self.process.ip = handler_ip;
                             // Reload: the handler ip becomes the live local.
                             ip = handler_ip;
@@ -14916,7 +15593,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // Record the live cur_module so a downstream
                             // fault panic prints the right module (not a
                             // stale dispatch_module from an earlier yield).
-                            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                            self.save_dispatch_module();
                             return Err(e);
                         }
                     }
@@ -14944,7 +15621,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // set `self.process.ip` itself (cross-module resume targets).
                     // Flush only `fcalls`; leave the handler's `self.process.ip`.
                     self.process.fcalls = fcalls;
-                    self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                    self.save_dispatch_module();
                     return Err(e);
                 }
             }
@@ -15002,6 +15679,65 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         step
     }
 
+    /// Re-resolve a higher-order callback whose old-generation admission was
+    /// closed by an in-flight purge. The trap result in X0 is only a wakeup
+    /// placeholder; the original fun and arguments live in `PendingApplyFun`.
+    fn resume_pending_callable_admission(&mut self) -> Result<(), InterpError> {
+        let Some(pending) = self.process.pending_apply_fun.last_mut() else {
+            return Ok(());
+        };
+        let execution =
+            std::mem::replace(&mut pending.execution, ApplyFunExecution::NativeInFlight);
+        let ApplyFunExecution::AdmissionPending { fun_term, args } = execution else {
+            pending.execution = execution;
+            return Ok(());
+        };
+
+        self.process.settle_higher_order_callable_admission();
+        let setup =
+            self.process
+                .setup_closure_entry(&fun_term, &args, self.proc_ctx.as_deref_mut());
+        match setup {
+            Ok(Some(execution @ ApplyFunExecution::AdmissionPending { .. })) => {
+                self.process
+                    .pending_apply_fun
+                    .last_mut()
+                    .expect("the admission retry retains its continuation")
+                    .execution = execution;
+                self.save_dispatch_module();
+                Err(InterpError::CallablePurgePending {
+                    resume_ip: self.process.ip,
+                })
+            }
+            Ok(Some(execution)) => {
+                self.process
+                    .pending_apply_fun
+                    .last_mut()
+                    .expect("the admitted callback retains its continuation")
+                    .execution = execution;
+                let closure_owner = self
+                    .process
+                    .dispatch_module
+                    .take()
+                    .expect("admitted callback installed its execution owner");
+                drop(self.cur_module.replace(closure_owner));
+                Ok(())
+            }
+            Ok(None) => {
+                self.process.pending_apply_fun.pop();
+                self.process.ho_caller_modules.pop();
+                Err(InterpError::Exception(
+                    dreamvm_error::Exception::badfun_no_interner(fun_term),
+                ))
+            }
+            Err(exception) => {
+                self.process.pending_apply_fun.pop();
+                self.process.ho_caller_modules.pop();
+                Err(InterpError::Exception(exception))
+            }
+        }
+    }
+
     /// Map a terminal `DispatchStep` to the matching `Result`.
     ///
     /// `DispatchStep::Halt` is a normal process exit: maps to `Ok(term)` so the
@@ -15051,13 +15787,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// module across many yields/waits).
     #[inline]
     fn save_dispatch_module(&mut self) {
-        if !self
-            .process
-            .dispatch_module
-            .as_ref()
-            .is_some_and(|m| Arc::ptr_eq(m, &self.cur_module))
-        {
-            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        if self.process.dispatch_module.is_none() && self.cur_module.0.is_some() {
+            self.process.dispatch_module = Some(self.cur_module.take());
+        }
+    }
+
+    /// Retain the exact HO caller while a staged native callback crosses a
+    /// slot boundary.
+    ///
+    /// Native callbacks have no bytecode module owner of their own. The HO
+    /// continuation retains the caller owner, while a restricted shared handle
+    /// remains the active dispatch owner until the native prelude invokes the
+    /// staged BIF exactly once on the next slot.
+    fn retain_native_higher_order_caller(&mut self) {
+        let active_caller = self.cur_module.owner().shared_execution_handle();
+        self.process.ho_caller_modules.push(self.cur_module.take());
+        self.cur_module = ActiveExecutionModule::new(active_caller);
+        self.save_dispatch_module();
+    }
+
+    fn retain_higher_order_caller(&mut self, execution: &ApplyFunExecution) {
+        if matches!(execution, ApplyFunExecution::NativePending { .. }) {
+            self.retain_native_higher_order_caller();
+        } else {
+            self.process.ho_caller_modules.push(self.cur_module.take());
         }
     }
 
@@ -15091,6 +15844,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         cont: ApplyFunContinuation,
         execution: ApplyFunExecution,
     ) -> Result<DispatchStep, InterpError> {
+        // A purge-pending callback has not entered the closure yet, so no new
+        // sentinel exists to pop. Settle the tail caller now and let the retry
+        // push the callback sentinel only after exact admission succeeds.
+        if matches!(&execution, ApplyFunExecution::AdmissionPending { .. }) {
+            let resume_ip = match self.process.call_stack.last() {
+                Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                    APPLY_FUN_TAIL_RETURN
+                }
+                Some(_) => {
+                    let frame = self
+                        .process
+                        .call_stack
+                        .pop()
+                        .expect("checked tail caller frame");
+                    self.process.y_top = frame.caller_y_top;
+                    self.process.restore_stack_words(frame.caller_stack_words);
+                    if let Some(cm) = frame.return_module {
+                        drop(self.cur_module.replace(cm));
+                    }
+                    frame.return_ip
+                }
+                None => APPLY_FUN_TAIL_RETURN,
+            };
+            self.process.ho_caller_modules.push(self.cur_module.take());
+            return Err(InterpError::ApplyFunRequested {
+                execution,
+                resume_ip,
+                cont: Box::new(cont),
+            });
+        }
+
         let sentinel = self
             .process
             .call_stack
@@ -15116,7 +15900,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.y_top = frame.caller_y_top;
             self.process.restore_stack_words(frame.caller_stack_words);
             if let Some(cm) = frame.return_module {
-                self.cur_module = cm;
+                drop(self.cur_module.replace(cm));
             }
             frame.return_ip
         };
@@ -15126,9 +15910,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Record the caller's module so the sentinel handler can restore it
         // when the HO BIF completes (the closure may run cross-module).
-        self.process
-            .ho_caller_modules
-            .push(Arc::clone(&self.cur_module));
+        self.retain_higher_order_caller(&execution);
 
         Err(InterpError::ApplyFunRequested {
             execution,
@@ -15298,7 +16080,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     pid = self.process.pid.id(),
                     from = self.cur_module.name.atom().as_str(),
                     to_ip = frame.return_ip,
-                    to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    to_mod = frame.return_module.as_ref().map(|m| m.module().name.atom().as_str()),
                     "tail_return",
                 );
                 self.process.ip = frame.return_ip;
@@ -15307,7 +16089,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = frame.caller_y_top;
                 self.process.restore_stack_words(frame.caller_stack_words);
                 if let Some(caller_module) = frame.return_module {
-                    self.cur_module = caller_module;
+                    drop(self.cur_module.replace(caller_module));
                 }
                 Ok(DispatchStep::Continue)
             }
@@ -15508,14 +16290,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Build Args list for undefined_function(Mod, Fun, Args) before
         // mutating the call stack / current module.
         let args_list = self.args_list_for_undef(arity);
+        let caller = self
+            .cur_module
+            .replace(ExecutionModuleOwner::direct(handler_mod));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
-            return_module: Some(Arc::clone(&self.cur_module)),
+            return_module: Some(caller),
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_trace: None,
         });
-        self.cur_module = handler_mod;
         self.process.ip = ip;
         // X[0] = Module, X[1] = Function, X[2] = Args.
         self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
@@ -15590,14 +16374,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         let args_list = self.args_list_for_undef(arity);
+        let caller = self
+            .cur_module
+            .replace(ExecutionModuleOwner::direct(module));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
-            return_module: Some(Arc::clone(&self.cur_module)),
+            return_module: Some(caller),
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_trace: None,
         });
-        self.cur_module = module;
         self.process.ip = ip;
         // X[0] = Func, X[1] = Args -- arity 2, not the 3 of
         // `undefined_function/3`. The module is implicit in the callee.
@@ -15666,7 +16452,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             arity,
             DispatchOutcome::Autoload,
         );
-        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        self.save_dispatch_module();
         // Return the terminal InterpError directly rather than carrying the
         // Arc-backed module atom on `DispatchStep` (drop glue on every opcode).
         // This mirrors the other autoload sites that already signal
@@ -17056,7 +17842,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.restore_stack_words(frame.caller_stack_words);
                         self.process.ip = frame.return_ip;
                         if let Some(cm) = frame.return_module {
-                            self.cur_module = cm;
+                            drop(self.cur_module.replace(cm));
                         }
                         Err(InterpError::Trapped {
                             resume_ip: self.process.ip,
@@ -17155,7 +17941,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     format!(
                         "(ret_ip={}, ret_mod={:?})",
                         f.return_ip,
-                        f.return_module.as_ref().map(|m| m.name.atom().as_str())
+                        f.return_module
+                            .as_ref()
+                            .map(|m| m.module().name.atom().as_str())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -17246,7 +18034,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 None
             } else {
-                let module = f.return_module.as_ref().unwrap_or(&self.cur_module);
+                let module = f
+                    .return_module
+                    .as_ref()
+                    .map(ExecutionModuleOwner::module)
+                    .unwrap_or_else(|| self.cur_module.as_ref());
                 module.function_at_ip(f.return_ip).map(|fi| {
                     (
                         module.name.atom().as_str(),
@@ -17407,7 +18199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     from = self.cur_module.name.atom().as_str(),
                     from_ip = self.process.ip,
                     to_ip = frame.return_ip,
-                    to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    to_mod = frame.return_module.as_ref().map(|m| m.module().name.atom().as_str()),
                     "return",
                 );
                 self.process.ip = frame.return_ip;
@@ -17465,7 +18257,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
-                    self.cur_module = caller_module;
+                    drop(self.cur_module.replace(caller_module));
                 }
 
                 // call_memory: flush the returning callee's allocated-word delta
@@ -17764,13 +18556,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     closure_result,
                 )
             }
+            ApplyFunContinuation::SslFilterCipherSuites {
+                suites,
+                suite_idx,
+                kept,
+                filters,
+                next_filter,
+            } => dreamvm_bif_ssl::resume_ssl_filter_cipher_suites(
+                self.process,
+                self.proc_ctx.as_deref_mut(),
+                suites,
+                suite_idx,
+                kept,
+                filters,
+                next_filter,
+                closure_result,
+            ),
         };
 
         let bif_result = match bif_result {
             Ok(outcome) => outcome,
             Err(exception) => {
-                self.cur_module = Arc::clone(&caller_module);
-                self.process.dispatch_module = Some(caller_module);
+                drop(self.cur_module.replace(caller_module));
                 return Err(InterpError::Exception(exception));
             }
         };
@@ -17780,8 +18587,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // HO BIF is done: place result in X[0] and restore the caller's
                 // module (the closure may have run in a different module).
                 self.process.x_regs[0] = result;
-                self.cur_module = Arc::clone(&caller_module);
-                self.process.dispatch_module = Some(caller_module);
+                drop(self.cur_module.replace(caller_module));
                 if resume_ip == APPLY_FUN_TAIL_RETURN {
                     // The HO BIF was tail-called from a sentinel/halt frame:
                     // perform a tail return so the result propagates to the
@@ -17792,6 +18598,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(DispatchStep::Continue)
             }
             NativeOutcome::ApplyFunCall { cont, execution } => {
+                if matches!(&execution, ApplyFunExecution::AdmissionPending { .. }) {
+                    // The next callback has not entered and therefore installed
+                    // neither a sentinel nor a callee owner. Retain the HO
+                    // continuation and run the wait slot under the exact caller
+                    // generation until admission can be re-resolved.
+                    let wait_owner = caller_module.shared_execution_handle();
+                    self.process.ho_caller_modules.push(caller_module);
+                    self.process.pending_apply_fun.push(PendingApplyFun {
+                        continuation: cont,
+                        execution,
+                        resume_ip,
+                    });
+                    drop(self.cur_module.replace(wait_owner));
+                    self.save_dispatch_module();
+                    return Err(InterpError::CallablePurgePending {
+                        resume_ip: self.process.ip,
+                    });
+                }
+                if matches!(&execution, ApplyFunExecution::NativePending { .. }) {
+                    // Native callbacks have no bytecode callee owner to take
+                    // from `dispatch_module`. Preserve the exact caller in the
+                    // HO stack, keep a restricted shared caller handle active,
+                    // and cross the slot boundary so the existing native
+                    // prelude consumes this staged callback exactly once.
+                    let active_caller = caller_module.shared_execution_handle();
+                    self.process.ho_caller_modules.push(caller_module);
+                    drop(self.cur_module.replace(active_caller));
+                    self.save_dispatch_module();
+                    return Err(InterpError::ApplyFunRequested {
+                        execution,
+                        resume_ip,
+                        cont: Box::new(cont),
+                    });
+                }
                 // Next iteration: closure entry is already set up in self.process.ip
                 // (done by setup_closure_entry inside the resume hook). The
                 // caller module was popped alongside the continuation above.
@@ -17803,9 +18643,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // recorded it on `dispatch_module` but cannot touch the
                 // Dispatcher's `cur_module`). Without this, the closure's
                 // `ip` would be decoded against the previous module.
-                if let Some(closure_module) = self.process.dispatch_module.clone() {
-                    self.cur_module = closure_module;
-                }
+                let closure_module = self
+                    .process
+                    .dispatch_module
+                    .take()
+                    .expect("the next higher-order callback installed its execution owner");
+                drop(self.cur_module.replace(closure_module));
                 self.process.ho_caller_modules.push(caller_module);
                 self.process.pending_apply_fun.push(PendingApplyFun {
                     continuation: cont,
@@ -17825,8 +18668,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("HO BIF resume hooks do not emit AwaitMailbox")
             }
             NativeOutcome::Except(exc) => {
-                self.cur_module = Arc::clone(&caller_module);
-                self.process.dispatch_module = Some(caller_module);
+                drop(self.cur_module.replace(caller_module));
                 Err(InterpError::Exception(exc))
             }
         }
@@ -17866,8 +18708,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         // A local `call` lands in `cur_module` by construction, so the callee's
-        // module IS the caller's. The `Arc` clone is on the gated path only.
-        let callee_module = Arc::clone(&self.cur_module);
+        // module IS the caller's. The execution owner stays in place while the
+        // trace seam borrows its module.
+        let callee_module = self.cur_module.owner().dispatch_borrow();
         self.call_entry_trace(&callee_module, target_ip, tail_call)
     }
 
@@ -17884,7 +18727,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// frame, which is the only thing `{caller}` needs beyond that position.
     fn call_entry_trace(
         &mut self,
-        callee_module: &Arc<DreamModule>,
+        callee_module: &DreamModule,
         target_ip: usize,
         tail_call: bool,
     ) -> Option<Box<ReturnTraceMark>> {
@@ -18064,7 +18907,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } => {
                 self.process.call_stack.push(ReturnFrame {
                     return_ip,
-                    return_module: Some(return_module),
+                    return_module: Some(ExecutionModuleOwner::direct(return_module)),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
                     return_trace: None,
@@ -18179,7 +19022,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             result.as_ref().ok(),
             Some(DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. })
         ) {
-            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+            let module = self
+                .cur_module
+                .owner()
+                .direct_module()
+                .expect("native execution is admitted only for direct module owners");
+            self.process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(module)));
         }
         result
     }
@@ -18195,7 +19043,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     #[cfg(feature = "unsafe-jit")]
     fn materialize_native_recursion(&mut self, cont: NativeRecursionContinuation) {
-        self.cur_module = Arc::clone(&cont.module);
+        drop(
+            self.cur_module
+                .replace(ExecutionModuleOwner::direct(Arc::clone(&cont.module))),
+        );
         self.process.x_regs[0] = Term::int(cont.state.current_x0);
 
         let mut frames = Vec::with_capacity(1 + cont.state.cont_stack.len() / 2);
@@ -18284,7 +19135,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(DispatchStep::Continue)
             }
             NativeRecursionEntry::TailCall => {
-                let module = Arc::clone(&self.cur_module);
+                let module = self.cur_module.owner().dispatch_borrow();
                 self.op_return(&module)
             }
         }
@@ -18315,7 +19166,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(Some(DispatchStep::Continue));
         }
 
-        self.cur_module = Arc::clone(&cont.module);
+        drop(
+            self.cur_module
+                .replace(ExecutionModuleOwner::direct(Arc::clone(&cont.module))),
+        );
         let entry = cont.entry;
         let module = Arc::clone(&cont.module);
         let bif = self
@@ -18383,7 +19237,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     state,
                     sites: cont.sites,
                 });
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                let active = self
+                    .cur_module
+                    .owner()
+                    .direct_module()
+                    .expect("native recursion retains a direct module owner");
+                self.process.dispatch_module =
+                    Some(ExecutionModuleOwner::direct(Arc::clone(active)));
                 Err(self.yield_at_native_reduction_boundary(resume_ip))
             }
             LeafJitOutcome::ProcessExit { frames, result } => self
@@ -18419,14 +19279,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             return LeafJitOutcome::NotCompiled;
         }
+        // Callable generations remain interpreted in this packet. Native code
+        // has no generation binding yet, so only a proven direct owner may
+        // cross the JIT seam.
+        let Some(module) = self.cur_module.owner().direct_module().map(Arc::clone) else {
+            return LeafJitOutcome::NotCompiled;
+        };
         // Frame-reuse: run the JIT over the process's own register bank (no
         // per-call frame alloc; the hook grows it lazily iff native code runs).
-        // Clone the `cur_module` Arc so the X bank can be mutably borrowed
+        // Clone the direct module Arc so the X bank can be mutably borrowed
         // without aliasing `self.cur_module`. Resolving the callee through the
         // clone rather than through `self.cur_module` lets the name stay a
         // borrow: this runs on every non-skipped local call, and the atom clone
         // it replaces was a per-call refcount round trip for nothing.
-        let module = Arc::clone(&self.cur_module);
         let Some(func) = module.function_at_ip(target_ip) else {
             return LeafJitOutcome::NotCompiled;
         };
@@ -18503,7 +19368,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // the next slot's pick -- counted OUTSIDE the match so the outcome arms
         // (edited elsewhere) stay untouched.
         #[cfg(feature = "unsafe-jit")]
-        if JIT && !self.cur_module.jit_skip_get(target_ip) {
+        if JIT
+            && self.cur_module.owner().direct_module().is_some()
+            && !self.cur_module.jit_skip_get(target_ip)
+        {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
             if matches!(
                 &outcome,
@@ -18547,7 +19415,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let resume_ip = state.current_resume_ip;
                     self.process.ip = resume_ip;
                     self.process.native_recursion = Some(NativeRecursionContinuation {
-                        module: Arc::clone(&self.cur_module),
+                        module: Arc::clone(
+                            self.cur_module
+                                .owner()
+                                .direct_module()
+                                .expect("local native entry retains a direct owner"),
+                        ),
                         entry: NativeRecursionEntry::Call { return_ip },
                         state,
                         sites: sites.expect(
@@ -18621,11 +19494,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Runs only on the cross-module-tail path (rare), so the one `Arc::clone`
     /// it does is off the hot same-module spine.
     #[inline]
-    fn stamp_caller_return_module(&mut self) {
-        if let Some(frame) = self.process.call_stack.last_mut()
-            && frame.return_module.is_none()
+    fn enter_tail_module(&mut self, target: ExecutionModuleOwner) {
+        let caller = self.cur_module.replace(target);
+        if let Some(frame) = self.process.call_stack.iter_mut().rev().find(|frame| {
+            frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
+                && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+        }) && frame.return_module.is_none()
         {
-            frame.return_module = Some(Arc::clone(&self.cur_module));
+            frame.return_module = Some(caller);
         }
     }
 
@@ -18659,7 +19535,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // net-loss shape). `JIT` (const) folds the whole block away for the
         // hook-free monomorphization; see `op_call`.
         #[cfg(feature = "unsafe-jit")]
-        if JIT && !self.cur_module.jit_skip_get(target_ip) {
+        if JIT
+            && self.cur_module.owner().direct_module().is_some()
+            && !self.cur_module.jit_skip_get(target_ip)
+        {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
             if matches!(
                 &outcome,
@@ -18695,7 +19574,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let resume_ip = state.current_resume_ip;
                     self.process.ip = resume_ip;
                     self.process.native_recursion = Some(NativeRecursionContinuation {
-                        module: Arc::clone(&self.cur_module),
+                        module: Arc::clone(
+                            self.cur_module
+                                .owner()
+                                .direct_module()
+                                .expect("local native entry retains a direct owner"),
+                        ),
                         entry: NativeRecursionEntry::TailCall,
                         state,
                         sites: sites.expect(
@@ -18911,7 +19795,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
             if let Some((service, caller)) = submission {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-                return Some(self.bif_trap_step(service.submit(caller, operation), is_tail));
+                let future = match operation {
+                    CodeServiceOperation::LoadBinary {
+                        module,
+                        filename,
+                        binary,
+                    } => {
+                        assert!(
+                            self.process.pending_load_binary_purge.is_none(),
+                            "one process owns at most one load-binary operation"
+                        );
+                        let (control, future) =
+                            service.submit_load_binary(caller, module, filename, binary);
+                        self.process.pending_load_binary_purge =
+                            Some(PendingLoadBinaryPurge::Initial(control));
+                        future
+                    }
+                    operation => service.submit(caller, operation),
+                };
+                return Some(self.bif_trap_step(future, is_tail));
             }
         }
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
@@ -19148,74 +20050,68 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         return_shape: dreamvm_process::PurgeReturnShape,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        use dreamvm_process::PurgeReturnShape;
+        let module_term = self.process.x_regs[0].clone();
+        let purpose = dreamvm_process::PendingPurgePurpose::Return(return_shape);
+        match self.begin_purge_orchestration(module_term, is_hard, purpose)? {
+            PurgeStart::NoOldGeneration => {
+                let value = if is_hard {
+                    Self::hard_purge_result(return_shape, false, false)
+                } else {
+                    Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"))
+                };
+                Some(self.finish_intercept_value(value, is_tail))
+            }
+            PurgeStart::Busy => Some(self.finish_intercept_value(
+                Self::hard_purge_result(return_shape, true, false),
+                is_tail,
+            )),
+            PurgeStart::ExistingPurge(_) => Some(self.finish_intercept_value(
+                Self::hard_purge_result(return_shape, true, false),
+                is_tail,
+            )),
+            PurgeStart::Trapped(future) => Some(self.bif_trap_step(future, is_tail)),
+        }
+    }
+
+    fn begin_purge_orchestration(
+        &mut self,
+        module_term: Term,
+        is_hard: bool,
+        purpose: dreamvm_process::PendingPurgePurpose,
+    ) -> Option<PurgeStart> {
         use dreamvm_resources::cross_sched::IntrospectReply;
 
-        let atom = |s: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
-        };
-        // `erts_code_purger:purge/1` reports `{WasOld :: boolean(), DidKill ::
-        // boolean()}`; `code:purge/1` reports a bare `boolean()`. Build the
-        // shape-appropriate result from the two booleans the scan resolves.
-        let shaped = move |was_old: bool, did_kill: bool| -> Term {
-            let b = |v: bool| {
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(if v { b"true" } else { b"false" })
-                        .expect("static atom is valid"),
-                )
-            };
-            match return_shape {
-                PurgeReturnShape::Boolean => b(did_kill),
-                PurgeReturnShape::HardPurgeTuple => Term::tuple(vec![b(was_old), b(did_kill)]),
-            }
-        };
-
-        // Pass 2 (collect verdicts + act) does NOT run here. It is driven at slot
-        // entry by `finish_pending_purge_scan`, once the trap future has gated the
-        // resume on every cross-process reply cell being delivered. Driving pass 2
-        // from the slot-entry finisher -- rather than re-dispatching THIS call
-        // instruction -- is what makes it robust across dispatch sites: a
-        // `code:purge/1` reached via `erlang:apply/3` (erl_eval / the shell)
-        // resumes at the apply trampoline's continuation, not this call site, so a
-        // re-dispatch would never re-enter the orchestrator, skip pass 2, and wedge
-        // the VM with `code:purge/1` never returning.
-
-        // Pass 1: validate the module argument and the code server.
-        let module_term = self.process.x_regs[0].clone();
-        let ReprView::Atom(name_idx) = module_term.view() else {
-            // Non-atom argument: fall through to the legacy path, which returns
-            // OTP's `badarg`.
+        let ReprView::Atom(module) = module_term.view() else {
             return None;
         };
-        let module = name_idx.clone();
+        let module = module.clone();
         let module_name = module.atom().clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
-        let Some(server_arc) = ctx.code_server.clone() else {
-            return None; // no code server wired -> legacy path
-        };
-
-        // Is there an old generation to scan for? If not, answer synchronously
-        // (OTP "nothing to purge").
-        let has_old = {
-            let guard = server_arc.lock().expect("code server lock poisoned");
-            guard.entry(&module_name).is_some_and(|e| e.old.is_some())
-        };
-        if !has_old {
-            // Nothing to purge. Hard purge: no kill, no old gen -> `false`
-            // (`{false, false}` for the tuple shape). Soft purge: succeeds
-            // vacuously -> `true`.
-            let value = if is_hard {
-                shaped(false, false)
-            } else {
-                atom("true")
-            };
-            return Some(self.finish_intercept_value(value, is_tail));
+        let server_arc = ctx.code_server.clone()?;
+        if self.process.callable_purge_token.is_some() {
+            return Some(PurgeStart::Busy);
         }
+        let prepared = {
+            let mut guard = server_arc.lock().expect("code server lock poisoned");
+            guard.prepare_old_callable_purge(&module_name)
+        };
+        let token = match prepared {
+            PrepareCallablePurge::NoOldGeneration => {
+                return Some(PurgeStart::NoOldGeneration);
+            }
+            PrepareCallablePurge::AlreadyPending(retry)
+            | PrepareCallablePurge::AlreadyKilling(retry)
+                if purpose == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary =>
+            {
+                return Some(PurgeStart::ExistingPurge(retry));
+            }
+            PrepareCallablePurge::AlreadyPending(_)
+            | PrepareCallablePurge::AlreadyKilling(_)
+            | PrepareCallablePurge::AttemptIdentityExhausted => return Some(PurgeStart::Busy),
+            PrepareCallablePurge::Prepared(token) => token,
+        };
+        self.process.callable_purge_token = Some(token);
 
-        // Fan out a `CheckProcessCode` scan to every OTHER live process; the
-        // calling process scans its own frames in-hand at collect time. Each
-        // request carries the module-name atom; the target's serve point
-        // resolves the old-instance Arc and runs the `is_CP` frame scan.
         let self_erl = self.process.pid.clone();
         let requester = self.process.pid.clone();
         let candidate_pids: Vec<dreamvm_term::Pid> = ctx
@@ -19224,8 +20120,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .into_iter()
             .filter(|pid| pid != &requester)
             .collect();
-
-        let mut replies: Vec<(dreamvm_term::Pid, IntrospectReply)> = Vec::new();
+        let mut replies = Vec::new();
         for pid in candidate_pids {
             let reply = IntrospectReply::new();
             let req_ref = ctx.services.mint_ref();
@@ -19241,36 +20136,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        // Record the in-flight scan on this process so pass 2 can read the
-        // verdicts, and build the trap future that resolves once every cell is
-        // filled. With no other candidates the future resolves immediately
-        // (self-only scan) at the next poll.
         let poll_cells: Vec<IntrospectReply> = replies.iter().map(|(_, r)| r.clone()).collect();
-        ctx.resident_ops.install_pending_purge_scan(
+        let installed = ctx.resident_ops.install_pending_purge_scan(
             &self_erl,
             dreamvm_process::PendingPurgeScan {
                 module,
                 is_hard,
-                return_shape,
+                purpose,
                 had_old: true,
                 replies,
                 completion: None,
             },
         );
-
-        // The trap future polls the snapshot reply cells WITHOUT consuming them
-        // (peek via clone-and-restore is not available; instead each candidate's
-        // serve point fills its own distinct cell exactly once, and pass 2 is
-        // the sole reader). The future returns Pending until all cells are
-        // filled, then `ok` -- pass 2 reads the verdicts from
-        // `pending_purge_scan`.
-        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+        if !installed {
+            self.process.callable_purge_token.take();
+            return Some(PurgeStart::Busy);
+        }
+        let future = Box::pin(async move {
             std::future::poll_fn(move |_cx| {
                 if poll_cells.iter().all(IntrospectReply::is_delivered) {
-                    // The resolved value is a placeholder: pass 2 reads the real
-                    // verdicts from `pending_purge_scan`, not from `x_regs[0]`.
                     std::task::Poll::Ready(Ok(Term::atom(
-                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
+                        erly_symbols::Atom::from_utf8(b"ok").expect("static atom"),
                     )))
                 } else {
                     std::task::Poll::Pending
@@ -19278,19 +20164,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })
             .await
         });
-
-        // Trap via the canonical trapping-BIF convention (`bif_trap_step`): the
-        // future gates the resume on every reply cell being delivered, then the
-        // process resumes at the POST-call IP. That IP is correct for a direct
-        // `call_ext` AND for `erlang:apply/3` (erl_eval / the shell), whose call
-        // site is the apply trampoline -- the same convention every other trapping
-        // BIF uses. The slot-entry finisher (`finish_pending_purge_scan`) then
-        // collects the verdicts and writes the result to X[0], exactly as a
-        // trapping BIF delivers its result. (The previous "resume_ip =
-        // self.process.ip, re-dispatch this call" convention only held for
-        // `call_ext` and silently skipped pass 2 on the apply path, hanging the
-        // VM -- e.g. `code:delete` then `code:purge` from the shell.)
-        Some(self.bif_trap_step(trap_future, is_tail))
+        Some(PurgeStart::Trapped(future))
     }
 
     /// Collect the per-process verdicts and advance the purge lifecycle.
@@ -19320,7 +20194,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
             // answer rather than panic on user-facing infrastructure.
-            None => return Ok(atom("false")),
+            None => {
+                self.abort_callable_purge_token(None);
+                return Ok(atom("false"));
+            }
         };
         // Resolve the old-instance Arc once for the self scan.
         let server_arc = self
@@ -19333,25 +20210,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // at fan-out time.
         let name = scan.module.atom().clone();
 
+        // The resident CPC snapshot and the process-owned terminal token are
+        // parallel suspension state. Validate their exact module, server,
+        // generation, attempt, and control identity before consuming any CPC
+        // reply. A stale or mismatched scan must not act on another attempt.
+        let scan_is_current = if scan.is_hard && scan.completion.is_some() {
+            self.callable_purge_killing_is_current(&name, server_arc.as_ref())
+        } else {
+            self.callable_purge_scan_is_current(&name, server_arc.as_ref())
+        };
+        if !scan_is_current {
+            self.abort_callable_purge_token(server_arc.as_ref());
+            return self.failed_purge_scan_result(&scan);
+        }
+
         // A hard purge re-enters this finisher after each bounded kill batch.
         // CPC verdicts were consumed only on the first entry; subsequent entries
         // advance the retained lifecycle state until every victim is reaped.
         if scan.is_hard && scan.completion.is_some() {
-            return self.advance_hard_purge_completion(scan, server_arc, name);
+            return self.advance_hard_purge_completion(scan, server_arc);
         }
 
-        let old_arc = match &server_arc {
+        let old_scan = match &server_arc {
             Some(server) => {
                 let guard = server.lock().expect("code server lock poisoned");
-                guard.entry(&name).and_then(|e| e.old.clone())
+                guard.old_code_scan_identity(&name)
             }
             None => None,
         };
 
         // Does the CALLING process itself hold a live old frame? (OTP includes
         // the caller; its frames are in hand here.)
-        let self_in_old = if let Some(old) = old_arc.as_ref() {
-            let scan = scan_process_code(self.process, &self.cur_module, old);
+        let self_in_old = if let Some(old) = old_scan.as_ref() {
+            let scan = scan_process_code(
+                self.process,
+                self.cur_module.owner().references_scan_identity(old),
+                old,
+            );
             self.process.charge_raw_reductions(scan.reductions);
             scan.has_live_frame
         } else {
@@ -19377,6 +20272,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let any_in_old = self_in_old || !pids_in_old.is_empty();
 
         if scan.is_hard {
+            if !self.claim_hard_callable_purge(&name, server_arc.as_ref()) {
+                self.abort_callable_purge_token(server_arc.as_ref());
+                return self.failed_purge_scan_result(&scan);
+            }
             // OTP caps monitored hard-purge kills at ten. Retain the caller's
             // orchestration state and let `advance_hard_purge_completion` route
             // one bounded batch at a time, trapping until every pid in that
@@ -19391,18 +20290,120 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 kill_self: self_in_old,
                 did_kill,
             });
-            self.advance_hard_purge_completion(scan, server_arc, name)
+            self.advance_hard_purge_completion(scan, server_arc)
         } else {
             // Soft purge: refuse (`false`) iff any process holds a live old
             // frame; otherwise remove the old generation and return `true`.
             if any_in_old {
+                self.abort_callable_purge_token(server_arc.as_ref());
                 Ok(atom("false"))
             } else {
-                if let Some(server) = &server_arc {
-                    let mut guard = server.lock().expect("code server lock poisoned");
-                    guard.remove_old(&name);
+                let completed = self.complete_callable_purge_token(server_arc.as_ref());
+                Ok(atom(if completed { "true" } else { "false" }))
+            }
+        }
+    }
+
+    fn abort_callable_purge_token(
+        &mut self,
+        server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) {
+        let Some(token) = self.process.callable_purge_token.take() else {
+            return;
+        };
+        let Some(server) = server else {
+            drop(token);
+            return;
+        };
+        let mut guard = server.lock().expect("code server lock poisoned");
+        let _ = guard.abort_old_callable_purge(token);
+    }
+
+    fn complete_callable_purge_token(
+        &mut self,
+        server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) -> bool {
+        let Some(token) = self.process.callable_purge_token.take() else {
+            return false;
+        };
+        let Some(server) = server else {
+            drop(token);
+            return false;
+        };
+        let mut guard = server.lock().expect("code server lock poisoned");
+        guard.complete_old_callable_purge(token).is_ok()
+    }
+
+    fn callable_purge_scan_is_current(
+        &self,
+        module: &erly_symbols::Atom,
+        server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) -> bool {
+        let Some(token) = self.process.callable_purge_token.as_ref() else {
+            return false;
+        };
+        if !token.matches_module(module) {
+            return false;
+        }
+        let Some(server) = server else {
+            return false;
+        };
+        let guard = server.lock().expect("code server lock poisoned");
+        guard.validate_pending_callable_purge(token).is_ok()
+    }
+
+    fn claim_hard_callable_purge(
+        &self,
+        module: &erly_symbols::Atom,
+        server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) -> bool {
+        let Some(token) = self.process.callable_purge_token.as_ref() else {
+            return false;
+        };
+        if !token.matches_module(module) {
+            return false;
+        }
+        let Some(server) = server else {
+            return false;
+        };
+        let mut guard = server.lock().expect("code server lock poisoned");
+        guard.claim_hard_callable_purge(token).is_ok()
+    }
+
+    fn callable_purge_killing_is_current(
+        &self,
+        module: &erly_symbols::Atom,
+        server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) -> bool {
+        let Some(token) = self.process.callable_purge_token.as_ref() else {
+            return false;
+        };
+        if !token.matches_module(module) {
+            return false;
+        }
+        let Some(server) = server else {
+            return false;
+        };
+        let guard = server.lock().expect("code server lock poisoned");
+        guard.validate_killing_callable_purge(token).is_ok()
+    }
+
+    fn failed_purge_scan_result(
+        &mut self,
+        scan: &dreamvm_process::PendingPurgeScan,
+    ) -> Result<Term, dreamvm_process::TrapFuture> {
+        match scan.purpose {
+            dreamvm_process::PendingPurgePurpose::Return(return_shape) => {
+                if scan.is_hard {
+                    Ok(Self::hard_purge_result(return_shape, scan.had_old, false))
+                } else {
+                    Ok(Term::atom(
+                        erly_symbols::Atom::from_utf8(b"false").expect("false is a valid atom"),
+                    ))
                 }
-                Ok(atom("true"))
+            }
+            dreamvm_process::PendingPurgePurpose::ResumeLoadBinary => {
+                Err(self.settle_load_binary_purge(false, scan.is_hard))
             }
         }
     }
@@ -19418,9 +20419,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         mut scan: dreamvm_process::PendingPurgeScan,
         server_arc: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
-        name: erly_symbols::Atom,
     ) -> Result<Term, dreamvm_process::TrapFuture> {
         const MAX_OUTSTANDING_KILLS: usize = 10;
+
+        let name = scan.module.atom().clone();
+        if !self.callable_purge_killing_is_current(&name, server_arc.as_ref()) {
+            self.abort_callable_purge_token(server_arc.as_ref());
+            return self.failed_purge_scan_result(&scan);
+        }
 
         let self_erl = self.process.pid.clone();
         let exit_watch = self
@@ -19481,8 +20487,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // The coordinator cannot wait for its own DOWN. Queue its untrappable
         // kill only after all other victims are gone, then complete the registry
-        // mutation in this same slot. The process retains its task/module Arc
-        // until exit cleanup, so removing the registry's old slot is memory-safe.
+        // mutation in this same slot. The process retains its exact structural
+        // execution owner and callable-generation lease until exit cleanup, so
+        // removing the registry's old slot is memory-safe.
         if completion.kill_self
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
@@ -19490,15 +20497,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .kill_old_code_holders(std::slice::from_ref(&self_erl));
             ctx.signal_wakeups.push(self.process.pid.clone());
         }
-        if let Some(server) = &server_arc {
-            let mut guard = server.lock().expect("code server lock poisoned");
-            guard.remove_old(&name);
+        let completed = self.complete_callable_purge_token(server_arc.as_ref());
+        match scan.purpose {
+            dreamvm_process::PendingPurgePurpose::Return(return_shape) => {
+                Ok(Self::hard_purge_result(
+                    return_shape,
+                    scan.had_old,
+                    completion.did_kill && completed,
+                ))
+            }
+            dreamvm_process::PendingPurgePurpose::ResumeLoadBinary => {
+                Err(self.settle_load_binary_purge(completed, true))
+            }
         }
-        Ok(Self::hard_purge_result(
-            scan.return_shape,
-            scan.had_old,
-            completion.did_kill,
-        ))
     }
 
     fn hard_purge_result(
@@ -19537,6 +20548,109 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(future) => Some(future),
         }
+    }
+
+    /// Consume the private load-binary marker or final retained-operation
+    /// completion before BEAM bytecode can observe either intermediate state.
+    fn finish_pending_load_binary_purge(&mut self) -> Option<dreamvm_process::TrapFuture> {
+        let pending = self.process.pending_load_binary_purge.take()?;
+        match pending {
+            PendingLoadBinaryPurge::AwaitingFinal { control, .. } => {
+                // Trap completion has already installed the retained code
+                // operation's final value or exception. Dropping the client
+                // after Continue cannot cancel publication.
+                drop(control);
+                None
+            }
+            PendingLoadBinaryPurge::Initial(control) => {
+                if control.final_delivered() {
+                    drop(control);
+                    return None;
+                }
+                if control.independently_waiting() {
+                    let future = control.service_owned_existing_purge_future();
+                    self.process.pending_load_binary_purge =
+                        Some(PendingLoadBinaryPurge::Initial(control));
+                    return Some(future);
+                }
+                if control.continued() {
+                    self.process.pending_load_binary_purge =
+                        Some(PendingLoadBinaryPurge::Initial(control));
+                    return Some(self.settle_load_binary_purge(true, false));
+                }
+                if !control.needs_purge() {
+                    // The service completed without requesting a purge. Its
+                    // ordinary trap result or exception is already installed.
+                    drop(control);
+                    return None;
+                }
+
+                let module = Term::atom(control.module().clone());
+                self.process.pending_load_binary_purge =
+                    Some(PendingLoadBinaryPurge::Initial(control));
+                match self.begin_purge_orchestration(
+                    module,
+                    true,
+                    dreamvm_process::PendingPurgePurpose::ResumeLoadBinary,
+                ) {
+                    Some(PurgeStart::NoOldGeneration) => {
+                        Some(self.settle_load_binary_purge(true, false))
+                    }
+                    Some(PurgeStart::ExistingPurge(retry)) => {
+                        let pending = self
+                            .process
+                            .pending_load_binary_purge
+                            .take()
+                            .expect("existing hard purge retains load-binary client");
+                        let PendingLoadBinaryPurge::Initial(control) = pending else {
+                            unreachable!("only an initial handshake observes hard purge")
+                        };
+                        assert!(
+                            control.wait_for_existing_purge(retry),
+                            "existing exact purge takes terminal ownership once"
+                        );
+                        let future = control.service_owned_existing_purge_future();
+                        self.process.pending_load_binary_purge =
+                            Some(PendingLoadBinaryPurge::Initial(control));
+                        Some(future)
+                    }
+                    Some(PurgeStart::Trapped(future)) => Some(future),
+                    Some(PurgeStart::Busy) | None => {
+                        Some(self.settle_load_binary_purge(false, false))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settle one retained load-binary operation and wait for its final result.
+    fn settle_load_binary_purge(
+        &mut self,
+        continue_after_purge: bool,
+        drain_deferred_hard_signals: bool,
+    ) -> dreamvm_process::TrapFuture {
+        let pending = self
+            .process
+            .pending_load_binary_purge
+            .take()
+            .expect("load-binary purge settlement retains its client");
+        let PendingLoadBinaryPurge::Initial(control) = pending else {
+            unreachable!("only an initial load-binary handshake can settle purge")
+        };
+        if continue_after_purge {
+            assert!(
+                control.continued() || control.continue_after_purge(),
+                "completed hard purge authorizes retained load publication once"
+            );
+        } else {
+            let _ = control.abort();
+        }
+        let future = control.completion_future();
+        self.process.pending_load_binary_purge = Some(PendingLoadBinaryPurge::AwaitingFinal {
+            control,
+            drain_deferred_hard_signals,
+        });
+        future
     }
 
     /// Try the `init:*` intercept (iter 18). DREAM has no init process so the
@@ -20440,7 +21554,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 self.process.y_top = frame.caller_y_top;
                                 self.process.restore_stack_words(frame.caller_stack_words);
                                 if let Some(cm) = frame.return_module {
-                                    self.cur_module = cm;
+                                    drop(self.cur_module.replace(cm));
                                 }
                                 frame.return_ip
                             }
@@ -20952,6 +22066,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     pid: &caller_pid,
                     current_slot_reductions,
                     direct_module: Some(caller_module),
+                    callable_purge_token: Some(&mut self.process.callable_purge_token),
                     timeslice: Some(&mut load_timeslice),
                 },
             )
@@ -22241,7 +23356,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.y_top = frame.caller_y_top;
                             self.process.restore_stack_words(frame.caller_stack_words);
                             if let Some(cm) = frame.return_module {
-                                self.cur_module = cm;
+                                drop(self.cur_module.replace(cm));
                             }
                             frame.return_ip
                         }
@@ -22586,9 +23701,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             eff_arity,
                         );
                         if !is_tail {
+                            let caller = self
+                                .cur_module
+                                .replace(ExecutionModuleOwner::direct(target_mod));
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
-                                return_module: Some(Arc::clone(&self.cur_module)),
+                                return_module: Some(caller),
                                 caller_y_top: self.process.y_top,
                                 caller_stack_words: self.process.stack_words,
                                 return_trace: None,
@@ -22598,9 +23716,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // the current module onto the top frame (C16) before the
                             // swap so a `None` frame from a local `call` restores the
                             // right module on the eventual return.
-                            self.stamp_caller_return_module();
+                            self.enter_tail_module(ExecutionModuleOwner::direct(target_mod));
                         }
-                        self.cur_module = target_mod;
                         self.process.ip = entry_ip;
                         true
                     } else {
@@ -22740,15 +23857,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // be counted here too. The MFA is read back off the resolved
                 // target (`prepare_apply2_dispatch` already emitted trace_dispatch
                 // but kept no MFA fields on UserCall).
-                if let Some(fi) = target_module.function_at_ip(entry_ip) {
-                    let mod_name = target_module.name.atom().as_str().to_owned();
+                if let Some(fi) = target_module.module().function_at_ip(entry_ip) {
+                    let mod_name = target_module.module().name.atom().as_str().to_owned();
                     let fun_name = fi.name.atom().as_str().to_owned();
                     self.count_dynamic_call_entry(&mod_name, &fun_name, fi.arity);
                 }
                 if !is_tail {
+                    let caller = self.cur_module.replace(target_module);
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
+                        return_module: Some(caller),
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
                         return_trace: None,
@@ -22758,11 +23876,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // current module onto the top frame (C16) before the swap so
                     // a `None` frame from a local `call` restores the right
                     // module on the eventual return.
-                    self.stamp_caller_return_module();
+                    self.enter_tail_module(target_module);
                 }
-                self.cur_module = target_module;
                 self.process.ip = entry_ip;
                 Some(Ok(DispatchStep::Continue))
+            }
+            Ok(Apply2Setup::PurgePending { retry }) => {
+                self.process.park_direct_callable_admission(retry);
+                self.save_dispatch_module();
+                Some(Err(InterpError::CallablePurgePending {
+                    resume_ip: self.process.ip,
+                }))
             }
             Ok(Apply2Setup::BifResult { value }) => {
                 match value {
@@ -23270,7 +24394,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `ctx.resident_ops` mutable reborrow the `KeyList` layer-6 dispatch needs.
     fn serve_check_process_code(
         process: &ProcessImpl<P>,
-        cur_module: &Arc<DreamModule>,
+        cur_module: &ActiveExecutionModule,
         module: &Term,
         code_server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> (Term, u32) {
@@ -23285,17 +24409,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(server) = code_server else {
             return (false_atom(), process_code_lookup_reductions());
         };
-        // Resolve the OLD-instance Arc under a short lock. A clone (refcount
-        // bump) releases the lock before the scan walks this process's frames.
+        // Resolve a move-only OLD-instance scan identity under a short lock.
+        // It retains lifetime without exposing raw module ownership.
         let old = {
             let guard = server.lock().expect("code server lock poisoned");
-            guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
+            guard.old_code_scan_identity(name_idx.atom())
         };
         let Some(old) = old else {
             // No old generation -> no old frames possible.
             return (false_atom(), process_code_lookup_reductions());
         };
-        let scan = scan_process_code(process, cur_module, &old);
+        let scan = scan_process_code(
+            process,
+            cur_module.owner().references_scan_identity(&old),
+            &old,
+        );
         if scan.has_live_frame {
             (true_atom(), scan.reductions)
         } else {
@@ -23694,7 +24822,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // No OLD generation -> no process can reference it (OTP `!old.code_hdr`).
         let old = {
             let guard = server_arc.lock().expect("code server lock poisoned");
-            guard.entry(&module_atom).and_then(|e| e.old.clone())
+            guard.old_code_scan_identity(&module_atom)
         };
         let Some(old) = old else {
             self.process
@@ -23704,7 +24832,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Self: the caller's frames are in hand -- serve synchronously.
         if target == self.process.pid {
-            let scan = scan_process_code(self.process, &self.cur_module, &old);
+            let scan = scan_process_code(
+                self.process,
+                self.cur_module.owner().references_scan_identity(&old),
+                &old,
+            );
             self.process.charge_raw_reductions(scan.reductions);
             let verdict = if scan.has_live_frame {
                 true_atom()
@@ -24505,14 +25637,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // push a cross-module return frame, switch `cur_module` to
         // `error_handler`, and lay out
         // breakpoint(Module, Func, Args) = X0..X2.
+        let caller = self
+            .cur_module
+            .replace(ExecutionModuleOwner::direct(handler_mod));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
-            return_module: Some(Arc::clone(&self.cur_module)),
+            return_module: Some(caller),
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_trace: None,
         });
-        self.cur_module = handler_mod;
         self.process.ip = entry_ip;
         self.process.x_regs[0] = Term::atom(target_module);
         self.process.x_regs[1] = Term::atom(target_function);
@@ -25345,24 +26479,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .and_then(|t| t.lookup(module_name, func_name, arity))
             {
                 // Fallback 2c: higher-order ssl BIF (ssl:filter_cipher_suites/2).
-                // Synchronous apply_fun dispatch -- no NativeOutcome / trap.
+                // Route each user filter through the same resumable callback
+                // protocol as lists, maps, and ETS.
+                let outer_resume_ip = self.process.ip + 1;
                 let args: Vec<Term> = (0..arg_count)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
                 let table: &SslHoBifTable = ctx.ssl_ho_bif_table.expect("lookup matched");
                 let result =
                     table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                let value = match result {
-                    Ok(value) => value,
-                    Err(exc) => return Handled(Err(InterpError::Exception(exc))),
-                };
-                if ctx.halt_caller {
-                    ctx.halt_caller = false;
-                    return Handled(Ok(DispatchStep::HaltCaller));
-                }
-                // Drop the ctx borrow before the IP-advance (`&mut self`).
-                self.process.x_regs[0] = value;
-                return Handled(self.advance_after_intercept(is_tail));
+                return Handled(self.finish_ho_bif_step(
+                    result,
+                    is_tail,
+                    outer_resume_ip,
+                    (module_name, func_name, &args),
+                ));
             } else if module_name == "ets" {
                 // Fallback 2d: ETS BIF table (A5; ets:new, ets:insert, ...).
                 let ets_idx = ctx.ets_bif_table.and_then(|t| t.lookup(func_name, arity));
@@ -25758,7 +26889,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             args: (0..arg_count)
                 .map(|i| self.process.x_regs[i].clone())
                 .collect(),
-            caller_module: Arc::clone(&self.cur_module),
+            caller_module: self.cur_module.owner().dispatch_borrow(),
             caller_ip: self.process.ip,
             tail_call,
             entered_us: dreamvm_bif_erlang::trace::call_time_now_if_active(),
@@ -26086,7 +27217,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.restore_stack_words(frame.caller_stack_words);
                 self.process.ip = frame.return_ip;
                 if let Some(cm) = frame.return_module {
-                    self.cur_module = cm;
+                    drop(self.cur_module.replace(cm));
                 }
                 Err(InterpError::Trapped {
                     resume_ip: self.process.ip,
@@ -26127,7 +27258,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.restore_stack_words(frame.caller_stack_words);
                     self.process.ip = frame.return_ip;
                     if let Some(cm) = frame.return_module {
-                        self.cur_module = cm;
+                        drop(self.cur_module.replace(cm));
                     }
                 }
                 None if self.process.pending_apply_fun.is_empty() => {
@@ -26198,6 +27329,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         if !is_tail {
+            self.retain_higher_order_caller(&execution);
             return Err(InterpError::ApplyFunRequested {
                 execution,
                 resume_ip: self.process.ip + 1,
@@ -26236,7 +27368,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.restore_stack_words(frame.caller_stack_words);
                 self.process.ip = frame.return_ip;
                 if let Some(cm) = frame.return_module {
-                    self.cur_module = cm;
+                    drop(self.cur_module.replace(cm));
                 }
                 Err(InterpError::AwaitingMailbox {
                     resume_ip: self.process.ip,
@@ -26339,9 +27471,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 // Preserve the caller's module for restore on completion (the
                 // closure may run cross-module).
-                self.process
-                    .ho_caller_modules
-                    .push(Arc::clone(&self.cur_module));
+                self.retain_higher_order_caller(&execution);
                 Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: outer_resume_ip,
@@ -26524,6 +27654,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ext_callsite_ip = self.process.ip;
         #[cfg(feature = "unsafe-jit")]
         if JIT
+            && self.cur_module.owner().direct_module().is_some()
             && !self.cur_module.jit_skip_get(ext_callsite_ip)
             && let Some(target_mod) = self
                 .proc_ctx
@@ -26564,9 +27695,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // outermost activation returns to `ip+1` in the ORIGINAL
                     // module; switch `cur_module` to the target so the resume ips
                     // (target-module-level) resolve, then reconstruct.
-                    let return_module = Arc::clone(&self.cur_module);
+                    let return_module = Arc::clone(
+                        self.cur_module
+                            .owner()
+                            .direct_module()
+                            .expect("cross-module native entry has a direct caller"),
+                    );
                     let return_ip = self.process.ip + 1;
-                    self.cur_module = Arc::clone(&target_mod);
+                    drop(
+                        self.cur_module
+                            .replace(ExecutionModuleOwner::direct(Arc::clone(&target_mod))),
+                    );
                     return self.reconstruct_unwind_and_resume(
                         frames,
                         UnwindEntry::CallExt {
@@ -26576,9 +27715,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
                 LeafJitOutcome::ProcessExit { frames, result } => {
-                    let return_module = Arc::clone(&self.cur_module);
+                    let return_module = Arc::clone(
+                        self.cur_module
+                            .owner()
+                            .direct_module()
+                            .expect("cross-module native entry has a direct caller"),
+                    );
                     let return_ip = self.process.ip + 1;
-                    self.cur_module = Arc::clone(&target_mod);
+                    drop(
+                        self.cur_module
+                            .replace(ExecutionModuleOwner::direct(Arc::clone(&target_mod))),
+                    );
                     return self.reconstruct_process_jit_exit(
                         frames,
                         UnwindEntry::CallExt {
@@ -26713,14 +27860,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // op_call_ext (covers BIF + user-module + intercept
                 // paths symmetrically).
                 // Push cross-module return frame.
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::direct(target_mod));
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
-                    return_module: Some(Arc::clone(&self.cur_module)),
+                    return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
                     return_trace: return_trace_mark,
                 });
-                self.cur_module = target_mod;
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -26835,14 +27984,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::UserModule,
                 );
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::direct(target_mod));
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
-                    return_module: Some(Arc::clone(&self.cur_module)),
+                    return_module: Some(caller),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
                     return_trace: None,
                 });
-                self.cur_module = target_mod;
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -27062,13 +28213,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (optional) tail-trace frame push so the stamp
                 // repairs the REAL caller frame, not the
                 // synthetic trace frame.
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::direct(target_mod));
                 if let Some(frame) = self.process.call_stack.last_mut()
                     && frame.return_module.is_none()
                 {
-                    frame.return_module = Some(Arc::clone(&self.cur_module));
+                    frame.return_module = Some(caller);
                 }
                 self.push_tail_trace_return_frame(return_trace_mark);
-                self.cur_module = target_mod;
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -27148,8 +28301,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (C16) before the swap so a `None` frame
                 // pushed by a local `call` restores the
                 // right module on the eventual return.
-                self.stamp_caller_return_module();
-                self.cur_module = target_mod;
+                self.enter_tail_module(ExecutionModuleOwner::direct(target_mod));
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -29716,7 +30868,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
         // if it was parked inside a cross-module callee.
-        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        self.save_dispatch_module();
         self.alias_trace_receive_event("rcv-park", resume_ip);
         Ok(DispatchStep::Wait { resume_ip })
     }
@@ -30167,14 +31319,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
 
             let resume_ip = resolve_label(&self.cur_module, *start)?;
-            // Save self.cur_module for cross-module resume correctness on both
-            // the message-arrival and timer-fire wakeup paths.
-            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-
             match timeout_ms {
                 // infinity: park forever, no timer (identical to `wait`).
                 None => {
                     self.alias_trace_receive_event("rcv-park", resume_ip);
+                    // Preserve the exact active owner for cross-module resume.
+                    self.save_dispatch_module();
                     return Ok(DispatchStep::Wait { resume_ip });
                 }
                 // Zero: do not park; run the `after` clause immediately by
@@ -30196,9 +31346,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                     if already_armed {
                         self.alias_trace_receive_event("rcv-park", resume_ip);
+                        self.save_dispatch_module();
                         return Ok(DispatchStep::Wait { resume_ip });
                     }
                     self.alias_trace_receive_event("rcv-parkT", resume_ip);
+                    self.save_dispatch_module();
                     return Ok(DispatchStep::WaitTimeout {
                         resume_ip,
                         timeout_ip: self.process.ip + 1,
@@ -30310,7 +31462,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // the handler label in the correct module (G1b).
         self.process
             .module_catch_stack
-            .push(Arc::clone(&self.cur_module));
+            .push(self.cur_module.owner().catch_owner());
         // Store the label number in Y[y] as a sentinel (matches OTP's
         // "Y = Fail" which stores the handler address in the stack slot).
         let y_top = self.process.y_top;
@@ -30422,7 +31574,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Record the current module for cross-module unwind (G1b).
         self.process
             .module_catch_stack
-            .push(Arc::clone(&self.cur_module));
+            .push(self.cur_module.owner().catch_owner());
         let y_top = self.process.y_top;
         if y_idx < y_top {
             self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
@@ -30793,13 +31945,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Not a native BIF: dispatch into the user module.
                     let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
                         if let Some(ref mt) = ctx.module_table {
-                            if let Some(target_mod) = mt.get(&closure.module) {
+                            if let Some(target_mod) = mt.get(&closure.module).cloned() {
+                                // An external fun runs the LATEST current
+                                // generation, so the snapshot entry is only a
+                                // candidate; admission re-selects through the
+                                // code server when it is no longer current.
+                                let target_owner = acquire_external_fun_generation(
+                                    &closure.module,
+                                    target_mod,
+                                    // The candidate is the snapshot entry, so
+                                    // re-reading it would refuse the same
+                                    // handle again.
+                                    None,
+                                    ctx.code_server.as_deref(),
+                                );
                                 // Export-gated: an external `fun M:F/A`
                                 // reaches only EXPORTED functions (private ->
                                 // undef, as on the C BEAM).
-                                let entry =
-                                    target_mod.resolve_exported_function(&closure.function, arity);
-                                if let Some(ip) = entry {
+                                let entry = target_owner.as_ref().and_then(|owner| {
+                                    owner
+                                        .module()
+                                        .resolve_exported_function(&closure.function, arity)
+                                });
+                                if let (Some(ip), Some(target_owner)) = (entry, target_owner) {
                                     trace_dispatch(
                                         label,
                                         &mod_name,
@@ -30824,7 +31992,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         &fun_name,
                                         arity,
                                     );
-                                    let target = Arc::clone(target_mod);
                                     // ... and the `call` MESSAGE for the same
                                     // entry. One OTP breakpoint carries both
                                     // classes, so counting without emitting left
@@ -30871,24 +32038,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 self.process.y_top.saturating_sub(d as usize);
                                             self.process
                                                 .shrink_stack_words((d as usize).saturating_add(1));
-                                            if let Some(frame) = self.process.call_stack.last_mut()
+                                            // Inline the tail-owner replacement
+                                            // while `proc_ctx` remains borrowed.
+                                            let caller = self.cur_module.replace(target_owner);
+                                            if let Some(frame) =
+                                                self.process.call_stack.iter_mut().rev().find(
+                                                    |frame| {
+                                                        frame.return_ip
+                                                            != TAIL_TRACE_RETURN_SENTINEL
+                                                            && frame.return_ip
+                                                                != APPLY_FUN_RETURN_SENTINEL
+                                                    },
+                                                )
                                                 && frame.return_module.is_none()
                                             {
-                                                frame.return_module =
-                                                    Some(Arc::clone(&self.cur_module));
+                                                frame.return_module = Some(caller);
                                             }
                                         }
                                         None => {
+                                            let caller = self.cur_module.replace(target_owner);
                                             self.process.call_stack.push(ReturnFrame {
                                                 return_ip: self.process.ip + 1,
-                                                return_module: Some(Arc::clone(&self.cur_module)),
+                                                return_module: Some(caller),
                                                 caller_y_top: self.process.y_top,
                                                 caller_stack_words: self.process.stack_words,
                                                 return_trace: None,
                                             });
                                         }
                                     }
-                                    self.cur_module = target;
                                     self.process.ip = ip;
                                     true
                                 } else {
@@ -31021,72 +32198,84 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The cross-module shape mirrors `apply_fun_inner`'s regular-
             // closure arm: prefer the live `self.cur_module` if it matches,
             // otherwise consult `module_table`.
-            let candidate: Option<Arc<DreamModule>> = if self.cur_module.name == closure.module {
-                Some(Arc::clone(&self.cur_module))
+            let code_server = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server.as_deref());
+            let active_direct_generation = code_server.is_none()
+                && self.cur_module.name == closure.module
+                && self.cur_module.owns_local_fun(closure.new_uniq.as_deref());
+            let candidate = self
+                .process
+                .module_table
+                .as_ref()
+                .and_then(|mt| mt.get(&closure.module))
+                .map(Arc::clone);
+            // Code-server resolution checks current logical fun identity first
+            // and old only when current does not own it. The candidate remains
+            // relevant only to the explicit Direct/serverless fallback.
+            let target_owner = if active_direct_generation {
+                None
             } else {
-                self.process
-                    .module_table
-                    .as_ref()
-                    .and_then(|mt| mt.get(&closure.module))
-                    .map(Arc::clone)
-            };
-            // A local fun calls the generation that CREATED it, so the current
-            // generation is only a candidate: `resolve_local_fun_generation`
-            // accepts it when it owns the closure and otherwise looks for the
-            // creating generation among the code server's callable ones.
-            let generation = {
-                let code_server = self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|ctx| ctx.code_server.as_deref());
-                resolve_local_fun_generation(&closure, candidate, code_server)
-            };
-            let target_module = match generation {
-                LocalFunGeneration::Callable(module) => module,
-                // Some generation of the module is current but none defines
-                // this fun: OTP's `EXC_BADFUN` arm. Autoloading cannot conjure
-                // the missing generation, so raise directly.
-                LocalFunGeneration::Unloaded => {
-                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                    return Err(InterpError::Exception(exc));
-                }
-                // No generation of the module is loaded. Signal autoload so the
-                // dispatcher's outer loop loads + re-executes this CallFun --
-                // OTP reaches the same place through
-                // `error_handler:undefined_lambda/3`'s `ensure_loaded`.
-                LocalFunGeneration::NoModule => {
-                    let autoload_possible = self.proc_ctx.is_some()
-                        && !self.process.autoload_already_failed(&closure.module);
-                    if autoload_possible {
+                let generation = acquire_local_fun_generation(&closure, candidate, code_server);
+                Some(match generation {
+                    LocalFunGeneration::Callable(owner) => owner,
+                    LocalFunGeneration::Pending(retry) => {
+                        self.process.park_direct_callable_admission(retry);
+                        self.save_dispatch_module();
+                        return Err(InterpError::CallablePurgePending {
+                            resume_ip: self.process.ip,
+                        });
+                    }
+                    // Some generation of the module is current but none defines
+                    // this fun: OTP's `EXC_BADFUN` arm. Autoloading cannot conjure
+                    // the missing generation, so raise directly.
+                    LocalFunGeneration::Unloaded => {
+                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                        return Err(InterpError::Exception(exc));
+                    }
+                    // No generation of the module is loaded. Signal autoload so the
+                    // dispatcher's outer loop loads and re-executes this CallFun.
+                    // OTP reaches the same place through
+                    // `error_handler:undefined_lambda/3`'s `ensure_loaded`.
+                    LocalFunGeneration::NoModule => {
+                        let autoload_possible = self.proc_ctx.is_some()
+                            && !self.process.autoload_already_failed(&closure.module);
+                        if autoload_possible {
+                            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                                Term::cons(self.process.x_regs[i].clone(), acc)
+                            });
+                            return self.signal_autoload(
+                                label,
+                                closure.module.clone(),
+                                closure.function.clone(),
+                                arity,
+                                args_list,
+                                true,
+                                dealloc.is_some(),
+                            );
+                        }
+                        // Autoload is impossible or already failed, so no
+                        // generation of the module will ever be current. OTP's
+                        // `undefined_lambda/3` falls through to
+                        // `crash(Fun, Args)`, which raises `undef`, not the
+                        // `badfun` reserved above for a current module that does
+                        // not define the fun. It uses a `{Fun, Args, []}` frame naming
+                        // the fun value rather than an MFA.
                         let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                             Term::cons(self.process.x_regs[i].clone(), acc)
                         });
-                        return self.signal_autoload(
-                            label,
-                            closure.module.clone(),
-                            closure.function.clone(),
-                            arity,
-                            args_list,
-                            true,
-                            dealloc.is_some(),
-                        );
+                        let exc =
+                            dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
+                        return Err(InterpError::Exception(exc));
                     }
-                    // Autoload is impossible or already failed, so no
-                    // generation of the module will ever be current. OTP's
-                    // `undefined_lambda/3` falls through to
-                    // `crash(Fun, Args)`, which raises `undef` -- NOT the
-                    // `badfun` reserved for a current module that does not
-                    // define the fun -- above a `{Fun, Args, []}` frame naming
-                    // the fun value rather than an MFA.
-                    let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                        Term::cons(self.process.x_regs[i].clone(), acc)
-                    });
-                    let exc =
-                        dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
-                    return Err(InterpError::Exception(exc));
-                }
+                })
             };
-            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
+            let target_borrow = target_owner
+                .as_ref()
+                .map(ExecutionModuleOwner::dispatch_borrow)
+                .unwrap_or_else(|| self.cur_module.owner().dispatch_borrow());
+            let entry_ip = resolve_label(&target_borrow, Label(closure.fun_label))?;
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
             // same CallFun instruction with the original X registers; writing env
@@ -31113,7 +32302,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // vector, captured variables included, and that is what
             // `x_regs[0..fi.arity]` holds only once the env is in place.
             let return_trace_mark =
-                self.call_entry_trace(&target_module, entry_ip, dealloc.is_some());
+                self.call_entry_trace(&target_borrow, entry_ip, dealloc.is_some());
             match dealloc {
                 Some(d) => {
                     // Tail call: deallocate Y-slots and dispatch without pushing
@@ -31125,13 +32314,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.y_top = self.process.y_top.saturating_sub(d as usize);
                     self.process
                         .shrink_stack_words((d as usize).saturating_add(1));
-                    self.stamp_caller_return_module();
+                    if let Some(target_owner) = target_owner {
+                        self.enter_tail_module(target_owner);
+                    }
                     self.push_tail_trace_return_frame(return_trace_mark);
                 }
                 None => {
+                    let return_module =
+                        target_owner.map(|target_owner| self.cur_module.replace(target_owner));
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
+                        return_module,
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
                         return_trace: return_trace_mark,
@@ -31139,7 +32332,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
             self.process.ip = entry_ip;
-            self.cur_module = target_module;
         }
         Ok(DispatchStep::Continue)
     }
@@ -31190,10 +32382,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// family and `op_apply_last`. `caller_y_top` is the current watermark, but
     /// the sentinel path skips the y_top restore (re-returning through the real
     /// frame below restores it), so it is inert. `return_module` is set to the
-    /// current module purely so a subsequent cross-module tail call's
-    /// `stamp_caller_return_module` skips this synthetic frame and stamps the
-    /// REAL caller frame below it; the value itself is never consumed, because
-    /// the sentinel path re-returns without a module switch. When the
+    /// This synthetic frame owns no module. Tail-owner replacement skips the
+    /// sentinel and stamps the real caller frame below it. When the
     /// `return_to` collapse leaves nothing to emit, no frame is pushed at all,
     /// which is what OTP does for such a tail call too.
     fn push_tail_trace_return_frame(&mut self, mark: Option<Box<ReturnTraceMark>>) {
@@ -31209,10 +32399,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !(mark.return_from || mark.return_to) {
             return;
         }
-        let cur_mod = Arc::clone(&self.cur_module);
         self.process.call_stack.push(ReturnFrame {
             return_ip: TAIL_TRACE_RETURN_SENTINEL,
-            return_module: Some(cur_mod),
+            return_module: None,
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_trace: Some(mark),
@@ -31295,9 +32484,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `undef` while the static `unicode_util:casefold/1` call_ext
                 // (which already has the fallback) resolved fine. Mirrors the
                 // CallExt no-proc_ctx arm.
-                let target_mod_arc: Option<Arc<DreamModule>> = if mod_idx == module.name {
-                    Some(Arc::clone(&self.cur_module))
-                } else {
+                let cross_module = mod_idx != module.name;
+                let target_mod_arc: Option<Arc<DreamModule>> = if cross_module {
                     self.proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
@@ -31308,15 +32496,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .as_ref()
                                 .and_then(|mt| mt.get(&mod_idx).cloned())
                         })
+                } else {
+                    None
                 };
-                if let Some(target_mod_arc) = target_mod_arc {
+                let target_module = if cross_module {
+                    target_mod_arc.as_deref()
+                } else {
+                    Some(self.cur_module.as_ref())
+                };
+                if let Some(target_module) = target_module {
                     // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                     // replaces the per-apply `functions.iter().find(...)` scan.
                     // Export-gated: the `Apply` opcode is a cross-module
                     // dispatch, so it reaches only EXPORTED functions even
                     // when applying to self (`apply(?MODULE, Priv, A)` raises
                     // undef on the C BEAM -- apply always goes via exports).
-                    match target_mod_arc.resolve_exported_function(&fun_idx, *arity) {
+                    match target_module.resolve_exported_function(&fun_idx, *arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "Apply",
@@ -31325,7 +32520,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 *arity,
                                 DispatchOutcome::UserModule,
                             );
-                            let cross_module = mod_idx != module.name;
                             // Chain B (f): OTP's callee-entry breakpoint. The
                             // `apply` opcode jumps straight into the target
                             // body, so this site is the only one that sees the
@@ -31334,21 +32528,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // counted nor reported. Run before the frame push
                             // so `{caller}` resolves the CALLING position.
                             let return_trace =
-                                self.call_entry_trace(&target_mod_arc, entry_ip, false);
+                                if let Some(target_mod_arc) = target_mod_arc.as_deref() {
+                                    self.call_entry_trace(target_mod_arc, entry_ip, false)
+                                } else {
+                                    let target_borrow = self.cur_module.owner().dispatch_borrow();
+                                    self.call_entry_trace(&target_borrow, entry_ip, false)
+                                };
+                            let return_module = target_mod_arc.map(|target_mod_arc| {
+                                self.cur_module
+                                    .replace(ExecutionModuleOwner::direct(target_mod_arc))
+                            });
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
-                                return_module: if cross_module {
-                                    Some(Arc::clone(&self.cur_module))
-                                } else {
-                                    None
-                                },
+                                return_module,
                                 caller_y_top: self.process.y_top,
                                 caller_stack_words: self.process.stack_words,
                                 return_trace,
                             });
-                            if cross_module {
-                                self.cur_module = target_mod_arc;
-                            }
                             self.process.ip = entry_ip;
                         }
                         None => {
@@ -31476,9 +32672,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // dispatch_loop entry, the only one populated when ApplyLast
                 // runs inside a recursive dispatch_loop with no proc_ctx).
                 // Mirrors `op_apply` + the CallExt no-proc_ctx arm.
-                let target_mod_arc: Option<Arc<DreamModule>> = if mod_idx == module.name {
-                    Some(Arc::clone(&self.cur_module))
-                } else {
+                let cross_module = mod_idx != module.name;
+                let target_mod_arc: Option<Arc<DreamModule>> = if cross_module {
                     self.proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
@@ -31489,12 +32684,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .as_ref()
                                 .and_then(|mt| mt.get(&mod_idx).cloned())
                         })
+                } else {
+                    None
                 };
                 // D1b auto-load hook (apply_last/3): a missing module signals
                 // the scheduler to resolve M.beam and RE-RUN this instruction.
                 // This MUST happen BEFORE the destructive Y-slot deallocate; a
                 // re-run after a load would double-pop the stack.
-                let Some(target_mod_arc) = target_mod_arc else {
+                if cross_module && target_mod_arc.is_none() {
                     let can_autoload = self
                         .proc_ctx
                         .as_ref()
@@ -31509,7 +32706,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         can_autoload,
                         true,
                     );
-                };
+                }
+                let target_module = target_mod_arc
+                    .as_deref()
+                    .unwrap_or_else(|| self.cur_module.as_ref());
                 // Deallocate Y-slots before the tail-jump into the callee, which
                 // expects the caller's frame already popped. Move the watermark
                 // down; do NOT truncate y_stack (latent data is preserved).
@@ -31521,7 +32721,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Export-gated: `apply_last` is cross-module, so it reaches
                 // only EXPORTED functions even when applying to self
                 // (`apply(?MODULE, Priv, A)` raises undef on the C BEAM).
-                match target_mod_arc.resolve_exported_function(&fun_idx, *arity) {
+                match target_module.resolve_exported_function(&fun_idx, *arity) {
                     Some(entry_ip) => {
                         trace_dispatch(
                             "ApplyLast",
@@ -31533,20 +32733,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // Chain B (f): the tail form of the same callee-entry
                         // breakpoint. Run before `cur_module` and `ip` move so
                         // `{caller}` still resolves the CALLING position.
-                        let mark = self.call_entry_trace(&target_mod_arc, entry_ip, true);
-                        if mod_idx != module.name {
+                        let mark = if let Some(target_mod_arc) = target_mod_arc.as_deref() {
+                            self.call_entry_trace(target_mod_arc, entry_ip, true)
+                        } else {
+                            let target_borrow = self.cur_module.owner().dispatch_borrow();
+                            self.call_entry_trace(&target_borrow, entry_ip, true)
+                        };
+                        if let Some(target_mod_arc) = target_mod_arc {
                             // Cross-module tail apply: no frame is pushed, so stamp
                             // the current module onto the top frame (C16) before the
                             // swap. A `None` frame from a local `call` must restore
                             // the right module on the eventual return. Done BEFORE
                             // the optional tail-trace frame push so the stamp
                             // repairs the REAL caller frame, not the synthetic one.
-                            self.stamp_caller_return_module();
+                            self.enter_tail_module(ExecutionModuleOwner::direct(target_mod_arc));
                         }
                         self.push_tail_trace_return_frame(mark);
-                        if mod_idx != module.name {
-                            self.cur_module = target_mod_arc;
-                        }
                         self.process.ip = entry_ip;
                     }
                     None => {
@@ -32605,7 +33807,7 @@ fn seed_call_owners<P: SchedulingPolicy>(
     module: &Arc<DreamModule>,
     shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
 ) {
-    process.dispatch_module = Some(Arc::clone(module));
+    process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(module)));
     process.bif_table = shared_bif_table.map(Arc::clone);
 }
 
@@ -33969,18 +35171,18 @@ fn build_backtrace_text(
     // Call stack: most-recent (top) first, so iterate in reverse. Intra-module
     // frames (`return_module: None`) inherit the last cross-module module, the
     // same walk `build_stacktrace_term` uses.
-    let mut active_module: Option<Arc<DreamModule>> = None;
+    let mut active_module: Option<&DreamModule> = None;
     for ret_frame in call_stack.iter().rev() {
         if frames_written >= cap {
             break;
         }
         let m: &DreamModule = match &ret_frame.return_module {
-            Some(arc) => {
-                active_module = Some(Arc::clone(arc));
-                arc
+            Some(owner) => {
+                active_module = Some(owner.module());
+                owner.module()
             }
-            None => match &active_module {
-                Some(arc) => arc,
+            None => match active_module {
+                Some(module) => module,
                 None => cur_module,
             },
         };
@@ -34300,19 +35502,19 @@ fn build_stacktrace_term(
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
     // iterate in reverse.
-    let mut active_module: Option<Arc<DreamModule>> = None;
+    let mut active_module: Option<&DreamModule> = None;
     for ret_frame in call_stack.iter().rev() {
         let m: &DreamModule = match &ret_frame.return_module {
-            Some(arc) => {
-                active_module = Some(Arc::clone(arc));
-                arc
+            Some(owner) => {
+                active_module = Some(owner.module());
+                owner.module()
             }
             None => {
                 // Intra-module frame: use the last cross-module module, or fall
                 // back to `cur_module` (the innermost module is the right owner
                 // for the first chain of intra-module frames).
-                match &active_module {
-                    Some(arc) => arc,
+                match active_module {
+                    Some(module) => module,
                     None => cur_module,
                 }
             }
@@ -34843,13 +36045,13 @@ pub struct ProcessCodeScan {
 /// Scan a process for old-code frames and report the work charged by OTP.
 pub fn scan_process_code<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
-    cur_module: &Arc<DreamModule>,
-    old: &Arc<DreamModule>,
+    current_ip_matches_old: bool,
+    old: &dreamvm_code_server::OldCodeScanIdentity,
 ) -> ProcessCodeScan {
     // OTP starts at one for the module-table lookup, then adds one before the
     // current-PC probe. Callers use `process_code_lookup_reductions()` when no
     // old generation exists and this deeper scan is therefore unnecessary.
-    if Arc::ptr_eq(cur_module, old) {
+    if current_ip_matches_old {
         return ProcessCodeScan {
             has_live_frame: true,
             reductions: 2,
@@ -34859,7 +36061,7 @@ pub fn scan_process_code<P: SchedulingPolicy>(
     // has no NFunc stack; the redirected dispatch target is the corresponding
     // second live instruction-pointer surface.
     if let Some(dm) = process.dispatch_module.as_ref()
-        && Arc::ptr_eq(dm, old)
+        && dm.references_scan_identity(old)
     {
         return ProcessCodeScan {
             has_live_frame: true,
@@ -34871,8 +36073,15 @@ pub fn scan_process_code<P: SchedulingPolicy>(
         frame
             .return_module
             .as_ref()
-            .is_some_and(|m| Arc::ptr_eq(m, old))
-    });
+            .is_some_and(|owner| owner.references_scan_identity(old))
+    }) || process
+        .ho_caller_modules
+        .iter()
+        .any(|owner| owner.references_scan_identity(old))
+        || process
+            .module_catch_stack
+            .iter()
+            .any(|owner| owner.references_scan_identity(old));
     ProcessCodeScan {
         has_live_frame,
         reductions: 3u32.saturating_add(stack_reductions),
@@ -35198,9 +36407,7 @@ pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
     // executing in when it parked), then its home module, then the task's
     // entry module. NEVER `.take()` -- that corrupts the saved resume state.
     let cur_module: &DreamModule = interp
-        .dispatch_module
-        .as_deref()
-        .or(interp.module.as_deref())
+        .current_dispatch_module()
         .unwrap_or(task_module.as_ref());
     let state = ExecStateSnapshot {
         cur_module,
@@ -35380,8 +36587,9 @@ fn stage_exception_from<P: SchedulingPolicy>(
 fn raise_exception<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
+    current_owner: &ExecutionModuleOwner,
     exc: dreamvm_error::Exception,
-) -> Result<(usize, Arc<DreamModule>), InterpError> {
+) -> Result<(usize, Option<ExecutionModuleOwner>), InterpError> {
     // EXF_PANIC: an exit-signal-induced death (a `kill` that bypassed
     // `trap_exit`, or any abnormal exit signal that kills a non-trapping
     // process -- set in `drain_signals`) is UNCATCHABLE. OTP terminates such a
@@ -35466,7 +36674,11 @@ fn raise_exception<P: SchedulingPolicy>(
         // an inner `catch throw:R -> ...` that runs on an `error` class
         // exception falls through to a `raise` re-raise; the outer
         // catch should fire but had been silently popped here).
-        let handler_module_arc = process.module_catch_stack.last().cloned();
+        let handler_owner = process
+            .module_catch_stack
+            .last()
+            .filter(|handler| !handler.same_owner(current_owner))
+            .map(ExecutionModuleCatchOwner::execution_owner);
 
         // Capture the stacktrace BEFORE truncating the call stack.
         //
@@ -35499,6 +36711,9 @@ fn raise_exception<P: SchedulingPolicy>(
 
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
+        // The catch continuation itself retains the exact generation owner.
+        // This remains valid even when the only caller owner sits behind a
+        // higher-order sentinel rather than in the return-frame range.
         // `{exception_trace}` (observability O1 follow-on): the frames in
         // `[target_depth..]` are the ones the exception unwinds past on its way
         // to this handler. Stage an `exception_from` event for each that was
@@ -35571,18 +36786,13 @@ fn raise_exception<P: SchedulingPolicy>(
         };
         process.x_regs[3] = dreamvm_term::Term::atom(class_atom);
 
-        // The handler module: use the one stored at catch-push time if available.
-        // For cross-module unwinding (exception in `gen`, handler in `proc_lib`),
-        // handler_module_arc is Some(proc_lib). The handler label belongs to
-        // proc_lib so we must resolve it there.
-        //
-        // Fallback: if module_catch_stack was somehow empty (should not happen in
-        // correct code), clone the current module reference as a graceful degradation.
-        let handler_mod = handler_module_arc.unwrap_or_else(|| Arc::new(module.clone()));
-
         // Resolve the handler label using the handler's module.
-        let handler_ip = resolve_label(&handler_mod, Label(frame.label))?;
-        Ok((handler_ip, handler_mod))
+        let handler_module = handler_owner
+            .as_ref()
+            .map(ExecutionModuleOwner::module)
+            .unwrap_or(module);
+        let handler_ip = resolve_label(handler_module, Label(frame.label))?;
+        Ok((handler_ip, handler_owner))
     } else {
         // Uncaught exception: capture a materialised stacktrace onto the
         // exception so the scheduler can build the propagated exit reason
@@ -35795,6 +37005,19 @@ mod tests {
 
     fn off(term: Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    fn complete_old_callable_purge_for_test(
+        server: &mut dreamvm_code_server::CodeServer,
+        name: &erly_symbols::Atom,
+    ) {
+        match server.prepare_old_callable_purge(name) {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => server
+                .complete_old_callable_purge(token)
+                .expect("the focused test completes its exact purge attempt"),
+            dreamvm_code_server::PrepareCallablePurge::NoOldGeneration => {}
+            other => panic!("the focused test must prepare or find no old code: {other:?}"),
+        }
     }
 
     #[test]
@@ -37612,7 +38835,7 @@ mod tests {
             .resident_pid(&pre_activation_caller)
             .expect("spawned caller must remain resident");
         let mut pre_activation = Process::new(pre_activation_caller);
-        pre_activation.dispatch_module = Some(Arc::clone(&module));
+        pre_activation.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&module)));
         pre_activation.x_regs[0] = Term::int(1);
         pre_activation.ip = module
             .label_offsets
@@ -37678,7 +38901,7 @@ mod tests {
         // Mirror Scheduler::run_one's first-slot ownership handoff. The
         // dispatcher must retain this exact Arc so code-server generation
         // attachments remain distinguishable after an upgrade.
-        process.dispatch_module = Some(Arc::clone(&module));
+        process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&module)));
         process.x_regs[0] = Term::int(1);
         process.ip = module
             .label_offsets
@@ -37732,7 +38955,7 @@ mod tests {
         );
 
         process.fcalls = LatencyPolicy::SLOT_BUDGET;
-        process.dispatch_module = Some(Arc::clone(&module));
+        process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&module)));
         process.ip = module
             .label_offsets
             .get(&function.entry)
@@ -37773,7 +38996,7 @@ mod tests {
             .find(|function: &&FunctionIr| function.name == local_fallible && function.arity == 1)
             .expect("local_fallible_consume/1 export");
         process.fcalls = LatencyPolicy::SLOT_BUDGET;
-        process.dispatch_module = Some(Arc::clone(&module));
+        process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&module)));
         process.ip = module
             .label_offsets
             .get(&fallible_function.entry)
@@ -37818,7 +39041,7 @@ mod tests {
             .resident_pid(&old_caller)
             .expect("spawned caller must remain resident");
         let mut old_process = Process::new(old_caller);
-        old_process.dispatch_module = Some(Arc::clone(&module));
+        old_process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&module)));
         old_process.x_regs[0] = Term::int(1);
         old_process.ip = module
             .label_offsets
@@ -37911,7 +39134,7 @@ mod tests {
             .resident_pid(&caller)
             .expect("spawned caller must remain resident");
         let mut process = Process::new(caller);
-        process.dispatch_module = Some(Arc::clone(&driver));
+        process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&driver)));
         process.x_regs[0] = Term::int(1);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&code_server));
@@ -38443,7 +39666,7 @@ mod tests {
         assert!(take_loaded_resource_route_observation().is_none());
         drop(old_caller);
 
-        server.lock().unwrap().remove_old(target.name.atom());
+        complete_old_callable_purge_for_test(&mut server.lock().unwrap(), target.name.atom());
         let replacement_resources = {
             let mut server = server.lock().unwrap();
             attach_test_native_resources(&mut server, &replacement)
@@ -38777,7 +40000,7 @@ mod tests {
         // Once the replacement itself commits, both the old caller's
         // fully-qualified dispatch and the named external fun select its
         // resource generation, never the retained thread-local one.
-        code_server.lock().unwrap().remove_old(current.name.atom());
+        complete_old_callable_purge_for_test(&mut code_server.lock().unwrap(), current.name.atom());
         let replacement_resources = {
             let mut server = code_server.lock().unwrap();
             attach_test_native_resources(&mut server, &replacement)
@@ -39036,7 +40259,7 @@ mod tests {
 
         // Purging makes the old type unsearchable, but the BEAM term and the
         // retained Rust handle continue owning their immutable allocation.
-        first_server.lock().unwrap().remove_old(first.name.atom());
+        complete_old_callable_purge_for_test(&mut first_server.lock().unwrap(), first.name.atom());
         assert!(
             first_server
                 .lock()
@@ -39051,10 +40274,10 @@ mod tests {
                 .delete_current(replacement.name.atom()),
             DeleteResult::Deleted,
         );
-        first_server
-            .lock()
-            .unwrap()
-            .remove_old(replacement.name.atom());
+        complete_old_callable_purge_for_test(
+            &mut first_server.lock().unwrap(),
+            replacement.name.atom(),
+        );
 
         assert_eq!(
             first_server
@@ -39215,7 +40438,7 @@ mod tests {
 
         // Purging the deleted generation removes its decoder authority while
         // both BEAM terms and retained Rust handles still own their values.
-        first_server.lock().unwrap().remove_old(fresh.name.atom());
+        complete_old_callable_purge_for_test(&mut first_server.lock().unwrap(), fresh.name.atom());
         assert_eq!(
             first_server
                 .lock()
@@ -41084,6 +42307,19 @@ mod tests {
         lower(&module_repr, &lowerer, bif_table).expect("lower must succeed")
     }
 
+    fn load_module_with_info(
+        fixture: &str,
+        atom_table: &AtomTable,
+        bif_table: &BifTable,
+    ) -> (Arc<DreamModule>, dreamvm_loader::LoadedModuleInfo) {
+        let module_repr =
+            parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).expect("fixture parses");
+        let info = module_repr.loaded_info();
+        let module =
+            lower(&module_repr, &TableLowerer(atom_table), bif_table).expect("fixture lowers");
+        (Arc::new(module), info)
+    }
+
     /// Make a test Pid.
     fn test_pid() -> Pid {
         dreamvm_term::VmIdentityDomain::new()
@@ -41224,9 +42460,12 @@ mod tests {
             });
 
         let caller_module = Arc::new(minimal_module(vec![Instruction::Return]));
-        process.ho_caller_modules.push(Arc::clone(&caller_module));
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::direct(Arc::clone(&caller_module)));
         let target_module = Arc::new(minimal_module(vec![Instruction::Return]));
-        let mut current_module = caller_module;
+        let mut current_module =
+            ActiveExecutionModule::new(ExecutionModuleOwner::direct(caller_module));
 
         let continuation = do_hibernate3(
             &mut process,
@@ -41265,7 +42504,9 @@ mod tests {
                 resume_ip: 7,
             });
         let caller_module = Arc::new(minimal_module(vec![Instruction::Return]));
-        process.ho_caller_modules.push(caller_module);
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::direct(caller_module));
 
         let continuation = do_hibernate0(&mut process, 13);
 
@@ -41397,6 +42638,375 @@ mod tests {
             matches!(resolved, Cow::Borrowed(_)),
             "a synthetic module has no raw MD5 identity and cannot repair wire metadata"
         );
+    }
+
+    fn callable_generation_wait_fixture(
+        atom_table: &AtomTable,
+        bif_table: &BifTable,
+    ) -> (
+        Arc<DreamModule>,
+        Arc<DreamModule>,
+        Term,
+        Arc<Mutex<dreamvm_code_server::CodeServer>>,
+        dreamvm_code_server::CallablePurgeToken,
+    ) {
+        let (old, old_info) =
+            load_module_with_info("convergence_fun_gen_v1", atom_table, bif_table);
+        let (current, current_info) =
+            load_module_with_info("convergence_fun_gen_v2", atom_table, bif_table);
+        let make_local = atom_table.intern("make_local").expect("fixture atom");
+        let closure = call_function(&old, make_local, &[], bif_table)
+            .expect("the old fixture creates its local fun");
+        let mut server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            server.load_module(Arc::clone(&old), old_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        assert_eq!(
+            server.load_module(Arc::clone(&current), current_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        let token = match server.prepare_old_callable_purge(old.name.atom()) {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("the old callable generation must prepare: {other:?}"),
+        };
+        (old, current, closure, Arc::new(Mutex::new(server)), token)
+    }
+
+    fn poll_callable_wait(
+        future: &mut dreamvm_process::TrapFuture,
+    ) -> std::task::Poll<Result<Term, Exception>> {
+        let waker = std::task::Waker::noop();
+        std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(waker))
+    }
+
+    #[test]
+    fn initial_higher_order_admission_wait_aborts_and_reenters_exact_old_generation() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{PendingApplyFun, ProcessTable};
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let (old, current, closure, server, token) =
+            callable_generation_wait_fixture(&atom_table, &bif_table);
+        let caller = Arc::new(minimal_module(vec![Instruction::Return]));
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(
+            current.name.clone(),
+            Arc::clone(&current),
+        )])));
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.module = Some(Arc::clone(&caller));
+        process.module_table = ctx.module_table.clone();
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        let execution = process
+            .setup_closure_entry(&closure, &[], Some(&mut ctx))
+            .expect("the old fun has valid shape")
+            .expect("the higher-order path stages execution");
+        assert!(matches!(
+            &execution,
+            ApplyFunExecution::AdmissionPending { fun_term, args }
+                if fun_term == &closure && args.is_empty()
+        ));
+        assert!(process.call_stack.is_empty());
+        assert!(process.dispatch_module.is_none());
+
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::direct(Arc::clone(&caller)));
+        process.pending_apply_fun.push(PendingApplyFun {
+            continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: Vec::new(),
+                key: Term::nil(),
+                idx: 0,
+            },
+            execution,
+            resume_ip: 11,
+        });
+        let mut future = process
+            .take_callable_admission_future()
+            .expect("the real retry becomes the scheduler trap future");
+        assert!(matches!(
+            poll_callable_wait(&mut future),
+            std::task::Poll::Pending
+        ));
+        server
+            .lock()
+            .expect("code server lock")
+            .abort_old_callable_purge(token)
+            .expect("the exact pending attempt aborts");
+        assert!(matches!(
+            poll_callable_wait(&mut future),
+            std::task::Poll::Ready(Ok(_))
+        ));
+
+        let old_scan = server
+            .lock()
+            .expect("code server lock")
+            .old_code_scan_identity(old.name.atom())
+            .expect("abort restores the exact old CPC identity");
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        dispatcher
+            .resume_pending_callable_admission()
+            .expect("slot entry re-resolves the restored generation");
+        assert!(matches!(
+            dispatcher
+                .process
+                .pending_apply_fun
+                .last()
+                .map(|pending| &pending.execution),
+            Some(ApplyFunExecution::Bytecode { .. })
+        ));
+        assert!(
+            dispatcher
+                .cur_module
+                .owner()
+                .references_scan_identity(&old_scan),
+            "the resumed callback activation holds the exact old lease",
+        );
+        drop(dispatcher);
+        process.pending_apply_fun.clear();
+        process.ho_caller_modules.clear();
+        assert_eq!(
+            server
+                .lock()
+                .expect("code server lock")
+                .callable_generation_snapshot(
+                    old.name.atom(),
+                    dreamvm_code_server::ModuleGeneration::Old,
+                )
+                .expect("the restored old record remains resident")
+                .live_leases,
+            0,
+        );
+    }
+
+    #[test]
+    fn tail_higher_order_admission_wait_moves_the_exact_caller_until_retry() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{PendingApplyFun, ProcessTable};
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let (old, current, closure, server, token) =
+            callable_generation_wait_fixture(&atom_table, &bif_table);
+        let caller = Arc::new(minimal_module(vec![Instruction::Return]));
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(
+            current.name.clone(),
+            Arc::clone(&current),
+        )])));
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.module = Some(Arc::clone(&caller));
+        process.module_table = ctx.module_table.clone();
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        let execution = process
+            .setup_closure_entry(&closure, &[], Some(&mut ctx))
+            .expect("the old fun has valid shape")
+            .expect("the tail higher-order path stages execution");
+        process.call_stack.push(ReturnFrame {
+            return_ip: 77,
+            return_module: Some(ExecutionModuleOwner::direct(Arc::clone(&caller))),
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        let error = dispatcher
+            .ho_tail_apply_fun_call(
+                ApplyFunContinuation::MapsUpdateWith3 {
+                    pairs: Vec::new(),
+                    key: Term::nil(),
+                    idx: 0,
+                },
+                execution,
+            )
+            .expect_err("the tail callback waits before entering old code");
+        let InterpError::ApplyFunRequested {
+            execution,
+            resume_ip: 77,
+            cont,
+        } = error
+        else {
+            panic!("the tail wait must preserve its exact return target");
+        };
+        drop(dispatcher);
+        assert!(process.call_stack.is_empty());
+        assert_eq!(process.ho_caller_modules.len(), 1);
+        process.pending_apply_fun.push(PendingApplyFun {
+            continuation: *cont,
+            execution,
+            resume_ip: 77,
+        });
+        let mut future = process
+            .take_callable_admission_future()
+            .expect("the tail wait installs the ordinary retry future");
+        server
+            .lock()
+            .expect("code server lock")
+            .abort_old_callable_purge(token)
+            .expect("the exact pending attempt aborts");
+        assert!(matches!(
+            poll_callable_wait(&mut future),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        let old_scan = server
+            .lock()
+            .expect("code server lock")
+            .old_code_scan_identity(old.name.atom())
+            .expect("abort restores old CPC identity");
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        dispatcher
+            .resume_pending_callable_admission()
+            .expect("the tail callback re-resolves at slot entry");
+        assert!(
+            dispatcher
+                .cur_module
+                .owner()
+                .references_scan_identity(&old_scan),
+            "tail retry enters with the exact callable owner",
+        );
+    }
+
+    #[test]
+    fn later_ssl_callback_admission_wait_completes_without_owner_or_root_residue() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{PendingApplyFun, ProcessTable};
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let (old, current, zero_arity_closure, server, token) =
+            callable_generation_wait_fixture(&atom_table, &bif_table);
+        let closure = match zero_arity_closure.view() {
+            ReprView::Fun(fun) => {
+                let mut fun = fun.clone();
+                fun.arity = 1;
+                Term::fun(fun)
+            }
+            _ => unreachable!("fixture returns a fun"),
+        };
+        // Re-open once so the first callback can own a lease, then prepare the
+        // second attempt while that callback is active.
+        server
+            .lock()
+            .expect("code server lock")
+            .abort_old_callable_purge(token)
+            .expect("the fixture's initial attempt aborts");
+        let first_lease =
+            match server
+                .lock()
+                .expect("code server lock")
+                .admit_local_fun(match closure.view() {
+                    ReprView::Fun(fun) => fun,
+                    _ => unreachable!("fixture returns a fun"),
+                }) {
+                dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
+                other => panic!("the first callback owns its old activation: {other:?}"),
+            };
+        let token = match server
+            .lock()
+            .expect("code server lock")
+            .prepare_old_callable_purge(old.name.atom())
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("the second callback overlaps a real purge: {other:?}"),
+        };
+
+        let caller = Arc::new(minimal_module(vec![Instruction::Return]));
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(
+            current.name.clone(),
+            Arc::clone(&current),
+        )])));
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.module = Some(Arc::clone(&caller));
+        process.module_table = ctx.module_table.clone();
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        process.dispatch_module = Some(ExecutionModuleOwner::callable(first_lease));
+        let suite = Term::map_from_pairs(vec![(
+            Term::atom(erly_symbols::Atom::from_utf8(b"cipher").unwrap()),
+            Term::atom(erly_symbols::Atom::from_utf8(b"aes_128_gcm").unwrap()),
+        )]);
+        process.pending_apply_fun.push(PendingApplyFun {
+            continuation: ApplyFunContinuation::SslFilterCipherSuites {
+                suites: vec![suite],
+                suite_idx: 0,
+                kept: Vec::new(),
+                filters: vec![
+                    (
+                        dreamvm_error::SslFilterComponent::KeyExchange,
+                        closure.clone(),
+                    ),
+                    (dreamvm_error::SslFilterComponent::Cipher, closure.clone()),
+                ],
+                next_filter: 1,
+            },
+            execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+            resume_ip: 13,
+        });
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::direct(Arc::clone(&caller)));
+
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        let error = dispatcher
+            .handle_sentinel_with_pending_apply_fun(Term::atom(
+                erly_symbols::Atom::from_utf8(b"true").unwrap(),
+            ))
+            .expect_err("the later SSL callback waits for old admission");
+        assert!(
+            matches!(&error, InterpError::CallablePurgePending { .. }),
+            "later SSL callback wait returned {error:?}",
+        );
+        drop(dispatcher);
+        assert!(matches!(
+            process.pending_apply_fun.last().map(|pending| &pending.execution),
+            Some(ApplyFunExecution::AdmissionPending { fun_term, args })
+                if fun_term == &closure && args.len() == 1
+        ));
+        let mut future = process
+            .take_callable_admission_future()
+            .expect("the later callback exposes the ordinary trap future");
+        assert!(matches!(
+            poll_callable_wait(&mut future),
+            std::task::Poll::Pending
+        ));
+        server
+            .lock()
+            .expect("code server lock")
+            .complete_old_callable_purge(token)
+            .expect("the exact overlapping purge completes");
+        assert!(matches!(
+            poll_callable_wait(&mut future),
+            std::task::Poll::Ready(Ok(_))
+        ));
+
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.resume_pending_callable_admission(),
+            Err(InterpError::Exception(_))
+        ));
+        drop(dispatcher);
+        assert!(process.pending_apply_fun.is_empty());
+        assert!(process.ho_caller_modules.is_empty());
+        assert!(process.dispatch_module.is_none());
     }
 
     #[test]
@@ -51524,18 +53134,21 @@ mod tests {
 
     #[test]
     fn process_code_scan_charges_otp_fixed_and_stack_work() {
-        fn module(atoms: &AtomTable, name: &str) -> Arc<DreamModule> {
-            Arc::new(DreamModule::with_defaults(
-                atoms.intern(name).expect("test atom"),
-                vec![],
-                vec![],
-                dreamvm_ir::LabelOffsets::new(),
-            ))
-        }
-
         let atoms = make_atom_table();
-        let old = module(&atoms, "old_generation");
-        let current = module(&atoms, "current_generation");
+        let (old, old_info) = resource_route_module(&atoms, "scan_generation", [1; 16]);
+        let (current, current_info) = resource_route_module(&atoms, "scan_generation", [2; 16]);
+        let mut server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            server.load_module(Arc::clone(&old), old_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        assert_eq!(
+            server.load_module(Arc::clone(&current), current_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        let old_scan = server
+            .old_code_scan_identity(&old.name.atom().clone())
+            .expect("the first generation is retained for CPC");
         let mut process = make_process();
         process.y_stack.push(Term::nil());
         process.y_top = 1;
@@ -51550,7 +53163,7 @@ mod tests {
             })
             .collect();
 
-        let no_match = scan_process_code(&process, &current, &old);
+        let no_match = scan_process_code(&process, false, &old_scan);
         assert_eq!(
             no_match,
             ProcessCodeScan {
@@ -51560,20 +53173,96 @@ mod tests {
             "three fixed probes plus 64 logical stack words / 32"
         );
 
-        process.call_stack[31].return_module = Some(Arc::clone(&old));
-        let stack_match = scan_process_code(&process, &current, &old);
+        process.call_stack[31].return_module = Some(ExecutionModuleOwner::direct(Arc::clone(&old)));
+        let stack_match = scan_process_code(&process, false, &old_scan);
         assert_eq!(stack_match.reductions, 5);
         assert!(stack_match.has_live_frame);
 
-        let current_match = scan_process_code(&process, &old, &old);
+        let current_match = scan_process_code(&process, true, &old_scan);
         assert_eq!(current_match.reductions, 2);
         assert!(current_match.has_live_frame);
 
         process.call_stack[31].return_module = None;
-        process.dispatch_module = Some(Arc::clone(&old));
-        let dispatch_match = scan_process_code(&process, &current, &old);
+        process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(&old)));
+        let dispatch_match = scan_process_code(&process, false, &old_scan);
         assert_eq!(dispatch_match.reductions, 3);
         assert!(dispatch_match.has_live_frame);
+    }
+
+    #[test]
+    fn process_code_scan_uses_callable_generation_identity_for_shared_module_arcs() {
+        let atoms = make_atom_table();
+        let (shared, first_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
+        let closure = FunClosure {
+            module: shared.name.clone(),
+            function: shared.name.clone(),
+            arity: 0,
+            fun_label: 1,
+            env: Vec::new(),
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        };
+        let mut server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            server.load_module(Arc::clone(&shared), first_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let old_lease = match server.admit_local_fun(&closure) {
+            dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("first generation must admit: {other:?}"),
+        };
+        let (_, second_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
+        assert_eq!(
+            server.load_module(Arc::clone(&shared), second_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        let current_lease = match server.admit_local_fun(&closure) {
+            dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("identical reload must resolve current first: {other:?}"),
+        };
+        let old_scan = server
+            .old_code_scan_identity(shared.name.atom())
+            .expect("the first generation remains the exact CPC target");
+
+        let mut process = make_process();
+        let current_owner = ExecutionModuleOwner::callable(current_lease);
+        let current_matches = current_owner.references_scan_identity(&old_scan);
+        process.dispatch_module = Some(current_owner);
+        assert!(
+            !scan_process_code(&process, current_matches, &old_scan).has_live_frame,
+            "the same module Arc in the current callable record is not old code",
+        );
+        process.call_stack.push(ReturnFrame {
+            return_ip: 0,
+            return_module: Some(ExecutionModuleOwner::callable(old_lease)),
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        assert!(scan_process_code(&process, false, &old_scan).has_live_frame);
+        process.call_stack.clear();
+
+        let mut foreign = dreamvm_code_server::CodeServer::new();
+        let (_, foreign_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
+        assert_eq!(
+            foreign.load_module(Arc::clone(&shared), foreign_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let foreign_lease = match foreign.admit_local_fun(&closure) {
+            dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
+            other => panic!("foreign server admits its own generation: {other:?}"),
+        };
+        let foreign_owner = ExecutionModuleOwner::callable(foreign_lease);
+        let foreign_matches = foreign_owner.references_scan_identity(&old_scan);
+        process.dispatch_module = Some(foreign_owner);
+        assert!(
+            !scan_process_code(&process, foreign_matches, &old_scan).has_live_frame,
+            "a foreign CodeServer cannot satisfy another VM's CPC identity",
+        );
     }
 
     #[test]
@@ -53428,6 +55117,93 @@ mod tests {
         domain.mint_pid(99, 0).expect("test owner pid")
     }
 
+    #[test]
+    fn direct_purge_module_protocol_retains_the_exact_process_token() {
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = test_owner_pid(process_table.identity_domain());
+        let (old, old_info) = resource_route_module(&atom_table, "direct_purge", [1; 16]);
+        let (current, current_info) = resource_route_module(&atom_table, "direct_purge", [2; 16]);
+        let mut server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            server.load_module(old, old_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        assert_eq!(
+            server.load_module(current, current_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        let server = Arc::new(Mutex::new(server));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&server));
+        let mut token = None;
+        let atom = |name: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
+        };
+        let call =
+            |module: &str,
+             op: &str,
+             ctx: &mut ProcessBifCtx<'_>,
+             token: &mut Option<dreamvm_code_server::CallablePurgeToken>| {
+                dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
+                    "purge_module",
+                    2,
+                    &[atom(module), atom(op)],
+                    ctx,
+                    &caller,
+                    Some(token),
+                )
+                .expect("purge_module/2 is intercepted")
+            };
+        let assert_atom = |result: Result<Term, Exception>, expected: &str| {
+            let term = result.expect("purge protocol step succeeds");
+            assert!(
+                matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+                "expected `{expected}`, got {term:?}",
+            );
+        };
+        let assert_badarg = |result: Result<Term, Exception>| {
+            let error = result.expect_err("invalid purge protocol step raises badarg");
+            assert!(
+                matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "badarg"),
+                "expected badarg, got {:?}",
+                error.value,
+            );
+        };
+
+        assert_atom(
+            call("direct_purge", "prepare", &mut ctx, &mut token),
+            "true",
+        );
+        assert!(token.is_some(), "prepare parks the exact process token");
+        assert_badarg(call("direct_purge", "prepare", &mut ctx, &mut token));
+        assert_badarg(call("other_module", "abort", &mut ctx, &mut token));
+        assert!(token.is_some(), "a module mismatch retains the live token");
+        assert_atom(call("direct_purge", "abort", &mut ctx, &mut token), "false");
+        assert!(token.is_none(), "abort consumes the matching token");
+
+        assert_atom(
+            call("direct_purge", "prepare", &mut ctx, &mut token),
+            "true",
+        );
+        assert_badarg(call("other_module", "complete", &mut ctx, &mut token));
+        assert!(token.is_some(), "a module mismatch retains the live token");
+        assert_atom(
+            call("direct_purge", "complete", &mut ctx, &mut token),
+            "true",
+        );
+        assert!(token.is_none(), "complete consumes the matching token");
+        assert_badarg(call("direct_purge", "complete", &mut ctx, &mut token));
+        assert!(
+            !server
+                .lock()
+                .expect("code server lock")
+                .has_old_code(&erly_symbols::Atom::from_utf8(b"direct_purge").unwrap()),
+            "the exact old generation retires only at matching complete",
+        );
+    }
+
     /// `erts_internal:ets_raw_first/1` on an empty table returns `'$end_of_table'`.
     #[test]
     fn ets_raw_first_empty_table_returns_end_of_table() {
@@ -53466,6 +55242,7 @@ mod tests {
             &[tid_term],
             &mut ctx,
             &owner_erl,
+            None,
         );
         let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
         assert_eq!(
@@ -53524,6 +55301,7 @@ mod tests {
             &[tid_term],
             &mut ctx,
             &owner_erl,
+            None,
         );
         let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
         let key = result.unwrap().unwrap();
@@ -53584,6 +55362,7 @@ mod tests {
                 std::slice::from_ref(&tid_term),
                 &mut ctx,
                 &owner_erl,
+                None,
             )
             .unwrap()
             .unwrap()
@@ -53604,6 +55383,7 @@ mod tests {
             &[tid_term, first_key],
             &mut ctx2,
             &owner_erl,
+            None,
         );
         let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
         assert_eq!(
@@ -53798,7 +55578,7 @@ mod tests {
             // to promote it to old, then purge old before loading the stale.
             let (dm_tmp, repr_tmp) = make_code_module("factorial", disk_md5);
             cs.load_module(dm_tmp, repr_tmp); // curr -> old; stale is now curr's successor
-            cs.remove_old(&name); // clear old (no live frames in this single-shot test)
+            complete_old_callable_purge_for_test(&mut cs, &name);
             cs.load_module(dm2, repr2); // load stale MD5 as curr
             cs.set_source_path(&name, beam_path.clone());
             assert_eq!(

@@ -20,7 +20,7 @@ use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_bif_ssl::SslHoBifTable;
-use dreamvm_code_server::{CodePath, CodeServer};
+use dreamvm_code_server::{CodePath, CodeServer, LoadResult};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
@@ -259,7 +259,8 @@ pub struct BifDispatch {
 
     /// Higher-order `ssl:*` BIF dispatch table.
     ///
-    /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
+    /// Routes `ssl:filter_cipher_suites/2` through the interpreter's rooted
+    /// staged apply-fun continuation.
     pub ssl_ho_bif_table: SslHoBifTable,
 }
 
@@ -773,8 +774,11 @@ impl Environment {
     /// Construct the VM environment from its constituent parts.
     ///
     /// Called once from `Scheduler::build`. The atom table, BIF tables, and
-    /// registries are all pre-built by the caller; this just bundles them
-    /// together under the `Environment` seam.
+    /// registries are all pre-built by the caller. Construction admits every
+    /// BEAM-visible embedded support module from the initial dispatch table
+    /// into the fresh code server using the same module `Arc` and loaded
+    /// metadata, then bundles the joined authorities under the `Environment`
+    /// seam before the scheduler becomes observable.
     ///
     /// # Panics
     ///
@@ -787,7 +791,10 @@ impl Environment {
     /// fires if a caller reuses the same `Arc<VmRegistries>` across two
     /// `Environment::new` calls. It also panics when a configured native-code
     /// owner has already surrendered its one-shot code-server construction
-    /// grant, because such an owner cannot be paired safely with this VM.
+    /// grant, because such an owner cannot be paired safely with this VM, or
+    /// when the fresh code server reports anything other than `Loaded` for an
+    /// initial support module. The latter means construction supplied a
+    /// duplicate or otherwise non-fresh embedded generation.
     // These are distinct pre-built VM services. A construction options bag
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
@@ -835,7 +842,7 @@ impl Environment {
             .install_logging(Arc::clone(&logging_backend))
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
-        let code_server = match native_code_service.as_mut() {
+        let mut code_server = match native_code_service.as_mut() {
             Some(owner) => {
                 let grant = owner.take_code_server_grant().expect(
                     "native-code owner retains its one-shot code-server construction grant",
@@ -844,6 +851,15 @@ impl Environment {
             }
             None => CodeServer::new(),
         };
+        for module in dispatch_table.values() {
+            assert!(
+                matches!(
+                    code_server.load_module(Arc::clone(module), module.loaded_info()),
+                    LoadResult::Loaded
+                ),
+                "a fresh code server admits each embedded support module once"
+            );
+        }
 
         #[cfg(feature = "test-observability")]
         let code_service_observation =

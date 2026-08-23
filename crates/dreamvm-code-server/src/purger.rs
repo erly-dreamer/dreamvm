@@ -17,9 +17,11 @@
 //! 3. `{finish_after_on_load, {Mod, Keep}, From, Ref}`: finalizes an `on_load`
 //!    transaction; if `Keep = false`, purges the staging version.
 //!
-//! [`PurgerState`] provides the `on_load` finalization seam. The interpreter's
-//! purge coordinator uses [`crate::registry::CodeServer::remove_old`] and
-//! [`crate::registry::kill_pids_in_old`] after completing its frame scan.
+//! [`PurgerState`] provides only the `on_load` finalization seam. The
+//! interpreter's purge coordinator prepares an exact old-generation token
+//! before its process-code scan, aborts a false soft scan, and completes a
+//! successful scan. Hard purge claims that token before signaling the decided
+//! holder set through [`crate::registry::kill_pids_in_old`].
 //!
 //! # `on_load` finish semantics
 //!
@@ -128,10 +130,10 @@ impl PurgerState {
     // the interpreter layer), so the orchestration lives in `dreamvm-interp`'s
     // `try_purge_orchestrate`: it fans a real
     // `check_process_code` scan out to every process, collects the verdicts,
-    // and drives the registry's decision-free primitives
-    // (`CodeServer::remove_old` / `kill_pids_in_old`). The old `PurgerState`
-    // arms here used a `spawn_intent` proxy that missed running processes.
-    // `PurgerState` retains only the on_load-finish protocol below.
+    // and drives the registry's exact prepare, abort, hard-claim, and complete
+    // transitions. The old `PurgerState` arms here used a `spawn_intent` proxy
+    // that missed running processes. `PurgerState` retains only the
+    // on_load-finish protocol below.
 
     /// Finish a staged `on_load` transaction.
     ///
@@ -282,11 +284,11 @@ mod tests {
     // instance) is now made by the interpreter-layer orchestrator
     // (`dreamvm-interp`'s `try_purge_orchestrate`) over a real `is_CP` frame
     // scan, and exercised end-to-end by the `purge_live_frame` differential
-    // oracle. The registry only provides `remove_old` (drop the old generation)
-    // and `kill_pids_in_old` (signal a real, already-decided holder set).
+    // oracle. The registry provides typed purge attempts and
+    // `kill_pids_in_old` for a real, already-decided holder set.
 
     #[test]
-    fn remove_old_drops_the_old_generation() {
+    fn complete_old_purge_drops_the_old_generation() {
         let mut cs = CodeServer::new();
         // Two loads -> v1 promoted to old, v2 curr.
         for _ in 0..2 {
@@ -294,14 +296,14 @@ mod tests {
             cs.load_module(dm, repr);
         }
         assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
-        cs.remove_old(&make_atom("m"));
+        cs.complete_old_callable_purge_for_test(&make_atom("m"));
         assert!(
             cs.entry(&make_atom("m")).unwrap().old.is_none(),
-            "remove_old must clear the old generation"
+            "completion must clear the old generation"
         );
         // Idempotent: a second remove (and an absent module) is a no-op.
-        cs.remove_old(&make_atom("m"));
-        cs.remove_old(&make_atom("ghost"));
+        cs.complete_old_callable_purge_for_test(&make_atom("m"));
+        cs.complete_old_callable_purge_for_test(&make_atom("ghost"));
     }
 
     #[test]

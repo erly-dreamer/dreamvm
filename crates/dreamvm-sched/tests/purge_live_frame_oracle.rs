@@ -56,18 +56,14 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// Lower the `purge_live_frame` fixture into a fresh `DreamModule` + its raw
-/// `ModuleRepr` (the code server needs both). A fresh lowering each call yields
-/// a distinct `Arc` so the two generations are genuinely different objects --
-/// the `Arc::ptr_eq` "into the OLD instance" test is meaningful.
-fn lower_fixture(
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-) -> (DreamModule, Arc<dreamvm_loader::ModuleRepr>) {
+/// Lower the `purge_live_frame` fixture into a fresh `DreamModule`. A fresh
+/// lowering each call yields a distinct `Arc` so the two generations are
+/// genuinely different objects. This makes the `Arc::ptr_eq` "into the OLD
+/// instance" test meaningful.
+fn lower_fixture(atom_table: &AtomTable, bif_table: &BifTable) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
-    let module = lower(&repr, &TableLowerer(atom_table), bif_table).expect("lower module");
-    (module, Arc::new(repr))
+    lower(&repr, &TableLowerer(atom_table), bif_table).expect("lower module")
 }
 
 /// Run `run_one` until the registered worker (`purge_live_frame_worker`) exists
@@ -201,15 +197,12 @@ fn stage_two_version_with_parked_old_process(
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
 
-    let (module_v1, repr_v1) = lower_fixture(&atom_table, &bif_table);
+    let module_v1 = lower_fixture(&atom_table, &bif_table);
     let mod_name = module_v1.name.clone();
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     let arc_v1 = Arc::new(module_v1.clone());
     sched.register_module(Arc::clone(&arc_v1));
-    sched
-        .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let bootstrap_fn = sched
         .atom_table()
@@ -226,26 +219,24 @@ fn stage_two_version_with_parked_old_process(
     let worker = run_until_registered_process_parked(&mut sched, registered_name);
 
     // Reload a fresh v2 Arc -> registry demotes v1 to `old`.
-    let (module_v2, repr_v2) = {
+    let module_v2 = {
         let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
-        let m =
-            lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2");
-        (m, Arc::new(repr))
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2")
     };
+    let arc_v2 = Arc::new(module_v2);
+    sched
+        .try_register_module(Arc::clone(&arc_v2))
+        .expect("joined v2 registration must demote v1");
     {
-        let mut cs = sched.code_server();
-        let result = cs.load_module(Arc::new(module_v2), repr_v2.loaded_info());
-        assert_eq!(
-            result,
-            dreamvm_code_server::LoadResult::Upgraded,
-            "second load must demote v1 to the old generation"
+        let cs = sched.code_server();
+        let entry = cs.entry(mod_name.atom()).expect("module entry");
+        assert!(
+            Arc::ptr_eq(entry.curr.as_ref().expect("current generation"), &arc_v2),
+            "joined dispatch and CodeServer current must retain the exact v2 Arc"
         );
         assert!(
-            Arc::ptr_eq(
-                cs.entry(mod_name.atom()).unwrap().old.as_ref().unwrap(),
-                &arc_v1
-            ),
+            Arc::ptr_eq(entry.old.as_ref().expect("old generation"), &arc_v1),
             "the old generation must be the exact v1 Arc the worker parked in"
         );
     }
@@ -293,15 +284,12 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     // --- v1: the generation the worker parks in. Same Arc into BOTH the
     //         scheduler dispatch table and the code server, so the worker's
     //         frames and the registry `curr` are the SAME object. ---
-    let (module_v1, repr_v1) = lower_fixture(&atom_table, &bif_table);
+    let module_v1 = lower_fixture(&atom_table, &bif_table);
     let mod_name = module_v1.name.clone();
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     let arc_v1 = Arc::new(module_v1.clone());
     sched.register_module(Arc::clone(&arc_v1));
-    sched
-        .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let mod_atom = Term::atom_indexed(mod_name.clone());
 
@@ -332,31 +320,25 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     //         v1 to `old`. The parked worker's frames now point into the OLD
     //         instance. The v2 module is lowered against the live scheduler atom
     //         table so its atoms resolve in the same table. ---
-    let (module_v2, repr_v2) = {
+    let module_v2 = {
         let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
-        let m =
-            lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2");
-        (m, Arc::new(repr))
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2")
     };
+    let arc_v2 = Arc::new(module_v2);
+    sched
+        .try_register_module(Arc::clone(&arc_v2))
+        .expect("joined v2 registration must demote v1");
     {
-        let mut cs = sched.code_server();
-        let result = cs.load_module(Arc::new(module_v2), repr_v2.loaded_info());
-        assert_eq!(
-            result,
-            dreamvm_code_server::LoadResult::Upgraded,
-            "second load must demote v1 to the old generation"
-        );
+        let cs = sched.code_server();
+        let entry = cs.entry(mod_name.atom()).expect("module entry");
         assert!(
-            cs.entry(mod_name.atom()).unwrap().old.is_some(),
-            "old generation must be present after the reload"
+            Arc::ptr_eq(entry.curr.as_ref().expect("current generation"), &arc_v2),
+            "joined dispatch and CodeServer current must retain the exact v2 Arc"
         );
         // The old generation must be the v1 Arc the worker's frames hold.
         assert!(
-            Arc::ptr_eq(
-                cs.entry(mod_name.atom()).unwrap().old.as_ref().unwrap(),
-                &arc_v1
-            ),
+            Arc::ptr_eq(entry.old.as_ref().expect("old generation"), &arc_v1),
             "the old generation must be the exact v1 Arc the worker parked in"
         );
     }

@@ -106,7 +106,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 /// Whether live policy permits compiler type facts from this source `Type`
@@ -3656,6 +3656,37 @@ impl DreamModule {
     /// Minimum case-table length where `select_val` considers an index.
     pub const SELECT_VAL_INDEX_MIN_CASES: usize = 16;
 
+    /// Project the code-server metadata retained for this lowered generation.
+    ///
+    /// Lowering preserves the source digest and compiler-emitted `on_load`
+    /// marker, so module producers do not need to retain the transient
+    /// [`dreamvm_loader::ModuleRepr`] merely to join dispatch publication with
+    /// callable-generation admission.
+    #[doc(hidden)]
+    pub fn loaded_info(&self) -> dreamvm_loader::LoadedModuleInfo {
+        let on_load = self
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(index, function)| {
+                let start = self.label_offsets.get(&function.entry).copied()?;
+                let end = self
+                    .functions
+                    .get(index + 1)
+                    .and_then(|next| self.label_offsets.get(&next.entry).copied())
+                    .unwrap_or(self.instructions.len());
+                self.instructions[start..end]
+                    .iter()
+                    .any(|instruction| matches!(instruction, Instruction::OnLoad))
+                    .then(|| Mfa::new(self.name.atom().clone(), function.name.atom().clone(), 0))
+            });
+        dreamvm_loader::LoadedModuleInfo {
+            name: self.name.atom().clone(),
+            md5: self.metadata.md5,
+            on_load,
+        }
+    }
+
     /// Build a [`DreamModule`] with default (empty) reflection metadata.
     ///
     /// Convenience constructor for hand-synthesised test modules that do not
@@ -3974,29 +4005,26 @@ impl DreamModule {
         index.get(&FunctionLookup { name, arity }).copied()
     }
 
-    /// Does this callable generation own the local fun that carries
-    /// `creator_digest`?
+    /// Does this callable generation own the local fun carrying `fun_digest`?
     ///
-    /// A local closure calls the code version that created it, never whichever
-    /// version happens to be current. OTP gets that from its global fun table:
-    /// one `ErlFunEntry` is interned per `(module, index, arity, uniq)` where
-    /// `uniq` is the defining module's `beam_lib:md5/1` digest
-    /// (`erts/emulator/beam/erl_fun.c` `fun_cmp`), and each entry's dispatch
-    /// address points into the generation that loaded it. A reload compiled
-    /// from different source has a different digest and therefore never
-    /// captures an older generation's closures; a reload of the *identical*
-    /// bytes shares the entry and does adopt them.
+    /// OTP interns one logical `ErlFunEntry` per
+    /// `(module, index, arity, uniq)`, where `uniq` is the defining module's
+    /// `beam_lib:md5/1` digest (`erts/emulator/beam/erl_fun.c` `fun_cmp`). A
+    /// reload compiled from different source has a different digest and does
+    /// not own that entry. An identical-byte reload shares the entry. The code
+    /// server applies lifecycle policy at invocation: current is checked first
+    /// and old is consulted only when a distinct current does not own it.
     ///
-    /// `creator_digest` is the closure's `new_uniq`. `None` means the closure
-    /// carries no creating-generation identity at all -- a synthetic module's
-    /// `make_fun3`, a hand-built `FunClosure`, or `erlang:make_fun/3` -- so
-    /// there is nothing to discriminate on and any resolved generation owns it.
+    /// `fun_digest` is the closure's `new_uniq`. `None` means a synthetic
+    /// module's `make_fun3`, a hand-built `FunClosure`, or
+    /// `erlang:make_fun/3` carries no digest discriminator, so any resolved
+    /// generation owns it.
     /// `#[inline]` because this runs on every local-fun call and the workspace
     /// builds without LTO, so a plain cross-crate `pub fn` would be an
     /// out-of-line call for two field reads and a 16-byte compare.
     #[inline]
-    pub fn owns_local_fun(&self, creator_digest: Option<&[u8; 16]>) -> bool {
-        let Some(digest) = creator_digest else {
+    pub fn owns_local_fun(&self, fun_digest: Option<&[u8; 16]>) -> bool {
+        let Some(digest) = fun_digest else {
             return true;
         };
         matches!(

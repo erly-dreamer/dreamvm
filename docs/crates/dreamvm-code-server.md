@@ -113,6 +113,50 @@ partial seal set. The code server does not mint `BindingOpen`; that service
 directory protocol remains blocked on a selected C5 product and an exact
 literal/material-owner schema.
 
+### Callable authority
+
+Every committed generation also carries the authority that admits a fun
+invocation into it. Unlike the native seal above, this exists in every VM,
+including one with no native-code service, because interpreter execution is what
+it admits.
+
+Publication creates one private `CallableGenerationRecord` per generation,
+keyed by this code server's identity and the nonwrapping candidate generation.
+Two loads of identical bytes therefore remain distinct lifecycle records, and
+the same `Arc<DreamModule>` loaded into two code servers does not share
+authority. Raw module ownership, a name, and a digest are hints, never
+admission authority.
+
+Local-fun admission compares the closure's logical ErlFunEntry identity with
+current first. An identical-byte reload is therefore current even when old has
+the same logical identity. Old is consulted only when a distinct current does
+not own the fun. External fun admission always selects current. A successful
+admission moves one non-cloneable `CallableGenerationLease` into the
+interpreter's private structural execution owner. The lease exposes only a
+borrowed module projection and no record or registry owner.
+
+| transition | callable state |
+| --- | --- |
+| publish | `Current`, admits matching local and external fun calls |
+| replace or delete current | prior current becomes `Old` |
+| prepare purge | `Old` becomes `PurgePending`; matching local calls wait |
+| abort false scan | `PurgePending` returns to `Old`; waiters retry |
+| claim hard purge | `PurgePending` becomes `PurgeKilling` before any kill |
+| complete | old record and physical generation close; waiters retry and fail old admission |
+| abandon pending token | aborts to `Old` |
+| abandon claimed token | becomes `PurgeRetiring`; entry stays closed until live leases drain |
+
+The exact prepare token is the sole abort, hard-claim, validation, and complete
+authority. Rollback may abort and re-promote a `PurgePending` old generation,
+but refuses `PurgeKilling`.
+Abnormal hard-purger teardown never reopens entry after kills may have begun.
+While leases survive, `PurgeRetiring` remains visible to process-code scans and
+blocks replacement. After the leases drain, observations treat old as absent
+and the next applicable mutation clears its physical slot. A dormant fun term
+holds no lease, so it neither keeps code resident nor delays reconciliation.
+`callable_generation_snapshot` exposes only detached identity, lifecycle, and
+live-lease counts for maintainer evidence.
+
 The executable module, `LoadedModuleInfo`, and loaded filename move between
 generations together. A linked module-keyed Rustler registration is generation
 state too: it starts empty on a pending candidate, moves to current on commit,
@@ -175,19 +219,21 @@ filename retains the module's `preloaded` identity for `code:is_loaded/1` and
 
 ## Purge and `on_load`
 
-This crate owns the generation transitions, not the process-aware decision:
+This crate owns exact generation transitions, while `dreamvm-interp` owns the
+process-aware decision:
 
-- `remove_old` clears an old generation after a successful soft-purge scan or
-  after every hard-purge victim has been reaped.
-- `kill_pids_in_old` sends exit signals to a caller-supplied set of processes,
-  following current scheduler residency and migration overrides.
-- `dreamvm-interp` owns the live-frame scan because it can inspect current
-  modules and return frames for every process. It enumerates the VM-wide live
-  set and asks each process's current scheduler to perform the scan. Soft purge
-  refuses while that scan finds a live old-code frame. Hard purge routes kills
-  in batches of at most ten, traps without blocking a scheduler thread until
-  each batch is absent from the VM live set, and removes old code only after
-  the last holder is gone.
+- `prepare_old_callable_purge` closes old-fun entry before CPC fanout and
+  returns the one exact attempt token.
+- `abort_old_callable_purge` restores `Old` after a false soft scan.
+- `claim_hard_callable_purge` serializes `PurgeKilling` before the first kill;
+  validation keeps every later batch tied to that exact attempt.
+- `complete_old_callable_purge` consumes the token and retires the exact old
+  slot. No raw old-removal API remains.
+- `kill_pids_in_old` signals only the already-decided hard-purge holder set.
+- `dreamvm-interp` scans active, dispatch, return, higher-order, and catch
+  owners by an opaque old-code identity. Soft purge refuses when any holder
+  matches. Hard purge signals holders in bounded batches and completes only
+  after the victim barrier.
 
 This separation is important: registry membership is not evidence that a
 process is executing old code.

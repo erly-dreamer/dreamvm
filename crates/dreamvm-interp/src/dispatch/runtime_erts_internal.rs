@@ -8,6 +8,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::ProcessBifCtx;
+use dreamvm_code_server::{CallablePurgeToken, PrepareCallablePurge};
 
 /// Dispatch `erts_internal:*` BIFs that require scheduler state.
 ///
@@ -19,6 +20,7 @@ pub(crate) fn dispatch_erts_internal_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     caller_pid: &Pid,
+    callable_purge_token: Option<&mut Option<CallablePurgeToken>>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -97,7 +99,7 @@ pub(crate) fn dispatch_erts_internal_bif(
             }))
         }
 
-        // erts_internal:purge_module/2 -- (Mod::atom(), Op::atom())
+        // erts_internal:purge_module/2 (Mod::atom(), Op::atom())
         //
         // OTP: `erts_code_purger.erl` orchestrates hot-code purge by sending
         // this BIF requests with Op in `prepare | prepare_on_load | abort |
@@ -105,45 +107,20 @@ pub(crate) fn dispatch_erts_internal_bif(
         // code index. Callers: `erts_code_purger.erl` lines 121, 127, 145,
         // 151, 172, 179, 393, 403, 407, 417 (OTP source).
         //
-        // The C BIF (`erts/emulator/beam/beam_bif_load.c::
-        // erts_internal_purge_module_2`) keys every op off whether the module
-        // has an OLD generation in the code index -- C BEAM's
-        // `modp->old.code_hdr != NULL`. DREAM's `CodeServer` tracks exactly
-        // that with the two-version current/old model (`has_old_code` /
-        // `remove_old`, both landed in the R-series), so the arm wires
-        // straight to it:
+        // Like the C BIF (`erts/emulator/beam/beam_bif_load.c::
+        // erts_internal_purge_module_2`), this is a process-local protocol.
+        // `prepare` closes old-generation callable admission before code scans
+        // begin and parks the exact move-only token on the calling process.
+        // `abort` consumes that matching token, restores Old, wakes admission
+        // retries, and returns `false`. `complete` consumes it, retires the
+        // exact old generation, wakes retries, and returns `true`.
         //
-        // - `prepare` / `prepare_on_load`: `true` iff an old generation exists
-        //   for `Mod` (something to purge), else `false`. Mirrors the C
-        //   `res = modp->old.code_hdr ? am_true : am_false` branch
-        //   (`beam_bif_load.c:2143-2160`). OTP callers read `false` as
-        //   "already clean; nothing to do" and skip the scan.
-        // - `complete`: remove/free the old generation, then report `true` if
-        //   there was one to remove (`false` if not). Mirrors the C
-        //   `complete` arm that clears `modp->old.code_hdr` and returns
-        //   `am_true`, or `am_false` when there is no old code
-        //   (`beam_bif_load.c:2244-2289`). After this, `check_old_code/1`
-        //   reports `false`.
-        // - `abort`: cancel a soft-purge that found live references. DREAM has
-        //   no fun-purge markers to roll back (the live-frame scan and the
-        //   actual old-gen drop are driven by the interpreter-layer purge
-        //   orchestrator, not this BIF), so abort leaves the old generation in
-        //   place and returns `false` -- matching the C `abort` arm, which
-        //   returns `am_false` and does NOT drop the old code
-        //   (`beam_bif_load.c:2191-2220`).
-        //
-        // DREAM's `code:soft_purge/1` / `code:purge/1` do NOT route through
-        // OTP's `erts_code_purger` gen_server; the interpreter intercepts them
-        // and runs its own real per-process live-frame scan
-        // (`try_purge_orchestrate`). So this BIF is the
-        // direct-call surface (OTP code or tests invoking
-        // `erts_internal:purge_module/2` straight). The contract above is the
-        // observable one a direct caller checks via `check_old_code/1`; the C
-        // BIF's internal `purge_state.module` in-progress marker guards the
-        // single `erts_code_purger` process's protocol and is not observable
-        // through that post-condition, so DREAM keys off the code server's
-        // old-gen state directly rather than reproducing a VM-wide marker for
-        // a path DREAM does not take.
+        // A duplicate prepare, a terminal operation without a token, or a
+        // terminal operation naming another module raises `badarg`. A module
+        // mismatch leaves the live token parked so the caller can still finish
+        // the right attempt. DREAM's ordinary code purge uses the same
+        // CodeServer protocol, but performs the process-code scan and any hard
+        // victim handling before it consumes the token.
         //
         // All return values are `true` / `false` (atoms), or `badarg` for a
         // non-atom Mod/Op or an unknown Op.
@@ -166,29 +143,61 @@ pub(crate) fn dispatch_erts_internal_bif(
             // Without a code server wired (no scheduler context), there is no
             // old-generation tracking reachable: report "nothing to purge".
             let Some(server_arc) = ctx.code_server.as_deref() else {
-                let result = match op {
-                    PurgeOp::Prepare => atom("false"),
-                    PurgeOp::Complete | PurgeOp::Abort => atom("false"),
-                };
-                return Some(Ok(result));
+                return Some(match op {
+                    PurgeOp::Prepare => Ok(atom("false")),
+                    PurgeOp::Complete | PurgeOp::Abort => Err(Exception::badarg_no_interner()),
+                });
             };
 
+            let Some(token_slot) = callable_purge_token else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
             let mut server = server_arc.lock().expect("code server lock poisoned");
             let result = match op {
-                // `prepare` / `prepare_on_load`: is there an old generation?
-                PurgeOp::Prepare => server.has_old_code(&module_name),
-                // `complete`: free the old generation; `true` iff there was
-                // one (matches the C `modp->old.code_hdr` check + removal).
-                PurgeOp::Complete => {
-                    let had_old = server.has_old_code(&module_name);
-                    if had_old {
-                        server.remove_old(&module_name);
-                    }
-                    had_old
+                PurgeOp::Prepare if token_slot.is_some() => {
+                    return Some(Err(Exception::badarg_no_interner()));
                 }
-                // `abort`: leave the old generation; report `false` (the C BIF
-                // returns `am_false` and does not drop the old code).
-                PurgeOp::Abort => false,
+                PurgeOp::Prepare => match server.prepare_old_callable_purge(&module_name) {
+                    PrepareCallablePurge::Prepared(token) => {
+                        *token_slot = Some(token);
+                        true
+                    }
+                    PrepareCallablePurge::NoOldGeneration
+                    | PrepareCallablePurge::AttemptIdentityExhausted => false,
+                    PrepareCallablePurge::AlreadyPending(_)
+                    | PrepareCallablePurge::AlreadyKilling(_) => {
+                        return Some(Err(Exception::badarg_no_interner()));
+                    }
+                },
+                PurgeOp::Complete => {
+                    let Some(token) = token_slot.as_ref() else {
+                        return Some(Err(Exception::badarg_no_interner()));
+                    };
+                    if !token.matches_module(&module_name)
+                        || server.validate_pending_callable_purge(token).is_err()
+                    {
+                        return Some(Err(Exception::badarg_no_interner()));
+                    }
+                    let token = token_slot
+                        .take()
+                        .expect("validated direct purge token remains parked");
+                    server.complete_old_callable_purge(token).is_ok()
+                }
+                PurgeOp::Abort => {
+                    let Some(token) = token_slot.as_ref() else {
+                        return Some(Err(Exception::badarg_no_interner()));
+                    };
+                    if !token.matches_module(&module_name)
+                        || server.validate_pending_callable_purge(token).is_err()
+                    {
+                        return Some(Err(Exception::badarg_no_interner()));
+                    }
+                    let token = token_slot
+                        .take()
+                        .expect("validated direct purge token remains parked");
+                    let _ = server.abort_old_callable_purge(token);
+                    false
+                }
             };
             Some(Ok(atom(if result { "true" } else { "false" })))
         }

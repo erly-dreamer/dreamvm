@@ -39,7 +39,9 @@ use std::sync::OnceLock;
 use std::sync::RwLock as StdRwLock;
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(test)]
+use dreamvm_error::ApplyFunExecution;
+use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome, SslFilterComponent};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{CancelToken, Resource};
@@ -6279,10 +6281,11 @@ pub fn bif_filter_cipher_suites_2_inner(
 // which returns `undefined` for unknown keys; `add_filter(undefined, F)`
 // just returns F unchanged -- the unknown key has no effect).
 //
-// This path requires `BifProcess::apply_fun` to invoke the user-supplied
-// closures. It is registered in `SslHoBifTable` and dispatched from the
-// interpreter's `CallExt`/`CallExtOnly` arms (same pattern as lists:sort/2
-// and maps:update_with/3 in `ListsHoBifTable` / `MapsHoBifTable`).
+// This path stages user closures through the interpreter's ordinary
+// apply-fun continuation protocol. It is registered in `SslHoBifTable` and
+// dispatched from the interpreter's `CallExt`/`CallExtOnly` arms (same
+// pattern as lists and maps higher-order BIFs). Test-only and serverless
+// `BifProcess` implementations may retain the synchronous fallback.
 
 /// `ssl:filter_cipher_suites(Suites, Filters) -> Ciphers`
 ///
@@ -6298,8 +6301,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 ///
 /// Unknown filter keys are silently ignored (OTP `proplists:get_value/2`
 /// returns `undefined` for unknown keys; `add_filter(undefined, Fs)` = `Fs`).
-/// Multiple filters for the same key are AND-combined (each is appended to
-/// the list for that slot; all must return true).
+/// For duplicate keys, the first proplist value wins.
 ///
 /// ## DREAM deviation from OTP
 ///
@@ -6311,9 +6313,11 @@ pub fn bif_filter_cipher_suites_2_inner(
 ///
 /// ## Preemptibility
 ///
-/// Uses the synchronous `apply_fun` path (same as `lists:sort/2`). The
-/// filter funs are expected to be tiny boolean closures. A fun that needs to
-/// park cannot currently be resumed through this synchronous callback path.
+/// Each filter callback enters through the scheduler's existing typed
+/// apply-fun continuation. A bytecode or native callback may yield, trap, or
+/// wait for callable-generation admission without losing the suite/filter
+/// cursor. The synchronous `apply_fun` fallback is restricted to process
+/// implementations that decline staged setup.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suites/2`,
@@ -6322,19 +6326,15 @@ pub fn bif_filter_cipher_suites_2_inner(
 ///
 /// # Errors
 ///
-/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
-///
-/// Raises `error:badarg` when the socket argument is not a live TLS resource:
-/// a term that is not a socket resource at all, or one whose socket has
-/// already been closed.
-///
-/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
-/// value, not exceptions -- the split `ssl` makes throughout.
+/// Raises `error:badarg` when the suites are not a proper list, the filter
+/// proplist or a suite has an invalid shape, or a filter callback returns
+/// something other than `true` or `false`. Callback setup and execution
+/// propagate the exception raised by the supplied fun.
 pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
-    ctx: Option<&mut P::Ctx<'_>>,
+    mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 2);
     let suites_term = &args[0];
     let filters_term = &args[1];
@@ -6343,37 +6343,115 @@ pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
     // Matches OTP's behaviour when the merged filter list for every key
     // remains the crypto-support-only set (no user funs added).
     if matches!(filters_term.view(), ReprView::Nil) {
-        return Ok(suites_term.clone());
+        return Ok(NativeOutcome::Return(suites_term.clone()));
     }
 
     // Parse the Filters proplist: collect at most one fun per recognised key.
     // OTP uses `proplists:get_value` which returns the FIRST value for each
     // key; we honour that by stopping at the first match.
     let filter_funs = parse_filter_proplist(filters_term)?;
+    let filters = ordered_filter_funs(filter_funs);
 
     // Collect suites from the input list.
-    let mut suites_vec = term_to_list_vec(suites_term)?;
+    let suites = term_to_list_vec(suites_term)?;
+    if filters.is_empty() {
+        return Ok(NativeOutcome::Return(suites_term.clone()));
+    }
+    drive_ssl_filter_cipher_suites(process, &mut ctx, suites, 0, Vec::new(), filters, 0, None)
+}
 
-    // For each suite, apply all filter funs. Drop suites where any fun
-    // returns false. A non-boolean return or an exception propagates as
-    // badarg (see `call_filter_fun`; OTP contract is `fun(atom()) -> boolean()`).
-    let mut kept = Vec::with_capacity(suites_vec.len());
-    // Reborrow ctx through `ctx_opt` so `apply_all_filters` can take
-    // `&mut Option<&mut P::Ctx<'_>>` without consuming the caller's ctx.
-    let mut ctx_opt = ctx;
-    for suite in suites_vec.drain(..) {
-        match apply_all_filters(process, &mut ctx_opt, &suite, &filter_funs)? {
-            Some(true) => kept.push(suite),
-            Some(false) => {}
-            None => return Ok(ok_term()),
+/// Resume `ssl:filter_cipher_suites/2` after one user filter callback.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the callback result is not `true` or `false`,
+/// or when a later suite has an invalid shape. Dispatching the next callback
+/// propagates any exception raised during callback setup or execution.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
+    process: &mut P,
+    mut ctx: Option<&mut P::Ctx<'_>>,
+    suites: Vec<Term>,
+    suite_idx: usize,
+    kept: Vec<Term>,
+    filters: Vec<(SslFilterComponent, Term)>,
+    next_filter: usize,
+    callback_result: Term,
+) -> Result<NativeOutcome, Exception> {
+    drive_ssl_filter_cipher_suites(
+        process,
+        &mut ctx,
+        suites,
+        suite_idx,
+        kept,
+        filters,
+        next_filter,
+        Some(callback_result),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
+    process: &mut P,
+    ctx: &mut Option<&mut P::Ctx<'_>>,
+    suites: Vec<Term>,
+    mut suite_idx: usize,
+    mut kept: Vec<Term>,
+    filters: Vec<(SslFilterComponent, Term)>,
+    mut next_filter: usize,
+    mut callback_result: Option<Term>,
+) -> Result<NativeOutcome, Exception> {
+    loop {
+        if let Some(result) = callback_result.take() {
+            match result.view() {
+                ReprView::Atom(atom) if atom.atom().as_str() == "true" => {
+                    if next_filter == filters.len() {
+                        kept.push(suites[suite_idx].clone());
+                        suite_idx += 1;
+                        next_filter = 0;
+                    }
+                }
+                ReprView::Atom(atom) if atom.atom().as_str() == "false" => {
+                    suite_idx += 1;
+                    next_filter = 0;
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+        }
+
+        if suite_idx == suites.len() {
+            let result = kept
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |tail, suite| Term::cons(suite, tail));
+            return Ok(NativeOutcome::Return(result));
+        }
+
+        let (component, fun) = &filters[next_filter];
+        let value = suite_filter_component(&suites[suite_idx], *component)?;
+        next_filter += 1;
+        process.charge_reductions(1);
+        if let Some(execution) =
+            process.setup_closure_entry(fun, std::slice::from_ref(&value), ctx.as_deref_mut())?
+        {
+            return Ok(NativeOutcome::ApplyFunCall {
+                cont: ApplyFunContinuation::SslFilterCipherSuites {
+                    suites,
+                    suite_idx,
+                    kept,
+                    filters,
+                    next_filter,
+                },
+                execution,
+            });
+        }
+
+        callback_result =
+            Some(process.apply_fun(fun, std::slice::from_ref(&value), ctx.as_deref_mut())?);
+        if callback_requested_halt(process, ctx) {
+            return Ok(NativeOutcome::Return(ok_term()));
         }
     }
-
-    // Rebuild the Erlang list (head-first order matches input order).
-    Ok(kept
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, s| Term::cons(s, tail)))
 }
 
 /// Filter key -> fun mapping extracted from a `[{Key, Fun}]` proplist.
@@ -6445,6 +6523,28 @@ fn parse_filter_proplist(filters: &Term) -> Result<FilterFuns, Exception> {
     Ok(result)
 }
 
+fn ordered_filter_funs(funs: FilterFuns) -> Vec<(SslFilterComponent, Term)> {
+    [
+        (SslFilterComponent::KeyExchange, funs.key_exchange),
+        (SslFilterComponent::Cipher, funs.cipher),
+        (SslFilterComponent::Mac, funs.mac),
+        (SslFilterComponent::Prf, funs.prf),
+    ]
+    .into_iter()
+    .filter_map(|(component, fun)| fun.map(|fun| (component, fun)))
+    .collect()
+}
+
+fn suite_filter_component(suite: &Term, component: SslFilterComponent) -> Result<Term, Exception> {
+    let key = match component {
+        SslFilterComponent::KeyExchange => "key_exchange",
+        SslFilterComponent::Cipher => "cipher",
+        SslFilterComponent::Mac => "mac",
+        SslFilterComponent::Prf => "prf",
+    };
+    suite_map_get(suite, key)
+}
+
 /// Convert a `Term` representing a proper Erlang list to a `Vec<Term>`.
 ///
 /// Returns `Err(badarg)` if the term is not a proper list.
@@ -6462,99 +6562,6 @@ fn term_to_list_vec(list: &Term) -> Result<Vec<Term>, Exception> {
         }
     }
     Ok(result)
-}
-
-/// Apply all non-None filter funs in `funs` to the corresponding component
-/// of `suite` (a `#{key_exchange => A, cipher => A, mac => A, prf => A}`
-/// map). Returns `true` iff all present funs return `true`.
-///
-/// If a filter fun returns a non-boolean term, that is treated as `false`
-/// (OTP's `all_filters/1` calls `FilterFn(Value)` expecting `true|false`;
-/// any other return propagates as a case_clause exception in the pure-Erlang
-/// path, but at the BIF level we fail honest: the suite is dropped and a
-/// `badarg` is returned because the user-supplied fun violated its contract).
-fn apply_all_filters<P: BifProcess + ?Sized>(
-    process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    suite: &Term,
-    funs: &FilterFuns,
-) -> Result<Option<bool>, Exception> {
-    // Extract suite map fields. If the suite is not the right map shape,
-    // OTP's ssl_cipher:filter_suite/2 would raise a function_clause (the
-    // map pattern wouldn't match). We return badarg which is close enough.
-    let kex = suite_map_get(suite, "key_exchange")?;
-    let cipher = suite_map_get(suite, "cipher")?;
-    let mac = suite_map_get(suite, "mac")?;
-    let prf = suite_map_get(suite, "prf")?;
-
-    // Apply each present filter fun. Short-circuit on false.
-    if let Some(fun) = &funs.key_exchange
-        && let Some(passed) = call_filter_fun(process, ctx, fun, &kex)?
-    {
-        if !passed {
-            return Ok(Some(false));
-        }
-    } else if funs.key_exchange.is_some() {
-        return Ok(None);
-    }
-    if let Some(fun) = &funs.cipher
-        && let Some(passed) = call_filter_fun(process, ctx, fun, &cipher)?
-    {
-        if !passed {
-            return Ok(Some(false));
-        }
-    } else if funs.cipher.is_some() {
-        return Ok(None);
-    }
-    if let Some(fun) = &funs.mac
-        && let Some(passed) = call_filter_fun(process, ctx, fun, &mac)?
-    {
-        if !passed {
-            return Ok(Some(false));
-        }
-    } else if funs.mac.is_some() {
-        return Ok(None);
-    }
-    if let Some(fun) = &funs.prf
-        && let Some(passed) = call_filter_fun(process, ctx, fun, &prf)?
-    {
-        if !passed {
-            return Ok(Some(false));
-        }
-    } else if funs.prf.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(true))
-}
-
-/// Call `Fun(Value)` and interpret the result as a boolean.
-///
-/// OTP's filter funs return `true` to keep the suite or `false` to drop it.
-/// If the fun returns any other term, we treat that as an error and return
-/// `Err(badarg)` -- the contract is that filter funs are `fun(atom()) ->
-/// boolean()`.
-///
-/// OTP source: `ssl_cipher.erl:all_filters/1` calls
-/// `lists:all(fun(FilterFn) -> FilterFn(Value) end, Filters)`.
-fn call_filter_fun<P: BifProcess + ?Sized>(
-    process: &mut P,
-    ctx: &mut Option<&mut P::Ctx<'_>>,
-    fun: &Term,
-    value: &Term,
-) -> Result<Option<bool>, Exception> {
-    process.charge_reductions(1);
-    let result = process.apply_fun(fun, std::slice::from_ref(value), ctx.as_deref_mut())?;
-    if callback_requested_halt(process, ctx) {
-        return Ok(None);
-    }
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(Some(true)),
-        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(Some(false)),
-        // Non-boolean return: the filter fun violated its contract.
-        // Return badarg so the caller gets a clear error rather than a
-        // silently wrong result.
-        _ => Err(Exception::badarg_no_interner()),
-    }
 }
 
 /// Extract a named key from an OTP `erl_cipher_suite()` map.
@@ -13714,6 +13721,33 @@ mod tests {
     // `apply_fun` dispatch path without a real interpreter -- the same
     // pattern as the `StubProcess` in `dreamvm-bif-lists/src/higher_order.rs`.
 
+    fn evaluate_filter_fun(fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+        let fun_tag = match fun_term.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let arg_atom = match args.first() {
+            Some(t) => match t.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            None => return Err(Exception::badarg_no_interner()),
+        };
+        let result = match fun_tag.as_str() {
+            "keep_all" => true,
+            "drop_all" => false,
+            "aes_256_gcm_only" => arg_atom == "aes_256_gcm",
+            "sha384_only" => arg_atom == "sha384",
+            "any_only" => arg_atom == "any",
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        Ok(if result {
+            atom_term("true")
+        } else {
+            atom_term("false")
+        })
+    }
+
     struct StubProcess;
 
     impl dreamvm_bif_traits::BifProcess for StubProcess {
@@ -13727,30 +13761,93 @@ mod tests {
             args: &[Term],
             _ctx: Option<&mut ()>,
         ) -> Result<Term, dreamvm_error::Exception> {
-            let fun_tag = match fun_term.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
+            evaluate_filter_fun(fun_term, args)
+        }
+    }
+
+    #[derive(Default)]
+    struct StagedStubProcess {
+        staged: Option<(Term, Term)>,
+        callbacks: usize,
+    }
+
+    impl dreamvm_bif_traits::BifProcess for StagedStubProcess {
+        type Ctx<'a> = ();
+
+        fn set_exception(&mut self, _exc: Exception) {}
+
+        fn charge_reductions(&mut self, _cost: u32) {}
+
+        fn apply_fun(
+            &mut self,
+            _fun_term: &Term,
+            _args: &[Term],
+            _ctx: Option<&mut ()>,
+        ) -> Result<Term, Exception> {
+            panic!("the staged SSL path must not use synchronous apply_fun")
+        }
+
+        fn setup_closure_entry(
+            &mut self,
+            fun_term: &Term,
+            args: &[Term],
+            _ctx: Option<&mut ()>,
+        ) -> Result<Option<ApplyFunExecution>, Exception> {
+            let [arg] = args else {
+                return Err(Exception::badarg_no_interner());
             };
-            let arg_atom = match args.first() {
-                Some(t) => match t.view() {
-                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                    _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
-                },
-                None => return Err(dreamvm_error::Exception::badarg_no_interner()),
-            };
-            let result = match fun_tag.as_str() {
-                "keep_all" => true,
-                "drop_all" => false,
-                "aes_256_gcm_only" => arg_atom == "aes_256_gcm",
-                "sha384_only" => arg_atom == "sha384",
-                "any_only" => arg_atom == "any",
-                _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
-            };
-            Ok(if result {
-                atom_term("true")
-            } else {
-                atom_term("false")
-            })
+            assert!(self.staged.is_none(), "one callback is resumed at a time");
+            self.staged = Some((fun_term.clone(), arg.clone()));
+            self.callbacks += 1;
+            Ok(Some(ApplyFunExecution::NativeInFlight))
+        }
+    }
+
+    fn drive_staged_ssl_filter(
+        process: &mut StagedStubProcess,
+        suites: Term,
+        filters: Term,
+    ) -> Result<Term, Exception> {
+        let mut outcome = ssl_filter_cipher_suites_2_ho(process, None, &[suites, filters])?;
+        loop {
+            match outcome {
+                NativeOutcome::Return(result) => return Ok(result),
+                NativeOutcome::ApplyFunCall {
+                    cont:
+                        ApplyFunContinuation::SslFilterCipherSuites {
+                            suites,
+                            suite_idx,
+                            kept,
+                            filters,
+                            next_filter,
+                        },
+                    execution: ApplyFunExecution::NativeInFlight,
+                } => {
+                    let (fun, arg) = process
+                        .staged
+                        .take()
+                        .expect("the staged callback retains its exact input");
+                    let callback_result = evaluate_filter_fun(&fun, &[arg])?;
+                    outcome = resume_ssl_filter_cipher_suites(
+                        process,
+                        None,
+                        suites,
+                        suite_idx,
+                        kept,
+                        filters,
+                        next_filter,
+                        callback_result,
+                    )?;
+                }
+                other => panic!("unexpected staged SSL continuation outcome: {other:?}"),
+            }
+        }
+    }
+
+    fn returned_ssl_filter(outcome: NativeOutcome) -> Term {
+        match outcome {
+            NativeOutcome::Return(term) => term,
+            other => panic!("the synchronous test process must finish inline: {other:?}"),
         }
     }
 
@@ -13790,8 +13887,10 @@ mod tests {
         let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
             .expect("cipher_suites");
         let mut proc = StubProcess;
-        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), nil()])
-            .expect("HO filter with [] must not raise");
+        let result = returned_ssl_filter(
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), nil()])
+                .expect("HO filter with [] must not raise"),
+        );
         assert_eq!(
             format!("{suites:?}"),
             format!("{result:?}"),
@@ -13810,8 +13909,10 @@ mod tests {
             .expect("cipher_suites");
         let filters = list(vec![filter_entry("cipher", "keep_all")]);
         let mut proc = StubProcess;
-        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
-            .expect("keep_all cipher filter must not raise");
+        let result = returned_ssl_filter(
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+                .expect("keep_all cipher filter must not raise"),
+        );
         assert_eq!(
             format!("{suites:?}"),
             format!("{result:?}"),
@@ -13830,8 +13931,10 @@ mod tests {
             .expect("cipher_suites");
         let filters = list(vec![filter_entry("cipher", "drop_all")]);
         let mut proc = StubProcess;
-        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
-            .expect("drop_all cipher filter must not raise");
+        let result = returned_ssl_filter(
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+                .expect("drop_all cipher filter must not raise"),
+        );
         assert!(
             matches!(result.view(), ReprView::Nil),
             "drop_all cipher filter must return []"
@@ -13860,9 +13963,10 @@ mod tests {
 
         let filters = list(vec![filter_entry("cipher", "aes_256_gcm_only")]);
         let mut proc = StubProcess;
-        let result =
+        let result = returned_ssl_filter(
             ssl_filter_cipher_suites_2_ho(&mut proc, None, &[combined.clone(), filters.clone()])
-                .expect("aes_256_gcm_only filter must not raise");
+                .expect("aes_256_gcm_only filter must not raise"),
+        );
 
         let result_suites = list_to_vec(&result);
         // Every returned suite must have cipher = aes_256_gcm.
@@ -13914,8 +14018,10 @@ mod tests {
             filter_entry("key_exchange", "any_only"),
         ]);
         let mut proc = StubProcess;
-        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[all13.clone(), filters])
-            .expect("AND filter must not raise");
+        let result = returned_ssl_filter(
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[all13.clone(), filters])
+                .expect("AND filter must not raise"),
+        );
 
         let result_suites = list_to_vec(&result);
         assert_eq!(
@@ -13928,6 +14034,32 @@ mod tests {
         assert_eq!(atom_str(map_get(suite, "cipher")), "aes_256_gcm");
         assert_eq!(atom_str(map_get(suite, "key_exchange")), "any");
         assert_eq!(atom_str(map_get(suite, "prf")), "sha384");
+    }
+
+    #[test]
+    fn filter_cipher_suites_staged_continuation_resumes_every_callback() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites tlsv1.3");
+        let input_count = list_to_vec(&suites).len();
+        let filters = list(vec![
+            filter_entry("cipher", "aes_256_gcm_only"),
+            filter_entry("key_exchange", "any_only"),
+        ]);
+        let mut process = StagedStubProcess::default();
+        let result = drive_staged_ssl_filter(&mut process, suites, filters)
+            .expect("the staged SSL filter continuation must finish");
+        let result_suites = list_to_vec(&result);
+        assert_eq!(result_suites.len(), 1);
+        assert_eq!(
+            process.callbacks,
+            input_count * 2,
+            "TLS 1.3 suites pass key_exchange=any before the cipher filter",
+        );
+        assert_eq!(
+            atom_str(map_get(&result_suites[0], "cipher")),
+            "aes_256_gcm",
+        );
+        assert!(process.staged.is_none());
     }
 
     /// `ssl:filter_cipher_suites/2` (HO path) with an unknown filter key
@@ -13943,8 +14075,10 @@ mod tests {
         // `unknown_key` is not `key_exchange|cipher|mac|prf`.
         let filters = list(vec![filter_entry("unknown_key", "keep_all")]);
         let mut proc = StubProcess;
-        let result = ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
-            .expect("unknown-key filter must not raise");
+        let result = returned_ssl_filter(
+            ssl_filter_cipher_suites_2_ho(&mut proc, None, &[suites.clone(), filters])
+                .expect("unknown-key filter must not raise"),
+        );
         assert_eq!(
             list_to_vec(&result).len(),
             list_to_vec(&suites).len(),

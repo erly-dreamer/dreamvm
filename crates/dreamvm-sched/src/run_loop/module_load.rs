@@ -678,7 +678,7 @@ impl Scheduler {
     ///   no committed native binding (`module_nif_interception_ready ==
     ///   Some(false)`).
     /// - `Self::register_import_validated_module` fails because
-    ///   `Self::try_register_module_mirror` rejects the module under
+    ///   `Self::try_register_dispatch_only_module` rejects the module under
     ///   strict native-import validation
     ///   ([`dreamvm_nif::imports::StrictImportViolation`], stringified); the
     ///   staged load is rolled back the same way as an `on_load` failure.
@@ -692,10 +692,11 @@ impl Scheduler {
     /// scheduler already owns, so it threads them into the code server's
     /// `ensure_loaded` lowering closure directly.
     pub fn ensure_module_loaded(&mut self, module: &AtomIndex) -> Result<bool, String> {
-        // Authoritative check: the dispatch table. A module registered via
-        // `register_module` (boot preloads) is dispatchable even if it never
-        // went through the code server, so short-circuit on it.
-        // Read lock: held only for the boolean check, released immediately.
+        // Authoritative execution check: the dispatch table. Joined public
+        // registration and completed transactional loads publish both it and
+        // the code-server record, so a visible compatible generation needs no
+        // autoload work. Read lock: held only for the boolean check, released
+        // immediately.
         let in_dispatch = self
             .env
             .modules
@@ -896,7 +897,7 @@ impl Scheduler {
         module_name: &erly_symbols::Atom,
         module: Arc<dreamvm_ir::DreamModule>,
     ) -> Result<(), String> {
-        match self.try_register_module_mirror(module) {
+        match self.try_register_dispatch_only_module(module) {
             Ok(()) => Ok(()),
             Err(error) => {
                 use dreamvm_code_server::purger::{OnLoadResult, PurgerState};

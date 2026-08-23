@@ -395,7 +395,7 @@ impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
     }
 }
 
-/// Stores the parsed and lowered forms of each loaded module.
+/// Stores the lowered form of each loaded module.
 ///
 /// The lowered form is held behind an `Arc` because every consumer needs one:
 /// [`Vm::call`] builds a cross-module resolution table of
@@ -403,7 +403,7 @@ impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
 /// per module. Storing the value inline made both of those deep-copy every
 /// instruction vector of every loaded module.
 struct ModuleStore {
-    by_name: HashMap<AtomIndex, (dreamvm_loader::ModuleRepr, Arc<dreamvm_ir::DreamModule>)>,
+    by_name: HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>>,
 }
 
 impl ModuleStore {
@@ -644,7 +644,11 @@ impl SchedulerSeed {
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
-        for (_, dream_mod) in self.modules.by_name.values() {
+        // This Scheduler is still private construction state. Joined
+        // registration validates strict native imports, then publishes the
+        // callable record and exact dispatch/ETF mirrors before the Scheduler
+        // can escape to execution.
+        for dream_mod in self.modules.by_name.values() {
             sched.register_module(Arc::clone(dream_mod));
         }
         // ADR 0036: record the capability set on the VM so introspection
@@ -817,7 +821,7 @@ impl Vm {
         self.seed
             .modules
             .by_name
-            .insert(name_idx, (module_repr, Arc::new(dream_module)));
+            .insert(name_idx, Arc::new(dream_module));
         Ok(())
     }
 
@@ -840,7 +844,7 @@ impl Vm {
         self.seed
             .modules
             .by_name
-            .insert(name_idx, (module_repr, Arc::new(dream_module)));
+            .insert(name_idx, Arc::new(dream_module));
         Ok(())
     }
 
@@ -869,7 +873,7 @@ impl Vm {
         // a typed error, never a VM panic (resilience.md `unwrap` discipline).
         let module_idx = self.seed.atom_table.intern(module)?;
 
-        let (_, dream_module) = self
+        let dream_module = self
             .seed
             .modules
             .by_name
@@ -911,7 +915,7 @@ impl Vm {
             .modules
             .by_name
             .iter()
-            .map(|(name, (_, dream_mod))| (name.clone(), Arc::clone(dream_mod)))
+            .map(|(name, dream_mod)| (name.clone(), Arc::clone(dream_mod)))
             .collect();
         Arc::new(table)
     }
@@ -945,7 +949,7 @@ impl Vm {
         // a typed error, never a VM panic (resilience.md `unwrap` discipline).
         let module_idx = self.seed.atom_table.intern(module)?;
 
-        let (_, dream_module) = self
+        let dream_module = self
             .seed
             .modules
             .by_name

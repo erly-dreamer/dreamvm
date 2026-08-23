@@ -94,7 +94,7 @@ use dreamvm_bif_erlang::dirty_rustler_vm::{
     RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
 };
 use dreamvm_bif_erlang::{BifTable, ExportRegistry};
-use dreamvm_code_server::{CodePath, CodeServer};
+use dreamvm_code_server::{CodePath, CodeServer, LoadResult};
 use dreamvm_config::BootMode;
 use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
@@ -544,6 +544,22 @@ pub enum DirectSpawnError {
     },
     /// `+P` or an exact backing-store reservation could not be retained.
     SystemLimit,
+}
+
+/// Failure to publish one joined callable and dispatch generation.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerModuleRegistrationError {
+    /// Strict linked-import validation rejected the candidate before either
+    /// module authority changed.
+    #[error(transparent)]
+    StrictImport(#[from] dreamvm_nif::imports::StrictImportViolation),
+    /// The code server retained both callable slots, so a third generation
+    /// could not publish.
+    #[error("old callable generation for {module} was not purged")]
+    NotPurged {
+        /// Module whose occupied old slot rejected the candidate.
+        module: erly_symbols::Atom,
+    },
 }
 
 impl std::fmt::Display for DirectSpawnError {
@@ -2254,7 +2270,11 @@ impl Scheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Read-only access to the runtime code-server registry.
+    /// Locked access to the runtime code-server registry.
+    ///
+    /// Runtime observations may borrow through the guard. Initial VM assembly
+    /// also uses it to publish the callable record before the new scheduler is
+    /// exposed to execution.
     pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
         self.env
             .code_server
@@ -2346,41 +2366,64 @@ impl Scheduler {
         &mut self.io.port_table
     }
 
-    /// Register a loaded module in the cross-module dispatch table.
+    /// Register a loaded module as one joined callable and dispatch generation.
     ///
-    /// Must be called after `Scheduler::new` for every module that should be
-    /// reachable via `CallExt`/`CallExtOnly`. The typical caller is `Vm::run_scheduled`
-    /// after lowering each loaded `.beam` file.
+    /// Must be called after `Scheduler::new` for every directly assembled
+    /// module that should be reachable through cross-module dispatch or local
+    /// fun invocation. Transactional runtime loading uses the private mirror
+    /// path after the code server commits its candidate.
     ///
-    /// Replaces the entire `Arc` with a new one containing the added entry so
-    /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
-    /// Acquires the `modules` write lock for the duration of the swap.
+    /// Strict native-import validation runs before either authority changes.
+    /// The code server then accepts or rejects the generation before the
+    /// dispatch and ETF mirrors publish it. An occupied old slot therefore
+    /// leaves all three authorities unchanged.
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
         if let Err(error) = self.try_register_module(module) {
-            tracing::error!(error = %error, "module rejected by strict native import validation");
+            tracing::error!(error = %error, "module registration rejected");
         }
     }
 
     /// Register a loaded module after revalidating this VM's linked imports.
-    /// Strict mode returns structured context and leaves the dispatch table on
-    /// its prior generation.
+    /// Strict mode returns structured context and leaves both the code-server
+    /// and dispatch generations unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`dreamvm_nif::imports::StrictImportViolation`] when this VM
-    /// runs with strict native-import validation on (the default) and
-    /// `module`'s exports leave one or more Rust-native imports linked
-    /// against it without a matching `module:function/arity`; the previous
-    /// module generation stays active and the dispatch table is not swapped.
-    /// With strict validation off, this call never fails: a violation is
-    /// instead logged and the new generation is registered anyway (see
-    /// [`Self::register_module`], which downgrades this same error to a
-    /// `tracing::error!`).
+    /// Returns [`SchedulerModuleRegistrationError::StrictImport`], wrapping
+    /// [`dreamvm_nif::imports::StrictImportViolation`], when this VM runs with
+    /// strict native-import validation on (the default) and `module`'s exports
+    /// leave one or more Rust-native imports linked against it without a
+    /// matching `module:function/arity`; the previous module generation stays
+    /// active and the dispatch table is not swapped.
+    /// With strict validation off, a native-import violation is logged rather
+    /// than returned. An occupied old callable slot returns
+    /// [`SchedulerModuleRegistrationError::NotPurged`] before any dispatch or
+    /// ETF mirror changes. [`Self::register_module`] logs either kind of
+    /// rejection for its compatibility caller.
     pub fn try_register_module(
         &mut self,
         module: Arc<DreamModule>,
-    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
-        self.try_register_module_inner(module, true)
+    ) -> Result<(), SchedulerModuleRegistrationError> {
+        self.validate_module_registration(&module)?;
+        let loaded = module.loaded_info();
+        {
+            // Preserve the environment-wide code_server -> modules order and
+            // prevent a sibling scheduler from replacing the accepted record
+            // before its exact dispatch mirror is published.
+            let mut code_server = self.code_server();
+            let result = code_server.load_module(Arc::clone(&module), loaded);
+            match result {
+                LoadResult::Loaded | LoadResult::Upgraded => {
+                    self.publish_module_registration(module, true);
+                }
+                LoadResult::NotPurged => {
+                    return Err(SchedulerModuleRegistrationError::NotPurged {
+                        module: module.name.atom().clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Mirror a generation whose producer already committed its ETF table
@@ -2392,7 +2435,14 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn try_register_module_mirror(
+    /// Publish a dispatch-only module for the two exhaustive internal cases.
+    ///
+    /// A transactional loader calls this after CodeServer already committed
+    /// the exact generation. The synthetic `dreamvm_fiber` bootstrap calls it
+    /// because that internal trampoline is deliberately absent from BEAM's
+    /// loaded-code census. Every ordinary producer uses joined public
+    /// registration instead.
+    pub(crate) fn try_register_dispatch_only_module(
         &mut self,
         module: Arc<DreamModule>,
     ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
@@ -2403,6 +2453,15 @@ impl Scheduler {
         &mut self,
         module: Arc<DreamModule>,
         publish_etf_entries: bool,
+    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        self.validate_module_registration(&module)?;
+        self.publish_module_registration(module, publish_etf_entries);
+        Ok(())
+    }
+
+    fn validate_module_registration(
+        &self,
+        module: &DreamModule,
     ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
         let module_name = module.name.atom().as_str();
         let missing =
@@ -2434,14 +2493,22 @@ impl Scheduler {
                 "loaded module breaks native imports"
             );
         }
+        Ok(())
+    }
+
+    fn publish_module_registration(
+        &self,
+        module: Arc<DreamModule>,
+        publish_etf_entries: bool,
+    ) {
         let mut guard = self
             .env
             .modules
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if publish_etf_entries {
-            // Public registration is initial assembly publication and has no
-            // CodeServer producer, so it owns this successful flip.
+            // Public registration owns this successful ETF flip after the
+            // code server accepted the exact same Arc and metadata.
             guard.commit_etf_entries_for(&module);
         }
         guard.register(module);
@@ -2449,7 +2516,6 @@ impl Scheduler {
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.env.code_load_epoch.bump();
-        Ok(())
     }
 
     /// Look up a registered module by name in the dispatch registry, cloning the
@@ -2697,11 +2763,7 @@ impl Scheduler {
                 .filter(|_| owner == ExecutionOwner::Beam)
                 .and_then(|pid| {
                     self.kernel.with_beam_task(pid, |task| {
-                        let module = task
-                            .interp
-                            .dispatch_module
-                            .as_ref()
-                            .or(task.interp.module.as_ref());
+                        let module = task.interp.current_dispatch_module();
                         let module_name = match module {
                             Some(module) => {
                                 let name = module.name.atom().as_str();
@@ -2826,19 +2888,15 @@ impl Scheduler {
         /// Enough frames to identify the request a generic server is serving
         /// without letting a deep recursion bury the rest of the snapshot.
         const MAX_FRAMES: usize = 8;
-        let mut module = task
-            .interp
-            .dispatch_module
-            .as_ref()
-            .or(task.interp.module.as_ref());
+        let mut module = task.interp.current_dispatch_module();
         let mut frames = Vec::new();
         for frame in task.interp.call_stack.iter().rev() {
             if frames.len() == MAX_FRAMES {
                 frames.push("...".to_owned());
                 break;
             }
-            if frame.return_module.is_some() {
-                module = frame.return_module.as_ref();
+            if frame.return_module().is_some() {
+                module = frame.return_module();
             }
             let Some(owner) = module else {
                 frames.push("<no-module>".to_owned());
@@ -5204,7 +5262,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Barrier, Mutex, mpsc};
 
     use super::*;
     use dreamvm_atom_table::AtomTable;
@@ -5884,6 +5942,96 @@ mod tests {
     fn make_scheduler_with_atom_table(atom_table: AtomTable) -> Scheduler {
         let bif_table = BifTable::new();
         Scheduler::new(atom_table, bif_table)
+    }
+
+    #[test]
+    fn joined_registration_rejects_third_generation_without_mirror_drift() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "joined_register_limit", 1);
+        let (second, _) = trivial_module(&atom_table, "joined_register_limit", 2);
+        let (third, _) = trivial_module(&atom_table, "joined_register_limit", 3);
+        let name = first.name.clone();
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let third = Arc::new(third);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+
+        scheduler
+            .try_register_module(Arc::clone(&first))
+            .expect("first generation joins both authorities");
+        scheduler
+            .try_register_module(Arc::clone(&second))
+            .expect("second generation joins both authorities");
+        let error = scheduler
+            .try_register_module(third)
+            .expect_err("an occupied old slot rejects a third generation");
+        assert!(matches!(
+            error,
+            SchedulerModuleRegistrationError::NotPurged { .. }
+        ));
+
+        let dispatch = scheduler
+            .module_table()
+            .get(&name)
+            .cloned()
+            .expect("second generation remains dispatchable");
+        let current = scheduler
+            .code_server()
+            .lookup_current(name.atom())
+            .expect("second generation remains callable");
+        assert!(Arc::ptr_eq(&dispatch, &second));
+        assert!(Arc::ptr_eq(&current, &second));
+    }
+
+    #[test]
+    fn sibling_joined_registration_keeps_callable_and_dispatch_arc_equal() {
+        let atom_table = AtomTable::default();
+        let (first, _) = trivial_module(&atom_table, "joined_register_siblings", 1);
+        let (second, _) = trivial_module(&atom_table, "joined_register_siblings", 2);
+        let name = first.name.clone();
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
+        let mut schedulers = set.into_schedulers();
+        let left = schedulers.remove(0);
+        let right = schedulers.remove(0);
+        let start = Arc::new(Barrier::new(3));
+
+        let (left, right) = std::thread::scope(|scope| {
+            let left_start = Arc::clone(&start);
+            let left_module = Arc::clone(&first);
+            let left_worker = scope.spawn(move || {
+                let mut left = left;
+                left_start.wait();
+                left.register_module(left_module);
+                left
+            });
+            let right_start = Arc::clone(&start);
+            let right_module = Arc::clone(&second);
+            let right_worker = scope.spawn(move || {
+                let mut right = right;
+                right_start.wait();
+                right.register_module(right_module);
+                right
+            });
+            start.wait();
+            (
+                left_worker.join().expect("left scheduler registration"),
+                right_worker.join().expect("right scheduler registration"),
+            )
+        });
+
+        let dispatch = left
+            .module_table()
+            .get(&name)
+            .cloned()
+            .expect("one sibling generation remains dispatchable");
+        let current = right
+            .code_server()
+            .lookup_current(name.atom())
+            .expect("the same sibling generation remains callable");
+        assert!(Arc::ptr_eq(&dispatch, &current));
+        assert!(Arc::ptr_eq(&current, &first) || Arc::ptr_eq(&current, &second));
     }
 
     #[test]

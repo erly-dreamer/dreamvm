@@ -13,7 +13,7 @@ use dreamvm_boot_image::{
 use dreamvm_code_server::{
     ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer, DeleteResult,
     EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadResult, LoadedFilename,
-    PrepareResolvedModuleError, RuntimeBundle, prepare_resolved_module,
+    PrepareCallablePurge, PrepareResolvedModuleError, RuntimeBundle, prepare_resolved_module,
 };
 use dreamvm_ir::{
     AtomAdmissionPlan, AtomLowerer, RecordingAtomLowerer, encode_relocatable_module, lower,
@@ -28,6 +28,15 @@ const OTP_RELEASE: &str = "29.0.5";
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).unwrap()
+}
+
+fn complete_old(server: &mut CodeServer, module: &Atom) {
+    let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
+        panic!("the test module must have one old generation to purge");
+    };
+    server
+        .complete_old_callable_purge(token)
+        .expect("the exact prepared purge completes");
 }
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -602,13 +611,13 @@ fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
         LoadResult::Upgraded
     );
     assert!(server.has_old_code(&name));
-    server.remove_old(&name);
+    complete_old(&mut server, &name);
     assert!(!server.has_old_code(&name));
     assert!(server.is_loaded(&name));
 
     assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
     assert!(server.has_old_code(&name));
-    server.remove_old(&name);
+    complete_old(&mut server, &name);
     assert!(!server.has_old_code(&name));
     assert!(!server.is_loaded(&name));
 }

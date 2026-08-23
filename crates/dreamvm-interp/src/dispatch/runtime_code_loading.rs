@@ -756,8 +756,9 @@ pub(crate) fn dispatch_code_loading_bif(
         //
         // OTP source: `erts/emulator/beam/beam_bif_load.c:check_old_code_1`.
         // The C implementation reads `modp->old.code_hdr` from the code index.
-        // DREAM queries the `CodeServer::entry/1` for the module and checks
-        // whether the `old` slot is occupied.
+        // DREAM queries the code server's logical old-generation projection.
+        // An abandoned claimed hard purge is terminal even when its physical
+        // slot awaits mutable reconciliation.
         //
         // Raises `badarg` if `Module` is not an atom (matching OTP's
         // `BIF_ERROR(BIF_P, BADARG)` on a non-atom input).
@@ -769,11 +770,7 @@ pub(crate) fn dispatch_code_loading_bif(
             let has_old = ctx
                 .code_server
                 .as_deref()
-                .map(|mu| mu.lock().unwrap())
-                .as_deref()
-                .and_then(|cs| cs.entry(&m_atom))
-                .map(|entry| entry.old.is_some())
-                .unwrap_or(false);
+                .is_some_and(|mu| mu.lock().unwrap().has_old_code(&m_atom));
             Some(Ok(if has_old { atom("true") } else { atom("false") }))
         }
 

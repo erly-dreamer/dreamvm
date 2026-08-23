@@ -70,7 +70,7 @@ Priority order is:
 | Native process call identity | async and thread contexts lack a process-owned call and can fall back to off-VM `Node` paths | send, call, reply, registry resolution, and tracing originate as the real pid | Open |
 | Registry callbacks | async and thread reject `global` and `via`; fiber uses transient apply | Registry callback runs through process-owned apply, then uses an ordinary process protocol | Open |
 | Cancellation | isolated helper may be killed or a native callback result discarded | Active same-process child reaches a terminal before parent resume | Open |
-| Local fun lifetime | Term metadata and interpreter paths exist, but native apply uses a transient runner and exact execution leases are not converged | Dormant exact-generation identity, invocation-time callable-generation lease, generated-only native binding, OTP stale-fun behavior | Open |
+| Local fun lifetime | Dormant logical ErlFunEntry identity and invocation-time CodeServer leases are converged for selected interpreter routes; native apply still uses a transient runner | Generated-only native binding, and the transient native apply route's replacement | Partly closed |
 | External Rust scope | `Node` is the off-VM entry and no ordinary reusable process-owned import scope exists | Explicit scope owns one pid and exclusive context | Open |
 | Rust-only density | Native-only boundary exists without the BEAM engine | Preserve zero fixed BEAM execution payload per Rust-only process | Continuous gate |
 
@@ -150,16 +150,18 @@ introspection observes them.
 
 ### C4
 
-Every process-owned invocation needs exact callable-generation authority when
-child dispatch starts. A local fun retains dormant generation identity and
-acquires its callable-generation execution lease only at invocation. An
-external fun instead resolves the latest export and acquires that current
-generation's execution lease.
+The selected bytecode and interpreter-backed higher-order Fun routes acquire
+exact callable-generation authority when dispatch starts. A dormant local fun
+retains logical ErlFunEntry identity, not a generation record, and acquires its
+lease only at invocation. Current is checked first, including identical-byte
+reload; old is consulted only when distinct current does not own the identity.
+An external fun resolves current and acquires that record's lease.
 
-This universal callable lease is code-server-issued call admission, not
-generation-lifecycle, service `BindingOpen`, or `CodeBindingLease` authority.
-The code server owns generation lifecycle and the exact module/literal owner
-throughout interpreter and native execution.
+This callable lease is code-server-issued call admission, not generation-
+lifecycle, service `BindingOpen`, or `CodeBindingLease` authority. The code
+server owns generation lifecycle and exact module/literal ownership. Spawn,
+`HostOp::ApplyFunNative`, ordinary MFA execution, and generated generation
+binding remain outside the selected C1 boundary.
 
 One VM-local `NativeCodeService` owns P3's bounded artifact store and P4's
 binding directory. P3 is immutable ownership and deduplication only. P4 lets
@@ -291,16 +293,15 @@ of pinning it.
 | Cross-home compile shapes | `crates/dreamvm-host-runtime/tests/convergence_cross_home_shapes.rs` |
 | Counter rules | `docs/design/process/convergence-counter-rules.md` |
 
-Five divergences from pinned OTP surfaced while freezing these fixtures. All
-five are recorded in the parity register and none was fixed by this package: a
-dormant local fun re-resolving against the latest generation, `code:purge/1`
-aborting the VM when a process lingers in the purged generation,
+The pinned fixtures exposed several divergences recorded in the parity
+register. Local-fun invocation and purge are now closed for the selected
+interpreter routes: admission uses current-first logical identity and purge
+closes old entry before CPC. Other recorded divergences include
 `erlang:fun_info(Fun, pid)` reporting a dead `<0.0.0>` rather than the live
 init process, `erlang:apply/3`'s `badarg` omitting OTP's
 `{erlang, apply, [M, F, A]}` stacktrace frame, and
 `process_info(P, priority_messages)` staying `false` after a priority alias is
-created. The first two are R5's problem directly; the register rows carry the
-measurement and the closing conditions.
+created. The register rows carry their measurement and closing conditions.
 
 ### R2: converge mailbox and process-local authority under C3
 
@@ -362,20 +363,32 @@ choice provides the shortest complete proof, not merely the easiest demo.
 
 ### R5: complete fun and nested-generation semantics
 
-- [ ] Retain local-fun VM, arity, module, closure, and exact generation
+- [x] Retain local-fun VM, arity, module, closure, and logical ErlFunEntry
   identity while dormant. A fun term never owns `Arc<TextArtifact>`; dormant
   clone and drop pin neither callable-generation nor native binding leases.
-- [ ] Acquire an exact callable-generation execution lease at every local-fun
-  invocation and retain it across suspension and parent resume. Match stale-fun
-  behavior after purge in interpreter, feature-off, and generated modes.
+  Its module digest is a logical identity component: two byte-identical
+  generations share one `ErlFunEntry`, so current deliberately wins at
+  invocation. The exact
+  `(code server, ordinal)` identity the registry mints per generation is
+  lifecycle authority, not something the fun value carries.
+- [x] Acquire an exact callable-generation execution lease at each selected
+  bytecode, apply/2, higher-order, and interpreter-backed callback invocation.
+  The CodeServer checks current first and old only when distinct current does
+  not own the logical identity. Structural active, return, catch, and
+  higher-order holders retain the lease across suspension. `PurgePending`
+  blocks new old entry before CPC; hard purge claims `PurgeKilling`, and an
+  abandoned claim stays `PurgeRetiring` until leases drain. Generated binding,
+  spawn(Fun), and `HostOp::ApplyFunNative` remain separate work.
 - [ ] For the narrow later generated product only, ask the service to mint one
   `BindingOpen` from the exact code-server capability when publication is
   needed. Make each active activation or suspended continuation own its
   `CodeBindingLease`. Fall back to the interpreter on an excluded route,
   artifact or store miss, native refusal, or abandoned publication without
   leaving a partial native binding.
-- [ ] Resolve external funs through the latest exported generation at
-  invocation.
+- [x] Resolve external funs through the latest exported generation at
+  invocation. An external fun demands the current generation, so a candidate the
+  code server has demoted to old code is refused and the current generation
+  admits the call.
 - [ ] Prove BEAM to Rust to BEAM nesting with parent and child GC, yield,
   migration, exception, tracing, reload, purge, and stacktrace.
 - [ ] Prove cross-VM rejection and distributed fun behavior against pinned OTP.
@@ -478,8 +491,8 @@ an implementation package moves a row to `Passing`.
 | Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Partial. One-queue `message_queue_len` and `process_info(dictionary)` are pinned; status, current function, stack, memory and the trace oracle are missing |
 | Exception and panic | Independent interpreter plus OTP | caught and uncaught edges, one lifecycle terminal | Contract pinned. `convergence_apply_exception` pins class, reason, `catch` shape, structural apply failures, `raise/3`, and the decisive `caller_frame_present` observation, with one registered `apply/3` frame divergence; `fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber` records that a native apply forwards a raise as a value instead |
 | Cancellation | Fault injection and Loom | no active orphan child and no double parent resume | Missing |
-| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Contract pinned. `convergence_fun_identity` and `convergence_fun_lifecycle` pin identity, creator normalisation, arity, reload, purge terminals and both stale-fun edges. `convergence_fun_dist` pins the cross-node half: a received local fun runs the receiver's copy of its own generation, and one whose generation the receiver never loaded is refused rather than re-resolved, both of which DREAM already matches. DREAM now holds a dormant local fun to its creating generation in-process too: `dream_fun_generation_lifecycle_diff` compares the reload half, the purge half, and the `erlang:apply/2` route row for row, so the reload answer, the post-purge `badfun`, the post-delete call into still-loaded old code, and the no-current-generation `undef` all match. The universal execution lease and the generated-only native binding remain R5's |
-| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Contract pinned and already matching: latest-generation resolution, `undef` on missing code, and creation against an unloaded module all agree with pinned OTP. `convergence_fun_dist` adds the cross-node reading, where the latest generation that matters is the RECEIVER's |
+| Local fun | OTP reload and purge oracle | logical `ErlFunEntry` identity, exact selected-route execution lease, generated-only native binding, stale after purge, applying pid | Contract pinned. `convergence_fun_identity`, `convergence_fun_lifecycle`, and `dream_fun_generation_lifecycle_diff` pin identity, arity, reload, purge terminals, `erlang:apply/2`, and both stale-fun edges. A dormant fun carries logical entry identity but no generation owner. At invocation the code server chooses current first, including an identical-byte reload, and consults old only when a distinct current does not own that entry. The bytecode, `apply/2`, higher-order, and interpreter-backed callback routes retain the admitted record in structural execution holders across suspension. `PurgePending` closes old admission before CPC, while hard purge claims `PurgeKilling` and an abandoned claim remains `PurgeRetiring` until live leases drain. `spawn(Fun)`, `HostOp::ApplyFunNative`, generated binding, and universal MFA leasing remain outside this cut. `convergence_fun_dist` pins the cross-node behavior. |
+| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Contract pinned and matching: latest-generation resolution, `undef` on missing code, and creation against an unloaded module all agree with pinned OTP. The execution lease now demands the CURRENT generation, which also closed a caller whose home module named the superseded one. `convergence_fun_dist` adds the cross-node reading, where the latest generation that matters is the RECEIVER's |
 | Nested re-entry | Independent interpreter plus OTP | parent and child survive GC, yield, migration, raise, takeover | Missing. The yielding, collecting and receiving targets exist in `convergence_mixed_target`; nesting BEAM to Rust to BEAM needs a native re-entry path first |
 | Supervision and registry | OTP application fixtures | caller, ancestry, group leader, restart, registry callback parity | Missing. `convergence_apply_identity` pins group-leader stability across a pure-BEAM apply, which is one row of it |
 | Pure-BEAM compatibility | Pinned OTP differential | no behavior changes for ordinary BEAM inputs | Continuous |
@@ -633,7 +646,7 @@ DX work after activation.
 | Critical | `code:purge/1` aborts the VM when a process lingers in the purged generation | R1 pinned the OTP contract (lingerer killed, dormant holders survive); `dream_fun_generation_lifecycle_diff::hard_purge_contract_matches_pinned_otp` now matches every row of it | Closed |
 | High | Resident kind alone does not encode active BEAM with parked Rust parent | R2 representation and invalid-state proof | Open |
 | High | Native process calls and registry callbacks can lose caller identity through `Node` | R6 process-call and registry matrix | Open |
-| High | A dormant local fun re-resolves against the latest loaded generation instead of the one that created it | R1 pinned the OTP contract and locked the divergence; local-fun dispatch now resolves the creating generation by its `beam_lib:md5/1` digest, consulting the code server's old generation, and `dream_fun_generation_lifecycle_diff` compares both halves row for row | Closed. R5 inherits a foundation that carries exact generation identity; the execution LEASE over it is still R5's |
+| High | A dormant local fun loses logical identity across reload or purge | R1 pins the OTP contract. Local-fun dispatch resolves the logical `ErlFunEntry` identity current first, including an identical-byte reload, and consults old only when a distinct current does not own that entry. `dream_fun_generation_lifecycle_diff` compares both halves row for row. | Closed for the selected bytecode and interpreter-backed routes. The dormant value carries no generation owner; invocation acquires the exact code-server record. `spawn(Fun)`, `HostOp::ApplyFunNative`, generated binding, and universal MFA leasing remain excluded. |
 | High | P3 cannot activate a native hook and can double compile or map if wired early | P3 request bounds, 5b interpreter-only proof, and later ADR 0050 service admission | Open |
 | Medium | Process dictionary and current-function truth are split by active engine | R2 state inventory and observability matrix | Open |
 | Medium | Native context caches can become stale after BEAM mutation | R2 generation or cache deletion proof | Open |

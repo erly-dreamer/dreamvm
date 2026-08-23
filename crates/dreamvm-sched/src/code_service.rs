@@ -67,6 +67,7 @@ struct QueuedOperation {
     caller: DreamPid,
     origin: SchedulerId,
     operation: CodeServiceOperation,
+    load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
     reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
     origin_notify: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-observability")]
@@ -108,6 +109,7 @@ impl CodeOperationQueue {
         caller: DreamPid,
         origin: SchedulerId,
         operation: CodeServiceOperation,
+        load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
         reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
         origin_notify: Arc<tokio::sync::Notify>,
         #[cfg(feature = "test-observability")] observation: CodeServiceObservationTicket,
@@ -122,6 +124,7 @@ impl CodeOperationQueue {
             caller,
             origin,
             operation,
+            load_binary_purge,
             reply,
             origin_notify,
             #[cfg(feature = "test-observability")]
@@ -293,12 +296,18 @@ impl SchedulerCodeService {
             observation,
         }
     }
-}
 
-impl CodeService for SchedulerCodeService {
-    fn submit(&self, caller: DreamPid, operation: CodeServiceOperation) -> TrapFuture {
+    fn submit_inner(
+        &self,
+        caller: DreamPid,
+        operation: CodeServiceOperation,
+        load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
+    ) -> TrapFuture {
         #[cfg(feature = "test-observability")]
         let observation = self.observation.begin_submission(&operation);
+        if let Some(control) = load_binary_purge.as_ref() {
+            control.install_notify(Arc::clone(&self.notify));
+        }
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
             let mut queue = self
@@ -309,6 +318,7 @@ impl CodeService for SchedulerCodeService {
                 caller,
                 self.owner,
                 operation,
+                load_binary_purge,
                 reply,
                 Arc::clone(&self.notify),
                 #[cfg(feature = "test-observability")]
@@ -320,15 +330,14 @@ impl CodeService for SchedulerCodeService {
         self.notify.notify_one();
         Box::pin(async move {
             // Trap futures are polled manually by the VM scheduler, not by a
-            // Tokio task. `Receiver::poll` participates in Tokio's cooperative
-            // budget and starts returning `Pending` after 128 ready receives
-            // until the outer Tokio task yields. The scheduler can stay inside
-            // its synchronous drive loop indefinitely, so that would strand a
-            // completed code operation. Inspect the channel directly instead.
+            // Tokio task. Inspect the channel directly so cooperative budget
+            // cannot strand a ready completion.
             let mut receive = receive;
             let received = std::future::poll_fn(move |_cx| match receive.try_recv() {
                 Ok(reply) => std::task::Poll::Ready(Some(reply)),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::task::Poll::Pending,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    std::task::Poll::Pending
+                }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     std::task::Poll::Ready(None)
                 }
@@ -348,6 +357,35 @@ impl CodeService for SchedulerCodeService {
     }
 }
 
+impl CodeService for SchedulerCodeService {
+    fn submit(&self, caller: DreamPid, operation: CodeServiceOperation) -> TrapFuture {
+        self.submit_inner(caller, operation, None)
+    }
+
+    fn submit_load_binary(
+        &self,
+        caller: DreamPid,
+        module: Atom,
+        filename: LoadedFilename,
+        binary: OffHeapTerm,
+    ) -> (
+        dreamvm_interp::LoadBinaryPurgeClient,
+        TrapFuture,
+    ) {
+        let (client, service) = dreamvm_interp::load_binary_purge_control(module.clone());
+        let future = self.submit_inner(
+            caller,
+            CodeServiceOperation::LoadBinary {
+                module,
+                filename,
+                binary,
+            },
+            Some(service),
+        );
+        (client, future)
+    }
+}
+
 pub(crate) struct PreparedCandidate {
     module: Atom,
     candidate: Arc<DreamModule>,
@@ -357,7 +395,10 @@ pub(crate) struct PreparedCandidate {
 
 pub(crate) enum SingleLoadKind {
     Ensure,
+    /// `code:load_file/1` and `code:load_abs/1`, which preserve `not_purged`.
     Load,
+    /// `code:load_binary/3`, whose validated candidate may request hard purge.
+    LoadBinaryAutoPurge,
 }
 
 pub(crate) enum PreparedCodeOperation {
@@ -421,7 +462,8 @@ pub(crate) struct CodeOperationPrepared {
 
 struct ActiveOperation {
     id: OperationId,
-    reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
+    reply: Option<tokio::sync::oneshot::Sender<CodeServiceReply>>,
+    load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
     origin_notify: Arc<tokio::sync::Notify>,
     phase: ActivePhase,
     #[cfg(feature = "test-observability")]
@@ -432,6 +474,10 @@ struct ActiveOperation {
 
 enum ActivePhase {
     Preparing,
+    AwaitingLoadBinaryPurge {
+        candidate: PreparedCandidate,
+        reductions: u32,
+    },
     Hook {
         runner: dreamvm_term::Pid,
         token: StagedModuleToken,
@@ -1031,7 +1077,7 @@ fn prepare_operation(
                 .expect("validated code-service binary changed representation");
             match prepare_candidate(module, filename, bytes, &atom_table, &bif_table) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
-                    kind: SingleLoadKind::Load,
+                    kind: SingleLoadKind::LoadBinaryAutoPurge,
                     candidate,
                     reductions,
                 }),
@@ -1237,6 +1283,7 @@ impl Scheduler {
     pub(super) fn drive_code_operations(&mut self) {
         self.cancel_code_operation_if_needed();
         self.drain_code_operation_preparations();
+        self.advance_awaiting_load_binary_purge();
         // Answer read-only queries before the lane gate below, so a load that
         // is running its `on_load` hook cannot starve them. See
         // `claim_concurrent_queries` for why that ordering is a deadlock.
@@ -1281,7 +1328,8 @@ impl Scheduler {
         let id = queued.id;
         self.code_operations.active = Some(ActiveOperation {
             id,
-            reply: queued.reply,
+            reply: Some(queued.reply),
+            load_binary_purge: queued.load_binary_purge,
             origin_notify: queued.origin_notify,
             phase: ActivePhase::Preparing,
             #[cfg(feature = "test-observability")]
@@ -1653,12 +1701,14 @@ impl Scheduler {
             ));
             return;
         }
-        if code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        )
-        .is_sticky(&prepared.module)
+        let auto_purge = matches!(kind, SingleLoadKind::LoadBinaryAutoPurge);
+        if !auto_purge
+            && code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            )
+            .is_sticky(&prepared.module)
         {
             self.finish_code_operation(code_reply(Ok(code_error("sticky_directory")), reductions));
             return;
@@ -1670,18 +1720,60 @@ impl Scheduler {
             ));
             return;
         }
+        if auto_purge {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            match server.load_binary_stage_state(&prepared.module) {
+                dreamvm_code_server::LoadBinaryStageState::OccupiedOld => {
+                    drop(server);
+                    self.await_load_binary_purge(prepared, reductions, None);
+                    return;
+                }
+                dreamvm_code_server::LoadBinaryStageState::PurgePending(retry)
+                | dreamvm_code_server::LoadBinaryStageState::PurgeKilling(retry) => {
+                    drop(server);
+                    self.await_load_binary_purge(prepared, reductions, Some(retry));
+                    return;
+                }
+                dreamvm_code_server::LoadBinaryStageState::PendingCandidate => {
+                    drop(server);
+                    self.finish_code_operation(code_reply(
+                        Ok(code_error("pending_on_load")),
+                        reductions,
+                    ));
+                    return;
+                }
+                dreamvm_code_server::LoadBinaryStageState::PurgeRetiring => {
+                    drop(server);
+                    self.finish_code_operation(code_reply(
+                        Ok(code_error("not_purged")),
+                        reductions,
+                    ));
+                    return;
+                }
+                dreamvm_code_server::LoadBinaryStageState::Ready => {}
+            }
+            if server.is_sticky(&prepared.module) {
+                drop(server);
+                self.finish_code_operation(code_reply(
+                    Ok(code_error("sticky_directory")),
+                    reductions,
+                ));
+                return;
+            }
+        }
         let mut server = code_server_lock!(
             self.env.code_server,
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
-        if matches!(kind, SingleLoadKind::Load) && !server.can_load(&prepared.module) {
-            server.remove_old(&prepared.module);
-        }
         let staged = server.stage_module(
             Arc::clone(&prepared.candidate),
             prepared.info.clone(),
-            Some(prepared.source),
+            Some(prepared.source.clone()),
         );
         if staged.is_ok() && prepared.info.on_load.is_some() {
             // The first staging flip publishes complete ImpT/ExpT before the
@@ -1695,6 +1787,32 @@ impl Scheduler {
         drop(server);
         let token = match staged {
             Ok(token) => token,
+            Err(StageModuleError::NotPurged { .. }) if auto_purge => {
+                let state = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                )
+                .load_binary_stage_state(&prepared.module);
+                match state {
+                    dreamvm_code_server::LoadBinaryStageState::OccupiedOld => {
+                        self.await_load_binary_purge(prepared, reductions, None);
+                    }
+                    dreamvm_code_server::LoadBinaryStageState::PurgePending(retry)
+                    | dreamvm_code_server::LoadBinaryStageState::PurgeKilling(retry) => {
+                        self.await_load_binary_purge(prepared, reductions, Some(retry));
+                    }
+                    dreamvm_code_server::LoadBinaryStageState::Ready
+                    | dreamvm_code_server::LoadBinaryStageState::PendingCandidate
+                    | dreamvm_code_server::LoadBinaryStageState::PurgeRetiring => {
+                        self.finish_code_operation(code_reply(
+                            Ok(code_error("not_purged")),
+                            reductions,
+                        ));
+                    }
+                }
+                return;
+            }
             Err(error) => {
                 let reason = stage_module_error_reason(&error);
                 self.finish_code_operation(code_reply(Ok(code_error(reason)), reductions));
@@ -1725,6 +1843,96 @@ impl Scheduler {
             Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
         };
         self.finish_code_operation(reply);
+    }
+
+    fn await_load_binary_purge(
+        &mut self,
+        candidate: PreparedCandidate,
+        reductions: u32,
+        existing_purge: Option<dreamvm_code_server::CallableGenerationRetry>,
+    ) {
+        let active = self
+            .code_operations
+            .active
+            .as_mut()
+            .expect("validated load-binary candidate belongs to an active operation");
+        let control = active
+            .load_binary_purge
+            .as_ref()
+            .expect("load-binary auto-purge carries its private control");
+        let requested = match existing_purge {
+            Some(retry) => control.wait_for_existing_purge(retry),
+            None => control.request_purge(),
+        };
+        if !requested {
+            self.finish_code_operation(code_reply(
+                Ok(code_error("not_purged")),
+                reductions,
+            ));
+            return;
+        }
+        active.phase = ActivePhase::AwaitingLoadBinaryPurge {
+            candidate,
+            reductions,
+        };
+        let marker = code_reply(
+            Ok(atom(
+                dreamvm_interp::LOAD_BINARY_PURGE_REQUIRED_MARKER,
+            )),
+            0,
+        );
+        if let Some(reply) = active.reply.take() {
+            let _ = reply.send(marker);
+        }
+        active.origin_notify.notify_one();
+    }
+
+    fn advance_awaiting_load_binary_purge(&mut self) {
+        let Some(active) = self.code_operations.active.as_ref() else {
+            return;
+        };
+        let ActivePhase::AwaitingLoadBinaryPurge { .. } = active.phase else {
+            return;
+        };
+        let decision = active
+            .load_binary_purge
+            .as_ref()
+            .expect("awaiting load-binary purge retains its control")
+            .decision();
+        if decision == dreamvm_interp::LoadBinaryPurgeDecision::Waiting {
+            return;
+        }
+
+        let mut active = self
+            .code_operations
+            .active
+            .take()
+            .expect("observed active load-binary purge operation");
+        let phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
+        let ActivePhase::AwaitingLoadBinaryPurge {
+            candidate,
+            reductions,
+        } = phase
+        else {
+            unreachable!("phase was checked before taking the active operation")
+        };
+        self.code_operations.active = Some(active);
+        match decision {
+            dreamvm_interp::LoadBinaryPurgeDecision::Continue => self
+                .install_single_code_operation(
+                    SingleLoadKind::LoadBinaryAutoPurge,
+                    candidate,
+                    reductions,
+                ),
+            dreamvm_interp::LoadBinaryPurgeDecision::Abort => self
+                .finish_code_operation(code_reply(
+                    Ok(code_error("not_purged")),
+                    reductions,
+                )),
+            dreamvm_interp::LoadBinaryPurgeDecision::Waiting => {
+                unreachable!("waiting decision returned above")
+            }
+        }
     }
 
     fn install_ensure_many(
@@ -2326,7 +2534,22 @@ impl Scheduler {
         let Some(active) = self.code_operations.active.as_ref() else {
             return;
         };
-        let cancelled = active.reply.is_closed()
+        if active.load_binary_purge.as_ref().is_some_and(|control| {
+            control.decision()
+                == dreamvm_interp::LoadBinaryPurgeDecision::Continue
+        }) {
+            // Hard purge is already terminal. Like OTP's independent
+            // code_server, finish publication even if the requester exits.
+            return;
+        }
+        if matches!(active.phase, ActivePhase::AwaitingLoadBinaryPurge { .. }) {
+            // The client Drop transition either aborts a purge this process
+            // still owns or marks an existing-purge wait dead. The service
+            // owner then wakes and maps completion to publication or abort to
+            // `not_purged`.
+            return;
+        }
+        let cancelled = active.reply.as_ref().is_none_or(|reply| reply.is_closed())
             || self
                 .env
                 .code_operations
@@ -2385,9 +2608,22 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
+        let ActiveOperation {
+            reply: initial_reply,
+            load_binary_purge,
+            origin_notify,
+            ..
+        } = active;
         #[cfg(feature = "test-observability")]
         {
-            let delivered = active.reply.send(reply).is_ok();
+            let delivered = if let Some(initial_reply) = initial_reply {
+                initial_reply.send(reply).is_ok()
+            } else if let Some(control) = load_binary_purge {
+                control.complete(reply.outcome, reply.reductions);
+                true
+            } else {
+                false
+            };
             self.env.code_service_observation.record_terminal(
                 observation,
                 if delivered {
@@ -2399,8 +2635,12 @@ impl Scheduler {
             );
         }
         #[cfg(not(feature = "test-observability"))]
-        let _ = active.reply.send(reply);
-        active.origin_notify.notify_one();
+        if let Some(initial_reply) = initial_reply {
+            let _ = initial_reply.send(reply);
+        } else if let Some(control) = load_binary_purge {
+            control.complete(reply.outcome, reply.reductions);
+        }
+        origin_notify.notify_one();
     }
 
     fn finish_code_operation_without_reply(&mut self) {
@@ -2429,9 +2669,136 @@ impl Scheduler {
 mod tests {
     use std::future::Future;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Barrier, Mutex as StdMutex};
     use std::task::Poll;
 
     use super::*;
+
+    fn two_generation_server(name: &str) -> (Arc<StdMutex<CodeServer>>, Atom) {
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let name_index = atoms.intern(name).expect("intern test module");
+        let first = Arc::new(DreamModule::with_defaults(
+            name_index.clone(),
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let second = Arc::new(DreamModule::with_defaults(
+            name_index,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let name = first.name.atom().clone();
+        let mut server = CodeServer::new();
+        assert_eq!(
+            server.load_module(Arc::clone(&first), first.loaded_info()),
+            dreamvm_code_server::LoadResult::Loaded
+        );
+        assert_eq!(
+            server.load_module(Arc::clone(&second), second.loaded_info()),
+            dreamvm_code_server::LoadResult::Upgraded
+        );
+        (Arc::new(StdMutex::new(server)), name)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn existing_pending_purge_abort_retries_and_claim_survives_requester_drop() {
+        let (pending_server, pending_name) = two_generation_server("pending_load_binary_wait");
+        let pending_token = match pending_server
+            .lock()
+            .expect("code server lock")
+            .prepare_old_callable_purge(&pending_name)
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("expected pending purge token, got {other:?}"),
+        };
+        let pending_retry = match pending_server
+            .lock()
+            .expect("code server lock")
+            .prepare_old_callable_purge(&pending_name)
+        {
+            dreamvm_code_server::PrepareCallablePurge::AlreadyPending(retry) => retry,
+            other => panic!("expected exact pending retry, got {other:?}"),
+        };
+        let (pending_client, pending_service) = dreamvm_interp::load_binary_purge_control(
+            pending_name.clone(),
+        );
+        assert!(pending_service.wait_for_existing_purge(pending_retry));
+        let pending_barrier = Arc::new(Barrier::new(2));
+        let abort_server = Arc::clone(&pending_server);
+        let abort_barrier = Arc::clone(&pending_barrier);
+        let abort = std::thread::spawn(move || {
+            abort_barrier.wait();
+            abort_server
+                .lock()
+                .expect("code server lock")
+                .abort_old_callable_purge(pending_token)
+                .expect("pending purge aborts");
+        });
+        pending_barrier.wait();
+        abort.join().expect("abort thread");
+        assert_eq!(
+            pending_service.decision(),
+            dreamvm_interp::LoadBinaryPurgeDecision::Waiting,
+            "an aborted existing purge hands the live requester a fresh attempt"
+        );
+        let pending_future = pending_client.service_owned_existing_purge_future();
+        let _ = pending_future.await.expect("pending retry wakes on abort");
+        assert!(
+            pending_client.needs_purge(),
+            "an aborted existing purge leaves the live requester able to retry"
+        );
+
+        let (killing_server, killing_name) =
+            two_generation_server("pending_then_killing_load_binary_wait");
+        let killing_token = match killing_server
+            .lock()
+            .expect("code server lock")
+            .prepare_old_callable_purge(&killing_name)
+        {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("expected pending purge token, got {other:?}"),
+        };
+        let killing_retry = match killing_server
+            .lock()
+            .expect("code server lock")
+            .load_binary_stage_state(&killing_name)
+        {
+            dreamvm_code_server::LoadBinaryStageState::PurgePending(retry) => retry,
+            other => panic!("expected exact pending retry, got {other:?}"),
+        };
+        let (killing_client, killing_service) =
+            dreamvm_interp::load_binary_purge_control(killing_name);
+        killing_service.install_notify(Arc::new(tokio::sync::Notify::new()));
+        assert!(killing_service.wait_for_existing_purge(killing_retry));
+
+        killing_server
+            .lock()
+            .expect("code server lock")
+            .claim_hard_callable_purge(&killing_token)
+            .expect("observed pending purge becomes irreversible");
+        let drop_client = std::thread::spawn(move || drop(killing_client));
+        drop_client.join().expect("client drop thread");
+        assert_eq!(
+            killing_service.decision(),
+            dreamvm_interp::LoadBinaryPurgeDecision::Waiting,
+            "requester teardown cannot abort an irreversibly claimed exact attempt"
+        );
+        let complete_server = Arc::clone(&killing_server);
+        let complete = std::thread::spawn(move || {
+            let mut server = complete_server.lock().expect("code server lock");
+            server
+                .complete_old_callable_purge(killing_token)
+                .expect("claimed purge completes");
+        });
+        complete.join().expect("completion thread");
+        assert_eq!(
+            killing_service.decision(),
+            dreamvm_interp::LoadBinaryPurgeDecision::Continue,
+            "service ownership from Pending survives claim and requester teardown"
+        );
+    }
 
     #[test]
     fn staged_generation_exhaustion_maps_to_system_limit() {

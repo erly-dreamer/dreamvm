@@ -29,10 +29,19 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodeServer, LoadResult};
+use dreamvm_code_server::{CodeServer, LoadResult, PrepareCallablePurge};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
+
+fn complete_old(server: &mut CodeServer, module: &Atom) {
+    let PrepareCallablePurge::Prepared(token) = server.prepare_old_callable_purge(module) else {
+        panic!("the test module must have one old generation to purge");
+    };
+    server
+        .complete_old_callable_purge(token)
+        .expect("the exact prepared purge completes");
+}
 
 /// Production-path atom lowerer over a real `AtomTable`.
 struct TableLowerer<'a>(&'a AtomTable);
@@ -94,7 +103,7 @@ fn purge_module_prepare_complete_removes_old_generation_of_real_beam() {
         had_old,
         "complete is only called after prepare returned true"
     );
-    cs.remove_old(&module);
+    complete_old(&mut cs, &module);
 
     // Post-condition: `check_old_code/1` (`has_old_code`) reports `false` --
     // the old generation is gone, the current generation is untouched.
@@ -121,9 +130,10 @@ fn purge_module_complete_on_clean_module_reports_no_old_generation() {
     let module = repr1.name.clone();
     cs.load_module(dm1, repr1);
 
-    let had_old = cs.has_old_code(&module);
-    assert!(!had_old, "no upgrade happened; there is no old generation");
-    cs.remove_old(&module); // idempotent no-op
+    assert!(matches!(
+        cs.prepare_old_callable_purge(&module),
+        PrepareCallablePurge::NoOldGeneration,
+    ));
     assert!(cs.is_loaded(&module), "the current generation survives");
 }
 
@@ -147,7 +157,12 @@ fn purge_module_abort_leaves_old_generation_in_place() {
         "upgrade created an old generation"
     );
 
-    // `abort` does not call `remove_old`; the old generation is still present.
+    let PrepareCallablePurge::Prepared(token) = cs.prepare_old_callable_purge(&module) else {
+        panic!("the old generation must enter the prepared state");
+    };
+    cs.abort_old_callable_purge(token)
+        .expect("the exact prepared purge aborts");
+
     assert!(
         cs.has_old_code(&module),
         "abort must leave the old generation in place (the C BIF does not drop it)"
