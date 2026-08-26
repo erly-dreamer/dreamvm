@@ -939,6 +939,13 @@ portable immediate or one selected unique Fragment root. A consuming promotion
 may publish that root as `OwnedTerm`. Neither owner exposes an execution word,
 raw Fragment root, or manifest authority.
 
+The selected process-message detach transaction also classifies an exact
+`{io_reply, ReplyAs, Reply}` while `Reply` is still a lexical
+`RegionSetTermRef`. It records only whether the body is a positive integer and
+detaches the body through the same cohort. This purpose-specific observation
+covers small and big integers without adding a view to `DetachedTerm` or
+`OwnedTerm`.
+
 The process coordinator can detach one resident value or an ordered cohort.
 Compound cohort roles enter one root-batch copy, preserve cross-role aliases,
 and share one immutable backing. It also supplies owner-minted nil, non-value,

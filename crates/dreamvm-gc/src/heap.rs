@@ -1420,6 +1420,17 @@ pub struct ProcessDetachedMessageRootBatch {
     commit: RegionSetDetachedMessageCommit,
 }
 
+/// Source-resident scalar classification for one selected I/O reply body.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessDetachedIoReplyShape {
+    /// The body is an integer strictly greater than zero.
+    PositiveInteger,
+    /// The body is every other valid BEAM value.
+    Other,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessDetachedMessageRootBatch {
     /// Borrow the same-VM Internal ReplyAs identity, when classified.
@@ -1435,11 +1446,18 @@ impl ProcessDetachedMessageRootBatch {
     ) -> Option<(
         dreamvm_term::Ref,
         DetachedTerm,
+        ProcessDetachedIoReplyShape,
         Option<RegionSetFragmentDetachReport>,
     )> {
-        self.commit
-            .into_selected_reply()
-            .map(|reply| reply.into_parts())
+        self.commit.into_selected_reply().map(|reply| {
+            let (reply_as, detached, positive_integer, report) = reply.into_parts();
+            let shape = if positive_integer {
+                ProcessDetachedIoReplyShape::PositiveInteger
+            } else {
+                ProcessDetachedIoReplyShape::Other
+            };
+            (reply_as, detached, shape, report)
+        })
     }
 
     /// Consume the whole typed Payload and SeqTraceLabel cohort for ordinary

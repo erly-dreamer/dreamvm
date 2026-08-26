@@ -3037,7 +3037,8 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
         batch
     };
 
-    let (_, detached, detach_report) = detach_source().into_selected_reply().unwrap();
+    let (_, detached, shape, detach_report) = detach_source().into_selected_reply().unwrap();
+    assert_eq!(shape, dreamvm_gc::ProcessDetachedIoReplyShape::Other);
     assert_eq!(detach_report.unwrap().copied_objects, 3);
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut existing = destination.with_term_scope(|scope| [scope.nil(), scope.nil()]);
@@ -3393,7 +3394,8 @@ fn detached_io_reply_inline_atom_preserves_exact_registry_identity() {
         })
         .unwrap();
     drop(source);
-    let (_, detached_reply, report) = detached.into_selected_reply().unwrap();
+    let (_, detached_reply, shape, report) = detached.into_selected_reply().unwrap();
+    assert_eq!(shape, dreamvm_gc::ProcessDetachedIoReplyShape::Other);
     assert_eq!(report.unwrap().copied_objects, 2);
 
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();

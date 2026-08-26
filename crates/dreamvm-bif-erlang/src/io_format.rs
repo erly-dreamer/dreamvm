@@ -29,6 +29,12 @@ use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
 use erly_symbols::NodeName;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type IoReplyFuture =
+    Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type IoReplyFuture = dreamvm_error::TrapFuture;
+
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------
@@ -675,9 +681,10 @@ fn format_and_write(
 /// DREAM skips the `convert_binaries` step: the reply is returned as the
 /// io_server produced it, which is correct for a unicode-capable server.
 struct IoReplyPassthrough {
-    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    slot: dreamvm_process::IoReplyCell,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::future::Future for IoReplyPassthrough {
     type Output = Result<Term, Exception>;
 
@@ -691,6 +698,28 @@ impl std::future::Future for IoReplyPassthrough {
         };
         match guard.take() {
             Some(reply) => std::task::Poll::Ready(Ok(reply.into_term())),
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::future::Future for IoReplyPassthrough {
+    type Output = dreamvm_error::TrapCompletion;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(_) => return std::task::Poll::Pending,
+        };
+        match guard.take() {
+            Some(reply) => {
+                let (_positive_integer, reply) = reply.into_parts();
+                std::task::Poll::Ready(crate::owned_trap_reply(reply))
+            }
             None => std::task::Poll::Pending,
         }
     }
@@ -733,9 +762,10 @@ fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception>
 /// `io:rows` / `io:columns` result. OTP accepts only a positive integer and
 /// maps every other reply to `{error, enotsup}`.
 struct IoReplyGeometry {
-    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    slot: dreamvm_process::IoReplyCell,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::future::Future for IoReplyGeometry {
     type Output = Result<Term, Exception>;
 
@@ -757,6 +787,68 @@ impl std::future::Future for IoReplyGeometry {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct OwnedGeometryReply {
+    positive_integer: bool,
+    reply: dreamvm_term::OwnedTerm,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for OwnedGeometryReply {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        if self.positive_integer {
+            return context.return_owned_term_build(self.reply, |builder, roots| {
+                let value = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let result = builder.tuple(&[ok, value])?;
+                builder.select_result(result)
+            });
+        }
+        drop(self.reply);
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let error = builder.atom(erly_symbols::Atom::known("error"))?;
+            let enotsup = builder.atom(erly_symbols::Atom::known("enotsup"))?;
+            let result = builder.tuple(&[error, enotsup])?;
+            builder.select_result(result)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::future::Future for IoReplyGeometry {
+    type Output = dreamvm_error::TrapCompletion;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(_) => return std::task::Poll::Pending,
+        };
+        let Some(reply) = guard.take() else {
+            return std::task::Poll::Pending;
+        };
+        let (positive_integer, reply) = reply.into_parts();
+        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> = match reply.into_owned() {
+            Ok(reply) => Box::new(OwnedGeometryReply {
+                positive_integer,
+                reply,
+            }),
+            Err(_) => Box::new(crate::OwnedTrapReplyFailure),
+        };
+        std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(recipe))
+    }
+}
+
 /// A `Future` for the `io:format` / `io:fwrite` round-trip -- OTP's `o_request`
 /// output functions. It resolves `ok` for a normal reply, but mirrors
 /// `io.erl::o_request/2`: when the io_server replies `{io_reply, Ref, {error,
@@ -765,10 +857,11 @@ impl std::future::Future for IoReplyGeometry {
 /// instead of silently succeeding.
 ///
 struct IoReplyORequest {
-    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    slot: dreamvm_process::IoReplyCell,
     context: ORequestContext,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::future::Future for IoReplyORequest {
     type Output = Result<Term, Exception>;
 
@@ -1106,7 +1199,7 @@ fn send_io_request_to_pid(
         // rides `deliver_external_with_token -> send_with_token`, which fills this
         // slot and short-circuits the mailbox (the same intercept as the local
         // path).
-        let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
+        let slot: dreamvm_process::IoReplyCell = Arc::new(Mutex::new(None));
         table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
 
         // Monitor the remote io-server so its death / a node disconnect resolves
@@ -1120,9 +1213,7 @@ fn send_io_request_to_pid(
         NodeName::parse(io_erl_pid.node().as_str()).map_err(|_| Exception::badarg_no_interner())?;
         table.arm_remote_io_monitor(caller.clone(), io_pid.clone(), erl_ref.clone());
 
-        let fut: Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = match mode {
+        let fut: IoReplyFuture = match mode {
             IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
             IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
             IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
@@ -1140,22 +1231,21 @@ fn send_io_request_to_pid(
     }
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
-    let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
+    let slot: dreamvm_process::IoReplyCell = Arc::new(Mutex::new(None));
     table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
     table.monitor(caller, io_pid, erl_ref);
 
-    let fut: Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>> =
-        match mode {
-            // Return the actual reply body (e.g. for io:getopts which returns an
-            // opts list that the caller pattern-matches against).
-            IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
-            // io:format / io:fwrite: `ok` on success, else raise
-            // error:conv_reason(Reason) on an `{error, Reason}` device reply.
-            IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
-            // io:rows / io:columns: wrap a positive integer, map anything else
-            // to {error, enotsup}.
-            IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
-        };
+    let fut: IoReplyFuture = match mode {
+        // Return the actual reply body (e.g. for io:getopts which returns an
+        // opts list that the caller pattern-matches against).
+        IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
+        // io:format / io:fwrite: `ok` on success, else raise
+        // error:conv_reason(Reason) on an `{error, Reason}` device reply.
+        IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
+        // io:rows / io:columns: wrap a positive integer, map anything else
+        // to {error, enotsup}.
+        IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
+    };
     Ok(NativeOutcome::Trap(fut))
 }
 
@@ -2311,14 +2401,12 @@ fn send_input_request(
             }
 
             // Register the reply-slot.
-            let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
+            let slot: dreamvm_process::IoReplyCell = Arc::new(Mutex::new(None));
             let caller_key =
                 local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
             table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
 
-            let fut: Pin<
-                Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-            > = Box::pin(IoReplyPassthrough { slot });
+            let fut: IoReplyFuture = Box::pin(IoReplyPassthrough { slot });
 
             Ok(NativeOutcome::Trap(fut))
         }
@@ -2366,12 +2454,10 @@ fn send_input_request_to_device(
             return Ok(NativeOutcome::Return(term_atom("eof")));
         }
 
-        let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
+        let slot: dreamvm_process::IoReplyCell = Arc::new(Mutex::new(None));
         let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
         table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
-        let fut: Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(IoReplyPassthrough { slot });
+        let fut: IoReplyFuture = Box::pin(IoReplyPassthrough { slot });
         return Ok(NativeOutcome::Trap(fut));
     }
 

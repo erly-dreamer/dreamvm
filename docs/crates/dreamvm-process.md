@@ -675,8 +675,10 @@ retains the exact mutable inbox authority through its consuming `publish` and
 has no fallible or allocating operation. There is no process-layer raw slot
 constructor, arbitrary-inbox publish method, or panic fallback.
 
-Cold process holders use ownership according to their lifecycle. I/O and
-introspection reply cells hold one move-only `DetachedTerm`. Fiber multicall
+Cold process holders use ownership according to their lifecycle. An I/O reply
+cell holds one move-only `ResidentIoReply`: its `DetachedTerm` body plus the
+source-resident positive-integer classification required by geometry calls.
+Introspection reply cells hold one move-only `DetachedTerm`. Fiber multicall
 replies and server-down reasons are detached while parked. Eval results,
 raised reason and stacktrace values, bad-fun operands, and callable argument
 cohorts use `OwnedTerm` or `OwnedTermCohort` when they must survive without a

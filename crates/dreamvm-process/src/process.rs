@@ -34,9 +34,9 @@ use dreamvm_bif_traits::KernelMask;
 use dreamvm_error::DeferredMessageBuilder;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_gc::ProcessDetachedMessageRootBatch;
 use dreamvm_gc::ProcessHeap;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_gc::{ProcessDetachedIoReplyShape, ProcessDetachedMessageRootBatch};
 use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
@@ -2126,7 +2126,7 @@ impl PreparedResidentIoReplyWaiterAdmission {
             target,
             slot,
         } = self;
-        let (selected_as, reply, _detach_report) = batch
+        let (selected_as, reply, shape, _detach_report) = batch
             .into_selected_reply()
             .expect("a prepared I/O reply admission retains one classified body");
         assert_eq!(
@@ -2140,12 +2140,32 @@ impl PreparedResidentIoReplyWaiterAdmission {
             ready.is_none(),
             "a one-shot I/O reply waiter is empty before its sole completion"
         );
-        *ready = Some(reply);
+        *ready = Some(ResidentIoReply { reply, shape });
         ResidentMessageAdmission::IoReply {
             observer,
             monitor_ref: reply_as,
             target,
         }
+    }
+}
+
+/// Source-resident classification and detached body for one I/O reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentIoReply {
+    reply: DetachedTerm,
+    shape: ProcessDetachedIoReplyShape,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentIoReply {
+    /// Consume the classified body into its closed scalar shape and owner.
+    #[must_use]
+    pub fn into_parts(self) -> (bool, DetachedTerm) {
+        (
+            self.shape == ProcessDetachedIoReplyShape::PositiveInteger,
+            self.reply,
+        )
     }
 }
 
@@ -2165,7 +2185,7 @@ pub type IoReplyCell = Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>;
 /// no `Term`, raw word, or heap authority crosses the async boundary.
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
-pub type IoReplyCell = Arc<Mutex<Option<DetachedTerm>>>;
+pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 
 /// One cross-scheduler introspection reply rendezvous cell.
 #[doc(hidden)]

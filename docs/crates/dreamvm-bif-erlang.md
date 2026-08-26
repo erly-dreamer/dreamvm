@@ -287,6 +287,12 @@ OTP's file layout exactly:
   EEP-54 `#{cause => {device, Reason}, module => erl_stdlib_errors}` metadata.
   DREAM-only resource leaves become display-only synthetic ports without
   discarding their containing structure.
+  Under the selected heap, passthrough I/O replies and cross-scheduler sibling
+  acknowledgements resume through owned terms. Geometry replies carry the
+  source-resident positive-integer classification and build `{ok, N}` only at
+  the destination. The output-request error arm remains pending with the
+  process-pole argument cohort because its EEP-54 frame must retain the exact
+  original public arguments; it does not fall back to an off-heap adapter.
 - `prepared_code` and `export_registry` hold the typed seams used by code
   loading and native import validation.
 

@@ -127,6 +127,44 @@ pub mod export_registry;
 mod extensions;
 mod int_fast;
 pub(crate) mod io_format;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct OwnedTrapReply(dreamvm_term::OwnedTerm);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for OwnedTrapReply {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.return_owned_term(self.0)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn owned_trap_reply(reply: dreamvm_term::DetachedTerm) -> dreamvm_error::TrapCompletion {
+    match reply.into_owned() {
+        Ok(reply) => dreamvm_error::TrapCompletion::Resume(Box::new(OwnedTrapReply(reply))),
+        Err(_) => dreamvm_error::TrapCompletion::Resume(Box::new(OwnedTrapReplyFailure)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct OwnedTrapReplyFailure;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+            builder.select_result(reason)
+        })
+    }
+}
 // VM-owned state named by `erlang:prepare_loading/2` reference handles.
 // `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;

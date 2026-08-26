@@ -91,6 +91,11 @@ detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
 
+Message detachment retains the source-resident positive-integer
+classification needed by I/O geometry replies beside the selected detached
+body. The classification is complete before immutable ownership leaves the
+source and does not reopen the detached owner for projection.
+
 Each preparation validates the exact scheduler term domain, resolves atoms,
 checks output arity, obtains the complete destination root inventory, and
 reserves root scratch before consuming a source or publishing a result. Typed

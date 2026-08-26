@@ -2483,6 +2483,17 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    fn is_positive_integer(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(value > 0);
+        }
+        Ok(matches!(
+            self.external_descriptor()?,
+            Some(ResidentDescriptorView::BigInt(value))
+                if value.sign == ResidentBigIntSign::Positive
+        ))
+    }
+
     /// Project the process-wide atom registry index encoded by an immediate.
     ///
     /// The index is not canonical atom identity. The caller must join it to
@@ -4556,10 +4567,17 @@ enum RegionSetDetachedMessageRolePlan {
     Compound(ExecutionWord),
 }
 
+type RegionSetDetachedIoReplyPlan = (Ref, RegionSetDetachedMessageRolePlan, bool);
+type RegionSetDetachedMessagePlan = (
+    RegionSetDetachedMessageRolePlan,
+    Option<RegionSetDetachedIoReplyPlan>,
+);
+
 #[derive(Debug)]
 struct RegionSetDetachedIoReply {
     reply_as: Ref,
     body: RegionSetDetachedMessageRole,
+    positive_integer: bool,
 }
 
 /// One source-scoped process message detach with typed semantic roles.
@@ -4601,14 +4619,27 @@ impl RegionSetDetachedMailboxCohort {
 pub struct RegionSetDetachedSelectedReply {
     reply_as: Ref,
     detached: DetachedTerm,
+    positive_integer: bool,
     report: Option<RegionSetFragmentDetachReport>,
 }
 
 impl RegionSetDetachedSelectedReply {
     /// Consume the matched identity, selected value, and optional Fragment
     /// detach report. Inline-only cohorts have no Fragment report.
-    pub fn into_parts(self) -> (Ref, DetachedTerm, Option<RegionSetFragmentDetachReport>) {
-        (self.reply_as, self.detached, self.report)
+    pub fn into_parts(
+        self,
+    ) -> (
+        Ref,
+        DetachedTerm,
+        bool,
+        Option<RegionSetFragmentDetachReport>,
+    ) {
+        (
+            self.reply_as,
+            self.detached,
+            self.positive_integer,
+            self.report,
+        )
     }
 }
 
@@ -4667,6 +4698,7 @@ impl RegionSetDetachedMessageCommit {
         Some(RegionSetDetachedSelectedReply {
             reply_as: reply.reply_as,
             detached,
+            positive_integer: reply.positive_integer,
             report,
         })
     }
@@ -9620,10 +9652,7 @@ impl RegionSetOwner {
             .with_owner_term_ref(
                 payload,
                 |message| -> Result<
-                    (
-                        RegionSetDetachedMessageRolePlan,
-                        Option<(Ref, RegionSetDetachedMessageRolePlan)>,
-                    ),
+                    RegionSetDetachedMessagePlan,
                     RegionSetTermProjectionRejection,
                 > {
                     let payload = message.detached_message_role()?;
@@ -9655,15 +9684,16 @@ impl RegionSetOwner {
                     let Some(reply_as) = reply_as else {
                         return Ok((payload, None));
                     };
-                    let reply = match message
-                        .with_tuple_element(2, |reply| reply.detached_message_role())?
-                    {
+                    let (reply, positive_integer) = match message
+                        .with_tuple_element(2, |reply| {
+                            Ok((reply.detached_message_role()?, reply.is_positive_integer()?))
+                        })? {
                         Some(projected) => projected?,
                         None => {
                             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                         }
                     };
-                    Ok((payload, Some((reply_as, reply))))
+                    Ok((payload, Some((reply_as, reply, positive_integer))))
                 },
             )
             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
@@ -9691,10 +9721,14 @@ impl RegionSetOwner {
         };
         let payload = bind_role(payload);
         let live_label = live_label.map(&mut bind_role);
-        let io_reply = io_reply.map(|(reply_as, reply)| RegionSetDetachedIoReply {
-            reply_as,
-            body: bind_role(reply),
-        });
+        let io_reply =
+            io_reply.map(
+                |(reply_as, reply, positive_integer)| RegionSetDetachedIoReply {
+                    reply_as,
+                    body: bind_role(reply),
+                    positive_integer,
+                },
+            );
         let (fragment, report) = if compound_root_count == 0 {
             (None, None)
         } else {
@@ -25431,13 +25465,15 @@ mod tests {
             io_reply: Some(RegionSetDetachedIoReply {
                 reply_as: domain.vm.mint_ref([31, 37, 41]).unwrap(),
                 body: RegionSetDetachedMessageRole::FragmentRoot(0),
+                positive_integer: false,
             }),
         }
         .into_selected_reply()
         .unwrap();
         distinct.owner.close();
         assert_eq!(Arc::strong_count(&distinct.payload), 3);
-        let (_, detached, report) = selected.into_parts();
+        let (_, detached, positive_integer, report) = selected.into_parts();
+        assert!(!positive_integer);
         assert_eq!(report.unwrap().manifest_leases, 2);
 
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -25514,13 +25550,15 @@ mod tests {
             io_reply: Some(RegionSetDetachedIoReply {
                 reply_as: domain.vm.mint_ref([43, 47, 53]).unwrap(),
                 body: RegionSetDetachedMessageRole::FragmentRoot(1),
+                positive_integer: false,
             }),
         }
         .into_selected_reply()
         .unwrap();
         alias.owner.close();
         assert_eq!(Arc::strong_count(&alias.payload), 2);
-        let (_, detached, _) = selected.into_parts();
+        let (_, detached, positive_integer, _) = selected.into_parts();
+        assert!(!positive_integer);
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let installed = receiver
             .install_detached_term(
@@ -25583,13 +25621,15 @@ mod tests {
             io_reply: Some(RegionSetDetachedIoReply {
                 reply_as: domain.vm.mint_ref([59, 61, 67]).unwrap(),
                 body: RegionSetDetachedMessageRole::FragmentRoot(0),
+                positive_integer: false,
             }),
         }
         .into_selected_reply()
         .unwrap();
         rollback.owner.close();
         assert_eq!(Arc::strong_count(&rollback.payload), 3);
-        let (_, detached, _) = selected.into_parts();
+        let (_, detached, positive_integer, _) = selected.into_parts();
+        assert!(!positive_integer);
         let DetachedTermStorage::UniqueFragmentRoot(selected) = detached.into_storage() else {
             panic!("the selected binary reply must retain its unique Fragment")
         };
@@ -25705,7 +25745,8 @@ mod tests {
             lifecycle_before.retirements + 1,
             "selecting an inline ReplyBody retires the compound payload Fragment exactly once"
         );
-        let (_, detached, report) = selected.into_parts();
+        let (_, detached, positive_integer, report) = selected.into_parts();
+        assert!(!positive_integer);
         assert_eq!(report.unwrap().copied_objects, 2);
         let inline = match detached.into_storage() {
             DetachedTermStorage::Inline(inline @ DetachedInlineTerm::Atom(_)) => inline,
@@ -25736,6 +25777,67 @@ mod tests {
             "exact inline installation performs no Fragment or manifest admission"
         );
         receiver.close();
+    }
+
+    #[test]
+    fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
+        fn classify(
+            domain: &Domain,
+            io_reply: &AtomIndex,
+            reply: ExecutionWord,
+            ids: [u32; 3],
+        ) -> bool {
+            let mut young = direct_input(4, DirectStartShape::Boxed);
+            young.words[1] = ObjectStorageWord::execution(
+                ExecutionWord::atom(io_reply.index()).expect("canonical io_reply index fits"),
+            );
+            young.words[2] = ObjectStorageWord::execution(external_word(1));
+            young.words[3] = ObjectStorageWord::execution(reply);
+            let source = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(reference(domain, ids))].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+            )
+            .unwrap();
+            let payload = source
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let selected = source
+                .detach_process_message_root_batch(&domain.lease, payload, None, io_reply)
+                .unwrap()
+                .into_selected_reply()
+                .unwrap();
+            source.close();
+            let (_, detached, positive_integer, _) = selected.into_parts();
+            drop(detached);
+            positive_integer
+        }
+
+        let domain = Domain::new();
+        let io_reply = crate::atom_registry::intern("io_reply");
+        assert!(classify(
+            &domain,
+            &io_reply,
+            ExecutionWord::small(17).unwrap(),
+            [83, 89, 97],
+        ));
+        assert!(!classify(
+            &domain,
+            &io_reply,
+            ExecutionWord::small(0).unwrap(),
+            [101, 103, 107],
+        ));
+        assert!(!classify(
+            &domain,
+            &io_reply,
+            ExecutionWord::small(-1).unwrap(),
+            [109, 113, 127],
+        ));
     }
 
     #[test]

@@ -234,6 +234,9 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use process::PreparedSpawnParent;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::ResidentIoReply;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,

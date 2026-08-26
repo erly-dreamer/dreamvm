@@ -132,11 +132,11 @@ pub use heap::{
 #[doc(hidden)]
 pub use heap::{
     ProcessBuiltTerm, ProcessBuiltTermCohort, ProcessBuiltTermCohortIter,
-    ProcessBuiltTupleProjectionRejection, ProcessDetachedMessageRootBatch,
-    ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermDetachFailure,
-    ProcessRegionCollectionFailure, ProcessRegionFragmentInstallCommit,
-    ProcessRegionFragmentInstallPreparationFailure, ProcessRegionFragmentInstaller,
-    ProcessRegionModuleLiteralBatchInstallCommit,
+    ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,
+    ProcessDetachedMessageRootBatch, ProcessOwnedTermCohortDetachFailure,
+    ProcessOwnedTermDetachFailure, ProcessRegionCollectionFailure,
+    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionFragmentInstaller, ProcessRegionModuleLiteralBatchInstallCommit,
     ProcessRegionModuleLiteralBatchInstallPreparationFailure,
     ProcessRegionModuleLiteralBatchInstaller, ProcessRegionModuleLiteralInstallPreparationFailure,
     ProcessRegionModuleLiteralInstaller, ProcessRegionModuleLiteralTermBuildCommit,

@@ -350,7 +350,8 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(!inbox.contains("pub fn with_resident_signal_roots"));
 
     for required in [
-        "pub type IoReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;",
+        "pub struct ResidentIoReply {",
         "pub fn execution_root_counts(&self) -> ProcessExecutionRootCounts",
         "pub fn visit_execution_roots_mut(",
     ] {
@@ -427,7 +428,8 @@ fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
     );
 
     for required in [
-        "pub type IoReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;",
+        "pub struct ResidentIoReply {",
         "pub type IntrospectReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
         "replies: Vec<(usize, DetachedTerm)>",
         "server_down: Vec<(usize, DetachedTerm)>",

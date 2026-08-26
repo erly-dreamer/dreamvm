@@ -8297,6 +8297,7 @@ enum SiblingControlRequest {
 }
 
 /// Map an owner-side ack term to a suspend / resume / timer BIF result per `kind`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn map_sibling_ack(ack: &Term, kind: SiblingAckKind) -> Result<Term, Exception> {
     match kind {
         SiblingAckKind::AtomPassthrough | SiblingAckKind::Verbatim => Ok(ack.clone()),
@@ -8413,9 +8414,9 @@ fn record_sibling_suspend(
 fn register_sibling_ack_slot(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Option<(Ref, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>)> {
+) -> Option<(Ref, dreamvm_process::IntrospectReplyCell)> {
     let req_ref = fresh_ref(table);
-    let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
+    let slot: dreamvm_process::IntrospectReplyCell = Arc::new(Mutex::new(None));
     caller.local_parts(table.identity_domain())?;
     if !table.register_sibling_reply(caller, req_ref.clone(), Arc::clone(&slot)) {
         return None;
@@ -8437,8 +8438,9 @@ fn deregister_sibling_ack_slot(
 /// Build the trap future that resolves when the owner's `IntrospectReply` fills
 /// `slot`. Polled each `resume_completed_traps` pass; the ack term is mapped
 /// through [`map_sibling_ack`] per `kind`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sibling_ack_trap(
-    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    slot: dreamvm_process::IntrospectReplyCell,
     kind: SiblingAckKind,
 ) -> NativeOutcome {
     let fut: std::pin::Pin<
@@ -8452,6 +8454,54 @@ fn sibling_ack_trap(
         })
         .await
     });
+    NativeOutcome::Trap(fut)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct OwnedSiblingAck {
+    ack: dreamvm_term::OwnedTerm,
+    badarg: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for OwnedSiblingAck {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        if self.badarg {
+            drop(self.ack);
+            return context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+                builder.select_result(reason)
+            });
+        }
+        context.return_owned_term(self.ack)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn sibling_ack_trap(
+    slot: dreamvm_process::IntrospectReplyCell,
+    kind: SiblingAckKind,
+) -> NativeOutcome {
+    let fut: dreamvm_error::TrapFuture = Box::pin(std::future::poll_fn(move |_cx| {
+        let Some(ack) = slot.lock().expect("sibling ack slot poisoned").take() else {
+            return std::task::Poll::Pending;
+        };
+        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> = match ack.into_owned() {
+            Ok(ack) => {
+                let badarg = matches!(kind, SiblingAckKind::NativeBoolOrBadarg)
+                    && ack
+                        .as_portable_atom()
+                        .is_some_and(|atom| atom.as_str() == "badarg");
+                Box::new(OwnedSiblingAck { ack, badarg })
+            }
+            Err(_) => Box::new(crate::OwnedTrapReplyFailure),
+        };
+        std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(recipe))
+    }));
     NativeOutcome::Trap(fut)
 }
 

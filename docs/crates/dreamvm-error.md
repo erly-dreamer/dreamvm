@@ -73,6 +73,12 @@ cohort whose arity does not match the schema. Resident installation consumes
 the intact cohort and scalar metadata together, so callers cannot publish
 exception fields through separate heap transactions.
 
+`ResumeContext` can likewise return one `OwnedTerm` verbatim or admit it as
+the sole retained role of a prepared result build. Both operations remain
+single-use destination terminals. The enclosing build is prepared before the
+destination attempt and the scheduler imports the owner under the resident's
+complete root inventory.
+
 `ResidentExceptionInstallMetadata` also defines two allocation-complete
 resident schemas used by selected interpreter terminals. BIF `badarg` joins
 the reason, synthetic MFA frame, arguments, and EEP-54 error-info map in one

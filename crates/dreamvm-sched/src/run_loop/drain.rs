@@ -34,6 +34,8 @@ use dreamvm_process::{
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 #[cfg(test)]
 use dreamvm_term::VmIdentityDomain;
 use dreamvm_term::{
@@ -198,6 +200,20 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure> {
         self.kernel.install_parked_trap_return(self.pid, plan)
+    }
+
+    fn install_return_owned_term(&mut self, value: OwnedTerm) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_owned_return(self.pid, value)
+    }
+
+    fn install_return_owned_term_build(
+        &mut self,
+        value: OwnedTerm,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_owned_return_build(self.pid, value, plan)
     }
 
     fn install_raise_term(

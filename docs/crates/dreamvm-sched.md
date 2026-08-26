@@ -1444,6 +1444,11 @@ one-backing `OwnedException` roles through the same heap and inventory before
 installing `ResidentException`. Recipe code receives no Process, heap, root
 slice, register, atom-table, or resident Store handle.
 
+An owned return uses the same fused transaction. It either installs the exact
+owner as X0 or admits that owner as the sole retained role of a prepared
+destination envelope, such as `{ok, PositiveInteger}`. Source retirement and
+heap publication therefore cannot split across scheduler turns.
+
 The terminal latch remains authoritative if a recipe reports an error or
 unwinds after a destination attempt. A consumed recipe that committed neither
 result nor exception becomes an owner-minted `system_limit` exception. If atom

@@ -118,6 +118,23 @@ pub trait ResumeRecipe: Send + 'static {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait ResumeDestination {
+    /// Atomically import and install one same-VM owned result.
+    fn install_return_owned_term(
+        &mut self,
+        _value: dreamvm_term::OwnedTerm,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
+    /// Atomically import one owned role and build its enclosing result.
+    fn install_return_owned_term_build(
+        &mut self,
+        _value: dreamvm_term::OwnedTerm,
+        _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically install one sealed destination-independent result plan.
     fn install_return_term(
         &mut self,
@@ -220,6 +237,48 @@ impl<'resume> ResumeContext<'resume> {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, build)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
         self.destination.install_return_term(plan)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Import and install one exact process-independent owned result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. Calling a
+    /// second terminal operation rejects without consuming another owner.
+    pub fn return_owned_term(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_return_owned_term(value)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Import one owned role while building its destination-scoped envelope.
+    ///
+    /// The callback receives exactly one retained root. Plan construction
+    /// finishes before the single-use destination terminal begins.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed build or destination rejection. Calling a second
+    /// terminal operation rejects without consuming another owner.
+    pub fn return_owned_term_build(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(1, build)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        self.begin_attempt()?;
+        self.destination
+            .install_return_owned_term_build(value, plan)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
     }
@@ -385,11 +444,36 @@ mod resume_context_tests {
     #[derive(Default)]
     struct Destination {
         terms: usize,
+        owned_terms: usize,
+        owned_builds: usize,
         exceptions: usize,
         reject: bool,
     }
 
     impl ResumeDestination for Destination {
+        fn install_return_owned_term(
+            &mut self,
+            _value: dreamvm_term::OwnedTerm,
+        ) -> Result<(), ResumeFailure> {
+            self.owned_terms += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+
+        fn install_return_owned_term_build(
+            &mut self,
+            _value: dreamvm_term::OwnedTerm,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.owned_builds += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+
         fn install_return_term(
             &mut self,
             _plan: dreamvm_term::PreparedTermBuildPlan,
@@ -464,6 +548,36 @@ mod resume_context_tests {
         );
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
         assert_eq!(destination.terms, 2);
+
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .return_owned_term(dreamvm_term::OwnedTerm::portable_atom(Atom::known("ready")))
+                .unwrap()
+                .returned()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.owned_terms, 1);
+
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .return_owned_term_build(
+                    dreamvm_term::OwnedTerm::portable_small(17).unwrap(),
+                    |builder, roots| {
+                        let value = builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        let ok = builder.atom(Atom::known("ok"))?;
+                        let tuple = builder.tuple(&[ok, value])?;
+                        builder.select_result(tuple)
+                    },
+                )
+                .unwrap()
+                .returned()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.owned_builds, 1);
 
         let exception = OwnedException::from_term_cohort(
             Class::Error,
