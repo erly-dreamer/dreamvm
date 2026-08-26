@@ -34,6 +34,8 @@ use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use tokio::sync::Notify;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Term,
     VmIdentityDomain,
@@ -286,7 +288,8 @@ pub enum PortDownObject {
 /// A pending `port` monitor DOWN queued when a monitored port terminates,
 /// drained by the scheduler and delivered to `observer` as
 /// `{'DOWN', mref, port, object, reason}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(PartialEq, Eq))]
 pub struct PortMonitorDown {
     /// The monitoring process to notify.
     pub observer: DreamPid,
@@ -295,11 +298,18 @@ pub struct PortMonitorDown {
     /// The DOWN object (port handle, or `{Name, Node}` for a by-name monitor).
     pub object: PortDownObject,
     /// The DOWN reason: `normal` for `port_close/1` and natural child EOF, and
-    /// the owner's own exit reason when the port dies with its owner. Detached
-    /// off-heap because the owner's reason term is built on a process heap that
-    /// is dropped before the scheduler delivers this DOWN.
+    /// the owner's own exit reason when the port dies with its owner.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub reason: OffHeapTerm,
+    /// Immutable reason retained independently of the exiting owner's heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub reason: OwnedTerm,
 }
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type RetainedPortMonitorReason = OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+type RetainedPortMonitorReason = OwnedTerm;
 
 /// One process's monitor of a port: the target half of an
 /// `erlang:monitor(port, PortOrName)`, stored in the `PortTable`'s
@@ -1118,7 +1128,14 @@ impl PortTable {
         port: &DreamPort,
         handle: &tokio::runtime::Handle,
     ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
-        self.close_port_with_reason(port, handle, &normal_down_reason())
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.close_port_with_reason(port, handle, &normal_down_reason())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.close_port_with_owned_reason(port, handle, &normal_owned_down_reason())
+        }
     }
 
     /// Close a port and give its monitors the reason it actually died of.
@@ -1138,11 +1155,41 @@ impl PortTable {
     ///
     /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
     /// this table's identity domain.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn close_port_with_reason(
         &mut self,
         port: &DreamPort,
         handle: &tokio::runtime::Handle,
         reason: &Term,
+    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
+        let reason = OffHeapTerm::detach(reason);
+        self.close_port_with_retained_reason(port, handle, &reason)
+    }
+
+    /// Close a selected port while retaining one immutable monitor reason.
+    ///
+    /// Every monitor receives a clone of the same immutable owner. No term is
+    /// rebuilt or detached after the exiting process retires.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn close_port_with_owned_reason(
+        &mut self,
+        port: &DreamPort,
+        handle: &tokio::runtime::Handle,
+        reason: &OwnedTerm,
+    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
+        self.close_port_with_retained_reason(port, handle, reason)
+    }
+
+    fn close_port_with_retained_reason(
+        &mut self,
+        port: &DreamPort,
+        handle: &tokio::runtime::Handle,
+        reason: &RetainedPortMonitorReason,
     ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         // ram_file ports have no child to reap: just drop the entry. OTP's
@@ -1191,11 +1238,39 @@ impl PortTable {
     ///
     /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
     /// this table's identity domain.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn close_ports_for_owner(
         &mut self,
         owner: &DreamPid,
         handle: &tokio::runtime::Handle,
         reason: &Term,
+    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
+        let reason = OffHeapTerm::detach(reason);
+        self.close_ports_for_owner_retained_reason(owner, handle, &reason)
+    }
+
+    /// Close every selected port owned by `owner`, retaining an immutable exit
+    /// reason for all queued monitor DOWNs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
+    /// this table's identity domain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn close_ports_for_owner_owned_reason(
+        &mut self,
+        owner: &DreamPid,
+        handle: &tokio::runtime::Handle,
+        reason: &OwnedTerm,
+    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
+        self.close_ports_for_owner_retained_reason(owner, handle, reason)
+    }
+
+    fn close_ports_for_owner_retained_reason(
+        &mut self,
+        owner: &DreamPid,
+        handle: &tokio::runtime::Handle,
+        reason: &RetainedPortMonitorReason,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
         self.require_local_pid(owner)?;
         let owned: Vec<u64> = self
@@ -1345,7 +1420,10 @@ impl PortTable {
         let port_id = self.require_local_port(port)?;
         self.port_data.remove(&port_id);
         self.owner_unlinked.remove(&port_id);
-        let reason = normal_down_reason();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let reason = OffHeapTerm::detach(&normal_down_reason());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason = normal_owned_down_reason();
         if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
             self.drain_monitors_to_downs(port_id, &port.id, &reason);
@@ -1465,15 +1543,19 @@ impl PortTable {
     /// Called by each port-removal path as the port dies. `port` is the port's
     /// VM-owned handle, used as the DOWN object for by-handle monitors; by-name
     /// monitors carry their own `{Name, Node}`. `reason` is the death reason
-    /// that removal path carries; it is detached off-heap here because the
-    /// owner-exit path's reason lives on a process heap that is dropped before
-    /// the scheduler delivers the DOWN. The scheduler later drains
+    /// that removal path carries; it is retained independently because the
+    /// owner-exit path's process heap is dropped before the scheduler delivers
+    /// the DOWN. The scheduler later drains
     /// [`Self::pending_monitor_downs`] and delivers the DOWNs.
-    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &DreamPort, reason: &Term) {
+    fn drain_monitors_to_downs(
+        &mut self,
+        port_id: u64,
+        port: &DreamPort,
+        reason: &RetainedPortMonitorReason,
+    ) {
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return;
         };
-        let reason = OffHeapTerm::detach(reason);
         for m in monitors {
             let object = match m.name {
                 Some(name) => PortDownObject::Name(name),
@@ -1622,8 +1704,14 @@ impl PortTable {
 /// nonzero exit status does NOT become the monitor reason: it rides a separate
 /// `{Port, {exit_status, N}}` message to the owner. The owner-exit path is the
 /// one that carries a real reason, and it supplies its own.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn normal_down_reason() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"normal").expect("normal is a valid atom"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn normal_owned_down_reason() -> OwnedTerm {
+    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"))
 }
 
 fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
@@ -1681,8 +1769,24 @@ mod tests {
             .expect("valid test ref")
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn make_atom(name: &str) -> AtomIndex {
         dreamvm_term::atom_registry::intern(name)
+    }
+
+    fn close_for_owner_normal(
+        table: &mut PortTable,
+        owner: &DreamPid,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            table.close_ports_for_owner(owner, handle, &normal_down_reason())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            table.close_ports_for_owner_owned_reason(owner, handle, &normal_owned_down_reason())
+        }
     }
 
     /// `add_port_monitor` records observers a live port; `port_monitored_by`
@@ -1767,6 +1871,7 @@ mod tests {
     /// queue: explicit `close_port`, child-EOF `remove_port`, and owner-exit
     /// `close_ports_for_owner`. A by-handle monitor's object is the port; a
     /// by-name monitor carries its name for the `{Name, node()}` object.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn port_death_paths_drain_monitors_to_downs() {
         let handle = local_handle();
@@ -1849,6 +1954,80 @@ mod tests {
             &boom,
             "a port dying with its owner reports the owner's exit reason"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_owner_close_retains_one_reason_for_fifo_monitor_downs() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let observer = make_pid(&table, 2);
+        let port = table
+            .open_port(&cat_config(), owner.clone(), &handle)
+            .expect("open selected port");
+        for ordinal in [7, 8] {
+            table
+                .add_port_monitor(
+                    &port,
+                    PortMonitor {
+                        mref: make_ref(&table, ordinal),
+                        observer: observer.clone(),
+                        name: None,
+                    },
+                )
+                .expect("local monitor identities");
+        }
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
+
+        assert_eq!(
+            table
+                .close_ports_for_owner_owned_reason(&owner, &handle, &reason)
+                .expect("local owner")
+                .len(),
+            1
+        );
+        drop(reason);
+        let downs = table.take_monitor_downs();
+        assert_eq!(downs.len(), 2);
+        assert_eq!(downs[0].mref, make_ref(&table, 7));
+        assert_eq!(downs[1].mref, make_ref(&table, 8));
+        for down in downs {
+            assert_eq!(
+                down.reason
+                    .as_portable_atom()
+                    .map(erly_symbols::Atom::as_str),
+                Some("boom")
+            );
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_monitor_reason_path_has_no_legacy_detach_bridge() {
+        let source = include_str!("table.rs");
+        let selected_close = source
+            .split_once("pub fn close_ports_for_owner_owned_reason")
+            .expect("selected owner-close API")
+            .1
+            .split_once("fn close_ports_for_owner_retained_reason")
+            .expect("shared retained-reason core")
+            .0;
+        assert!(selected_close.contains("reason: &OwnedTerm"));
+        assert!(!selected_close.contains("reason: &Term"));
+        assert!(!selected_close.contains("OffHeapTerm"));
+        assert!(!selected_close.contains("detach"));
+
+        let drain = source
+            .split_once("fn drain_monitors_to_downs")
+            .expect("monitor drain")
+            .1
+            .split_once("pub fn take_monitor_downs")
+            .expect("pending-DOWN drain API")
+            .0;
+        assert!(drain.contains("reason: reason.clone()"));
+        assert!(!drain.contains("OffHeapTerm"));
+        assert!(!drain.contains("detach"));
     }
 
     /// `demonitor(Ref, [flush])` must reach a DOWN that has already left the
@@ -2115,9 +2294,7 @@ mod tests {
 
         assert_eq!(table.len(), 3);
 
-        let closed = table
-            .close_ports_for_owner(&owner_a, &handle, &normal_down_reason())
-            .expect("local owner");
+        let closed = close_for_owner_normal(&mut table, &owner_a, &handle).expect("local owner");
         assert_eq!(closed.len(), 2, "owner_a has 2 ports");
         assert_eq!(table.len(), 1, "owner_b port remains");
     }
@@ -2172,9 +2349,7 @@ mod tests {
         );
 
         // Closing for owner_b should now find the port; owner_a should find none.
-        let closed_a = table
-            .close_ports_for_owner(&owner_a, &handle, &normal_down_reason())
-            .expect("local owner");
+        let closed_a = close_for_owner_normal(&mut table, &owner_a, &handle).expect("local owner");
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }
 

@@ -123,6 +123,11 @@ pending-delivery queue, tagged with the reason that death carries: `normal` for
 an explicit `port_close/1` and for a natural child EOF, and the owner's own exit
 reason when the port dies with its owner. A child's nonzero exit status is not a
 monitor reason; it rides its own `{Port, {exit_status, N}}` message to the owner.
+The selected term-kernel composition retains that reason as one immutable
+`OwnedTerm` and clones its ownership into FIFO monitor envelopes. It neither
+retains the exiting process's word nor converts through the default
+`OffHeapTerm` carrier. The default feature composition keeps the existing
+public `Term` input and `OffHeapTerm` queue ABI.
 The scheduler drains the queue at run-loop entry and again in the slot epilogue,
 so a DOWN never waits on an unrelated process happening to be scheduled, and a
 watcher of both an owner and its port sees the owner's process DOWN first.

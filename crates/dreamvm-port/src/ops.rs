@@ -1141,6 +1141,7 @@ pub fn port_unlink(
 ///
 /// Returns `Exception::badarg` if `port_term` is not a port term local to this
 /// table's identity domain.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_exit(
     port_term: Term,
     reason: &Term,
@@ -1163,11 +1164,46 @@ pub fn port_exit(
 /// OTP `erts/emulator/beam/io.c:3850`:
 /// `modified_reason = (reason == am_kill) ? am_killed : reason;`
 #[must_use]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_exit_reason(reason: &Term) -> Term {
     match reason.view() {
         ReprView::Atom(atom) if atom.atom().as_str() == "kill" => atom_term("killed"),
         _ => reason.clone(),
     }
+}
+
+/// Selected port exit using an immutable reason detached by the active
+/// process terminal.
+///
+/// `kill` is rewritten to `killed` before the same owner is retained by link
+/// and monitor consumers, matching the default port-exit path.
+///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` is not a port term local to this
+/// table's identity domain.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn port_exit_owned(
+    port_term: Term,
+    reason: &dreamvm_term::OwnedTerm,
+    table: &mut PortTable,
+    handle: &tokio::runtime::Handle,
+) -> Result<(Term, Option<DreamPid>), Exception> {
+    let port = extract_port(table, &port_term)?;
+    let linked = table.owner_linked(&port).map_err(|_| badarg())?;
+    let propagated = if reason
+        .as_portable_atom()
+        .is_some_and(|atom| atom.as_str() == "kill")
+    {
+        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"))
+    } else {
+        reason.clone()
+    };
+    let closed = table
+        .close_port_with_owned_reason(&port, handle, &propagated)
+        .map_err(|_| badarg())?;
+    let target = closed.filter(|_| linked).map(|(_, owner)| owner);
+    Ok((atom_term("true"), target))
 }
 
 // ---------------------------------------------------------------------------

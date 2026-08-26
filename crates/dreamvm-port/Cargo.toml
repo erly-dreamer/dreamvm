@@ -6,6 +6,15 @@ publish.workspace = true
 license.workspace = true
 description = "Erlang ports, external processes, and native port drivers for DREAM"
 
+[features]
+default = []
+# Temporary direct-cutover composition for immutable port-monitor reasons.
+# The scheduler selects this for the complete process-owned term stack.
+term-heap-kernel-migration = [
+    "dreamvm-bif-inet/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
@@ -29,7 +38,6 @@ command-fds = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true }
 toml = { workspace = true }
