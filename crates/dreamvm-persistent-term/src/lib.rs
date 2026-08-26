@@ -48,9 +48,10 @@
 //!   `erase`, `info`, and `all_pairs`.
 //! - [`dispatch::dispatch`] routes a `persistent_term:MFA` call through a VM's
 //!   table and returns the outcome plus operation-observed reductions.
-//! - [`dispatch::BIF_REGISTRY`] and [`dispatch::BifTable`] register the seven
-//!   BIFs for MFA discovery and for the empty-table fallback used when no VM
-//!   context is reachable.
+//! - [`dispatch::BIF_REGISTRY`] registers the seven BIFs for MFA discovery.
+//!   The default composition also exposes `dispatch::BifTable` and its
+//!   empty-table fallback. The selected composition uses lexical registrations
+//!   and requires the per-VM intercept for execution.
 //! - [`diag_snapshot`], [`diag_get`], and [`reset_for_test`] are Rust-only
 //!   diagnostic and test helpers.
 //!
@@ -81,7 +82,9 @@ pub mod dispatch;
 mod helpers;
 mod store;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::BifTable;
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 pub use store::PersistentTermTable;
 
 /// Snapshot the entire store as owned `(key, value)` pairs.

@@ -26,10 +26,17 @@ the Rust-only reset helper instead of adding a BEAM-visible test convenience.
 ## Runtime design
 
 The live interpreter routes these calls through `dispatch` with the current
-VM's `PersistentTermTable`. The static BIF registry also supplies MFA discovery
-and a fallback for direct dispatch without a VM context. That fallback behaves
-like an empty table for reads and erases, and returns `badarg` for writes because
-there is nowhere to retain them.
+VM's `PersistentTermTable`. In the default composition, the static BIF registry
+also supplies MFA discovery and a fallback for direct dispatch without a VM
+context. That fallback behaves like an empty table for reads and erases, and
+returns `badarg` for writes because there is nowhere to retain them.
+
+The selected term-boundary composition submits the same MFAs through
+`dreamvm-bif-traits::BifRegistration`. Its higher-ranked callbacks carry no
+owning `Term` array and do not fabricate a process-independent store. They fail
+closed with `badarg` if a caller bypasses the live per-VM intercept. Converting
+that stateful intercept to selected term authority is interpreter work, not a
+reason to retain the legacy stateless `BifFn` ABI in this provider.
 
 The table uses sixteen `RwLock<HashMap<OffHeapTerm, OffHeapTerm>>` shards
 selected by exact term hash. Point reads and writes lock only one shard, so
@@ -63,10 +70,11 @@ accounting.
 interpreter applies the active scheduling multiplier. Point operations report
 no extra work beyond ordinary BIF dispatch.
 
-The static fallback registrations classify their reduction charge owner as
-`RuntimeIntercept`. `dreamvm::build_bif_table` uses the structured extension
-path so that cold metadata survives aggregation; the live intercept remains the
-only component that performs runtime accounting.
+The registrations classify their reduction charge owner as
+`RuntimeIntercept`. The default `dreamvm::build_bif_table` extension path keeps
+that cold metadata during aggregation. The selected inventory carries the same
+metadata directly. In both compositions, the live intercept remains the only
+component that performs runtime accounting.
 
 ## Compatibility details
 
