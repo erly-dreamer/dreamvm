@@ -1651,6 +1651,19 @@ inbox, timer wheel, and startup cleanup mint sealed authorities only after an
 exhaustive owner-shape classification, so a new field cannot bypass the
 inventory through a bare nested borrow.
 
+Selected module metadata reflection uses that same running inventory. A
+withdrawn run lease admits the private module-info result holder, imports the
+exact activated Attr and CInf roles when needed, and builds the enclosing
+answer with `prepare_same_vm_module_literal_term_build`. One RegionSet swap
+rewrites all existing roots and publishes one opaque result. The scheduler
+then marks the holder ready and immediately re-enters the interpreter at the
+same call instruction, without enqueuing or resetting the process timeslice.
+If preparation, inventory admission, installation, or publication rejects,
+the scheduler retires the unpublished holder and installs a resident
+`error:system_limit` exception. An owner-minted `error:nil` value is the
+allocation-free terminal if the atom cannot be admitted. Both outcomes re-enter
+ordinary catch and uncaught handling; neither reaches the framework panic arm.
+
 Selected `select_val` uses a separate purpose-shaped running transaction. The
 interpreter retains the exact activated execution generation, snapshots the
 source into a private rooted cohort, and qualifies every portable case before
@@ -1662,6 +1675,24 @@ otherwise comparison remains linear and first-match preserving. Success marks
 one scalar target ready and immediately re-enters the withdrawn slot at the
 same IP. No portable case becomes a `Term` or `OffHeapTerm`, and no execution
 generation can change between qualification and selection.
+
+Resident exception builds derive their local input cohort from an exact
+X-register prefix of the immutable `RootCountPlan`. X registers are the first
+category-major range, so local ordinal `i` maps only to complete-inventory
+ordinal `i`; an oversized prefix and ordinal-scratch allocation reject before
+root admission or heap mutation. The map stays move-only and enters the same
+complete running inventory transaction. No caller guesses a global root
+ordinal or opens a second root enumeration.
+
+The same plan can derive the complete exact Exception category for a later
+resident exception rebuild. That purpose API accepts no category, start, or
+length from its caller. It privately follows the category-major reservation,
+including the inbox aggregate rule, and seals every Exception ordinal into one
+move-only `TermBuildRootMap`. The caught path keeps the exception holder live
+through one stacktrace and handler-register build, then publishes X0 through X3
+and consumes the holder in one terminal. A precommit failure retires the
+request and follows the same resident `system_limit` terminal as metadata
+reflection. An empty category produces an exact empty map.
 
 The ProcessState bundle carries resident-independent process, outbound
 distribution, and timer authorities. Store collection joins that bundle with
@@ -1717,6 +1748,25 @@ signal roots. Detached staged inputs and owned cohorts are not process-heap
 roots until the destination transaction installs them. They therefore do not
 create a parallel off-heap mailbox arm or inflate the resident root count
 before publication.
+
+A portable module operand that cannot be represented inline stops its exact
+`Move` before any instruction effect. The interpreter reserves a private
+resident holder and returns a move-only request to the scheduler while the
+`RunLease` remains withdrawn. The scheduler validates the request, admits the
+complete running root inventory through `ProcessRegionRootAdmission`, and
+installs the activated value through one `ProcessTermScope` batch transaction.
+Every typed-zero authority remains borrowed until that transaction commits or
+rolls back.
+
+Preparation and install failures abort the exact request before they enter the
+ordinary interpreter-failure route. A successful commit has an infallible
+publication tail: the scheduler consumes the request, fills the private holder,
+and immediately re-enters the interpreter at the same instruction pointer.
+The request leg restores the pre-instruction reduction budget, so only the
+ready-holder `Move` replay charges the opcode. No run-queue release, hibernate,
+close, or cancellation boundary exists between request and replay. Hibernate
+root admission independently rejects any resident operand holder, which makes
+a future attempt to move this terminal across a lifecycle boundary fail closed.
 
 With `test-observability`, stopped-scheduler root snapshots also expose seal
 enumerations, placed slots, retained zero categories, and inbox front and back
