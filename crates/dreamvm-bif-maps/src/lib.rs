@@ -8,6 +8,8 @@
 //! not the API an embedded application calls directly.
 //!
 //! ```no_run
+//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
+//! # {
 //! use dreamvm_bif_maps::{BifTable, HoBifTable};
 //!
 //! // The interpreter builds both tables once at startup.
@@ -17,6 +19,7 @@
 //! let bif = pure.lookup("maps", "get", 2).expect("maps:get/2 is registered");
 //! let entry = pure.entry(bif).expect("entry present");
 //! # let _ = (higher_order, entry);
+//! # }
 //! ```
 //!
 //! ## What an Erlang map is
@@ -40,7 +43,7 @@
 //!
 //! ## Which BIFs this crate implements
 //!
-//! The pure table ([`BIF_REGISTRY`]) covers construction and sizing (`new/0`,
+//! The default pure table (`BIF_REGISTRY`) covers construction and sizing (`new/0`,
 //! `from_list/1`, `from_keys/2`, `size/1`, `is_key/2`), access and update
 //! (`get/{2,3}`, `find/2`, `put/3`, `update/3`, `remove/2`, `take/2`,
 //! `without/2`, `with/2`), iteration (`keys/1`, `values/1`, `iterator/{1,2}`,
@@ -58,8 +61,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BifTable`] and [`BIF_REGISTRY`]: pure map BIFs, looked up by module,
-//!   function, and arity.
+//! - `BifTable` and `BIF_REGISTRY`: default pure map BIFs, looked up by
+//!   module, function, and arity. Selected stateless builds use lexical macro
+//!   inventory instead.
 //! - [`HoBifTable`] and [`HO_BIF_REGISTRY`]: callback-bearing map BIFs.
 //! - [`resume_maps_update_with_3`] and its siblings: continuation resume hooks
 //!   the scheduler calls after a callback returns.
@@ -91,9 +95,9 @@ mod iteration;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod snapshot;
 
-pub use dispatch::{
-    BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{HO_BIF_REGISTRY, HoBifEntry, HoBifTable};
 pub use higher_order::{
     resume_maps_intersect_with, resume_maps_merge_with, resume_maps_update_with_3,
     resume_maps_update_with_4,

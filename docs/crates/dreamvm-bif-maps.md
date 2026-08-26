@@ -67,7 +67,7 @@ hashing.
 
 ## Responsibilities
 
-`BIF_REGISTRY` contains the pure native operations:
+The default `BIF_REGISTRY` contains the pure native operations:
 
 - construction and sizing: `new/0`, `from_list/1`, `from_keys/2`, `size/1`,
   and `is_key/2`;
@@ -94,6 +94,13 @@ return a resumable continuation. A BEAM callback can therefore yield, raise, or
 park on a receive without forcing the whole map operation to run synchronously.
 External funs that resolve to bytecode use the same path; native BIF funs can
 complete inline.
+
+Under `term-heap-kernel-migration`, the owning `BifFn` table and its generated
+`[Term]` shims are absent. Stateless registration comes only from the lexical
+`dreamvm-bif-traits` inventory. The higher-order table remains available
+because it is a distinct process-authority pole, not a stateless compatibility
+adapter. Converting the remaining pure bodies to `NativeCall` and `BifArgs` is
+separate body work.
 
 The interpreter inspects `maps:iterator/2` before ordinary table dispatch. An
 atom order goes to the pure table; a fun order goes to the higher-order table.
@@ -137,10 +144,11 @@ differential for the edge being changed.
 
 ## Public integration surface
 
-The crate exports `BifTable`, `HoBifTable`, their registry metadata, and the
-start/resume functions used by interpreter continuation dispatch. Application
-code should call `maps` through BEAM code; these exports are runtime integration
-seams rather than a Rust application SDK.
+The default composition exports `BifTable`; both compositions export
+`HoBifTable`, its registry metadata, and the start/resume functions used by
+interpreter continuation dispatch. Application code should call `maps` through
+BEAM code; these exports are runtime integration seams rather than a Rust
+application SDK.
 
 `dreamvm-interp` depends on this crate and performs scheduler-side callback
 dispatch. This crate must not depend back on the interpreter.

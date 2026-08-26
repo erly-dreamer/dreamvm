@@ -38,8 +38,9 @@
 //! - [`hash_bcrypt`] / [`verify_bcrypt`]: bcrypt in `$2b$` format.
 //! - [`hash_scrypt`] / [`verify_scrypt`]: scrypt in PHC string format.
 //! - [`PasswordError`]: error type returned by the direct functions.
-//! - [`BIF_REGISTRY`]: the intercepted `Elixir.Bcrypt.Base` and
-//!   `Elixir.Argon2.Base` MFAs registered for VM dispatch.
+//! - `BIF_REGISTRY`: the default intercepted `Elixir.Bcrypt.Base` and
+//!   `Elixir.Argon2.Base` MFAs. Selected stateless builds use lexical macro
+//!   inventory instead.
 //!
 //! ## Related crates
 //!
@@ -68,7 +69,9 @@ pub mod scrypt;
 
 pub use argon2id::{Argon2idParams, hash_argon2id, verify_argon2id};
 pub use bcrypt::{hash_bcrypt, verify_bcrypt};
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, PASSWORD_NIF_MODULES};
+pub use dispatch::PASSWORD_NIF_MODULES;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use scrypt::{ScryptParams, hash_scrypt, verify_scrypt};
 
 /// Errors from password hashing/verification.

@@ -90,7 +90,9 @@ pub use disksup::{
     DiskUsage, Mount, df_capacity, enumerate_local_disks, enumerate_local_disks_cancellable,
     parse_mounts, statvfs_usage, usage_from_statvfs,
 };
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, OS_MON_MODULES};
+pub use dispatch::OS_MON_MODULES;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 pub use nif::{
     OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
     disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from, disksup_disk_info_path,

@@ -1,6 +1,7 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-maps`.
 //!
-//! [`BIF_REGISTRY`] contains the pure native map operations.
+//! `BIF_REGISTRY` contains the default pure native map operations. The
+//! selected stateless composition uses lexical macro inventory instead.
 //! [`HO_BIF_REGISTRY`] contains operations that invoke a callback through a
 //! resumable [`BifProcess`] continuation.
 //!
@@ -17,14 +18,20 @@ use std::collections::HashMap;
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
-use dreamvm_term::{BifRef, BifResolver, Term};
+use dreamvm_term::Term;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{BifRef, BifResolver};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::access::{
     maps_find_shim, maps_get_2_shim, maps_get_3_shim, maps_put_shim, maps_remove_shim,
     maps_take_shim, maps_update_shim, maps_with_shim, maps_without_shim,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::combination::maps_merge_shim;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::construction::{
     maps_from_keys_shim, maps_from_list_shim, maps_is_key_shim, maps_new_shim, maps_size_shim,
     maps_to_list_shim,
@@ -38,6 +45,7 @@ use crate::higher_order::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::iteration::{maps_iterator_1_shim, maps_iterator_2_shim, maps_next_shim};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::iteration::{maps_keys_shim, maps_values_shim};
 use dreamvm_error::NativeOutcome;
 
@@ -46,6 +54,7 @@ use dreamvm_error::NativeOutcome;
 // ---------------------------------------------------------------------------
 
 /// The BIF function pointer type (mirrors `dreamvm-bif-erlang`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -57,6 +66,7 @@ pub use dreamvm_error::BifFn;
 // ---------------------------------------------------------------------------
 
 /// A single BIF registration entry (mirrors `dreamvm-bif-erlang::BifEntry`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifEntry {
     /// The Erlang module (`"maps"`).
     pub module: &'static str,
@@ -78,6 +88,7 @@ pub struct BifEntry {
 /// sizing, access and update, iteration, combination, and the
 /// `erts_internal` iterator protocol. Entries are ordered by module, function,
 /// then arity.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // --- Construction + size (cost = 1-3) ---
     BifEntry {
@@ -282,10 +293,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 ///
 /// Built once at VM startup from [`BIF_REGISTRY`]. API mirrors
 /// `dreamvm-bif-erlang::BifTable` exactly.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     pub fn new() -> Self {
@@ -351,12 +364,14 @@ impl BifTable {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Default for BifTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)

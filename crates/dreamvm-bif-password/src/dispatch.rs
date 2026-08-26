@@ -1,9 +1,10 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-password`.
 //!
-//! [`BIF_REGISTRY`] is a static array of the community-NIF-stub MFAs DREAM
+//! `BIF_REGISTRY` is the default static array of community-NIF-stub MFAs DREAM
 //! intercepts (the `Elixir.Bcrypt.Base:*` and `Elixir.Argon2.Base:*` NIF
-//! kernels). [`BifTable`] is built once at VM startup by walking the registry
-//! and indexing entries by MFA `(module, function, arity)`.
+//! kernels). `BifTable` is built once at VM startup by walking the registry and
+//! indexing entries by MFA `(module, function, arity)`. Selected stateless
+//! builds use lexical macro inventory instead.
 //!
 //! Pattern mirrors `dreamvm-bif-crypto::dispatch` exactly so the interpreter
 //! can hold this registry alongside the others (it is merged into the
@@ -11,13 +12,18 @@
 //! The bodies are authored with the `#[bif]` macro; the shims are
 //! the macro-generated registry adapters.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::collections::HashMap;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{BifRef, BifResolver, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dreamvm_error::BifFn;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::nif::{
     bif_argon2_encodedlen_nif_6_shim, bif_argon2_error_nif_1_shim, bif_argon2_hash_nif_10_shim,
     bif_argon2_verify_nif_3_shim, bif_bcrypt_checkpass_nif_2_shim, bif_bcrypt_gensalt_nif_3_shim,
@@ -25,6 +31,7 @@ use crate::nif::{
 };
 
 /// A single BIF registration entry (mirrors `dreamvm-bif-crypto::BifEntry`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifEntry {
     /// The Erlang module (the Elixir NIF-stub module atom, e.g.
     /// `"Elixir.Bcrypt.Base"`).
@@ -43,6 +50,7 @@ pub struct BifEntry {
 ///
 /// Each entry's MFA is pinned empirically against the real hex packages.
 /// See [`crate::nif`] for the citations (`ErlNifFunc` tables and `ERL_NIF_INIT`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // :bcrypt_elixir 3.3.2 -- Elixir.Bcrypt.Base (c_src/bcrypt_nif.c).
     BifEntry {
@@ -101,10 +109,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 ///
 /// Built once at VM startup from [`BIF_REGISTRY`]; maps MFA triples to
 /// [`BifRef`] handles.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     ///
@@ -174,12 +184,14 @@ impl BifTable {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Default for BifTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)

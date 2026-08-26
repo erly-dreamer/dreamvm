@@ -20,6 +20,15 @@ fn providers_select_one_stateless_traits_boundary() {
             "crypto",
             include_str!("../../dreamvm-bif-crypto/Cargo.toml"),
         ),
+        ("maps", include_str!("../../dreamvm-bif-maps/Cargo.toml")),
+        (
+            "os-mon",
+            include_str!("../../dreamvm-bif-os-mon/Cargo.toml"),
+        ),
+        (
+            "password",
+            include_str!("../../dreamvm-bif-password/Cargo.toml"),
+        ),
     ];
 
     for (name, manifest) in providers {
@@ -58,6 +67,7 @@ fn interpreter_forwards_every_direct_selected_provider() {
         "dreamvm-bif-inet",
         "dreamvm-bif-lists",
         "dreamvm-bif-maps",
+        "dreamvm-bif-os-mon",
         "dreamvm-bif-password",
         "dreamvm-bif-traits",
     ] {
@@ -125,5 +135,81 @@ fn selected_single_pole_providers_hide_legacy_dispatch_modules() {
                 "{name} selected build exposes legacy dispatch through {legacy}"
             );
         }
+    }
+}
+
+#[test]
+fn selected_maps_keeps_only_the_higher_order_table() {
+    let dispatch = include_str!("../../dreamvm-bif-maps/src/dispatch.rs");
+    let library = include_str!("../../dreamvm-bif-maps/src/lib.rs");
+    let selector = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+
+    for legacy in [
+        "use crate::access",
+        "pub use dreamvm_error::BifFn",
+        "pub struct BifEntry",
+        "pub static BIF_REGISTRY",
+        "pub struct BifTable",
+    ] {
+        let offset = dispatch.find(legacy).expect("legacy maps declaration exists");
+        assert!(
+            dispatch[..offset].ends_with(&format!("{selector}\n")),
+            "legacy maps declaration lacks the selected exclusion: {legacy}"
+        );
+    }
+
+    assert!(library.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n\
+         pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};"
+    ));
+    for retained in ["pub static HO_BIF_REGISTRY", "pub struct HoBifTable"] {
+        let offset = dispatch
+            .find(retained)
+            .expect("higher-order maps declaration exists");
+        assert!(
+            !dispatch[..offset].ends_with(&format!("{selector}\n")),
+            "higher-order maps declaration was hidden: {retained}"
+        );
+    }
+}
+
+#[test]
+fn selected_scoped_providers_hide_only_legacy_tables() {
+    let selector = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    for (name, dispatch, library, retained) in [
+        (
+            "os-mon",
+            include_str!("../../dreamvm-bif-os-mon/src/dispatch.rs"),
+            include_str!("../../dreamvm-bif-os-mon/src/lib.rs"),
+            "pub const OS_MON_MODULES",
+        ),
+        (
+            "password",
+            include_str!("../../dreamvm-bif-password/src/dispatch.rs"),
+            include_str!("../../dreamvm-bif-password/src/lib.rs"),
+            "pub const PASSWORD_NIF_MODULES",
+        ),
+    ] {
+        for legacy in [
+            "pub use dreamvm_error::BifFn",
+            "pub struct BifEntry",
+            "pub static BIF_REGISTRY",
+        ] {
+            let offset = dispatch
+                .find(legacy)
+                .unwrap_or_else(|| panic!("{name} legacy declaration exists"));
+            assert!(
+                dispatch[..offset].ends_with(&format!("{selector}\n")),
+                "{name} legacy declaration lacks the selected exclusion: {legacy}"
+            );
+        }
+        assert!(library.contains(selector));
+        let offset = dispatch
+            .find(retained)
+            .unwrap_or_else(|| panic!("{name} routing scope exists"));
+        assert!(
+            !dispatch[..offset].ends_with(&format!("{selector}\n")),
+            "{name} routing scope was hidden: {retained}"
+        );
     }
 }

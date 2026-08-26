@@ -120,11 +120,15 @@ while a scheduler VM state is installed without its required pid attribution.
 
 ## Dispatch and module loading
 
-The BIF registry is merged into the aggregate table by
-`dreamvm::build_bif_table`. `dreamvm-interp::try_intercept_password_nif`
-handles external and `apply` calls, while IR lowering replaces local calls to a
-registered NIF stub. Unrecognised functions in the wrapper modules continue to
-run as bytecode.
+The default BIF registry is merged into the aggregate table by
+`dreamvm::build_bif_table`. Under `term-heap-kernel-migration`, the owning
+`BifFn` table and generated `[Term]` shims are absent; selected stateless
+registration comes only from lexical `dreamvm-bif-traits` inventory.
+Converting the package-facing bodies to that authority is separate body work.
+The wrapper-module routing constant remains available in both compositions.
+`dreamvm-interp::try_intercept_password_nif` handles external and `apply`
+calls, while IR lowering replaces local calls to a registered NIF stub.
+Unrecognised functions in the wrapper modules continue to run as bytecode.
 
 Both packages use `@on_load` and reject a failed `erlang:load_nif/2` call.
 DREAM therefore returns `ok` for the `bcrypt_nif` and `argon2_nif` basenames:

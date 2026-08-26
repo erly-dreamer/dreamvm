@@ -121,6 +121,14 @@ ordinary BIF table for those callbacks. Public metric MFAs are intentionally
 absent: they fall through to OTP bytecode and reach the workers through the
 normal client/server path.
 
+The static `BIF_REGISTRY` is a default-composition integration surface. Under
+`term-heap-kernel-migration`, the provider forwards the complete selected term
+boundary and excludes the owning `BifFn` table and generated `[Term]` shims.
+Selected stateless registration comes only from lexical
+`dreamvm-bif-traits` inventory; converting these stateful callback bodies to
+that authority is separate work. `OS_MON_MODULES` remains available in both
+compositions because it is an interpreter routing scope, not a callback ABI.
+
 ## Service ownership
 
 `dreamvm-host-runtime/src/os_mon_host.rs` owns state that needs BEAM process
