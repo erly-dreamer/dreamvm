@@ -421,11 +421,18 @@ mismatch charging remain identical without continuation scratch buffers.
 
 `binary:join/2` keeps the input list cursor, separator, and partially copied
 binary as GC roots. It borrows each payload and copies directly into the final
-output buffer, without materializing per-element byte vectors. One reduction
-covers 256 copied bytes or 16 traversed list cells, and each activation is
-bounded to 4,000 reductions. Charging list cells separately prevents a proper
-list of empty binaries from bypassing the scheduler boundary. The empty-list
-and singleton clauses retain OTP's direct fast paths.
+output buffer, without materializing per-element byte vectors. Under the
+selected heap, each bounded destination window is lent only after the output
+buffer reserves its capacity. The infallible callback appends the window, and
+only a successful callback advances the cursor. A completed part root is
+released before the continuation forgets it, so the occupied resident slab is
+bounded to the list, separator, current part, and pending part. This does not
+make a general allocation-free claim: growing the host-owned output can still
+fail before a window is lent. One reduction covers 256 copied bytes or 16
+traversed list cells, and each activation is bounded to 4,000 reductions.
+Charging list cells separately prevents a proper list of empty binaries from
+bypassing the scheduler boundary. The empty-list and singleton clauses retain
+OTP's direct fast paths.
 
 ## VM-scoped state
 
@@ -786,7 +793,10 @@ The selected `binary:longest_common_prefix/1`,
 `binary:longest_common_suffix/1`, and `binary:join/2` continuations retain only
 opaque resident root IDs and host-owned lengths, offsets, or output bytes.
 Longest-common comparison lends paired windows through the destination scope;
-join and binary-to-list retain their bounded copy APIs.
+join reserves its host output and then lends each bounded source window into
+the append callback. Binary-to-list retains its bounded copy API. Completed
+join parts release their resident roots immediately, which bounds occupied
+slab roots independently of the input list length.
 The one-element `binary:join/2` path returns its original resident binary root
 instead of rebuilding an equal value.
 

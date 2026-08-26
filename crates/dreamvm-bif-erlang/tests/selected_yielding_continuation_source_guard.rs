@@ -10,7 +10,6 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
         "binaries: Vec<(YieldingRootId, usize)>",
         "list: YieldingRootId",
         "separator: YieldingRootId",
-        "context.copy_binary_window(",
         "context.return_root(first)?",
     ] {
         assert!(
@@ -41,6 +40,7 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
         "cursor: YieldingRootId",
         "binary: YieldingRootId",
         "acc: YieldingRootId",
+        "context.copy_binary_window(",
         "context.raise_length_badarg(self.original)?",
         "context.replace_root(acc, &[acc]",
     ] {
@@ -91,4 +91,55 @@ fn selected_continuations_pin_root_census_and_otp_reduction_boundaries() {
     assert!(interp.contains("map_or(0, ResidentYieldingBif::root_count)"));
     assert!(interp.contains("next_yielding_bif_generation"));
     assert!(interp.contains("YieldingResumeFailure::GenerationExhausted"));
+}
+
+#[test]
+fn selected_binary_join_lends_segments_and_retires_completed_roots() {
+    let binary = include_str!("../src/binary_mod.rs");
+    let selected_join = binary
+        .split(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for BinaryJoinContinuation",
+        )
+        .nth(1)
+        .and_then(|tail| tail.split("binary:encode_unsigned/{1,2}").next())
+        .expect("selected binary join continuation remains delimited");
+
+    for required in [
+        "fn reserve_output(",
+        "Self::reserve_output(output, take)?",
+        "fn append_segment(",
+        "context.with_binary_window(root, *offset, take",
+        "let Some(()) = appended else",
+        "output.extend_from_slice(bytes)",
+    ] {
+        assert!(
+            binary.contains(required),
+            "missing selected join support law: {required}"
+        );
+    }
+    for required in [
+        "context.release_root(cursor.root)",
+        "self.part = Some(cursor);",
+    ] {
+        assert!(
+            selected_join.contains(required),
+            "missing selected join law: {required}"
+        );
+    }
+    assert!(!selected_join.contains("context.copy_binary_window("));
+    assert!(!selected_join.contains("let mut bytes = Vec::new()"));
+
+    for evidence in [
+        "selected_join_preserves_empty_single_and_multi_shapes",
+        "selected_join_releases_many_small_parts_at_the_slice_boundary",
+        "selected_join_late_improper_tail_keeps_work_and_raises_badarg",
+        "selected_join_rejection_never_advances_or_publishes",
+        "assert_eq!(destination.max_occupied, 4)",
+        "assert_eq!(destination.max_slots, 4)",
+    ] {
+        assert!(
+            selected_join.contains(evidence),
+            "missing selected join evidence: {evidence}"
+        );
+    }
 }
