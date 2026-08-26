@@ -1245,23 +1245,14 @@ mod tests {
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod resume_tests {
     use super::*;
-    use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    struct ReturnOk;
-
-    impl ResumeRecipe for ReturnOk {
-        fn resume(
-            self: Box<Self>,
-            context: &mut ResumeContext<'_>,
-        ) -> Result<ResumeDisposition, ResumeFailure> {
-            context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-                builder.select_result(ok)
-            })
-        }
+    fn return_ok() -> Box<dyn ResumeRecipe + Send> {
+        dreamvm_error::resume::return_build(|builder| {
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(ok)
+        })
     }
 
     fn test_pid() -> dreamvm_term::Pid {
@@ -1297,9 +1288,9 @@ mod resume_tests {
             |_value| unreachable!("an attributed trap never uses the off-slot builder"),
             move |_value| {
                 ready_builds.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
-            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+            return_ok,
         )
         .unwrap();
         async_bif::clear_current_pid();
@@ -1321,9 +1312,9 @@ mod resume_tests {
             || unreachable!("an attributed trap never uses the off-slot dead builder"),
             move |_value| {
                 ready_builds.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
-            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+            return_ok,
         )
         .unwrap();
         async_bif::clear_current_pid();
@@ -1352,11 +1343,11 @@ mod resume_tests {
             || unreachable!("an attributed trap never uses the off-slot dead builder"),
             move |_value| {
                 ready_witness.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
             move || {
                 dead_witness.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
         )
         .unwrap();
@@ -1382,11 +1373,11 @@ mod resume_tests {
             |_value| unreachable!("an attributed trap never uses the off-slot builder"),
             move |_value| {
                 ready_witness.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
             move || {
                 dead_witness.fetch_add(1, Ordering::SeqCst);
-                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+                return_ok()
             },
         )
         .unwrap();
@@ -1414,8 +1405,8 @@ mod resume_tests {
                 cancelled_tx.send(()).expect("observe cancellation");
             },
             |()| unreachable!("an attributed trap never uses the off-slot builder"),
-            |()| Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
-            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+            |()| return_ok(),
+            return_ok,
         )
         .unwrap();
         async_bif::clear_current_pid();
@@ -1435,6 +1426,8 @@ mod resume_tests {
     #[test]
     fn selected_completion_holder_has_no_legacy_payload_escape_hatch() {
         let source = include_str!("native_trap.rs");
+        assert!(source.contains("dreamvm_error::resume::return_build"));
+        assert!(!source.contains(&["struct ", "ReturnOk"].concat()));
         let selected = source
             .split("fn finish_slot_resume_trap")
             .nth(1)

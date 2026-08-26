@@ -181,8 +181,16 @@ The selected-only `resume::return_owned` and `resume::raise_owned` adapters
 cover the common case where a worker already owns the complete return or
 exception cohort. Both use one private consuming recipe and delegate only to
 the matching `ResumeContext` terminal. They do not add another
-`TrapCompletion` arm or provide scalar, tuple, list, or binary construction
-helpers.
+`TrapCompletion` arm.
+
+Rootless destination construction uses the sibling `resume::return_build`,
+`resume::return_tuple`, and `resume::return_list` adapters. The general adapter
+consumes one HRTB builder callback and its plain host DTOs exactly once. The
+tuple adapter consumes a fixed array of branded fields inside that same
+invocation, while the list adapter folds one flat homogeneous DTO sequence.
+No `BuiltTerm` crosses the HRTB invocation. The adapters retain no resident
+roots, describe no recursive term tree, and create no construction macro or
+root authority.
 
 `ResumeContext` is single-use and thread-bound. Its independent terminal latch
 moves from `Unattempted` to `Failed` before an install, then to `Returned` or

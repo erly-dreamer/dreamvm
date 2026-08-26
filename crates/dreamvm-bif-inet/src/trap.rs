@@ -2,8 +2,8 @@
 //!
 //! Scheduling, cancellation, completion ordering, and resume ownership live in
 //! [`dreamvm_resources::native_trap`]. This networking adapter owns the
-//! operation-specific `{error, closed}` result used by sockets, files, and
-//! ports, plus the detached-term conversion for I/O futures.
+//! operation-specific worker-loss policy used by sockets, files, and ports,
+//! plus the detached-term conversion for I/O futures.
 
 use std::future::Future;
 
@@ -78,57 +78,19 @@ where
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct InetResumeRecipe<T, B> {
-    data: T,
-    build: B,
-}
+struct InetSystemLimitRecipe;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl<T, B> ResumeRecipe for InetResumeRecipe<T, B>
-where
-    T: Send + 'static,
-    B: Send
-        + 'static
-        + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
-{
+impl ResumeRecipe for InetSystemLimitRecipe {
     fn resume(
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        let Self { data, build } = *self;
-        context.return_term(|builder, roots| {
+        context.raise_term(Class::Error, |builder, roots| {
             debug_assert!(roots.is_empty());
-            build(data, builder)
+            let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+            builder.select_result(reason)
         })
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-enum InetDeadRecipe {
-    Closed,
-    SystemLimit,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl ResumeRecipe for InetDeadRecipe {
-    fn resume(
-        self: Box<Self>,
-        context: &mut ResumeContext<'_>,
-    ) -> Result<ResumeDisposition, ResumeFailure> {
-        match *self {
-            Self::Closed => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let error = builder.atom(erly_symbols::Atom::known("error"))?;
-                let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
-                let result = builder.tuple(&[error, closed])?;
-                builder.select_result(result)
-            }),
-            Self::SystemLimit => context.raise_term(Class::Error, |builder, roots| {
-                debug_assert!(roots.is_empty());
-                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
-                builder.select_result(reason)
-            }),
-        }
     }
 }
 
@@ -156,8 +118,14 @@ where
         future,
         move |data| Ok(off_slot(data).into_trap_term()),
         closed_dead,
-        move |data| Box::new(InetResumeRecipe { data, build }),
-        || Box::new(InetDeadRecipe::Closed),
+        move |data| dreamvm_error::resume::return_build(move |builder| build(data, builder)),
+        || {
+            dreamvm_error::resume::return_tuple(|builder| {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
+                Ok([error, closed])
+            })
+        },
     )
 }
 
@@ -243,7 +211,7 @@ where
     dreamvm_resources::native_trap::trap_blocking_resume_with(
         op,
         move |data| Ok(off_slot(data).into_trap_term()),
-        move |data| Box::new(InetResumeRecipe { data, build }),
-        || Box::new(InetDeadRecipe::SystemLimit),
+        move |data| dreamvm_error::resume::return_build(move |builder| build(data, builder)),
+        || Box::new(InetSystemLimitRecipe),
     )
 }

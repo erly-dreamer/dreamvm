@@ -33,7 +33,12 @@ fn selected_trap_adapters_use_destination_scoped_recipes() {
 
     assert!(selected_async.contains("trap_future_resume_with("));
     assert!(selected_blocking.contains("trap_blocking_resume_with("));
-    assert!(source.contains("context.return_term("));
+    assert!(selected_async.contains("dreamvm_error::resume::return_build"));
+    assert!(selected_async.contains("dreamvm_error::resume::return_tuple"));
+    assert!(selected_blocking.contains("dreamvm_error::resume::return_build"));
+    assert!(source.contains("context.raise_term("));
+    assert!(!source.contains("InetResumeRecipe"));
+    assert!(!source.contains("InetDeadRecipe"));
     assert!(!selected_async.contains("OffHeapTerm::detach"));
     assert!(!selected_blocking.contains("OffHeapTerm::detach"));
 }

@@ -1,7 +1,27 @@
-//! Selected owned-completion recipe adapters.
+//! Selected destination-completion recipe adapters.
 
 use crate::{OwnedException, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-use dreamvm_term::OwnedTerm;
+use dreamvm_term::{BuiltTerm, OwnedTerm, RegionSetTermBuildRejection, TermBuilder};
+
+struct DestinationBuildRecipe<Build>(Build);
+
+impl<Build> ResumeRecipe for DestinationBuildRecipe<Build>
+where
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(&mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self(build) = *self;
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build(builder)
+        })
+    }
+}
 
 enum OwnedCompletionRecipe {
     Return(OwnedTerm),
@@ -32,6 +52,70 @@ pub fn raise_owned(exception: OwnedException) -> Box<dyn ResumeRecipe + Send> {
     Box::new(OwnedCompletionRecipe::Raise(exception))
 }
 
+/// Build and return one rootless term at the selected resume destination.
+///
+/// The callback and every DTO it captures are consumed once. Branded build
+/// handles remain inside this invocation and cannot escape the destination
+/// transaction.
+#[must_use]
+pub fn return_build<Build>(build: Build) -> Box<dyn ResumeRecipe + Send>
+where
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(&mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    Box::new(DestinationBuildRecipe(build))
+}
+
+/// Build and return one fixed-arity tuple at the selected destination.
+///
+/// The callback produces fields branded by this invocation. This adapter
+/// consumes those fields immediately to select the tuple result.
+#[must_use]
+pub fn return_tuple<const N: usize, Build>(build: Build) -> Box<dyn ResumeRecipe + Send>
+where
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(
+            &mut TermBuilder<'build>,
+        ) -> Result<[BuiltTerm<'build>; N], RegionSetTermBuildRejection>,
+{
+    return_build(move |builder| {
+        let fields = build(builder)?;
+        let tuple = builder.tuple(&fields)?;
+        builder.select_result(tuple)
+    })
+}
+
+/// Build and return one proper list from a homogeneous DTO sequence.
+///
+/// `build_element` consumes each DTO at the destination. The input sequence
+/// stays flat and host-owned; this helper does not introduce a recursive term
+/// description or another root authority.
+#[must_use]
+pub fn return_list<T, Build>(
+    values: Vec<T>,
+    mut build_element: Build,
+) -> Box<dyn ResumeRecipe + Send>
+where
+    T: Send + 'static,
+    Build: Send
+        + 'static
+        + for<'build> FnMut(
+            T,
+            &mut TermBuilder<'build>,
+        ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection>,
+{
+    return_build(move |builder| {
+        let mut tail = builder.nil()?;
+        for value in values.into_iter().rev() {
+            let head = build_element(value, builder)?;
+            tail = builder.cons(head, tail)?;
+        }
+        builder.select_result(tail)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,10 +124,15 @@ mod tests {
         ResumeFailureKind, StackTrace,
     };
     use dreamvm_term::{OwnedTerm, OwnedTermCohort, PreparedTermBuildPlan};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[derive(Default)]
     struct Destination {
         returns: usize,
+        builds: usize,
         raises: usize,
         reject: bool,
     }
@@ -61,7 +150,11 @@ mod tests {
             &mut self,
             _plan: PreparedTermBuildPlan,
         ) -> Result<(), ResumeFailure> {
-            unreachable!("owned completion recipes do not build return terms")
+            self.builds += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
         }
 
         fn install_raise_term(
@@ -137,5 +230,87 @@ mod tests {
         assert_eq!(failure.kind(), ResumeFailureKind::Install);
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
         assert_eq!(destination.raises, 1);
+    }
+
+    #[test]
+    fn build_tuple_and_list_adapters_commit_one_destination_plan() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = return_tuple::<2, _>(|builder| {
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let value = builder.small(17)?;
+            Ok([ok, value])
+        })
+        .resume(&mut context)
+        .unwrap();
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.builds, 1);
+
+        let visit_order = Arc::new(Mutex::new(Vec::new()));
+        let visit_witness = Arc::clone(&visit_order);
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = return_list(vec![1_i64, 2, 3], move |value, builder| {
+            visit_witness.lock().unwrap().push(value);
+            builder.small(value)
+        })
+        .resume(&mut context)
+        .unwrap();
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(*visit_order.lock().unwrap(), vec![3, 2, 1]);
+        assert_eq!(destination.builds, 2);
+    }
+
+    #[test]
+    fn build_failure_latches_without_calling_the_destination() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let failure = match return_tuple::<2, _>(|_| Err(RegionSetTermBuildRejection::Allocation))
+            .resume(&mut context)
+        {
+            Ok(_) => panic!("rejected tuple build unexpectedly committed"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.kind(), ResumeFailureKind::Build);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+        assert_eq!(destination.builds, 0);
+    }
+
+    struct DropWitness(Arc<AtomicUsize>);
+
+    impl Drop for DropWitness {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn rejected_build_recipe_executes_and_retires_its_dto_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let witness = DropWitness(Arc::clone(&drops));
+        let execution_witness = Arc::clone(&executions);
+        let mut destination = Destination {
+            reject: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let failure = match return_build(move |builder| {
+            execution_witness.fetch_add(1, Ordering::SeqCst);
+            let _witness = witness;
+            let value = builder.nil()?;
+            builder.select_result(value)
+        })
+        .resume(&mut context)
+        {
+            Ok(_) => panic!("rejected destination unexpectedly committed"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.kind(), ResumeFailureKind::Install);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+        assert_eq!(destination.builds, 1);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

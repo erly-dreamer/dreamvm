@@ -606,8 +606,10 @@ caller's dead-worker recipe. Dropping a blocking holder requests cancellation.
 Neither terminal arm can carry `Term`, `OffHeapTerm`, `ExecutionWord`, or an
 exception with process-local words. The recipe is consumed later under an
 explicit `ResumeContext` and `TermBuilder`, which owns result or exception
-installation. The default build keeps its existing public ABI and completion
-protocol.
+installation. Ordinary rootless destination builds use the shared
+`dreamvm-error` completion adapter; the resources tests exercise that same
+consumer instead of defining a second recipe. The default build keeps its
+existing public ABI and completion protocol.
 
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing

@@ -57,6 +57,38 @@ fn selected_trap_completion_has_one_resume_arm() {
 }
 
 #[test]
+fn selected_destination_build_adapters_share_one_consuming_recipe() {
+    let resume = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume.rs"));
+
+    for required in [
+        "struct DestinationBuildRecipe<Build>(Build);",
+        "context.return_term(|builder, roots|",
+        "pub fn return_build<Build>",
+        "pub fn return_tuple<const N: usize, Build>",
+        "pub fn return_list<T, Build>",
+        "return_build(move |builder|",
+        "values.into_iter().rev()",
+    ] {
+        assert!(
+            resume.contains(required),
+            "missing destination-build adapter law: {required}"
+        );
+    }
+    for forbidden in [
+        "TermBuildRootCohort",
+        "Vec<BuiltTerm",
+        "Box<BuiltTerm",
+        "macro_rules!",
+        "TrapCompletion::",
+    ] {
+        assert!(
+            !resume.contains(forbidden),
+            "destination-build adapters expose a forbidden authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn selected_yielding_continuations_retain_only_root_identifiers() {
     let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
     let root_id = lexical_section(

@@ -169,7 +169,11 @@ Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
 `OffHeapTerm`, or a process-local exception. TCP, UDP, SCTP, hostname, and
 registry-order waits now cross that boundary as typed host DTOs and build their
-exact result under the resumed destination. Modern socket registry transitions
+exact result under the resumed destination. Generic ready results use the
+shared `resume::return_build` adapter, and abandoned I/O returns
+`{error,closed}` through the fixed-arity `resume::return_tuple` adapter. The
+blocking-worker `system_limit` exception remains a dedicated semantic recipe.
+Modern socket registry transitions
 and select or abort notifications carry typed reference and atom recipes
 through the native inbox. Cancellation uses the recipe publication identity,
 preserving the exact queued notification and FIFO promotion order. Classic
