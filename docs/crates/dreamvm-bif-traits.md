@@ -147,16 +147,23 @@ failure is rejected before a proof is produced.
 
 A body may capture a nested `TermRef` as one move-only, call-branded
 `NativePinned` input. `NativeBuild::pinned` links that value into a sealed
-destination recipe. The hidden backend retains the resident pin only until
-the one synchronous terminal build commits or rejects. Pin ordinals are
+destination recipe. After validating the lexical brand, `NativeCall` converts
+the joined lower view to an opaque `RegionSetPinnedTerm` before invoking its
+hidden backend. This same sealed handoff covers a direct resident return and
+the resident value carried by `case_clause`; backend implementations never
+receive `TermRef` or the joined lower view. The backend retains a pin only
+until the one synchronous terminal commits or rejects. Pin ordinals are
 private, cannot cross brands or threads, and never widen the process root
-inventory. `ExceptionSpec` supplies named synchronous exception recipes;
-`case_clause` additionally consumes one lexical value before the call ends.
+inventory. `ExceptionSpec` supplies the other named synchronous exception
+recipes.
 
 The selected `BifRegistration` contains only the higher-ranked callback. It
 has no owning-term callback variant. Its dynamic `BifCostModel` receives the
 same `BifArgs` cohort, and `len(argN)` asks the hidden backend for a bounded
-semantic length without creating another argument array. Cold cost metadata,
+semantic length without creating another argument array. The lower resident
+projection preserves the legacy exact binary, tuple, and map sizes, limits
+list-spine inspection to `BIF_COST_LIST_CELL_LIMIT`, and returns the legacy
+nonzero fallback for other term families. Cold cost metadata,
 visibility, declaration identity, trap recipes, yielding recipes, and
 resident exception vocabulary remain in `dreamvm-error`.
 

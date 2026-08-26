@@ -8,7 +8,7 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetNumber,
+    BuiltTerm, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetNumber, RegionSetPinnedTerm,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, TermBuildRootCohort, TermBuilder,
 };
@@ -661,12 +661,12 @@ impl<'build> NativeBuild<'_, 'build> {
 /// only after panic isolation and outcome validation complete.
 #[doc(hidden)]
 pub trait NativeCallBackend {
-    /// Capture one lexical value into backend-owned transaction-local storage.
-    fn pin_term(&mut self, value: TermRef<'_>) -> Option<usize>;
+    /// Retain one already owner-qualified transaction-local pin.
+    fn retain_pin(&mut self, value: RegionSetPinnedTerm) -> Option<usize>;
     /// Stage one argument value as the synchronous return.
     fn install_return_argument(&mut self, index: usize) -> bool;
-    /// Stage one lexical value as the synchronous return.
-    fn install_return_term(&mut self, value: TermRef<'_>) -> bool;
+    /// Stage one already owner-qualified pin as the synchronous return.
+    fn install_return_term(&mut self, value: RegionSetPinnedTerm) -> bool;
     /// Stage one destination-scoped semantic build plan.
     fn install_return_build(
         &mut self,
@@ -674,8 +674,12 @@ pub trait NativeCallBackend {
         pins: &[usize],
         plan: PreparedTermBuildPlan,
     ) -> bool;
-    /// Stage one named exception, optionally carrying a lexical value.
-    fn install_exception(&mut self, exception: ExceptionSpec, value: Option<TermRef<'_>>) -> bool;
+    /// Stage one named exception, optionally carrying an owner-qualified pin.
+    fn install_exception(
+        &mut self,
+        exception: ExceptionSpec,
+        value: Option<RegionSetPinnedTerm>,
+    ) -> bool;
 }
 
 /// One call-scoped stateless native construction and terminal authority.
@@ -725,9 +729,13 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
+        let value = value
+            .joined
+            .pin()
+            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
         let ordinal = self
             .backend
-            .pin_term(value)
+            .retain_pin(value)
             .ok_or(NativeCallInstallRejection::BackendInvariant)?;
         Ok(NativePinned {
             brand: self.brand,
@@ -778,6 +786,10 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
+        let value = value
+            .joined
+            .pin()
+            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
         if !self.backend.install_return_term(value) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
@@ -903,6 +915,10 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
+        let value = value
+            .joined
+            .pin()
+            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
         if !self
             .backend
             .install_exception(ExceptionSpec::CaseClause, Some(value))
@@ -1125,10 +1141,14 @@ mod tests {
         word: dreamvm_term::ExecutionWord,
     }
 
+    #[derive(Default)]
     struct RecordingCall {
         returned: bool,
+        returned_terms: Vec<RegionSetPinnedTerm>,
+        retained_pins: Vec<RegionSetPinnedTerm>,
         built: bool,
         exception: Option<ExceptionSpec>,
+        exception_values: Vec<RegionSetPinnedTerm>,
     }
 
     impl TermScopeBackend for EmptyArgs {
@@ -1232,17 +1252,23 @@ mod tests {
         }
 
         fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
-            if index == 0 {
-                Ok(1)
-            } else {
-                Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+            if index != 0 {
+                return Err(BifArgAccessRejection::OutOfRange { index, len: 1 });
             }
+            self.owner
+                .with_term_ref(&self.lease, self.word, |value| {
+                    value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT)
+                })
+                .map_err(BifArgAccessRejection::Resident)?
+                .map_err(|_| BifArgAccessRejection::BackendInvariant)
         }
     }
 
     impl NativeCallBackend for RecordingCall {
-        fn pin_term(&mut self, _value: TermRef<'_>) -> Option<usize> {
-            Some(0)
+        fn retain_pin(&mut self, value: RegionSetPinnedTerm) -> Option<usize> {
+            let ordinal = self.retained_pins.len();
+            self.retained_pins.push(value);
+            Some(ordinal)
         }
 
         fn install_return_argument(&mut self, index: usize) -> bool {
@@ -1250,8 +1276,9 @@ mod tests {
             self.returned
         }
 
-        fn install_return_term(&mut self, _value: TermRef<'_>) -> bool {
-            false
+        fn install_return_term(&mut self, value: RegionSetPinnedTerm) -> bool {
+            self.returned_terms.push(value);
+            true
         }
 
         fn install_return_build(
@@ -1268,10 +1295,11 @@ mod tests {
         fn install_exception(
             &mut self,
             exception: ExceptionSpec,
-            value: Option<TermRef<'_>>,
+            value: Option<RegionSetPinnedTerm>,
         ) -> bool {
             self.exception = Some(exception);
-            value.is_none()
+            self.exception_values.extend(value);
+            true
         }
     }
 
@@ -1356,11 +1384,7 @@ mod tests {
         let foreign_brand = NativeCallBrand::new();
         let arguments = OneArg;
         let args = BifArgs::from_scope(TermScope::from_backend(&argument_brand, &arguments));
-        let mut recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
+        let mut recording = RecordingCall::default();
         let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut recording);
 
         assert!(matches!(
@@ -1368,11 +1392,7 @@ mod tests {
             Err(NativeCallInstallRejection::ForeignCall)
         ));
 
-        let mut recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
+        let mut recording = RecordingCall::default();
         let mut call = NativeCall::from_backend(&argument_brand, &mut recording);
         assert!(matches!(
             call.return_argument(args, 0),
@@ -1389,11 +1409,7 @@ mod tests {
         let brand = NativeCallBrand::new();
         let arguments = OneArg;
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
-        let mut recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
+        let mut recording = RecordingCall::default();
         let mut call = NativeCall::from_backend(&brand, &mut recording);
 
         let outcome = call
@@ -1421,11 +1437,21 @@ mod tests {
         };
         let brand = NativeCallBrand::new();
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
-        let mut recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
+
+        let foreign_brand = NativeCallBrand::new();
+        let mut foreign_recording = RecordingCall::default();
+        {
+            let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut foreign_recording);
+            let rejection = args
+                .with_term_ref(0, |value| foreign_call.pin(value))
+                .unwrap();
+            assert!(matches!(
+                rejection,
+                Err(NativeCallInstallRejection::ForeignCall)
+            ));
+        }
+
+        let mut recording = RecordingCall::default();
         {
             let mut call = NativeCall::from_backend(&brand, &mut recording);
             let pin = args
@@ -1442,34 +1468,90 @@ mod tests {
             assert!(matches!(outcome, NativeOutcome::Return(_)));
         }
 
-        let foreign_brand = NativeCallBrand::new();
-        let mut foreign_recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
-        {
-            let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut foreign_recording);
-            let rejection = args
-                .with_term_ref(0, |value| foreign_call.pin(value))
-                .unwrap();
-            assert!(matches!(
-                rejection,
-                Err(NativeCallInstallRejection::ForeignCall)
-            ));
-        }
+        assert_eq!(recording.retained_pins.len(), 1);
+        let pin = recording.retained_pins.pop().unwrap();
+        let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
+        assert!(
+            resident
+                .owner
+                .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), vec![pin],)
+                .is_ok()
+        );
         assert!(recording.built);
         drop(resident);
     }
 
     #[test]
+    fn direct_terminals_handoff_opaque_owner_qualified_pins() {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let resident = ResidentArgs {
+            owner: dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap(),
+            lease,
+            word: dreamvm_term::execution_word_proof().nil(),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+
+        let mut returned = RecordingCall::default();
+        {
+            let mut call = NativeCall::from_backend(&brand, &mut returned);
+            let outcome = args
+                .with_term_ref(0, |value| call.return_term(value))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, NativeOutcome::Return(_)));
+        }
+        assert_eq!(returned.returned_terms.len(), 1);
+
+        let foreign_runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_foreign_domain, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
+        let foreign_owner = dreamvm_term::RegionSetOwner::new_empty(&foreign_lease).unwrap();
+        let foreign_identity = foreign_owner.root_scan_identity(&foreign_lease).unwrap();
+        assert!(matches!(
+            foreign_owner.combine_complete_roots_and_pins(
+                &foreign_identity,
+                0,
+                core::iter::empty(),
+                vec![returned.returned_terms.pop().unwrap()],
+            ),
+            Err(dreamvm_term::RegionSetPinnedTermBatchRejection::Pin {
+                rejection: dreamvm_term::RegionSetPinnedTermRejection::ForeignDomain,
+                ..
+            })
+        ));
+
+        let mut excepted = RecordingCall::default();
+        {
+            let mut call = NativeCall::from_backend(&brand, &mut excepted);
+            let outcome = args
+                .with_term_ref(0, |value| call.raise_case_clause(value))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, NativeOutcome::Except(_)));
+        }
+        assert_eq!(excepted.exception, Some(ExceptionSpec::CaseClause));
+        assert_eq!(excepted.exception_values.len(), 1);
+        let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
+        assert!(
+            resident
+                .owner
+                .combine_complete_roots_and_pins(
+                    &identity,
+                    0,
+                    core::iter::empty(),
+                    vec![excepted.exception_values.pop().unwrap()],
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn named_exception_installs_without_resident_exception_materialization() {
         let brand = NativeCallBrand::new();
-        let mut recording = RecordingCall {
-            returned: false,
-            built: false,
-            exception: None,
-        };
+        let mut recording = RecordingCall::default();
         let mut call = NativeCall::from_backend(&brand, &mut recording);
 
         let outcome = call
@@ -1499,6 +1581,14 @@ mod tests {
         assert!(!pin.contains("pub ordinal"));
         assert!(!pin.contains("pub brand"));
         assert!(!source.contains(&pin_clone));
+
+        let backend = source
+            .split("pub trait NativeCallBackend")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}").next())
+            .expect("the selected native call backend remains present");
+        assert!(!backend.contains("TermRef"));
+        assert!(backend.contains("RegionSetPinnedTerm"));
 
         let outcome = source
             .split("pub enum NativeOutcome")

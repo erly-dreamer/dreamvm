@@ -9355,7 +9355,7 @@ impl PersistentMapStore {
         )
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.map.len()
     }
 

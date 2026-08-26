@@ -2256,6 +2256,144 @@ impl RegionSetTermRef<'_> {
         })
     }
 
+    /// Return the bounded structural length used by size-sensitive callers.
+    ///
+    /// Whole binaries, tuples, and maps retain exact constant-time lengths.
+    /// Lists have no cached length, so only `cons_cell_limit` spine cells are
+    /// examined. Proper and improper lists count the same number of cons
+    /// cells. Nil, partial bitstrings, and every other value family return the
+    /// nonzero fallback `1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the root or a traversed list cell
+    /// is malformed for this exact owner.
+    pub fn bounded_structural_len(
+        &self,
+        cons_cell_limit: u32,
+    ) -> Result<u32, RegionSetTermProjectionRejection> {
+        fn saturating_u32(value: usize) -> u32 {
+            u32::try_from(value).unwrap_or(u32::MAX)
+        }
+
+        match self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => Ok(1),
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            DecodedExecutionWord::Direct(reference) => match reference.kind() {
+                DirectKind::Cons => {
+                    let source = LiveB5Source::open(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let mut count = 0_u32;
+                    let mut word = self.word;
+                    while count < cons_cell_limit {
+                        let DecodedExecutionWord::Direct(reference) = word
+                            .decode()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        else {
+                            break;
+                        };
+                        if reference.kind() != DirectKind::Cons {
+                            break;
+                        }
+                        let (space, start, kind) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        if kind != DirectKind::Cons {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        word = source
+                            .word(space, start + 1)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        count += 1;
+                    }
+                    Ok(count)
+                }
+                DirectKind::Boxed => {
+                    let source = LiveB5Source::open(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Boxed {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    let header = match source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    {
+                        ObjectStorageControl::Header(header) => header,
+                        _ => {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                    };
+                    match header.kind() {
+                        ObjectKind::Tuple => usize::try_from(header.payload_words())
+                            .map(saturating_u32)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                        ObjectKind::Binary => {
+                            let window = source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            if !window.bit_len.is_multiple_of(8) {
+                                return Err(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                );
+                            }
+                            Ok(u32::try_from(window.bit_len / 8).unwrap_or(u32::MAX))
+                        }
+                        ObjectKind::BitBinary => Ok(1),
+                        _ => Ok(1),
+                    }
+                }
+            },
+            DecodedExecutionWord::External(reference) => {
+                let source = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference(one_based_slot)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                match qualified.kind {
+                    DescriptorRecordKind::ResidentFlatMap => {
+                        let ResidentDescriptorView::FlatMap(map) = self
+                            .owner
+                            .project_descriptor(qualified)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        else {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        };
+                        Ok(saturating_u32(map.pair_count))
+                    }
+                    DescriptorRecordKind::HamtMap => self
+                        .owner
+                        .project_hamt_descriptor(qualified)
+                        .map(|descriptor| saturating_u32(descriptor.store.len()))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    _ => Ok(1),
+                }
+            }
+        }
+    }
+
     /// Project a signed small integer.
     ///
     /// # Panics
@@ -35740,6 +35878,102 @@ mod tests {
         assert_eq!(rejection, RegionSetTermBuildRejection::Allocation);
         assert_eq!(owner_projection_state(&owner), before);
         owner.close();
+    }
+
+    #[test]
+    fn bounded_structural_len_matches_legacy_dynamic_cost_shapes() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x5a; 7]))?;
+            let tuple_fields = [builder.nil()?; 5];
+            let tuple = builder.tuple(&tuple_fields)?;
+            let map_key = builder.small(1)?;
+            let map_value = builder.small(2)?;
+            let map = builder.singleton_map(map_key, map_value)?;
+            let nil = builder.nil()?;
+            let proper_head_three = builder.small(3)?;
+            let proper_tail = builder.cons(proper_head_three, nil)?;
+            let proper_head_two = builder.small(2)?;
+            let proper_middle = builder.cons(proper_head_two, proper_tail)?;
+            let proper_head_one = builder.small(1)?;
+            let proper = builder.cons(proper_head_one, proper_middle)?;
+            let improper_tail = builder.small(99)?;
+            let improper_head_three = builder.small(3)?;
+            let improper_last = builder.cons(improper_head_three, improper_tail)?;
+            let improper_head_two = builder.small(2)?;
+            let improper_middle = builder.cons(improper_head_two, improper_last)?;
+            let improper_head_one = builder.small(1)?;
+            let improper = builder.cons(improper_head_one, improper_middle)?;
+            let partial = builder.bitstring(
+                OwnedBitstringBytes::try_from_vec(vec![0xa0], 4)
+                    .expect("four significant bits form a bitstring"),
+            )?;
+            let scalar = builder.small(42)?;
+            let result =
+                builder.tuple(&[binary, tuple, map, proper, improper, partial, scalar, nil])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+
+        owner
+            .with_owner_term_ref(root, |outer| {
+                assert_eq!(outer.bounded_structural_len(160_000).unwrap(), 8);
+                for (index, expected) in [7, 5, 1, 3, 3, 1, 1, 1].into_iter().enumerate() {
+                    outer
+                        .with_tuple_element(index, |value| {
+                            assert_eq!(value.bounded_structural_len(160_000).unwrap(), expected);
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+                for index in [3, 4] {
+                    outer
+                        .with_tuple_element(index, |value| {
+                            assert_eq!(value.bounded_structural_len(2).unwrap(), 2);
+                            assert_eq!(value.bounded_structural_len(0).unwrap(), 0);
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        owner.close();
+
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![
+                    (persistent_small(1), persistent_small(10)),
+                    (persistent_small(2), persistent_small(20)),
+                    (persistent_small(3), persistent_small(30)),
+                ],
+            )
+            .unwrap(),
+        );
+        let hamt_owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        hamt_owner
+            .with_owner_term_ref(external_word(1), |map| {
+                assert_eq!(map.bounded_structural_len(160_000).unwrap(), 3);
+            })
+            .unwrap();
+        hamt_owner.close();
     }
 
     #[test]

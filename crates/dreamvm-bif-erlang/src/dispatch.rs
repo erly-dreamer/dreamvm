@@ -3015,7 +3015,7 @@ mod selected_tests {
     use super::*;
     use dreamvm_bif_traits::{
         BifArgAccessRejection, NativeCallBackend, NativeCallBrand, RegionTermRefPairVisitor,
-        RegionTermRefVisitor, TermRef, TermScope, TermScopeBackend,
+        RegionTermRefVisitor, TermScope, TermScopeBackend,
     };
 
     struct EmptyArgs;
@@ -3056,7 +3056,7 @@ mod selected_tests {
     }
 
     impl NativeCallBackend for RecordingCall {
-        fn pin_term(&mut self, _value: TermRef<'_>) -> Option<usize> {
+        fn retain_pin(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> Option<usize> {
             None
         }
 
@@ -3064,7 +3064,7 @@ mod selected_tests {
             false
         }
 
-        fn install_return_term(&mut self, _value: TermRef<'_>) -> bool {
+        fn install_return_term(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> bool {
             false
         }
 
@@ -3080,7 +3080,7 @@ mod selected_tests {
         fn install_exception(
             &mut self,
             exception: ExceptionSpec,
-            _value: Option<TermRef<'_>>,
+            _value: Option<dreamvm_term::RegionSetPinnedTerm>,
         ) -> bool {
             self.exception = Some(exception);
             true

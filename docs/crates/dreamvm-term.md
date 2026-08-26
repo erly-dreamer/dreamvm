@@ -233,7 +233,10 @@ referenced allocation and lease.
 
 - `with_term_ref`, `with_term_ref_pair`, `project_list_cell_into`, and
   `project_tuple_element_into` provide owner-joined read access through
-  `RegionSetTermRef` without exposing a raw word or owner;
+  `RegionSetTermRef` without exposing a raw word or owner. Its bounded
+  structural-length projection preserves exact binary, tuple, and map sizes,
+  caps list-spine inspection at the caller's limit, and keeps the nonzero
+  fallback for other term families;
 - `detach_message_root_batch` creates one exact move-only mailbox cohort;
 - `prepare_fragment_root_install` admits a sealed Fragment root batch;
 - `prepare_same_vm_owned_term_install`,
@@ -251,7 +254,9 @@ when they fit i61 and otherwise become normalized resident big integers.
 
 Three purpose-bound extensions preserve the same single-transaction law.
 `RegionSetPinnedTerm` captures one opaque lexical resident value for an
-enclosing build without publishing another root. Fused module-literal builds
+enclosing build or terminal handoff without publishing another root. The
+consumer receives no joined view and must requalify the pin against the exact
+owner before installation. Fused module-literal builds
 import up to the ordered Attr and CInf roles while constructing their enclosing
 value. Fused `OwnedTerm` builds import an arbitrary ordered cohort and construct
 its enclosing value. In every case imported roles exist only as private build
