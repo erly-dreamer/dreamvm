@@ -1,7 +1,16 @@
 //! Source guards for the selected port registration and trap boundary.
 
+const MANIFEST: &str = include_str!("../Cargo.toml");
 const LIB_SOURCE: &str = include_str!("../src/lib.rs");
 const PORT_SOURCE: &str = include_str!("../src/port.rs");
+
+#[test]
+fn selected_composition_forwards_the_process_owner_boundary() {
+    assert!(
+        MANIFEST.contains("dreamvm-process/term-heap-kernel-migration"),
+        "selected port composition omits the process owner"
+    );
+}
 
 #[test]
 fn selected_composition_does_not_export_the_legacy_dispatch_table() {
