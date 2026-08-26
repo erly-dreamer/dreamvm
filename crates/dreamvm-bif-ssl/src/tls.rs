@@ -31,6 +31,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -42,10 +43,14 @@ use dreamvm_bif_traits::BifProcess;
 #[cfg(test)]
 use dreamvm_error::ApplyFunExecution;
 use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome, SslFilterComponent};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{CancelToken, Resource};
-use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
+use dreamvm_term::{Pid, ReprView, ResourceRef, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::LazyConfigAcceptor;
@@ -75,12 +80,192 @@ use crate::resource::{
     socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_close, tls_listener_closed_error,
     tls_socket_close, tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
-// K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
-use dreamvm_bif_inet::{trap_io, trap_io_build};
-
 // ---------------------------------------------------------------------------
 // VM-owned TLS resources and session state
 // ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum SslTrapReply {
+    Atom(erly_symbols::Atom),
+    Integer(i64),
+    Binary(Vec<u8>),
+    Resource(ResourceRef),
+    Tuple(Vec<Self>),
+    List(Vec<Self>),
+}
+
+impl SslTrapReply {
+    fn into_term(self) -> Term {
+        match self {
+            Self::Atom(atom) => Term::atom(atom),
+            Self::Integer(value) => Term::int(value),
+            Self::Binary(bytes) => Term::binary(bytes),
+            Self::Resource(resource) => Term::resource(resource),
+            Self::Tuple(fields) => Term::tuple(fields.into_iter().map(Self::into_term).collect()),
+            Self::List(items) => items
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |tail, item| Term::cons(item.into_term(), tail)),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build<'build>(
+        self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Atom(atom) => builder.atom(atom),
+            Self::Integer(value) => builder.small(value),
+            Self::Binary(bytes) => builder.binary(OwnedBinaryBytes::from_vec(bytes)),
+            Self::Resource(resource) => builder.resource(resource),
+            Self::Tuple(fields) => {
+                let mut built = Vec::new();
+                built
+                    .try_reserve_exact(fields.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for field in fields {
+                    built.push(field.build(builder)?);
+                }
+                builder.tuple(&built)
+            }
+            Self::List(items) => {
+                let mut tail = builder.nil()?;
+                for item in items.into_iter().rev() {
+                    let head = item.build(builder)?;
+                    tail = builder.cons(head, tail)?;
+                }
+                Ok(tail)
+            }
+        }
+    }
+}
+
+fn trap_reply_atom(atom: erly_symbols::Atom) -> SslTrapReply {
+    SslTrapReply::Atom(atom)
+}
+
+fn trap_reply_binary(bytes: Vec<u8>) -> SslTrapReply {
+    SslTrapReply::Binary(bytes)
+}
+
+fn trap_reply_resource(resource: ResourceRef) -> SslTrapReply {
+    SslTrapReply::Resource(resource)
+}
+
+fn trap_reply_list(items: Vec<SslTrapReply>) -> SslTrapReply {
+    SslTrapReply::List(items)
+}
+
+fn trap_reply_tuple(fields: Vec<SslTrapReply>) -> SslTrapReply {
+    SslTrapReply::Tuple(fields)
+}
+
+fn trap_reply_ok() -> SslTrapReply {
+    trap_reply_atom(atom_ok())
+}
+
+fn trap_reply_ok_value(value: SslTrapReply) -> SslTrapReply {
+    trap_reply_tuple(vec![trap_reply_ok(), value])
+}
+
+fn trap_reply_error(reason: SslTrapReply) -> SslTrapReply {
+    trap_reply_tuple(vec![trap_reply_atom(atom_error()), reason])
+}
+
+fn trap_reply_error_atom(atom: erly_symbols::Atom) -> SslTrapReply {
+    trap_reply_error(trap_reply_atom(atom))
+}
+
+fn trap_reply_charlist(text: &str) -> SslTrapReply {
+    let items = text
+        .chars()
+        .map(|character| SslTrapReply::Integer(i64::from(character as u32)))
+        .collect();
+    trap_reply_list(items)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SslResumeRecipe {
+    reply: SslTrapReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SslResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = self.reply.build(builder)?;
+            builder.select_result(result)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SslSystemLimitRecipe;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SslSystemLimitRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.raise_term(Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+            builder.select_result(reason)
+        })
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn trap_ssl_io<F>(future: F) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = SslTrapReply> + Send + 'static,
+{
+    dreamvm_bif_inet::trap_io_build(future, SslTrapReply::into_term)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn trap_ssl_io<F>(future: F) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = SslTrapReply> + Send + 'static,
+{
+    dreamvm_bif_inet::trap_io(
+        future,
+        |reply| reply.into_term(),
+        |reply, builder| {
+            let result = reply.build(builder)?;
+            builder.select_result(result)
+        },
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn trap_ssl_recv<F>(future: F, binary_mode: bool) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = Result<Vec<u8>, std::io::Error>> + Send + 'static,
+{
+    dreamvm_bif_inet::trap_io_build(future, move |data| tls_recv_io_to_term(data, binary_mode))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn trap_ssl_recv<F>(future: F, binary_mode: bool) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = Result<Vec<u8>, std::io::Error>> + Send + 'static,
+{
+    dreamvm_bif_inet::trap_io(
+        future,
+        move |data| tls_recv_io_to_reply(data, binary_mode).into_term(),
+        move |data, builder| {
+            let result = tls_recv_io_to_reply(data, binary_mode).build(builder)?;
+            builder.select_result(result)
+        },
+    )
+}
 
 /// Run `ssl`'s local file/configuration phase on the shared bounded blocking
 /// pool while constructing the BEAM result only after process resume.
@@ -88,6 +273,7 @@ use dreamvm_bif_inet::{trap_io, trap_io_build};
 /// This stays private to the SSL BIF implementation: the canonical trap
 /// machinery and pool ownership live in `dreamvm-resources`, while networking's
 /// public adapter remains specific to networking operations.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trap_ssl_blocking_build<OP, T, B>(op: OP, build: B) -> Result<NativeOutcome, Exception>
 where
     OP: FnOnce(CancelToken) -> T + Send + 'static,
@@ -98,6 +284,71 @@ where
         op,
         move |data| Ok(build(data)),
         || Err(Exception::system_limit()),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ListenResumeRecipe {
+    config: Result<ServerConfig, ListenConfigError>,
+    resume: ListenResume,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for ListenResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { config, resume } = *self;
+        let prepared = match prepare_listener(config, resume) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let reply = listen_finish_error_reply(error);
+                return context.return_term(|builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let result = reply.build(builder)?;
+                    builder.select_result(result)
+                });
+            }
+        };
+        let PreparedListener {
+            registry,
+            key,
+            resource,
+            rref,
+        } = prepared;
+        let mut listeners = registry
+            .listeners
+            .lock()
+            .expect("tls listener registry poisoned");
+        if listeners.contains_key(&key) || listeners.try_reserve(1).is_err() {
+            return Box::new(SslSystemLimitRecipe).resume(context);
+        }
+        let result_resource = rref.clone();
+        let disposition = context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let ok = builder.atom(atom_ok())?;
+            let resource = builder.resource(result_resource)?;
+            let result = builder.tuple(&[ok, resource])?;
+            builder.select_result(result)
+        })?;
+        let replaced = listeners.insert(key, resource);
+        debug_assert!(replaced.is_none());
+        Ok(disposition)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn trap_ssl_listen<OP>(op: OP, resume: ListenResume) -> Result<NativeOutcome, Exception>
+where
+    OP: FnOnce(CancelToken) -> Result<ServerConfig, ListenConfigError> + Send + 'static,
+{
+    let off_slot_resume = resume.clone();
+    dreamvm_resources::native_trap::trap_blocking_resume_with(
+        op,
+        move |config| Ok(finish_listen(config, off_slot_resume)),
+        move |config| Box::new(ListenResumeRecipe { config, resume }),
+        || Box::new(SslSystemLimitRecipe),
     )
 }
 
@@ -319,6 +570,7 @@ impl TlsRegistry {
         }
     }
 
+    #[cfg(test)]
     fn register_listener(
         &self,
         res: Resource<TlsListenerState>,
@@ -1128,18 +1380,21 @@ fn client_only_option_error(option: &[u8]) -> Term {
 
 /// Map an `std::io::Error` to an OTP-style error atom term.
 fn io_error_term(e: &std::io::Error) -> Term {
+    Term::atom(io_error_atom(e))
+}
+
+fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     if e.raw_os_error() == Some(libc::EMFILE) {
-        return Term::atom(atom_emfile());
+        return atom_emfile();
     }
     if e.raw_os_error() == Some(libc::ENFILE) {
-        return Term::atom(atom_enfile());
+        return atom_enfile();
     }
-    let atom = match e.kind() {
+    match e.kind() {
         std::io::ErrorKind::TimedOut => atom_timeout(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotConnected => atom_closed(),
         _ => atom_closed(),
-    };
-    Term::atom(atom)
+    }
 }
 
 /// Build an Erlang charlist (`string()`) Term from a Rust `&str`.
@@ -1215,7 +1470,7 @@ fn alert_description_atom(alert: rustls::AlertDescription) -> &'static str {
 /// Returns `None` when the error is not an alert-bearing handshake failure
 /// (e.g. a plain transport reset / EOF), so the caller can fall back to the
 /// transport-level reason atom (`closed`, `timeout`).
-fn tls_alert_reason(e: &std::io::Error) -> Option<Term> {
+fn tls_alert_parts(e: &std::io::Error) -> Option<(erly_symbols::Atom, String)> {
     let rustls_err = e.get_ref()?.downcast_ref::<rustls::Error>()?;
 
     // The alert atom: either an alert we received from the peer, or the alert
@@ -1238,7 +1493,13 @@ fn tls_alert_reason(e: &std::io::Error) -> Option<Term> {
     };
 
     let atom = erly_symbols::Atom::from_utf8(alert_atom.as_bytes()).expect("static alert atom");
-    let desc = charlist(&format!("{rustls_err}"));
+    Some((atom, format!("{rustls_err}")))
+}
+
+#[cfg(test)]
+fn tls_alert_reason(e: &std::io::Error) -> Option<Term> {
+    let (atom, description) = tls_alert_parts(e)?;
+    let desc = charlist(&description);
     Some(Term::tuple(vec![
         Term::atom(erly_symbols::Atom::from_utf8(b"tls_alert").expect("static atom")),
         Term::tuple(vec![Term::atom(atom), desc]),
@@ -1252,10 +1513,24 @@ fn tls_alert_reason(e: &std::io::Error) -> Option<Term> {
 /// (`closed` / `timeout`). Shared by the client connect path and the
 /// server-side `transport_accept` / `handshake` / `accept` paths so both
 /// surfaces report alerts identically to OTP.
+#[cfg(test)]
 fn handshake_error_tuple(e: &std::io::Error) -> Term {
     match tls_alert_reason(e) {
         Some(reason) => error_tuple(reason),
         None => error_tuple(io_error_term(e)),
+    }
+}
+
+fn handshake_error_reply(e: &std::io::Error) -> SslTrapReply {
+    match tls_alert_parts(e) {
+        Some((atom, description)) => trap_reply_error(trap_reply_tuple(vec![
+            trap_reply_atom(erly_symbols::Atom::known("tls_alert")),
+            trap_reply_tuple(vec![
+                trap_reply_atom(atom),
+                trap_reply_charlist(&description),
+            ]),
+        ])),
+        None => trap_reply_error_atom(io_error_atom(e)),
     }
 }
 
@@ -1502,6 +1777,51 @@ fn listen_config_error_term(error: ListenConfigError) -> Term {
         ListenConfigError::NoCertOrKeySpecified => options_error(Term::tuple(vec![
             Term::atom(atom_no_cert()),
             Term::atom(atom_no_cert_or_key_specified()),
+        ])),
+    }
+}
+
+fn listen_config_error_reply(error: ListenConfigError) -> SslTrapReply {
+    let pair = |key, value| trap_reply_tuple(vec![trap_reply_atom(key), trap_reply_atom(value)]);
+    let options = |detail| {
+        trap_reply_error(trap_reply_tuple(vec![
+            trap_reply_atom(atom_options()),
+            detail,
+        ]))
+    };
+    match error {
+        ListenConfigError::Enoent => trap_reply_error_atom(atom_enoent()),
+        ListenConfigError::Einval | ListenConfigError::Cancelled => {
+            trap_reply_error_atom(atom_einval())
+        }
+        ListenConfigError::VerifyNoneWithRequiredPeerCert => {
+            let details = trap_reply_list(vec![
+                pair(atom_verify(), atom_verify_none()),
+                pair(atom_fail_if_no_peer_cert(), crate::atoms::atom_true()),
+            ]);
+            trap_reply_error(trap_reply_tuple(vec![
+                trap_reply_atom(atom_options()),
+                trap_reply_atom(atom_incompatible()),
+                details,
+            ]))
+        }
+        ListenConfigError::VerifyPeerWithoutRoots => {
+            let details = trap_reply_list(vec![
+                pair(atom_verify(), atom_verify_peer()),
+                pair(atom_cacerts(), crate::atoms::atom_undefined()),
+            ]);
+            trap_reply_error(trap_reply_tuple(vec![
+                trap_reply_atom(atom_options()),
+                trap_reply_atom(atom_incompatible()),
+                details,
+            ]))
+        }
+        ListenConfigError::VerifyFunWithoutPeerVerification => {
+            options(trap_reply_atom(erly_symbols::Atom::known("verify_fun")))
+        }
+        ListenConfigError::NoCertOrKeySpecified => options(trap_reply_tuple(vec![
+            trap_reply_atom(atom_no_cert()),
+            trap_reply_atom(atom_no_cert_or_key_specified()),
         ])),
     }
 }
@@ -2581,6 +2901,7 @@ fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
 // ssl:listen/2
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ListenResume {
     port: u16,
     sni_fun: Option<EtfTerm>,
@@ -2598,10 +2919,35 @@ struct ListenResume {
 /// Keeping this on the resumed process preserves resource ownership and makes
 /// cancellation side-effect-free: a process that exits while files are being
 /// read never reaches bind or registry insertion.
-fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: ListenResume) -> Term {
+enum ListenFinishError {
+    Config(ListenConfigError),
+    Io(erly_symbols::Atom),
+}
+
+struct PreparedListener {
+    registry: Arc<TlsRegistry>,
+    key: usize,
+    resource: Resource<TlsListenerState>,
+    rref: dreamvm_term::ResourceRef,
+}
+
+impl PreparedListener {
+    fn publish(self) {
+        self.registry
+            .listeners
+            .lock()
+            .expect("tls listener registry poisoned")
+            .insert(self.key, self.resource);
+    }
+}
+
+fn prepare_listener(
+    config: Result<ServerConfig, ListenConfigError>,
+    resume: ListenResume,
+) -> Result<PreparedListener, ListenFinishError> {
     let server_config = match config {
         Ok(config) => config,
-        Err(error) => return listen_config_error_term(error),
+        Err(error) => return Err(ListenFinishError::Config(error)),
     };
     let config_arc = Arc::new(server_config);
     let acceptor = TlsAcceptor::from(Arc::clone(&config_arc));
@@ -2611,15 +2957,15 @@ fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: Listen
     // proportional TLS parsing already completed on the blocking worker.
     let std_listener = match std::net::TcpListener::bind(addr) {
         Ok(listener) => listener,
-        Err(error) => return error_tuple(io_error_term(&error)),
+        Err(error) => return Err(ListenFinishError::Io(io_error_atom(&error))),
     };
     if let Err(error) = std_listener.set_nonblocking(true) {
-        return error_tuple(io_error_term(&error));
+        return Err(ListenFinishError::Io(io_error_atom(&error)));
     }
     resume.kernel_opts.apply(&std_listener);
     let listener = match TcpListener::from_std(std_listener) {
         Ok(listener) => listener,
-        Err(error) => return error_tuple(io_error_term(&error)),
+        Err(error) => return Err(ListenFinishError::Io(io_error_atom(&error))),
     };
 
     let listener_state = TlsListenerState::new(
@@ -2640,8 +2986,34 @@ fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: Listen
         None => listener_state,
     };
     let state = Resource::new_unregistered(listener_state);
-    let (_key, rref) = resume.registry.register_listener(state);
-    ok_tuple(Term::resource(rref))
+    let rref = state.as_resource_ref();
+    let key = rref.as_ptr() as usize;
+    Ok(PreparedListener {
+        registry: resume.registry,
+        key,
+        resource: state,
+        rref,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn listen_finish_error_reply(error: ListenFinishError) -> SslTrapReply {
+    match error {
+        ListenFinishError::Config(error) => listen_config_error_reply(error),
+        ListenFinishError::Io(reason) => trap_reply_error_atom(reason),
+    }
+}
+
+fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: ListenResume) -> Term {
+    match prepare_listener(config, resume) {
+        Ok(prepared) => {
+            let term = ok_tuple(Term::resource(prepared.rref.clone()));
+            prepared.publish();
+            term
+        }
+        Err(ListenFinishError::Config(error)) => listen_config_error_term(error),
+        Err(ListenFinishError::Io(reason)) => error_tuple(Term::atom(reason)),
+    }
 }
 
 /// `ssl:listen(Port, Opts) -> {ok, ListenSocket} | {error, Reason}`
@@ -2873,10 +3245,17 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, E
         issues_tickets: parse_server_issues_tickets(&opts_term),
     };
 
-    trap_ssl_blocking_build(
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let outcome = trap_ssl_blocking_build(
         move |cancel| build_listen_server_config(work, cancel),
         move |config| finish_listen(config, resume),
-    )
+    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let outcome = trap_ssl_listen(
+        move |cancel| build_listen_server_config(work, cancel),
+        resume,
+    );
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -3274,7 +3653,7 @@ fn staged_transport_accept(
     // K1: trap via NativeOutcome::Trap (the TCP accept + ClientHello read is the
     // multi-round-trip wait that would otherwise wedge the scheduler). The
     // driver task registers the paused socket and returns its handle.
-    trap_io(async move {
+    trap_ssl_io(async move {
         let accepted = match timeout_ms {
             None => accept_to_paused(&cell, Arc::clone(&io_accounting)).await,
             Some(ms) => {
@@ -3305,15 +3684,15 @@ fn staged_transport_accept(
                     &tls_registry,
                     Resource::new_unregistered(TlsSocketState::new_paused(paused)),
                 );
-                ok_tuple(Term::resource(rref))
+                trap_reply_ok_value(trap_reply_resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
+                trap_reply_error_atom(atom_timeout())
             }
             // A TCP-accept / ClientHello-read failure (a bare transport drop)
             // falls back to `closed`, matching OTP's `transport_accept` error
             // shape. OTP: `lib/ssl/src/tls_socket.erl` accept path.
-            Err(e) => handshake_error_tuple(&e),
+            Err(e) => handshake_error_reply(&e),
         }
     })
 }
@@ -3597,7 +3976,7 @@ fn complete_handshake_trap(
     } = parts;
     let binary_mode = binary_override.unwrap_or(binary_mode);
 
-    trap_io(async move {
+    trap_ssl_io(async move {
         match drive_handshake_completion(start, config, native_handle).await {
             Ok(tls_stream) => {
                 let peer_cert_der = tls_stream
@@ -3614,7 +3993,7 @@ fn complete_handshake_trap(
                     binary_mode,
                 ) {
                     Ok(connected) => connected,
-                    Err(error) => return handshake_error_tuple(&error),
+                    Err(error) => return handshake_error_reply(&error),
                 };
                 // Inherit the listener's `{active, _}`: park it so the scheduler
                 // arms the reader on trap resume (the trap task runs on a tokio
@@ -3624,13 +4003,13 @@ fn complete_handshake_trap(
                 }
                 // Swap in place -- the resource allocation (and `rref`) is stable.
                 let _ = res.with_value_mut(|ss| ss.install_connected(connected));
-                ok_tuple(Term::resource(rref))
+                trap_reply_ok_value(trap_reply_resource(rref))
             }
             // A handshake-phase failure (e.g. the client's cert is rejected under
             // `{verify, verify_peer}`, or a `sni_fun` rejection) surfaces as
             // `{error, {tls_alert, {Atom, Desc}}}` like OTP's `ssl:handshake/*`;
             // a bare transport drop falls back to `closed`.
-            Err(e) => handshake_error_tuple(&e),
+            Err(e) => handshake_error_reply(&e),
         }
     })
 }
@@ -3941,7 +4320,7 @@ fn combined_accept(
     let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
     // K1: trap via NativeOutcome::Trap (timeout applied inside the driver future).
-    trap_io(async move {
+    trap_ssl_io(async move {
         let fut = accept_and_complete(cell, io_accounting, hs_config, native_handle);
         let result = match timeout_ms {
             None => fut.await,
@@ -3969,7 +4348,7 @@ fn combined_accept(
                     listener_binary_mode,
                 ) {
                     Ok(state) => state,
-                    Err(error) => return handshake_error_tuple(&error),
+                    Err(error) => return handshake_error_reply(&error),
                 };
                 // Inherit the listener's `{active, _}`; see the matching park in
                 // `complete_handshake_trap`.
@@ -3978,12 +4357,12 @@ fn combined_accept(
                 }
                 let (_key, rref) =
                     register_tls_socket(&tls_registry, Resource::new_unregistered(state));
-                ok_tuple(Term::resource(rref))
+                trap_reply_ok_value(trap_reply_resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
+                trap_reply_error_atom(atom_timeout())
             }
-            Err(e) => handshake_error_tuple(&e),
+            Err(e) => handshake_error_reply(&e),
         }
     })
 }
@@ -4025,10 +4404,10 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
         .map_err(|_| badarg())?;
 
     // K1: trap (TLS write can block on backpressure).
-    trap_io(async move {
+    trap_ssl_io(async move {
         match tls_socket_send(&inner_arc, data).await {
-            Ok(()) => Term::atom(atom_ok()),
-            Err(e) => error_tuple(io_error_term(&e)),
+            Ok(()) => trap_reply_ok(),
+            Err(e) => trap_reply_error_atom(io_error_atom(&e)),
         }
     })
 }
@@ -4102,9 +4481,9 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     // BUILD so a list-mode charlist is consed in-slot at resume (on the resuming
     // process's GC-reclaimable heap) rather than off-slot on a tokio worker
     // there. See `dreamvm_bif_inet::trap_io_build`.
-    trap_io_build(
+    trap_ssl_recv(
         async move { tls_socket_recv(&inner_arc, length).await },
-        move |data| tls_recv_io_to_term(data, binary_mode),
+        binary_mode,
     )
 }
 
@@ -4140,6 +4519,24 @@ fn tls_recv_io_to_term(data: Result<Vec<u8>, std::io::Error>, binary_mode: bool)
             error_tuple(Term::atom(atom_timeout()))
         }
         Err(e) => error_tuple(io_error_term(&e)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn tls_recv_io_to_reply(data: Result<Vec<u8>, std::io::Error>, binary_mode: bool) -> SslTrapReply {
+    match data {
+        Ok(data) if binary_mode => trap_reply_ok_value(trap_reply_binary(data)),
+        Ok(data) => {
+            let items = data
+                .into_iter()
+                .map(|byte| SslTrapReply::Integer(i64::from(byte)))
+                .collect();
+            trap_reply_ok_value(trap_reply_list(items))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            trap_reply_error_atom(atom_timeout())
+        }
+        Err(error) => trap_reply_error_atom(io_error_atom(&error)),
     }
 }
 
@@ -4210,7 +4607,7 @@ pub fn bif_recv_3(
     // K1: trap (timeout applied inside the driver future). The I/O yields raw
     // bytes; the payload term is built in-slot at resume (`trap_io_build`), so a
     // list-mode charlist is GC-reclaimable rather than off-slot immortal (#47).
-    trap_io_build(
+    trap_ssl_recv(
         async move {
             match timeout_ms {
                 None => tls_socket_recv(&inner_arc, length).await,
@@ -4224,7 +4621,7 @@ pub fn bif_recv_3(
                 }
             }
         },
-        move |data| tls_recv_io_to_term(data, binary_mode),
+        binary_mode,
     )
 }
 
@@ -4298,9 +4695,9 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
         rref.close();
         // K1: trap so close_notify goes on the wire without blocking the
         // scheduler thread. OTP: `ssl:close/1` -> `ssl_gen_statem:close/2`.
-        return trap_io(async move {
+        return trap_ssl_io(async move {
             tls_socket_close(&inner).await;
-            Term::atom(atom_ok())
+            trap_reply_ok()
         });
     }
 
@@ -4473,9 +4870,9 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome
     if let Some(inner) =
         lookup_tls_socket(&rref).and_then(|res| res.with_value(TlsSocketState::clone_inner).ok())
     {
-        return trap_io(async move {
+        return trap_ssl_io(async move {
             tls_socket_shutdown(&inner, how).await;
-            Term::atom(atom_ok())
+            trap_reply_ok()
         });
     }
 
@@ -4858,11 +5255,11 @@ fn bif_connect_inner(
     let owner = async_bif::owning_pid_attribution();
     let tls_registry = current_or_standalone_tls_registry();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
-    trap_io(async move {
+    trap_ssl_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client_config = match build_client_config(&connect_opts, &tls_registry) {
             Ok(cfg) => cfg,
-            Err(e) => return e,
+            Err(error) => return listen_config_error_reply(error),
         };
         let connector = TlsConnector::from(std::sync::Arc::new(client_config));
         let sni_hostname = connect_opts
@@ -4871,7 +5268,7 @@ fn bif_connect_inner(
             .unwrap_or_else(|| host_str.clone());
         let server_name = match rustls::pki_types::ServerName::try_from(sni_hostname.as_str()) {
             Ok(n) => n.to_owned(),
-            Err(_) => return error_tuple(Term::atom(atom_einval())),
+            Err(_) => return trap_reply_error_atom(atom_einval()),
         };
         let addr_str = format!("{host_str}:{port}");
         let tcp_result = {
@@ -4882,7 +5279,7 @@ fn bif_connect_inner(
                     let dur = std::time::Duration::from_millis(ms);
                     match tokio::time::timeout(dur, connect_fut).await {
                         Ok(r) => r,
-                        Err(_) => return error_tuple(Term::atom(atom_timeout())),
+                        Err(_) => return trap_reply_error_atom(atom_timeout()),
                     }
                 }
             }
@@ -4897,7 +5294,7 @@ fn bif_connect_inner(
                     std::io::ErrorKind::TimedOut => atom_timeout(),
                     _ => atom_closed(),
                 };
-                return error_tuple(Term::atom(reason));
+                return trap_reply_error_atom(reason);
             }
         };
         // Apply the open-time kernel options to the connected fd before the TLS
@@ -4918,16 +5315,7 @@ fn bif_connect_inner(
                 // transport reset / EOF (peer dropped the TCP connection before
                 // any alert) falls back to `{error, closed}`.
                 // OTP: `lib/ssl/src/ssl_alert.erl:70`.
-                if let Some(reason) = tls_alert_reason(&e) {
-                    return error_tuple(reason);
-                }
-                let atom = match e.kind() {
-                    std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::NotConnected => atom_closed(),
-                    _ => atom_closed(),
-                };
-                return error_tuple(Term::atom(atom));
+                return handshake_error_reply(&e);
             }
         };
         let peer_addr = tls_stream
@@ -4946,7 +5334,7 @@ fn bif_connect_inner(
             binary_mode,
         ) {
             Ok(state) => state,
-            Err(error) => return error_tuple(io_error_term(&error)),
+            Err(error) => return trap_reply_error_atom(io_error_atom(&error)),
         };
         // Park a connect-time `{active, true | once | N}` arm for the scheduler
         // to apply on-slot. The trap future runs on a tokio worker thread where
@@ -4963,7 +5351,7 @@ fn bif_connect_inner(
 
         let (_key, rref) =
             register_tls_socket(&tls_registry, Resource::new_unregistered(inner_state));
-        ok_tuple(Term::resource(rref))
+        trap_reply_ok_value(trap_reply_resource(rref))
     })
 }
 
@@ -5487,29 +5875,27 @@ fn load_client_certified_key_from_files(
         Vec<rustls::pki_types::CertificateDer<'static>>,
         rustls::pki_types::PrivateKeyDer<'static>,
     ),
-    Term,
+    ListenConfigError,
 > {
-    let cert_file =
-        std::fs::File::open(certfile).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let cert_file = std::fs::File::open(certfile).map_err(|_| ListenConfigError::Enoent)?;
     let mut cert_reader = BufReader::new(cert_file);
     let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
     for entry in rustls_pemfile::certs(&mut cert_reader) {
         match entry {
             Ok(cert) => certs.push(cert),
-            Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
+            Err(_) => return Err(ListenConfigError::Einval),
         }
     }
     if certs.is_empty() {
-        return Err(error_tuple(Term::atom(atom_einval())));
+        return Err(ListenConfigError::Einval);
     }
 
-    let key_file =
-        std::fs::File::open(keyfile).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let key_file = std::fs::File::open(keyfile).map_err(|_| ListenConfigError::Enoent)?;
     let mut key_reader = BufReader::new(key_file);
     let private_key = rustls_pemfile::private_key(&mut key_reader)
         .ok()
         .flatten()
-        .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
+        .ok_or(ListenConfigError::Einval)?;
 
     Ok((certs, private_key))
 }
@@ -5526,7 +5912,7 @@ fn load_client_certified_key_from_files(
 fn private_key_der_from_otp(
     algorithm: &str,
     der: Vec<u8>,
-) -> Result<rustls::pki_types::PrivateKeyDer<'static>, Term> {
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>, ListenConfigError> {
     use rustls::pki_types::{
         PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
     };
@@ -5538,7 +5924,7 @@ fn private_key_der_from_otp(
         "PrivateKeyInfo" | "DSAPrivateKey" => {
             Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
         }
-        _ => Err(error_tuple(Term::atom(atom_einval()))),
+        _ => Err(ListenConfigError::Einval),
     }
 }
 
@@ -5604,7 +5990,7 @@ fn depth_limited(inner: SharedServerVerifier, depth: usize) -> SharedServerVerif
 fn build_client_config(
     opts: &TlsConnectOpts,
     registry: &TlsRegistry,
-) -> Result<rustls::ClientConfig, Term> {
+) -> Result<rustls::ClientConfig, ListenConfigError> {
     // Resolve client-cert material upfront so we can branch cleanly below.
     let client_cert_material: Option<(
         Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -5631,7 +6017,7 @@ fn build_client_config(
                 .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
                 .collect();
             if certs.is_empty() {
-                return Err(error_tuple(Term::atom(atom_einval())));
+                return Err(ListenConfigError::Einval);
             }
             let private_key = private_key_der_from_otp(algorithm, key_der.clone())?;
             Some((certs, private_key))
@@ -5666,7 +6052,7 @@ fn build_client_config(
             None => builder.with_client_cert_resolver(shared_no_client_auth()),
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
-                .map_err(|_| error_tuple(Term::atom(atom_einval())))?,
+                .map_err(|_| ListenConfigError::Einval)?,
         };
         if !opts.alpn_protocols.is_empty() {
             cfg.alpn_protocols = opts.alpn_protocols.clone();
@@ -5682,8 +6068,7 @@ fn build_client_config(
     // resumption verifier can be keyed by the exact root set.
     let mut root_ders: Vec<Vec<u8>> = Vec::new();
     if let Some(ref cacertfile) = opts.cacertfile {
-        let file =
-            std::fs::File::open(cacertfile).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+        let file = std::fs::File::open(cacertfile).map_err(|_| ListenConfigError::Enoent)?;
         let mut reader = std::io::BufReader::new(file);
         for cert in rustls_pemfile::certs(&mut reader) {
             match cert {
@@ -5691,7 +6076,7 @@ fn build_client_config(
                     root_ders.push(c.as_ref().to_vec());
                     root_store.add(c).ok();
                 }
-                Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
+                Err(_) => return Err(ListenConfigError::Einval),
             }
         }
     }
@@ -5713,16 +6098,7 @@ fn build_client_config(
     // This mirrors the server-side `ssl:listen/2` check in `resolve_client_verifier`.
     // OTP: `lib/ssl/src/ssl_config.erl` `opt_cacerts/3`.
     if root_store.is_empty() {
-        return Err(options_incompatible(vec![
-            Term::tuple(vec![
-                Term::atom(atom_verify()),
-                Term::atom(atom_verify_peer()),
-            ]),
-            Term::tuple(vec![
-                Term::atom(atom_cacerts()),
-                Term::atom(crate::atoms::atom_undefined()),
-            ]),
-        ]));
+        return Err(ListenConfigError::VerifyPeerWithoutRoots);
     }
     // Apply optional `{versions, [...]}` constraint.
     let version_filter_vp = opts
@@ -5773,7 +6149,7 @@ fn build_client_config(
         // `DepthLimitedVerifier` to enforce OTP's `{depth, N}` (default 1).
         let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
             .build()
-            .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+            .map_err(|_| ListenConfigError::Einval)?;
         let verifier = depth_limited(webpki, opts.depth.unwrap_or(1));
         // `{stapling, staple | map()}`: require the server to staple an OCSP
         // response. OTP hard-fails a missing staple with `bad_certificate`
@@ -5804,7 +6180,7 @@ fn build_client_config(
             None => builder.with_no_client_auth(),
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
-                .map_err(|_| error_tuple(Term::atom(atom_einval())))?,
+                .map_err(|_| ListenConfigError::Einval)?,
         }
     };
     if !opts.alpn_protocols.is_empty() {
@@ -7957,11 +8333,16 @@ pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<NativeOut
         SslSocketKind::Connected => match type_atom.as_deref() {
             Some("write") | Some("read_write") => {
                 let (inner, _protocol) = connected_socket_inner(&socket_term)?;
-                trap_io(async move {
+                trap_ssl_io(async move {
                     match tls_socket_control(&inner, ControlOp::Refresh).await {
-                        ControlOutcome::Refreshed => Term::atom(atom_ok()),
-                        ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
-                        ControlOutcome::Export(_) => error_tuple(atom_term("not_supported")),
+                        ControlOutcome::Refreshed => trap_reply_ok(),
+                        ControlOutcome::Err(reason) => trap_reply_error_atom(
+                            erly_symbols::Atom::from_utf8(reason.as_bytes())
+                                .expect("TLS control reason atom"),
+                        ),
+                        ControlOutcome::Export(_) => {
+                            trap_reply_error_atom(erly_symbols::Atom::known("not_supported"))
+                        }
                     }
                 })
             }
@@ -8037,24 +8418,30 @@ pub fn bif_export_key_materials_4(
             if bare && items.len() != 1 {
                 return Ok(NativeOutcome::Return(error_tuple(atom_term("notsup"))));
             }
-            trap_io(async move {
+            trap_ssl_io(async move {
                 match tls_socket_control(&inner, ControlOp::Export { items }).await {
                     ControlOutcome::Export(materials) => {
                         if bare {
                             match materials.into_iter().next() {
-                                Some(m) => ok_tuple(Term::binary(m)),
-                                None => error_tuple(atom_term("bad_input")),
+                                Some(material) => trap_reply_ok_value(trap_reply_binary(material)),
+                                None => {
+                                    trap_reply_error_atom(erly_symbols::Atom::known("bad_input"))
+                                }
                             }
                         } else {
-                            let list = materials
-                                .into_iter()
-                                .rev()
-                                .fold(Term::nil(), |tail, m| Term::cons(Term::binary(m), tail));
-                            ok_tuple(list)
+                            let list = trap_reply_list(
+                                materials.into_iter().map(trap_reply_binary).collect(),
+                            );
+                            trap_reply_ok_value(list)
                         }
                     }
-                    ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
-                    ControlOutcome::Refreshed => error_tuple(atom_term("bad_input")),
+                    ControlOutcome::Err(reason) => trap_reply_error_atom(
+                        erly_symbols::Atom::from_utf8(reason.as_bytes())
+                            .expect("TLS control reason atom"),
+                    ),
+                    ControlOutcome::Refreshed => {
+                        trap_reply_error_atom(erly_symbols::Atom::known("bad_input"))
+                    }
                 }
             })
         }
@@ -8117,14 +8504,21 @@ pub fn bif_prf_5(
                 None => return Ok(NativeOutcome::Return(error_tuple(atom_term("notsup")))),
             };
             let (inner, _protocol) = connected_socket_inner(&socket_term)?;
-            trap_io(async move {
+            trap_ssl_io(async move {
                 match tls_socket_control(&inner, ControlOp::Export { items: vec![item] }).await {
                     ControlOutcome::Export(mut materials) if materials.len() == 1 => {
-                        ok_tuple(Term::binary(materials.remove(0)))
+                        trap_reply_ok_value(trap_reply_binary(materials.remove(0)))
                     }
-                    ControlOutcome::Export(_) => error_tuple(atom_term("bad_input")),
-                    ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
-                    ControlOutcome::Refreshed => error_tuple(atom_term("bad_input")),
+                    ControlOutcome::Export(_) => {
+                        trap_reply_error_atom(erly_symbols::Atom::known("bad_input"))
+                    }
+                    ControlOutcome::Err(reason) => trap_reply_error_atom(
+                        erly_symbols::Atom::from_utf8(reason.as_bytes())
+                            .expect("TLS control reason atom"),
+                    ),
+                    ControlOutcome::Refreshed => {
+                        trap_reply_error_atom(erly_symbols::Atom::known("bad_input"))
+                    }
                 }
             })
         }
@@ -8573,7 +8967,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 /// list carries, extracted to owned primitives so they can be applied inside the
 /// connect trap future (which runs on a tokio worker thread where the option
 /// list `Term` is not available). `None` for an option the list does not set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OpenKernelOpts {
     recbuf: Option<usize>,
     sndbuf: Option<usize>,
@@ -9096,7 +9490,126 @@ fn atom_false() -> erly_symbols::Atom {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn test_pid() -> Pid {
+        Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom"),
+            1,
+            0,
+            0,
+        ))
+    }
+
+    async fn await_completion(outcome: NativeOutcome) -> dreamvm_error::TrapCompletion {
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("attributed SSL work must trap")
+        };
+        tokio::time::timeout(Duration::from_secs(2), trap)
+            .await
+            .expect("SSL trap completion deadline")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selected_reply_preserves_nested_resource_and_binary_shapes() {
+        let resource = Resource::new_unregistered(17_u32).as_resource_ref();
+        let outcome = trap_ssl_io(async move {
+            trap_reply_ok_value(trap_reply_tuple(vec![
+                trap_reply_resource(resource),
+                trap_reply_binary(b"tls".to_vec()),
+            ]))
+        })
+        .expect("off-slot selected SSL reply");
+        let NativeOutcome::Return(term) = outcome else {
+            panic!("off-slot SSL work must return synchronously")
+        };
+        let ReprView::Tuple(outer) = term.view() else {
+            panic!("expected ok tuple")
+        };
+        assert_eq!(
+            outer[0].as_atom().map(|atom| atom.atom().as_str()),
+            Some("ok")
+        );
+        let ReprView::Tuple(value) = outer[1].view() else {
+            panic!("expected nested tuple")
+        };
+        assert!(matches!(value[0].view(), ReprView::Resource(_)));
+        assert_eq!(value[1].as_binary(), Some(&b"tls"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selected_async_death_chooses_a_destination_recipe() {
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_ssl_io(async move {
+            panic!("injected selected SSL worker panic");
+            #[allow(unreachable_code)]
+            trap_reply_ok()
+        })
+        .expect("attributed SSL work");
+        async_bif::clear_current_pid();
+        assert!(matches!(
+            await_completion(outcome).await,
+            dreamvm_error::TrapCompletion::Resume(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_selected_listen_trap_cancels_configuration_work() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let work_entered = Arc::clone(&entered);
+        let work_cancelled = Arc::clone(&cancelled);
+        let resume = ListenResume {
+            port: 0,
+            sni_fun: None,
+            alpn_protocols: Vec::new(),
+            registry: Arc::new(TlsRegistry::new()),
+            owner: Some(test_pid()),
+            binary_mode: false,
+            listen_active: ActiveMode::Passive,
+            kernel_opts: OpenKernelOpts::default(),
+            io_accounting: dreamvm_resources::io_accounting::current_or_standalone(),
+        };
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_ssl_listen(
+            move |cancel| {
+                work_entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if cancel.is_cancelled() {
+                        work_cancelled.store(true, Ordering::SeqCst);
+                        return Err(ListenConfigError::Cancelled);
+                    }
+                    std::thread::yield_now();
+                }
+                Err(ListenConfigError::Cancelled)
+            },
+            resume,
+        )
+        .expect("attributed SSL configuration work");
+        async_bif::clear_current_pid();
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("attributed SSL work must trap")
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(entered.load(Ordering::SeqCst));
+        drop(trap);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(cancelled.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     //! Integration tests for `dreamvm-bif-ssl`.
     //!
@@ -15395,7 +15908,7 @@ mod tests {
         ])]));
         let err = build_client_config(&opts, &TlsRegistry::new())
             .expect_err("verify_peer with no roots must reject before connecting");
-        assert_options_incompatible(&err);
+        assert_options_incompatible(&listen_config_error_term(err));
     }
 
     /// A BARE client `ssl:connect` (no `{verify, _}` option, no CA roots) hits
@@ -15409,7 +15922,7 @@ mod tests {
         let opts = parse_connect_opts(&list(vec![]));
         let err = build_client_config(&opts, &TlsRegistry::new())
             .expect_err("bare connect (verify_peer default) with no roots must reject");
-        assert_options_incompatible(&err);
+        assert_options_incompatible(&listen_config_error_term(err));
     }
 
     /// `{verify, verify_none}` with no roots must NOT trip the incompatibility:

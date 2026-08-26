@@ -33,7 +33,6 @@ use crate::tls::{
     bif_signature_algs_2_shim, bif_sockname_1_shim, bif_str_to_suite_1_shim,
     bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim, bif_tls_version_1_shim,
     bif_transport_accept_1_shim, bif_update_keys_2_shim, bif_versions_0_shim,
-    ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -618,93 +617,5 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SslHoBifTable -- higher-order ssl:* BIFs
-// ---------------------------------------------------------------------------
-
-/// Runtime dispatch table for higher-order `ssl:*` BIFs.
-///
-/// Currently contains one entry: `ssl:filter_cipher_suites/2`, which takes
-/// filter closures that must be invoked per suite component. The BIF body
-/// is generic over `P: BifProcess` so it can call `apply_fun`; it cannot
-/// be stored as a plain `fn` pointer.
-///
-/// Mirrors the `ListsHoBifTable` shape from `dreamvm-bif-lists`.
-#[derive(Clone)]
-pub struct SslHoBifTable {
-    /// Maps `(module, function, arity)` -> a marker index.
-    /// Currently one entry; kept as a `HashMap` to match the `lists` pattern
-    /// and allow future additions without interface churn.
-    by_mfa: HashMap<(String, String, u32), usize>,
-}
-
-impl SslHoBifTable {
-    /// Build the dispatch table.
-    pub fn new() -> Self {
-        let mut by_mfa = HashMap::with_capacity(1);
-        by_mfa.insert(
-            ("ssl".to_string(), "filter_cipher_suites".to_string(), 2),
-            0,
-        );
-        Self { by_mfa }
-    }
-
-    /// Look up a higher-order BIF by MFA. Returns a registry index (opaque).
-    pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<usize> {
-        let key = (module.to_string(), function.to_string(), arity);
-        self.by_mfa.get(&key).copied()
-    }
-
-    /// Iterate the exact higher-order MFA surface admitted by this table.
-    ///
-    /// The order follows the table's private hash index and is unspecified.
-    /// Consumers assigning persistent positions must sort canonical identities.
-    #[doc(hidden)]
-    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
-        self.by_mfa
-            .keys()
-            .map(|(module, function, arity)| (module.as_str(), function.as_str(), *arity))
-    }
-
-    /// Dispatch `ssl:filter_cipher_suites/2`.
-    ///
-    /// `process` provides `apply_fun` for calling user-supplied filter
-    /// closures. `ctx` is the calling slot's process context forwarded so
-    /// closures can reach other process-aware BIFs.
-    ///
-    /// Generic over `P` (not `dyn`) because the BIF body must name
-    /// `P::Ctx<'_>`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`Exception`](dreamvm_error::Exception) the filter closure or
-    /// the BIF body raised.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `idx` does not index this table's higher-order registry.
-    pub fn dispatch<P: dreamvm_bif_traits::BifProcess + ?Sized>(
-        &self,
-        idx: usize,
-        process: &mut P,
-        ctx: Option<&mut P::Ctx<'_>>,
-        args: &[dreamvm_term::Term],
-    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
-        match idx {
-            0 => ssl_filter_cipher_suites_2_ho(process, ctx, args),
-            _ => panic!(
-                "SslHoBifTable: index {} out of range (table has 1 entry)",
-                idx
-            ),
-        }
-    }
-}
-
-impl Default for SslHoBifTable {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -54,6 +54,14 @@ scheduler parks the BEAM process while Tokio drives the handshake, read, write,
 accept, or connect. Socket metadata and ordinary `getsockopt` or `setsockopt`
 calls stay synchronous and do not block on a Tokio runtime.
 
+Under the selected term kernel, those futures carry a closed, host-owned SSL
+reply description containing atoms, bytes, resources, tuples, and lists. The
+destination recipe builds the BEAM graph only after the exact process is
+reinstalled. No `Term`, detached term, or process arena handle crosses the
+Tokio or blocking-worker boundary. The default heap mode preserves the same
+public BIF ABI and renders the same reply description through its existing
+trap adapter.
+
 File-backed `ssl:listen/2` configuration also parks the caller. Option-shape
 validation remains synchronous, but CA, certificate, and key file reads, PEM
 parsing, trust-store construction, signing-key validation, and rustls
@@ -63,6 +71,14 @@ listener in its captured VM registry. If the caller exits first, cancellation
 may not interrupt a file syscall already in progress, but its result is
 discarded and no listener is bound or registered. Saturated blocking-work
 admission raises `system_limit`.
+
+Selected listener resume prepares an unregistered listener, reserves its
+registry slot while holding the registry lock, commits `{ok, Listener}` to the
+destination, and then performs the capacity-reserved insert before returning
+the resume disposition. A destination build failure drops the prepared
+listener, and a collision or capacity failure raises `system_limit` without
+publishing it. Worker death follows the same destination-scoped exception
+recipe.
 
 Each connected socket splits its TLS stream into independently lockable read
 and write halves. A parked receive therefore does not prevent a concurrent
@@ -119,6 +135,12 @@ to a connected socket. `ssl:controlling_process/2` follows two OTP paths:
 The process-aware BIF registration enforces the listener rule. A shared
 inventory collects that entry into the scheduler's `ProcessBifTable`; there is
 no crate-specific registry wiring step.
+
+The selected stateless surface is collected from the canonical `#[bif]`
+inventory. Its obsolete `BifFn` shim table is absent in that composition. The
+distinct higher-order `SslHoBifTable` remains live in both heap modes because
+`ssl:filter_cipher_suites/2` must call user closures through the process-aware
+apply path.
 
 ## TLS configuration
 

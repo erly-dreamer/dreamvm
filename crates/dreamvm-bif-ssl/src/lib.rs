@@ -87,13 +87,17 @@
 #![forbid(unsafe_code)]
 
 mod atoms;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+mod ho_dispatch;
 mod pq_kx;
 mod resource;
 mod tls;
 mod verify_fun;
 
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use ho_dispatch::SslHoBifTable;
 // Dynamic `{sni_fun, F}` accept surface. Exposed for the scheduler integration
 // and its end-to-end callback tests.
 pub use resource::{SniFunState, TlsListenerCell, TlsListenerShared};
