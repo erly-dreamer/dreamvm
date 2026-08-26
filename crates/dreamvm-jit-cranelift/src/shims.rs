@@ -2947,6 +2947,13 @@ mod shims_impl {
         let id_term = unsafe { decode_operand(frame, idsrc[0]) };
         let src_term = unsafe { decode_operand(frame, idsrc[1]) };
 
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if src_term.is_nil() {
+            // Fresh creation belongs to the interpreter's atomic resident
+            // transaction. Deopt before decoding fields or writing `dst`.
+            return 1;
+        }
+
         // Decode the update list into (field_atom, value) pairs, mirroring the
         // interpreter's `operand_atom` + `eval_operand`. A non-atom field -> deopt
         // (the interpreter re-run raises `badrecord`).
@@ -2971,29 +2978,34 @@ mod shims_impl {
         }
 
         let build = if src_term.is_nil() {
-            // CREATE path. The record definition + executing module name come from
-            // the live `DreamModule` in `JitFrame` (as `shim_is_record_accessible`
-            // does).
-            // SAFETY: frame.module points to the executing `DreamModule` for
-            // the whole native call.
-            let module = unsafe { &*(*frame).module };
-            let Some((rec_module, rec_name, is_external)) =
-                dreamvm_interp::classify_record_id(&id_term, &module.name)
-            else {
-                return 1; // malformed id -> deopt (interp raises badrecord)
-            };
-            if is_external && rec_module != module.name {
-                // Foreign-module definition resolution needs the process module
-                // table, which the shim does not have -> deopt to the interpreter.
-                return 1;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            unreachable!("resident fresh record creation deopts before field decoding");
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                // CREATE path. The record definition + executing module name come from
+                // the live `DreamModule` in `JitFrame` (as `shim_is_record_accessible`
+                // does).
+                // SAFETY: frame.module points to the executing `DreamModule` for
+                // the whole native call.
+                let module = unsafe { &*(*frame).module };
+                let Some((rec_module, rec_name, is_external)) =
+                    dreamvm_interp::classify_record_id(&id_term, &module.name)
+                else {
+                    return 1; // malformed id -> deopt (interp raises badrecord)
+                };
+                if is_external && rec_module != module.name {
+                    // Foreign-module definition resolution needs the process module
+                    // table, which the shim does not have -> deopt to the interpreter.
+                    return 1;
+                }
+                let Some(def) = module.records.iter().find(|d| d.name == rec_name) else {
+                    return 1; // unknown record -> deopt (interp raises badrecord)
+                };
+                if is_external && !def.is_exported {
+                    return 1; // external create of a non-exported record -> deopt
+                }
+                dreamvm_interp::build_created_record(&rec_module, &rec_name, def, &supplied)
             }
-            let Some(def) = module.records.iter().find(|d| d.name == rec_name) else {
-                return 1; // unknown record -> deopt (interp raises badrecord)
-            };
-            if is_external && !def.is_exported {
-                return 1; // external create of a non-exported record -> deopt
-            }
-            dreamvm_interp::build_created_record(&rec_module, &rec_name, def, &supplied)
         } else {
             // UPDATE path: the source instance is self-describing (no registry).
             let Some(record) = src_term.as_native_record() else {
@@ -3010,7 +3022,7 @@ mod shims_impl {
             }
             // badfield / novalue -> deopt; the interpreter re-runs and raises with
             // the exact `{{Module,Name},Field}` fvalue payload. No write happened.
-            RecordBuild::Badfield(_) | RecordBuild::Novalue(_) => 1,
+            RecordBuild::Badfield(_) | RecordBuild::Novalue(_) | RecordBuild::ResidentDefault => 1,
         }
     }
 

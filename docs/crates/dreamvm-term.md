@@ -1653,6 +1653,11 @@ exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin
 both laws because Rustler's VM-local term hash relies on the foundation
 `Eq`/`Hash` contract even though its numeric result is not portable.
+The semantic term builder can also construct that resident descriptor inside
+one stopped replacement. Its purpose-bound native-record preparation joins a
+complete-inventory resident-root prefix with activated module-literal roles,
+so supplied fields and portable defaults become children of the same newly
+published descriptor without exposing either cohort independently.
 The separate OTP `phash2` algorithm hashes native-record definitions in
 definition order but instance values in VM atom-table-index order. DREAM's
 borrowed portable-hash adapter uses each `AtomIndex::index()` to reproduce that

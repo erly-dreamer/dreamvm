@@ -3,19 +3,17 @@
 //! Running, hibernate/0, hibernate/3, and taskless collection select typed
 //! lifecycle scopes and then walk this one schema. An immutable plan declares
 //! exact category dispositions before one mutable enumeration fills a
-//! representation-neutral seal. The current collector consumes its verified
-//! `Term` slots through [`dreamvm_gc::Rootset`]; the poison diagnostic reuses the
-//! same provider schema. No caller maintains a parallel field list.
+//! representation-neutral seal. The default collector consumes verified
+//! `Term` slots through [`dreamvm_gc::Rootset`]. The selected migration admits
+//! every `ExecutionWord` through the process RegionSet before exposing that
+//! same collector surface. The poison diagnostic reuses the provider schema.
+//! No caller maintains a parallel field list.
 
-#![cfg_attr(
-    feature = "term-heap-kernel-migration",
-    allow(
-        dead_code,
-        reason = "the owner-bound adapter is a migration proof until slice 5b converts holders"
-    )
-)]
-
-use dreamvm_gc::{ProcessHeap, Rootset};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_gc::ProcessHeap;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_gc::ProcessRegionRootAdmission;
+use dreamvm_gc::Rootset;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::PendingExceptionClassZeroRootAuthority;
 use dreamvm_interp::{
@@ -24,6 +22,8 @@ use dreamvm_interp::{
     NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::ProcessExecutionRootAuthority;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
@@ -33,16 +33,11 @@ use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::{ProcessExecutionRootAuthority, ProcessExecutionRootKind};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ExecutionWord as RootWord;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term as RootWord;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{
-    ExecutionWord, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetOwner, SchedulerTermLease, TermDomainClockRejection,
-};
+use dreamvm_term::{RegionRootValidationRejection, TermBuildRootMap, TermBuildRootMapRejection};
 use dreamvm_timer::TimerRootAuthority;
 
 use crate::process_kernel::{
@@ -80,7 +75,7 @@ macro_rules! define_root_categories {
             $($category),+
         }
 
-impl RootCategory {
+        impl RootCategory {
             // Cardinality and enumeration share this declaration, but COUNT
             // does not derive from ALL. Adding a category therefore changes
             // the array type and cannot leave an undersized backing table.
@@ -117,6 +112,7 @@ define_root_categories! {
     ProcessDictionaryKey => (MutableSlots, "process_dictionary_key"),
     ProcessDictionaryValue => (MutableSlots, "process_dictionary_value"),
     CaughtStacktrace => (MutableSlots, "caught_stacktrace"),
+    CaughtCatchValue => (MutableSlots, "caught_catch_value"),
     Exception => (MutableSlots, "exception"),
     PendingExceptionClass => (MutableSlots, "pending_exception_class"),
     PendingExceptionValue => (MutableSlots, "pending_exception_value"),
@@ -125,6 +121,8 @@ define_root_categories! {
     YieldingBif => (MutableSlots, "yielding_bif"),
     ResidentOperand => (MutableSlots, "resident_operand"),
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
+    ResidentPutRecord => (MutableSlots, "resident_put_record"),
+    ResidentModuleInfo => (MutableSlots, "resident_module_info"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
@@ -374,9 +372,9 @@ struct VerifiedRootCategorySeal<'roots, Word> {
 
 /// Adapter from the verified semantic seal to the collector rootset.
 ///
-/// The selected and legacy collectors consume the same category seal through
-/// their feature-selected root word. No scheduler caller can bypass category
-/// verification by constructing a rootset directly.
+/// Both word representations consume the same verified category seal. No
+/// scheduler caller can bypass category verification by constructing a
+/// rootset directly.
 pub(crate) struct CollectorRootsetAdapter<'roots> {
     roots: Rootset<'roots>,
 }
@@ -582,8 +580,7 @@ struct ProcessZeroRoots<'roots> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ProcessZeroRoots<'roots> {
-    complete: ProcessExecutionRootAuthority,
-    _scope: core::marker::PhantomData<&'roots mut Process>,
+    complete: ProcessExecutionRootAuthority<'roots>,
 }
 
 enum ExecutionZeroRoots<'roots> {
@@ -660,10 +657,7 @@ impl RetainedZeroRoots<'_> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            let ProcessZeroRoots {
-                complete,
-                _scope: _,
-            } = &self.process;
+            let ProcessZeroRoots { complete } = &self.process;
             complete.retain();
         }
         categories.insert(RootCategory::OpaqueTrapCapture);
@@ -984,6 +978,77 @@ pub(crate) struct RootInventoryError {
     pub(crate) observed: usize,
 }
 
+/// Why an exact running X-register prefix could not become a local build-root
+/// cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum XRegisterTermBuildRootMapRejection {
+    /// The requested prefix exceeds the X-register roots in this exact plan.
+    PrefixOutOfRange {
+        /// Number of X-register roots requested by the semantic build.
+        requested: usize,
+        /// Exact X-register root count in the complete inventory.
+        available: usize,
+    },
+    /// Exact ordinal scratch could not be allocated.
+    Allocation,
+    /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
+/// Why the complete exact resident-exception category could not become one
+/// local build-root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExceptionTermBuildRootMapRejection {
+    /// Exact ordinal scratch could not be allocated.
+    Allocation,
+    /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
+/// Why fresh-record inputs could not become one exact local-root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PutRecordTermBuildRootMapRejection {
+    /// The requested prefix exceeds the exact holder category.
+    PrefixOutOfRange { requested: usize, available: usize },
+    /// Exact ordinal scratch could not be allocated.
+    Allocation,
+    /// The term owner rejected the derived complete-inventory ordinals.
+    Map(TermBuildRootMapRejection),
+}
+
+/// Why a root-free scheduler terminal build could not be bound to the
+/// complete running inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalTermBuildRootMapRejection {
+    /// The term owner rejected the empty local-root cohort.
+    Map(TermBuildRootMapRejection),
+}
+
+/// Fail-closed rejection from exact execution-word admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RootInventoryAdmissionError {
+    /// One root word does not belong to the active process RegionSet.
+    Region {
+        category: RootCategory,
+        ordinal: usize,
+        rejection: RegionRootValidationRejection,
+    },
+    /// Immutable declarations disagree with the sole mutable enumeration.
+    Inventory(RootInventoryError),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<RootInventoryError> for RootInventoryAdmissionError {
+    fn from(error: RootInventoryError) -> Self {
+        Self::Inventory(error)
+    }
+}
+
 impl RootCountPlan {
     pub(crate) fn running(
         process: &Process,
@@ -1062,6 +1127,145 @@ impl RootCountPlan {
         plan
     }
 
+    /// Derive the local build-root map for one exact X-register prefix.
+    ///
+    /// X registers are the first category in the category-major inventory, so
+    /// local ordinal `i` maps to complete ordinal `i`. The method validates
+    /// the requested prefix against this immutable plan and prepares exact
+    /// move-only ordinal scratch before any heap or holder mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn x_register_prefix_term_build_root_map(
+        self,
+        root_count: usize,
+    ) -> Result<TermBuildRootMap, XRegisterTermBuildRootMapRejection> {
+        let available = self.counts.get(RootCategory::XRegister);
+        if root_count > available {
+            return Err(XRegisterTermBuildRootMapRejection::PrefixOutOfRange {
+                requested: root_count,
+                available,
+            });
+        }
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(root_count)
+            .map_err(|_| XRegisterTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != root_count {
+            return Err(XRegisterTermBuildRootMapRejection::Allocation);
+        }
+        ordinals.extend(0..root_count);
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(XRegisterTermBuildRootMapRejection::Map)
+    }
+
+    /// Derive the local build-root map for the complete exact Exception
+    /// category.
+    ///
+    /// The category remains private and no caller selects, truncates, or
+    /// observes its complete-inventory range. This plan derives every ordinal
+    /// from the same category-major reservation later verified by
+    /// [`RootInventory::collect`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn exception_term_build_root_map(
+        self,
+    ) -> Result<TermBuildRootMap, ExceptionTermBuildRootMapRejection> {
+        let ordinals = self
+            .exception_term_build_root_ordinals()
+            .map_err(|()| ExceptionTermBuildRootMapRejection::Allocation)?;
+        TermBuildRootMap::from_complete_inventory_ordinals(self.capacity(), ordinals)
+            .map_err(ExceptionTermBuildRootMapRejection::Map)
+    }
+
+    /// Derive the resident input prefix for one fresh-record build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn put_record_input_term_build_root_map(
+        self,
+        input_count: usize,
+    ) -> Result<TermBuildRootMap, PutRecordTermBuildRootMapRejection> {
+        let selected = RootCategory::ResidentPutRecord;
+        let available = self.counts.get(selected);
+        if input_count > available {
+            return Err(PutRecordTermBuildRootMapRejection::PrefixOutOfRange {
+                requested: input_count,
+                available,
+            });
+        }
+        let start = self
+            .category_start(selected)
+            .ok_or(PutRecordTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(input_count)
+            .map_err(|_| PutRecordTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != input_count {
+            return Err(PutRecordTermBuildRootMapRejection::Allocation);
+        }
+        ordinals.extend(start..start + input_count);
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(PutRecordTermBuildRootMapRejection::Map)
+    }
+
+    /// Bind a scalar-only scheduler terminal build to this complete inventory.
+    ///
+    /// The build receives no process value as a semantic input. The complete
+    /// running inventory is still admitted for the heap transaction, while the
+    /// local build-root cohort remains structurally empty.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn terminal_term_build_root_map(
+        self,
+    ) -> Result<TermBuildRootMap, TerminalTermBuildRootMapRejection> {
+        TermBuildRootMap::from_complete_inventory_ordinals(self.capacity(), Box::new([]))
+            .map_err(TerminalTermBuildRootMapRejection::Map)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn exception_term_build_root_ordinals(self) -> Result<Box<[usize]>, ()> {
+        let selected = RootCategory::Exception;
+        let mut start = 0usize;
+        for category in RootCategory::ALL.into_iter().take(selected.index()) {
+            let count = match category {
+                RootCategory::InboxMessage => self.inbox_roots,
+                RootCategory::InboxSeqTraceLabel => 0,
+                _ => self.counts.get(category),
+            };
+            start = start
+                .checked_add(count)
+                .expect("process GC root range overflowed");
+        }
+        let root_count = self.counts.get(selected);
+        let end = start
+            .checked_add(root_count)
+            .expect("process GC root range overflowed");
+        debug_assert!(end <= self.capacity());
+
+        let mut ordinals = Vec::new();
+        ordinals.try_reserve_exact(root_count).map_err(|_| ())?;
+        if ordinals.capacity() != root_count {
+            return Err(());
+        }
+        ordinals.extend(start..end);
+        Ok(ordinals.into_boxed_slice())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn category_start(self, selected: RootCategory) -> Option<usize> {
+        let mut start = 0usize;
+        for category in RootCategory::ALL.into_iter().take(selected.index()) {
+            let count = match category {
+                RootCategory::InboxMessage => self.inbox_roots,
+                RootCategory::InboxSeqTraceLabel => 0,
+                _ => self.counts.get(category),
+            };
+            start = start.checked_add(count)?;
+        }
+        Some(start)
+    }
+
     fn new(lifecycle: RootLifecycle, x_extent: usize, y_extent: usize) -> Self {
         let mut counts = RootCategoryCounts::default();
         for category in RootCategory::ALL {
@@ -1123,16 +1327,16 @@ impl RootCountPlan {
                 RootCategory::CaughtStacktrace,
             ),
             (
+                InterpreterExecutionRootRole::CaughtCatchValue,
+                RootCategory::CaughtCatchValue,
+            ),
+            (
                 InterpreterExecutionRootRole::Exception,
                 RootCategory::Exception,
             ),
             (
                 InterpreterExecutionRootRole::PendingExceptionValue,
                 RootCategory::PendingExceptionValue,
-            ),
-            (
-                InterpreterExecutionRootRole::YieldingBif,
-                RootCategory::YieldingBif,
             ),
             (
                 InterpreterExecutionRootRole::PendingApply,
@@ -1143,12 +1347,24 @@ impl RootCountPlan {
                 RootCategory::ModuleActivationRetry,
             ),
             (
+                InterpreterExecutionRootRole::YieldingBif,
+                RootCategory::YieldingBif,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentOperand,
                 RootCategory::ResidentOperand,
             ),
             (
                 InterpreterExecutionRootRole::ResidentSelectVal,
                 RootCategory::ResidentSelectVal,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentPutRecord,
+                RootCategory::ResidentPutRecord,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentModuleInfo,
+                RootCategory::ResidentModuleInfo,
             ),
         ] {
             self.counts.record_n(category, counts.get(role));
@@ -1164,33 +1380,7 @@ impl RootCountPlan {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let counts = process.execution_root_counts();
-            for (kind, category) in [
-                (
-                    ProcessExecutionRootKind::ActiveSeqTraceLabel,
-                    RootCategory::ActiveSeqTraceLabel,
-                ),
-                (
-                    ProcessExecutionRootKind::DeferredMessage,
-                    RootCategory::DeferredMessage,
-                ),
-                (
-                    ProcessExecutionRootKind::PendingProcessDictionaryKey,
-                    RootCategory::PendingProcessDictionaryKey,
-                ),
-                (
-                    ProcessExecutionRootKind::PendingProcessDictionaryValue,
-                    RootCategory::PendingProcessDictionaryValue,
-                ),
-                (ProcessExecutionRootKind::IoOption, RootCategory::IoOption),
-            ] {
-                self.counts.record_n(category, counts.get(kind));
-            }
-            self.inbox_roots = counts
-                .get(ProcessExecutionRootKind::InboxMessage)
-                .checked_add(counts.get(ProcessExecutionRootKind::InboxSeqTraceLabel))
-                .expect("process inbox root count overflowed");
-            debug_assert_eq!(counts.total(), process.execution_root_capacity_hint());
-            return;
+            debug_assert_eq!(counts.total(), 0);
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -1527,7 +1717,39 @@ impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
     }
 }
 
-/// One root inventory and its legacy collector adapter.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ExecutionWordAdmissionSink<'sink, 'roots, 'scan> {
+    seal: &'sink mut RootCategorySeal<'roots, RootWord>,
+    admission: &'sink mut ProcessRegionRootAdmission<'scan>,
+    ordinals: [usize; RootCategory::COUNT],
+    error: Option<RootInventoryAdmissionError>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> RootSink<'roots, RootWord> for ExecutionWordAdmissionSink<'_, 'roots, '_> {
+    fn root(&mut self, category: RootCategory, slot: &'roots mut RootWord) {
+        let index = category.index();
+        let ordinal = self.ordinals[index];
+        self.ordinals[index] = ordinal
+            .checked_add(1)
+            .expect("execution-word root ordinal overflow");
+        if self.error.is_some() {
+            return;
+        }
+        match self.admission.admit(*slot) {
+            Ok(_) => self.seal.root(category, slot),
+            Err(rejection) => {
+                self.error = Some(RootInventoryAdmissionError::Region {
+                    category,
+                    ordinal,
+                    rejection,
+                });
+            }
+        }
+    }
+}
+
+/// One exact root inventory and its collector adapter.
 pub(crate) struct RootInventory<'roots> {
     adapter: CollectorRootsetAdapter<'roots>,
     _zero_roots: RetainedZeroRoots<'roots>,
@@ -1537,8 +1759,32 @@ pub(crate) struct RootInventory<'roots> {
     report: RootReport,
 }
 
+/// Unadmitted selected running scope retained only until one heap transaction
+/// supplies its narrow owner-bound validator.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct RunningRootInventory<'roots> {
+    scope: RootScope<'roots>,
+    plan: RootCountPlan,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> RunningRootInventory<'roots> {
+    pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
+        Self { scope, plan }
+    }
+
+    /// Consume the stopped holders into one admitted exact inventory.
+    pub(crate) fn admit(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        RootInventory::admit(self.scope, self.plan, admission)
+    }
+}
+
 impl<'roots> RootInventory<'roots> {
     /// Traverse the schema once and retain the roots for collection.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn collect(
         scope: RootScope<'roots>,
         plan: RootCountPlan,
@@ -1553,6 +1799,41 @@ impl<'roots> RootInventory<'roots> {
         }
     }
 
+    /// Admit and seal one selected inventory through the heap's narrow
+    /// owner-bound validator.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn admit(
+        scope: RootScope<'roots>,
+        plan: RootCountPlan,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<Self, RootInventoryAdmissionError> {
+        let (lifecycle, x_extent, y_extent) = scope.metadata();
+        let mut seal = RootCategorySeal::new(plan);
+        let mut sink = ExecutionWordAdmissionSink {
+            seal: &mut seal,
+            admission,
+            ordinals: [0; RootCategory::COUNT],
+            error: None,
+        };
+        let zero_roots = visit_scope::<false>(scope, &mut sink);
+        if let Some(error) = sink.error {
+            return Err(error);
+        }
+        let zero_categories = zero_roots.categories();
+        let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
+        let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
+        #[cfg(not(any(test, feature = "test-observability")))]
+        let _ = report;
+        Ok(Self {
+            adapter,
+            _zero_roots: zero_roots,
+            ranges,
+            #[cfg(any(test, feature = "test-observability"))]
+            report,
+        })
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn collect_with_admission<const HEAP_BEARING_ONLY: bool>(
         scope: RootScope<'roots>,
         plan: RootCountPlan,
@@ -1605,61 +1886,11 @@ impl<'roots> RootInventory<'roots> {
         self.adapter.rootset_mut()
     }
 
-    /// Map one continuation-local category cohort into the complete verified
-    /// inventory namespace used by direct RegionSet construction.
+    /// Consume the verified mutable slots while retaining every zero owner.
     ///
-    /// The opaque continuation IDs have already been validated and translated
-    /// to category ordinals by their ProcessImpl slab. This method proves each
-    /// ordinal lies in the verified YieldingBif range, then delegates the
-    /// complete-namespace injectivity check to [`TermBuildRootMap`].
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn term_build_root_map(
-        &self,
-        category: RootCategory,
-        category_ordinals: Box<[usize]>,
-    ) -> Result<dreamvm_term::TermBuildRootMap, dreamvm_term::TermBuildRootMapRejection> {
-        let category_ordinals = self.complete_root_ordinals(category, category_ordinals)?;
-        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
-            self.adapter.roots.len(),
-            category_ordinals,
-        )
-    }
-
-    /// Translate one verified category-local cohort into complete-inventory
-    /// ordinals without exposing any root value.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn complete_root_ordinals(
-        &self,
-        category: RootCategory,
-        mut category_ordinals: Box<[usize]>,
-    ) -> Result<Box<[usize]>, dreamvm_term::TermBuildRootMapRejection> {
-        let range = self.ranges.ranges[category.index()];
-        for (local_ordinal, category_ordinal) in category_ordinals.iter_mut().enumerate() {
-            let relative_ordinal = *category_ordinal;
-            if relative_ordinal >= range.len {
-                return Err(dreamvm_term::TermBuildRootMapRejection::OutOfRange {
-                    local_ordinal,
-                    complete_ordinal: relative_ordinal,
-                    complete_root_count: range.len,
-                });
-            }
-            *category_ordinal = range.start.checked_add(relative_ordinal).ok_or(
-                dreamvm_term::TermBuildRootMapRejection::OutOfRange {
-                    local_ordinal,
-                    complete_ordinal: relative_ordinal,
-                    complete_root_count: range.len,
-                },
-            )?;
-        }
-        Ok(category_ordinals)
-    }
-
-    /// Consume the exact mutable slots while retaining every typed-zero owner.
-    ///
-    /// The scheduler keeps the second value live beside the one-shot
-    /// ProcessHeap installer. This prevents a typed-zero owner borrow from
-    /// ending before the RegionSet candidate has either committed or rolled
-    /// back.
+    /// The scheduler keeps the second value live beside the one-shot heap
+    /// transaction. No raw RegionSet owner or root-scan identity crosses this
+    /// boundary.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn into_process_region_install_parts(
         self,
@@ -1683,355 +1914,6 @@ impl<'roots> RootInventory<'roots> {
     #[cfg(any(test, feature = "test-observability"))]
     pub(crate) const fn report(&self) -> RootReport {
         self.report
-    }
-}
-
-// TEMP_RUNTIME_SHIM(term/compatibility-root-scan)
-/// Temporary scheduler authority for one owner-bound execution-word scan.
-///
-/// The grant is minted only by [`RootScope::with_compatibility_root_scan`]
-/// after the scheduler has split the exact process, task, and heap under
-/// exclusive mutable ownership. Its invariant brand and thread-bound marker
-/// make it non-cloneable, `!Send`, and `!Sync`. The higher-ranked callback
-/// prevents it from escaping the stopped scan interval.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub struct CompatibilityRootScanGrant<'scan> {
-    identity: RegionRootScanIdentity,
-    _invariant: core::marker::PhantomData<fn(&'scan mut ()) -> &'scan mut ()>,
-    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-#[allow(
-    dead_code,
-    reason = "the body is a compile-time negative auto-trait and clone proof"
-)]
-fn assert_compatibility_grant_is_move_only_and_thread_bound() {
-    struct InvalidClone;
-    trait AmbiguousIfClone<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
-    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfClone<_>>::check;
-
-    struct InvalidSend;
-    trait AmbiguousIfSend<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
-    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfSend<_>>::check;
-
-    struct InvalidSync;
-    trait AmbiguousIfSync<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
-    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfSync<_>>::check;
-}
-
-/// Exact RegionSet admission retained for one compatibility root scan.
-///
-/// This value exclusively borrows the RegionSet owner and carries the same
-/// invariant scan brand as [`CompatibilityRootScanGrant`]. It can only
-/// shallow-validate root starting loci. It cannot project fields, trace a
-/// graph, or grant collection completion, quiescence, retirement, or reuse.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub struct RegionRootAdmission<'owner, 'scan> {
-    owner: &'owner mut RegionSetOwner,
-    identity: RegionRootScanIdentity,
-    admitted: usize,
-    _owner_invariant: core::marker::PhantomData<fn(&'owner mut ()) -> &'owner mut ()>,
-    _scan_invariant: core::marker::PhantomData<fn(&'scan mut ()) -> &'scan mut ()>,
-    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl RegionRootAdmission<'_, '_> {
-    fn admit(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
-        let locus = self
-            .owner
-            .shallow_validate_root_word(&self.identity, word)?;
-        self.admitted = self
-            .admitted
-            .checked_add(1)
-            .expect("execution-word root admission count overflow");
-        Ok(locus)
-    }
-}
-
-/// One verified owner-bound V1 root view.
-///
-/// The view owns the landed representation-neutral seal together with the
-/// exact compatibility grant, exclusive RegionSet admission, scheduler heap
-/// split, and typed-zero authorities. It exists only inside the higher-ranked
-/// callback. Its only internal consumer is a one-shot root-slot visitor; it
-/// exposes no graph trace or quiescence operation.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub struct VerifiedRootInventoryV1<'roots, 'owner, 'scan> {
-    seal: VerifiedRootCategorySeal<'roots, ExecutionWord>,
-    split: CompatibilityExclusiveSplit<'roots>,
-    grant: CompatibilityRootScanGrant<'scan>,
-    admission: RegionRootAdmission<'owner, 'scan>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl VerifiedRootInventoryV1<'_, '_, '_> {
-    fn visit_roots_once(
-        self,
-        mut visit: impl FnMut(RootCategory, usize, &mut ExecutionWord),
-    ) -> RootReport {
-        let Self {
-            seal,
-            split,
-            grant,
-            admission,
-        } = self;
-        let VerifiedRootCategorySeal {
-            mut slots,
-            ranges,
-            report,
-        } = seal;
-
-        for category in RootCategory::ALL {
-            let range = ranges.ranges[category.index()];
-            for ordinal in 0..range.len {
-                let index = range
-                    .start
-                    .checked_add(ordinal)
-                    .expect("verified root range index overflow");
-                let slot = slots[index]
-                    .take()
-                    .expect("a verified root inventory contains no holes");
-                visit(category, ordinal, slot);
-            }
-        }
-
-        // Keep every authority borrowed through the final root visit. None of
-        // these values exposes a completion or quiescence conversion.
-        let _ = (split, grant, admission);
-        report
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct CompatibilityExclusiveSplit<'roots> {
-    _heap: &'roots mut ProcessHeap,
-    zero_roots: RetainedZeroRoots<'roots>,
-    lifecycle: RootLifecycle,
-    x_extent: usize,
-    y_extent: usize,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct CompatibilityRootScanSession<'roots, 'owner, 'scan> {
-    split: CompatibilityExclusiveSplit<'roots>,
-    grant: CompatibilityRootScanGrant<'scan>,
-    admission: RegionRootAdmission<'owner, 'scan>,
-}
-
-/// V1 declaration of the native-statepoint category during term migration.
-#[cfg(feature = "term-heap-kernel-migration")]
-enum NativeStatepointRootDeclarationV1<'roots> {
-    Zero,
-    Dynamic(DynamicNativeStatepointRoots<'roots>),
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl NativeStatepointRootDeclarationV1<'_> {
-    const fn zero() -> Self {
-        Self::Zero
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-mod dynamic_native_statepoint {
-    use super::{ExecutionWord, NativeStatepointSubkind};
-
-    /// Future dynamic payload shape, deliberately without a production mint.
-    ///
-    /// The private fields live in this child module, so the parent adapter can
-    /// reject and inspect a supplied value but cannot construct one. The only
-    /// representable payload is an exact mutable slice of compact,
-    /// process-owned execution-word spill slots. No Rust stack, future, TLS,
-    /// raw frame, arbitrary callback, or opaque host scanner can inhabit this
-    /// type.
-    pub(super) struct DynamicNativeStatepointRoots<'roots> {
-        subkind: NativeStatepointSubkind,
-        slots: &'roots mut [ExecutionWord],
-    }
-
-    impl DynamicNativeStatepointRoots<'_> {
-        pub(super) fn into_rejection(self) -> (NativeStatepointSubkind, usize) {
-            (self.subkind, self.slots.len())
-        }
-    }
-
-    #[cfg(test)]
-    impl<'roots> DynamicNativeStatepointRoots<'roots> {
-        pub(super) fn for_rejection_test(
-            subkind: NativeStatepointSubkind,
-            slots: &'roots mut [ExecutionWord],
-        ) -> Self {
-            Self { subkind, slots }
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-use dynamic_native_statepoint::DynamicNativeStatepointRoots;
-
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug, PartialEq, Eq)]
-enum CompatibilityRootScanError {
-    DynamicNativeStatepointRejected {
-        subkind: NativeStatepointSubkind,
-        slots: usize,
-    },
-    Region {
-        category: RootCategory,
-        ordinal: usize,
-        rejection: RegionRootValidationRejection,
-    },
-    Inventory(RootInventoryError),
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl From<RootInventoryError> for CompatibilityRootScanError {
-    fn from(error: RootInventoryError) -> Self {
-        Self::Inventory(error)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct ExecutionWordAdmissionSink<'sink, 'roots, 'owner, 'scan> {
-    seal: &'sink mut RootCategorySeal<'roots, ExecutionWord>,
-    admission: &'sink mut RegionRootAdmission<'owner, 'scan>,
-    ordinals: [usize; RootCategory::COUNT],
-    error: Option<CompatibilityRootScanError>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl<'roots, 'owner, 'scan> ExecutionWordAdmissionSink<'_, 'roots, 'owner, 'scan> {
-    fn root(&mut self, category: RootCategory, slot: &'roots mut ExecutionWord) {
-        let index = category.index();
-        let ordinal = self.ordinals[index];
-        self.ordinals[index] = ordinal
-            .checked_add(1)
-            .expect("execution-word root ordinal overflow");
-        if self.error.is_some() {
-            return;
-        }
-        match self.admission.admit(*slot) {
-            Ok(_) => self.seal.root(category, slot),
-            Err(rejection) => {
-                self.error = Some(CompatibilityRootScanError::Region {
-                    category,
-                    ordinal,
-                    rejection,
-                });
-            }
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl<'roots, 'owner, 'scan> CompatibilityRootScanSession<'roots, 'owner, 'scan> {
-    fn verify(
-        mut self,
-        plan: RootCountPlan,
-        native_statepoint: NativeStatepointRootDeclarationV1<'roots>,
-        enumerate: impl FnOnce(&mut ExecutionWordAdmissionSink<'_, 'roots, 'owner, 'scan>),
-    ) -> Result<VerifiedRootInventoryV1<'roots, 'owner, 'scan>, CompatibilityRootScanError> {
-        if let NativeStatepointRootDeclarationV1::Dynamic(dynamic) = native_statepoint {
-            let (subkind, slots) = dynamic.into_rejection();
-            return Err(
-                CompatibilityRootScanError::DynamicNativeStatepointRejected { subkind, slots },
-            );
-        }
-
-        let mut seal = RootCategorySeal::new(plan);
-        let mut sink = ExecutionWordAdmissionSink {
-            seal: &mut seal,
-            admission: &mut self.admission,
-            ordinals: [0; RootCategory::COUNT],
-            error: None,
-        };
-        enumerate(&mut sink);
-        if let Some(error) = sink.error {
-            return Err(error);
-        }
-        let zero_categories = self.split.zero_roots.categories();
-        let seal = seal.finish(
-            self.split.lifecycle,
-            self.split.x_extent,
-            self.split.y_extent,
-            zero_categories,
-        )?;
-        debug_assert_eq!(self.admission.admitted, seal.report.counts.total());
-        Ok(VerifiedRootInventoryV1 {
-            seal,
-            split: self.split,
-            grant: self.grant,
-            admission: self.admission,
-        })
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct CompatibilityClassificationSink;
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl<'roots> RootSink<'roots, RootWord> for CompatibilityClassificationSink {
-    fn root(&mut self, _category: RootCategory, _slot: &'roots mut RootWord) {}
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl<'roots> RootScope<'roots> {
-    /// Mint one owner-bound compatibility scan only inside a fresh HRTB brand.
-    fn with_compatibility_root_scan<'owner, R>(
-        self,
-        heap: &'roots mut ProcessHeap,
-        owner: &'owner mut RegionSetOwner,
-        lease: &SchedulerTermLease,
-        run: impl for<'scan> FnOnce(CompatibilityRootScanSession<'roots, 'owner, 'scan>) -> R,
-    ) -> Result<R, TermDomainClockRejection> {
-        let (lifecycle, x_extent, y_extent) = self.metadata();
-        let identity = owner.root_scan_identity(lease)?;
-        let mut classification = CompatibilityClassificationSink;
-        let zero_roots = visit_scope::<false>(self, &mut classification);
-        let grant = CompatibilityRootScanGrant {
-            identity: identity.clone(),
-            _invariant: core::marker::PhantomData,
-            _thread_bound: core::marker::PhantomData,
-        };
-        let admission = RegionRootAdmission {
-            owner,
-            identity,
-            admitted: 0,
-            _owner_invariant: core::marker::PhantomData,
-            _scan_invariant: core::marker::PhantomData,
-            _thread_bound: core::marker::PhantomData,
-        };
-        Ok(run(CompatibilityRootScanSession {
-            split: CompatibilityExclusiveSplit {
-                _heap: heap,
-                zero_roots,
-                lifecycle,
-                x_extent,
-                y_extent,
-            },
-            grant,
-            admission,
-        }))
     }
 }
 
@@ -2118,6 +2000,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 RootCategory::ProcessDictionaryValue
             }
             InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
+            InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
             InterpreterExecutionRootRole::Exception => RootCategory::Exception,
             InterpreterExecutionRootRole::PendingExceptionClass => {
                 RootCategory::PendingExceptionClass
@@ -2125,13 +2008,15 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootRole::PendingExceptionValue => {
                 RootCategory::PendingExceptionValue
             }
-            InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
             InterpreterExecutionRootRole::PendingApply => RootCategory::PendingApply,
             InterpreterExecutionRootRole::ModuleActivationRetry => {
                 RootCategory::ModuleActivationRetry
             }
+            InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
             InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
             InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
+            InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
+            InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,
         };
         if !matches!(
             role,
@@ -2205,31 +2090,15 @@ fn visit_process<'roots>(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
-    sink: &mut impl RootSink<'roots, RootWord>,
+    _sink: &mut impl RootSink<'roots, RootWord>,
 ) -> ProcessZeroRoots<'roots> {
-    let complete = process.process.visit_execution_roots_mut(|kind, slot| {
-        let category = match kind {
-            ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
-            ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
-            ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,
-            ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
-            ProcessExecutionRootKind::PendingProcessDictionaryKey => {
-                RootCategory::PendingProcessDictionaryKey
-            }
-            ProcessExecutionRootKind::PendingProcessDictionaryValue => {
-                RootCategory::PendingProcessDictionaryValue
-            }
-            ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
-        };
-        sink.root(category, slot);
-    });
-    ProcessZeroRoots {
-        complete,
-        _scope: core::marker::PhantomData,
-    }
+    let complete = process
+        .process
+        .visit_execution_roots_mut(|kind, _slot| match kind {});
+    ProcessZeroRoots { complete }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::Arc;
 
@@ -2240,10 +2109,6 @@ mod tests {
     use dreamvm_interp::{LatencyPolicy, PendingExceptionFrom, Process as InterpreterProcess};
     use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
     use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnIntent, SpawnOpts};
-    #[cfg(feature = "term-heap-kernel-migration")]
-    use dreamvm_term::{
-        ExternalKind, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
-    };
     use dreamvm_term::{OffHeapTerm, Pid, Term};
     use proptest::prelude::*;
 
@@ -2583,7 +2448,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 28);
+        assert_eq!(RootCategory::COUNT, 30);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -2599,159 +2464,6 @@ mod tests {
         }
 
         assert!(seen.into_iter().all(|present| present));
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn owner_bound_inventory_validates_then_visits_once_in_category_order() {
-        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("fresh VM can claim one term domain");
-        let proof = execution_word_proof();
-        let mut first_x = proof.small(11).expect("small immediate");
-        let mut only_y = proof.small(21).expect("small immediate");
-        let mut second_x = proof.small(12).expect("small immediate");
-        let originals = [first_x, second_x, only_y];
-        let replacement = proof.small(99).expect("small immediate");
-        let before = lease.lifecycle_snapshot();
-        let mut harness = Harness::new();
-
-        let report = proof
-            .with_empty_region_set_owner(&lease, |owner| {
-                with_running_root_scope!(&mut harness, |heap, scope| {
-                    scope
-                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
-                            let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
-                            plan.counts.set_slot_count(RootCategory::XRegister, 2);
-                            plan.counts.set_slot_count(RootCategory::YStack, 1);
-                            let verified = session
-                                .verify(plan, NativeStatepointRootDeclarationV1::zero(), |sink| {
-                                    sink.root(RootCategory::XRegister, &mut first_x);
-                                    sink.root(RootCategory::YStack, &mut only_y);
-                                    sink.root(RootCategory::XRegister, &mut second_x);
-                                })
-                                .expect("exact owner and declarations admit every root");
-                            let mut seen = Vec::new();
-                            let report = verified.visit_roots_once(|category, ordinal, slot| {
-                                seen.push((category, ordinal, *slot));
-                                *slot = replacement;
-                            });
-                            assert_eq!(
-                                seen,
-                                [
-                                    (RootCategory::XRegister, 0, originals[0]),
-                                    (RootCategory::XRegister, 1, originals[1]),
-                                    (RootCategory::YStack, 0, originals[2]),
-                                ]
-                            );
-                            report
-                        })
-                        .expect("the owner and scheduler lease share one domain")
-                })
-            })
-            .expect("the fixed proof owner can be minted");
-
-        assert_eq!([first_x, second_x, only_y], [replacement; 3]);
-        assert_eq!(report.seal().enumerations(), 1);
-        assert_eq!(report.seal().placed_slots(), 3);
-        assert_eq!(report.counts().total(), 3);
-        let after = lease.lifecycle_snapshot();
-        assert_eq!(
-            after.term_scope_epochs_issued,
-            before.term_scope_epochs_issued + 1
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn dynamic_native_roots_reject_before_enumeration_or_mutation() {
-        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("fresh VM can claim one term domain");
-        let proof = execution_word_proof();
-        let mut words = [proof.small(1).unwrap(), proof.small(2).unwrap()];
-        let originals = words;
-        let mut enumerated = false;
-        let mut harness = Harness::new();
-
-        let rejection = proof
-            .with_empty_region_set_owner(&lease, |owner| {
-                with_running_root_scope!(&mut harness, |heap, scope| {
-                    scope
-                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
-                            let dynamic = DynamicNativeStatepointRoots::for_rejection_test(
-                                NativeStatepointSubkind::ParkedParentContinuation,
-                                &mut words,
-                            );
-                            session
-                                .verify(
-                                    RootCountPlan::new(RootLifecycle::Running, 0, 0),
-                                    NativeStatepointRootDeclarationV1::Dynamic(dynamic),
-                                    |_| enumerated = true,
-                                )
-                                .err()
-                                .expect("V1a rejects every dynamic declaration")
-                        })
-                        .expect("the owner and scheduler lease share one domain")
-                })
-            })
-            .expect("the fixed proof owner can be minted");
-
-        assert_eq!(
-            rejection,
-            CompatibilityRootScanError::DynamicNativeStatepointRejected {
-                subkind: NativeStatepointSubkind::ParkedParentContinuation,
-                slots: 2,
-            }
-        );
-        assert!(!enumerated);
-        assert_eq!(words, originals);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn owner_bound_inventory_reports_the_exact_rejected_locus() {
-        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("fresh VM can claim one term domain");
-        let proof = execution_word_proof();
-        let mut word = proof
-            .external(ExternalKind::Boxed, 1, 0)
-            .expect("structurally valid external word");
-        let original = word;
-        let mut harness = Harness::new();
-
-        let rejection = proof
-            .with_empty_region_set_owner(&lease, |owner| {
-                with_running_root_scope!(&mut harness, |heap, scope| {
-                    scope
-                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
-                            let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
-                            plan.counts.set_slot_count(RootCategory::IoOption, 1);
-                            session
-                                .verify(plan, NativeStatepointRootDeclarationV1::zero(), |sink| {
-                                    sink.root(RootCategory::IoOption, &mut word)
-                                })
-                                .err()
-                                .expect("an empty owner has no external slot one")
-                        })
-                        .expect("the owner and scheduler lease share one domain")
-                })
-            })
-            .expect("the fixed proof owner can be minted");
-
-        assert_eq!(
-            rejection,
-            CompatibilityRootScanError::Region {
-                category: RootCategory::IoOption,
-                ordinal: 0,
-                rejection: RegionRootValidationRejection::ExternalSlotMissing,
-            }
-        );
-        assert_eq!(word, original);
     }
 
     #[test]
@@ -3261,6 +2973,7 @@ mod tests {
             RootCategory::ProcessDictionaryKey,
             RootCategory::ProcessDictionaryValue,
             RootCategory::CaughtStacktrace,
+            RootCategory::CaughtCatchValue,
             RootCategory::Exception,
             RootCategory::PendingExceptionClass,
             RootCategory::PendingExceptionValue,
@@ -3807,6 +3520,7 @@ mod tests {
         );
         assert_eq!(counts.get(RootCategory::CaughtStacktrace), 1);
         for category in [
+            RootCategory::CaughtCatchValue,
             RootCategory::Exception,
             RootCategory::PendingExceptionClass,
             RootCategory::PendingExceptionValue,
@@ -3937,6 +3651,7 @@ mod tests {
         );
         assert_eq!(counts.get(RootCategory::YStack), 0);
         assert_eq!(counts.get(RootCategory::CaughtStacktrace), 1);
+        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 0);
         assert_eq!(counts.get(RootCategory::PendingApply), 0);
         for category in [
             RootCategory::NativeFiberResume,
@@ -4059,5 +3774,209 @@ mod tests {
             assert_singleton(&task.interp.caught_stacktrace, 96);
         });
         drop(arena);
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use dreamvm_gc::{ProcessHeap, ProcessRegionCollectionFailure};
+    use dreamvm_term::{
+        AtomIndex, ExternalKind, PreparedTermBuildPlan, RegionRootValidationRejection,
+        RegionSetCollectionKind, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
+    };
+
+    use super::*;
+
+    fn admitted_rootset<'roots>(
+        admission: &mut ProcessRegionRootAdmission<'_>,
+        category: RootCategory,
+        slots: impl IntoIterator<Item = &'roots mut RootWord>,
+    ) -> Result<Rootset<'roots>, RootInventoryAdmissionError> {
+        let mut slots: Vec<_> = slots.into_iter().collect();
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
+        plan.counts.set_slot_count(category, slots.len());
+        let mut seal = RootCategorySeal::new(plan);
+        let error = {
+            let mut sink = ExecutionWordAdmissionSink {
+                seal: &mut seal,
+                admission,
+                ordinals: [0; RootCategory::COUNT],
+                error: None,
+            };
+            for slot in slots.drain(..) {
+                sink.root(category, slot);
+            }
+            sink.error
+        };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let verified = seal.finish(
+            RootLifecycle::Running,
+            0,
+            0,
+            RootZeroCategorySet::current_contract(),
+        )?;
+        Ok(CollectorRootsetAdapter::from_verified(verified)
+            .0
+            .into_rootset())
+    }
+
+    #[test]
+    fn selected_sink_admits_every_slot_before_category_sealing() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let proof = execution_word_proof();
+        let mut first = proof.small(11).unwrap();
+        let mut second = proof.small(12).unwrap();
+
+        heap.collect_with_region_root_inventory(
+            &lease,
+            RegionSetCollectionKind::Full,
+            |admission| {
+                let roots = admitted_rootset(
+                    admission,
+                    RootCategory::ResidentOperand,
+                    [&mut first, &mut second],
+                )?;
+                assert_eq!(roots.iter().copied().collect::<Vec<_>>(), [first, second]);
+                Ok::<_, RootInventoryAdmissionError>(roots)
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn selected_sink_reports_the_exact_foreign_locus() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut foreign = execution_word_proof()
+            .external(ExternalKind::Boxed, 1, 0)
+            .unwrap();
+
+        let rejection = heap
+            .collect_with_region_root_inventory(
+                &lease,
+                RegionSetCollectionKind::Full,
+                |admission| {
+                    admitted_rootset(admission, RootCategory::ResidentOperand, [&mut foreign])
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            rejection,
+            ProcessRegionCollectionFailure::Inventory(RootInventoryAdmissionError::Region {
+                category: RootCategory::ResidentOperand,
+                ordinal: 0,
+                rejection: RegionRootValidationRejection::ExternalSlotMissing,
+            })
+        );
+    }
+
+    #[test]
+    fn selected_x_prefix_map_uses_only_exact_x_register_ordinals() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 4, 2);
+        plan.counts.set_slot_count(RootCategory::XRegister, 4);
+        plan.counts.set_slot_count(RootCategory::YStack, 2);
+        let root_map = plan.x_register_prefix_term_build_root_map(3).unwrap();
+        let prepared = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let first = builder.existing(roots.get(0).unwrap())?;
+            let second = builder.existing(roots.get(1).unwrap())?;
+            let third = builder.existing(roots.get(2).unwrap())?;
+            let tuple = builder.tuple(&[first, second, third])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            root_map,
+        );
+        assert!(prepared.is_ok());
+        assert!(matches!(
+            plan.x_register_prefix_term_build_root_map(5),
+            Err(XRegisterTermBuildRootMapRejection::PrefixOutOfRange {
+                requested: 5,
+                available: 4,
+            })
+        ));
+    }
+
+    #[test]
+    fn selected_exception_map_uses_the_complete_exact_category() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 2, 1);
+        plan.counts.set_slot_count(RootCategory::XRegister, 2);
+        plan.counts.set_slot_count(RootCategory::YStack, 1);
+        plan.counts
+            .set_slot_count(RootCategory::ProcessDictionaryKey, 1);
+        plan.counts
+            .set_slot_count(RootCategory::ProcessDictionaryValue, 1);
+        plan.counts
+            .set_slot_count(RootCategory::CaughtStacktrace, 1);
+        plan.counts.set_slot_count(RootCategory::Exception, 3);
+        plan.counts
+            .set_slot_count(RootCategory::PendingExceptionValue, 2);
+
+        assert_eq!(
+            plan.exception_term_build_root_ordinals().unwrap().as_ref(),
+            [6, 7, 8]
+        );
+        let root_map = plan.exception_term_build_root_map().unwrap();
+        let prepared = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let first = builder.existing(roots.get(0).unwrap())?;
+            let second = builder.existing(roots.get(1).unwrap())?;
+            let third = builder.existing(roots.get(2).unwrap())?;
+            let tuple = builder.tuple(&[first, second, third])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            root_map,
+        );
+        assert!(prepared.is_ok());
+
+        plan.counts.set_slot_count(RootCategory::Exception, 0);
+        assert!(
+            plan.exception_term_build_root_ordinals()
+                .unwrap()
+                .is_empty()
+        );
+        let empty_map = plan.exception_term_build_root_map().unwrap();
+        let empty = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let result = builder.small(0)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            empty_map,
+        );
+        assert!(empty.is_ok());
+    }
+
+    #[test]
+    fn selected_terminal_map_carries_no_private_process_root() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 3, 2);
+        plan.counts.set_slot_count(RootCategory::XRegister, 3);
+        plan.counts.set_slot_count(RootCategory::YStack, 2);
+        plan.counts.set_slot_count(RootCategory::Exception, 4);
+        plan.counts.set_slot_count(RootCategory::ResidentOperand, 1);
+
+        let root_map = plan.terminal_term_build_root_map().unwrap();
+        let prepared = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert_eq!(roots.len(), 0);
+            let result = builder.small(0)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            root_map,
+        );
+
+        assert!(prepared.is_ok());
     }
 }

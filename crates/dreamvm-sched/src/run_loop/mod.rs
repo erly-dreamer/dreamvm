@@ -17,11 +17,9 @@ pub(crate) mod exit_policy;
 pub(crate) mod helpers;
 pub(crate) mod module_load;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_gc::ForceCloseResourceDropHook;
@@ -29,6 +27,7 @@ use dreamvm_interp::{
     CurrentProcessSlot, Dispatcher, HibernateContinuation, InterpError, LatencyPolicy,
     ProcessBifCtx, ProcessImpl, RunningSlotContext, SchedulerInfo, SchedulingPolicy,
 };
+use dreamvm_ir::DreamModule;
 #[cfg(not(feature = "unsafe-arena"))]
 use dreamvm_process::Process;
 use dreamvm_process::{
@@ -40,63 +39,14 @@ use dreamvm_resources::cross_sched::{
 };
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
 use crate::resident_store::{ActiveExecution, InitialMembership, ResidentExecution};
 #[cfg(feature = "test-observability")]
 use crate::root_inventory::RootCategory;
 use crate::root_inventory::RootCountPlan;
-use crate::task::{
-    OnLoadCoordinatorDestination, OnLoadCoordinatorTerminalAction, OnLoadCoordinatorTerminalEffect,
-    OnLoadCoordinatorTerminalOutcome,
-};
-
-/// One slot's observation that process cleanup may release a shared `+P`
-/// seat. The shared epoch makes the drop path idempotent across nested guards
-/// and ensures unwinding cleanup still wakes every scheduler exactly once.
-pub(super) struct ProcessCapacityReleaseWakeGuard {
-    directory: Arc<dreamvm_process::PidDirectory>,
-    observed_epoch: u64,
-    notified_epoch: Arc<AtomicU64>,
-    notifies: Arc<[Arc<tokio::sync::Notify>]>,
-}
-
-fn fan_out_process_capacity_epoch(
-    current: u64,
-    notified_epoch: &AtomicU64,
-    notifies: &[Arc<tokio::sync::Notify>],
-) {
-    loop {
-        let notified = notified_epoch.load(Ordering::Acquire);
-        if notified >= current {
-            return;
-        }
-        match notified_epoch.compare_exchange_weak(
-            notified,
-            current,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                for notify in notifies {
-                    notify.notify_one();
-                }
-                return;
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-impl Drop for ProcessCapacityReleaseWakeGuard {
-    fn drop(&mut self) {
-        let current = self.directory.process_capacity_epoch();
-        if current == self.observed_epoch {
-            return;
-        }
-        fan_out_process_capacity_epoch(current, &self.notified_epoch, &self.notifies);
-    }
-}
 use crate::{DirectSpawnError, EntryPoint, RunResult, Scheduler, Task};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
@@ -113,36 +63,6 @@ use module_load::{AutoloadFailure, AutoloadRequest};
 /// while leaving generous room for a deep io fan-out.
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
-
-/// Bind current-resident operations to the one active heap controller when
-/// the RegionSet authority switch is selected.
-macro_rules! with_active_resident_ops {
-    ($active:expr, $heap:expr, $run:expr) => {{
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            $active.with_resident_ops($heap, $run)
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            $active.with_resident_ops($run)
-        }
-    }};
-}
-
-/// Call one slot-driver helper with the active heap controller while the
-/// RegionSet authority switch is selected.
-macro_rules! with_active_driver {
-    ($driver:expr, $method:ident, $active:expr, $heap:expr $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            $driver.$method($active, $heap $(, $arg)*)
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            $driver.$method($active $(, $arg)*)
-        }
-    }};
-}
 
 fn direct_placement_reservation_error(
     error: MigrationOverrideReservationError,
@@ -455,10 +375,10 @@ struct BeamSlotDriver<'slot> {
     slot_context_cache: &'slot mut crate::SlotContextCache,
     io: &'slot mut crate::io::SchedulerIo,
     code_service: &'slot dreamvm_interp::CodeServiceHandle,
-    on_load_terminal_effects: &'slot mut VecDeque<crate::task::OnLoadCoordinatorTerminalEffect>,
     id: crate::SchedulerId,
     wakeups_scratch: &'slot mut Vec<dreamvm_interp::Wake>,
     signal_wakeups_scratch: &'slot mut Vec<DreamPid>,
+    loaded_modules_scratch: &'slot mut Vec<Arc<DreamModule>>,
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
     #[cfg(feature = "test-observability")]
@@ -505,14 +425,28 @@ enum PostBeamSlotEffect {
     None,
     ApplyResult {
         pid: DreamPid,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         result: Term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        result: OwnedTerm,
     },
     ApplyException {
         pid: DreamPid,
         class: ExceptionClass,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: OwnedTerm,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         stacktrace: Term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        stacktrace: OwnedTerm,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         caught_reason: Term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        caught_reason: OwnedTerm,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        exception_from: Box<[dreamvm_interp::ResidentExceptionFromMark]>,
         log_if_undelivered: bool,
         emulator_report: PendingEmulatorErrorReport,
     },
@@ -561,30 +495,20 @@ impl BeamSlotDriver<'_> {
     fn hibernate_park(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         task: &mut Task<LatencyPolicy>,
         continuation: HibernateContinuation,
     ) -> RunResult {
         let pid = active.process().pid.clone();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let ok = self
-                .env
-                .atom_table
-                .existing("ok")
-                .expect("the VM atom table must retain the hibernate result atom");
-            with_active_resident_ops!(active, heap_scope, |residents| {
-                task.interp.assert_hibernate_handoff_with_current_terms(
-                    continuation,
-                    residents,
-                    &ok,
-                );
-            });
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let live_x = continuation.live_x();
         task.interp.assert_hibernate_handoff(continuation);
-        task.interp.prepare_hibernate_collection(continuation);
+        assert!(
+            live_x <= task.interp.x_regs.len(),
+            "hibernate live X-register prefix exceeds the allocated bank"
+        );
+        task.interp.ip = continuation.resume_ip();
+        for x in task.interp.x_regs.iter_mut().skip(live_x) {
+            *x = Term::nil();
+        }
         if !active.process().inbox.message_is_empty() || active.process().has_pending_signals() {
             active.process_mut().status = ProcessStatus::Runnable;
             return RunResult::Yielded(pid);
@@ -616,8 +540,6 @@ impl BeamSlotDriver<'_> {
     fn drain_slot_local_message_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         wakeups: &mut Vec<dreamvm_interp::Wake>,
     ) -> usize {
         let mut woken = 0usize;
@@ -640,7 +562,7 @@ impl BeamSlotDriver<'_> {
                     }
                 }
                 Some(crate::resident_store::ResidentExecutionKind::Fiber) => {
-                    with_active_resident_ops!(active, heap_scope, |residents| {
+                    active.with_resident_ops(|residents| {
                         residents.publish_pending_trap(&wake.pid);
                     });
                 }
@@ -653,7 +575,7 @@ impl BeamSlotDriver<'_> {
                     // Retain the nomination until the active lease settles;
                     // the post-slot owner drain exact-leases and services it
                     // off-lane.
-                    with_active_resident_ops!(active, heap_scope, |residents| {
+                    active.with_resident_ops(|residents| {
                         residents.queue_wakeup(wake.pid.clone());
                     });
                 }
@@ -666,8 +588,6 @@ impl BeamSlotDriver<'_> {
     fn drain_slot_local_signal_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         wakeups: &mut Vec<DreamPid>,
     ) -> bool {
         let mut woke_beam = false;
@@ -685,7 +605,7 @@ impl BeamSlotDriver<'_> {
                                     process.has_pending_trap_interrupt_exit()
                                 })
                                 .unwrap_or(false);
-                            with_active_resident_ops!(active, heap_scope, |residents| {
+                            active.with_resident_ops(|residents| {
                                 residents.publish_pending_trap(&pid);
                                 // A fatal or direct exit must also reach the
                                 // post-slot owner drain. That drain runs only
@@ -704,7 +624,7 @@ impl BeamSlotDriver<'_> {
                             // this nomination until the current lease settles;
                             // the post-slot owner drain exact-leases the held
                             // peer and services it without entering a run lane.
-                            with_active_resident_ops!(active, heap_scope, |residents| {
+                            active.with_resident_ops(|residents| {
                                 residents.queue_wakeup(pid.clone());
                             });
                         }
@@ -722,7 +642,7 @@ impl BeamSlotDriver<'_> {
                     }
                 }
                 Some(crate::resident_store::ResidentExecutionKind::Fiber) => {
-                    with_active_resident_ops!(active, heap_scope, |residents| {
+                    active.with_resident_ops(|residents| {
                         residents.publish_pending_trap(&pid);
                     });
                 }
@@ -734,7 +654,7 @@ impl BeamSlotDriver<'_> {
                     // the signal nomination on the Store owner until the
                     // active BEAM lease has settled; the post-slot owner drain
                     // then exact-leases and serves this resident off-lane.
-                    with_active_resident_ops!(active, heap_scope, |residents| {
+                    active.with_resident_ops(|residents| {
                         residents.queue_wakeup(pid.clone());
                     });
                 }
@@ -747,8 +667,6 @@ impl BeamSlotDriver<'_> {
     fn profile_scheduler_busy_edge(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
         if *self.sched_profile_active
             || !dreamvm_bif_erlang::trace::system_profile_is_active_on(&self.env.vm_registries)
@@ -761,7 +679,7 @@ impl BeamSlotDriver<'_> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         let scheduler_id = self.id.get();
-        with_active_resident_ops!(active, heap_scope, |residents| {
+        active.with_resident_ops(|residents| {
             dreamvm_bif_erlang::system_profile::emit_scheduler(
                 &self.env.vm_registries,
                 residents,
@@ -773,6 +691,7 @@ impl BeamSlotDriver<'_> {
         *self.sched_profile_active = true;
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn close_owned_ports(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -787,6 +706,7 @@ impl BeamSlotDriver<'_> {
         self.close_owned_ports_with_reason(active, pid, &normal);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn close_owned_ports_with_reason(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -829,11 +749,62 @@ impl BeamSlotDriver<'_> {
         self.env.prim_socket_registry.close_owned_by(&term_pid);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn close_owned_ports(
+        &mut self,
+        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        pid: &DreamPid,
+    ) {
+        let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        self.close_owned_ports_with_reason(active, pid, &normal);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn close_owned_ports_with_reason(
+        &mut self,
+        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        pid: &DreamPid,
+        reason: &OwnedTerm,
+    ) {
+        let term_pid = pid.clone();
+        self.env.migration_override.remove(&term_pid);
+        self.env.inet_monitor_registry.remove_watcher(&term_pid);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(closed_ports) = self
+                .io
+                .port_table
+                .close_ports_for_owner_owned_reason(&term_pid, &handle, reason)
+            {
+                for (port, _) in closed_ports {
+                    let _ = active.services().unregister_port(&port);
+                }
+            }
+            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+                &self.env.tcp_registry,
+                &self.env.inet_monitor_registry,
+                &term_pid,
+                &handle,
+                reason,
+            );
+            dreamvm_bif_ssl::close_owned_sockets_for_owner(
+                &self.env.tls_registry,
+                &term_pid,
+                &handle,
+            );
+            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+                &self.env.udp_registry,
+                &self.env.inet_monitor_registry,
+                &term_pid,
+                &handle,
+                reason,
+            );
+        }
+        self.env.prim_socket_registry.close_owned_by(&term_pid);
+    }
+
     fn cleanup_owned_ets_tables(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pid: &DreamPid,
     ) {
         let hook = dreamvm_ets::EtsOwnerExitHook::new(pid.clone());
@@ -847,9 +818,7 @@ impl BeamSlotDriver<'_> {
             if heir_pid.local_parts(active.identity_domain()).is_none() {
                 continue;
             }
-            let delivered = with_active_resident_ops!(active, heap_scope, |residents| {
-                residents.send(&heir_pid, msg)
-            });
+            let delivered = active.with_resident_ops(|residents| residents.send(&heir_pid, msg));
             if delivered
                 && active
                     .with_process(&heir_pid, dreamvm_process::Process::wake_eligible)
@@ -875,6 +844,7 @@ impl BeamSlotDriver<'_> {
             .cancel_caller(pid);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_application_controller_exit_policy(
         &self,
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -898,11 +868,64 @@ impl BeamSlotDriver<'_> {
         None
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_application_controller_exit_policy(
+        &self,
+        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        exited_pid: &DreamPid,
+        reason: &OwnedTerm,
+    ) -> Option<OwnedTerm> {
+        if active
+            .services()
+            .name_of_pid(exited_pid)
+            .is_some_and(|name| name.atom().as_str() == "application_controller")
+        {
+            let clean = reason
+                .as_portable_atom()
+                .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+            if !clean {
+                return Some(reason.clone());
+            }
+        }
+        None
+    }
+
+    /// Build one exact pending-work overflow reason under the running owner.
+    ///
+    /// A failure installs the reusable resident `system_limit` exception and
+    /// leaves ordinary interpreter unwind to terminate the process. No partial
+    /// overflow tuple becomes externally visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_pending_work_overflow_reason(
+        &mut self,
+        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        task: &mut Task<LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        reason_atom: erly_symbols::Atom,
+        limit: i64,
+    ) -> Option<OwnedTerm> {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let name = builder.atom(reason_atom)?;
+            let limit = builder.small(limit)?;
+            let reason = builder.tuple(&[name, limit])?;
+            builder.select_result(reason)
+        });
+        let reason = match plan {
+            Ok(plan) => active.build_running_owned_terminal(task, heap_scope, plan),
+            Err(_) => Err(crate::process_kernel::RunningOwnedTermBuildFailure::BuildPlan),
+        };
+        match reason {
+            Ok(reason) => Some(reason),
+            Err(_) => {
+                active.install_running_resident_transaction_failure(task, heap_scope);
+                None
+            }
+        }
+    }
+
     fn emit_exit_trace(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pid: &DreamPid,
         reason: Term,
     ) {
@@ -913,7 +936,7 @@ impl BeamSlotDriver<'_> {
         dreamvm_resources::blocking_pool::set_current(Arc::clone(
             &self.env.vm_registries.blocking_pool,
         ));
-        with_active_resident_ops!(active, heap_scope, |residents| {
+        active.with_resident_ops(|residents| {
             let (flags, tracer) = process_trace_pair(residents, pid);
             if flags & TRACE_PROCS != 0
                 && let Some(tracer) = tracer
@@ -927,8 +950,6 @@ impl BeamSlotDriver<'_> {
     fn flush_port_monitor_downs(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
         let downs = self.io.port_table.take_monitor_downs();
         if downs.is_empty() {
@@ -938,9 +959,7 @@ impl BeamSlotDriver<'_> {
         for down in downs {
             let observer = down.observer.clone();
             let msg = helpers::build_port_monitor_down_msg(down, &local_node, &self.env.atom_table);
-            with_active_resident_ops!(active, heap_scope, |residents| {
-                residents.send(&observer, msg)
-            });
+            active.with_resident_ops(|residents| residents.send(&observer, msg));
             if active
                 .with_process(&observer, dreamvm_process::Process::wake_eligible)
                 .unwrap_or(false)
@@ -1006,9 +1025,8 @@ impl BeamSlotDriver<'_> {
         self.env.request_global_halt(code, kind)
     }
 
-    fn register_module_mirror(&mut self, activated: Arc<ActivatedExecutionModule>) {
-        let module = activated.module();
-        let module_name = module.module_name().as_str();
+    fn register_module_mirror(&mut self, module: Arc<DreamModule>) {
+        let module_name = module.name.atom().as_str();
         match self
             .env
             .native_imports
@@ -1018,12 +1036,7 @@ impl BeamSlotDriver<'_> {
                     .exports
                     .iter()
                     .any(|(export, export_arity)| {
-                        module
-                            .atom(*export)
-                            .expect("an export belongs to its module atom image")
-                            .as_str()
-                            == function
-                            && *export_arity == arity
+                        export.atom().as_str() == function && *export_arity == arity
                     })
                 {
                     dreamvm_nif::imports::ImportTargetStatus::Ok
@@ -1049,11 +1062,15 @@ impl BeamSlotDriver<'_> {
                         "loaded module breaks native imports"
                     );
                 }
-                let publication = self.env.modules.register(activated, false);
-                if let Err(error) = publication {
-                    tracing::error!(error = %error, "foreign module mirror rejected");
-                    return;
-                }
+                self.env
+                    .modules
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .register(module);
+                self.env
+                    .module_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.env.code_load_epoch.bump();
             }
             Err(error) => {
                 tracing::error!(error = %error, "module rejected by strict native import validation");
@@ -1062,7 +1079,20 @@ impl BeamSlotDriver<'_> {
     }
 
     fn unregister_module(&mut self, module: &AtomIndex) {
-        self.env.modules.remove(module);
+        let mut modules = self
+            .env
+            .modules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = modules.contains(module);
+        modules.remove(module);
+        drop(modules);
+        if changed {
+            self.env
+                .module_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.env.code_load_epoch.bump();
+        }
     }
 }
 
@@ -1123,13 +1153,11 @@ impl Scheduler {
             crashdump: _,
             code_service,
             code_operations: _,
-            on_load_terminal_effects,
-            process_capacity_notifies: _,
-            process_capacity_notified_epoch: _,
             id,
             logical_slot_clock: _,
             wakeups_scratch,
             signal_wakeups_scratch,
+            loaded_modules_scratch,
             deleted_modules_scratch,
             sched_profile_active,
             #[cfg(debug_assertions)]
@@ -1147,6 +1175,8 @@ impl Scheduler {
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                _term_domain_lease: _,
             _identity_runtime_owner: _,
         } = self;
         (
@@ -1156,10 +1186,10 @@ impl Scheduler {
                 slot_context_cache,
                 io,
                 code_service,
-                on_load_terminal_effects,
                 id: *id,
                 wakeups_scratch,
                 signal_wakeups_scratch,
+                loaded_modules_scratch,
                 deleted_modules_scratch,
                 sched_profile_active,
                 #[cfg(feature = "test-observability")]
@@ -1413,12 +1443,7 @@ impl Scheduler {
     /// # Panics
     ///
     /// Panics when direct entry resolution or capacity preparation fails.
-    pub fn spawn(
-        &mut self,
-        module: Arc<ActivatedExecutionModule>,
-        entry: EntryPoint,
-        opts: SpawnOpts,
-    ) -> DreamPid {
+    pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> DreamPid {
         self.try_spawn(module, entry, opts)
             .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
     }
@@ -1428,11 +1453,7 @@ impl Scheduler {
     /// Boot-only process observations are installed on the private process
     /// candidate before joined liveness or run-queue membership becomes
     /// visible.
-    pub(crate) fn spawn_boot_driver(
-        &mut self,
-        module: Arc<ActivatedExecutionModule>,
-        entry: EntryPoint,
-    ) -> DreamPid {
+    pub(crate) fn spawn_boot_driver(&mut self, module: DreamModule, entry: EntryPoint) -> DreamPid {
         let preparation =
             BootDriverPreparation::snapshot(&self.env.atom_table, &self.kernel.services);
         let scheduler_count = self.scheduler_count() as usize;
@@ -1440,7 +1461,7 @@ impl Scheduler {
             &mut self.kernel,
             &self.env.migration_override,
             scheduler_count,
-            module,
+            Arc::new(module),
             entry,
             SpawnOpts::default(),
         )
@@ -1470,18 +1491,19 @@ impl Scheduler {
     /// invalid or exact admission capacity cannot be retained.
     pub fn try_spawn(
         &mut self,
-        module: Arc<ActivatedExecutionModule>,
+        module: DreamModule,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> Result<DreamPid, DirectSpawnError> {
-        self.try_spawn_module_arc(module, entry, opts)
+        self.try_spawn_module_arc(Arc::new(module), entry, opts)
     }
 
-    /// Spawn a new process against an activated execution owner.
+    /// Spawn a new process against an already-`Arc`'d module.
     ///
-    /// Cross-module callers resolve this owner from `env.modules`, so process
-    /// admission retains the exact VM-qualified generation without copying its
-    /// instruction stream. [`Self::spawn`] delegates to the same fallible core.
+    /// The shared body of [`Self::spawn`]: a caller holding `Arc<DreamModule>`
+    /// (a cross-module spawn resolved from `env.modules`, or the file-device
+    /// get_until applier) reuses the instruction stream rather than deep-copying
+    /// it. [`Self::spawn`] is the by-value entry that wraps once and delegates.
     ///
     /// An embedder that keeps its own module store, such as `dreamvm::Vm`,
     /// spawns through this entry so starting a process does not copy every
@@ -1496,7 +1518,7 @@ impl Scheduler {
     /// Panics when direct entry resolution or capacity preparation fails.
     pub fn spawn_module_arc(
         &mut self,
-        module: Arc<ActivatedExecutionModule>,
+        module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> DreamPid {
@@ -1512,7 +1534,7 @@ impl Scheduler {
     /// the entry is invalid or any exact typed capacity reservation fails.
     pub fn try_spawn_module_arc(
         &mut self,
-        module: Arc<ActivatedExecutionModule>,
+        module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> Result<DreamPid, DirectSpawnError> {
@@ -1537,7 +1559,7 @@ impl Scheduler {
 
     pub(crate) fn spawn_beam_fiber_entry(
         &mut self,
-        module: Arc<ActivatedExecutionModule>,
+        module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> DreamPid {
@@ -1557,228 +1579,24 @@ impl Scheduler {
             .expect("fiber direct admission publishes its retained seat")
     }
 
-    /// Prepare and publish one hidden ordinary-process on-load coordinator.
-    ///
-    /// The scalar module state and typed destination are installed on the
-    /// private task before joined liveness or run-queue membership publishes.
-    pub(crate) fn try_spawn_on_load_coordinator(
-        &mut self,
-        module: erly_symbols::Atom,
-        destination: OnLoadCoordinatorDestination,
-    ) -> Result<DreamPid, DirectSpawnError> {
-        self.try_spawn_on_load_coordinator_entry(module, destination)
-    }
-
-    /// Admit the sole purge-only recovery entry from a retained terminal
-    /// effect. It never calls the module hook again.
-    fn try_spawn_failed_on_load_coordinator(
-        &mut self,
-        effect: OnLoadCoordinatorTerminalEffect,
-    ) -> Result<DreamPid, OnLoadCoordinatorTerminalEffect> {
-        let owner = self
-            .env
-            .on_load_coordinator_module()
-            .expect("VM construction installs the hidden on-load coordinator");
-        let run = self
-            .env
-            .atom_table
-            .intern(crate::on_load::COORDINATOR_RECOVER)
-            .expect("coordinator construction interns its fixed entry atom");
-        let scheduler_count = self.scheduler_count() as usize;
-        let mut reserved = match Self::reserve_direct_beam_process(
-            &mut self.kernel,
-            &self.env.migration_override,
-            scheduler_count,
-            owner,
-            EntryPoint {
-                function: run,
-                args: vec![Term::atom(effect.module.clone())],
-            },
-            SpawnOpts::default(),
-        ) {
-            Ok(reserved) => reserved,
-            Err(_) => return Err(effect),
-        };
-        let OnLoadCoordinatorTerminalEffect {
-            destination,
-            module,
-            phase: _,
-            outcome: _,
-            retry_after_capacity_epoch: _,
-        } = effect;
-        reserved
-            .task
-            .interp
-            .install_failed_on_load_coordinator(module);
-        reserved.task.on_load_destination = Some(destination);
-        Ok(reserved
-            .publish(&mut self.kernel)
-            .expect("capacity-complete on-load recovery publication"))
-    }
-
-    fn try_spawn_on_load_coordinator_entry(
-        &mut self,
-        module: erly_symbols::Atom,
-        destination: OnLoadCoordinatorDestination,
-    ) -> Result<DreamPid, DirectSpawnError> {
-        let owner = self
-            .env
-            .on_load_coordinator_module()
-            .expect("VM construction installs the hidden on-load coordinator");
-        let run = self
-            .env
-            .atom_table
-            .intern(crate::on_load::COORDINATOR_RUN)
-            .expect("coordinator construction interns its fixed entry atom");
-        let scheduler_count = self.scheduler_count() as usize;
-        let mut reserved = Self::reserve_direct_beam_process(
-            &mut self.kernel,
-            &self.env.migration_override,
-            scheduler_count,
-            owner,
-            EntryPoint {
-                function: run,
-                args: vec![Term::atom(module.clone())],
-            },
-            SpawnOpts::default(),
-        )?;
-        reserved.task.interp.install_on_load_coordinator(module);
-        reserved.task.on_load_destination = Some(destination);
-        reserved.publish(&mut self.kernel)
-    }
-
-    fn drive_on_load_terminal_effects(&mut self) {
-        let attempts = self.on_load_terminal_effects.len();
-        for _ in 0..attempts {
-            let Some(mut effect) = self.on_load_terminal_effects.pop_front() else {
-                break;
-            };
-            if effect
-                .retry_after_capacity_epoch
-                .is_some_and(|epoch| epoch == self.kernel.state().process_capacity_epoch())
-            {
-                self.on_load_terminal_effects.push_back(effect);
-                continue;
-            }
-            effect.retry_after_capacity_epoch = None;
-            match effect.action() {
-                OnLoadCoordinatorTerminalAction::Settle => {
-                    self.settle_on_load_terminal_effect(effect);
-                }
-                OnLoadCoordinatorTerminalAction::MarkFailedThenRecover => {
-                    let failed = self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mark_pending_on_load_failed(&effect.module)
-                        .is_ok();
-                    if !failed {
-                        effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal;
-                        self.settle_on_load_terminal_effect(effect);
-                        continue;
-                    }
-                    effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed;
-                    effect.outcome = OnLoadCoordinatorTerminalOutcome::Terminated;
-                    self.admit_failed_on_load_recovery(effect);
-                }
-                OnLoadCoordinatorTerminalAction::RecoverFailedPurge => {
-                    self.admit_failed_on_load_recovery(effect)
-                }
-            }
-        }
-    }
-
-    pub(super) fn has_runnable_on_load_terminal_effect(&self) -> bool {
-        let current_epoch = self.kernel.state().process_capacity_epoch();
-        self.on_load_terminal_effects.iter().any(|effect| {
-            effect
-                .retry_after_capacity_epoch
-                .is_none_or(|epoch| epoch != current_epoch)
-        })
-    }
-
-    fn has_pending_on_load_terminal_effect(&self) -> bool {
-        !self.on_load_terminal_effects.is_empty()
-    }
-
-    fn admit_failed_on_load_recovery(&mut self, mut effect: OnLoadCoordinatorTerminalEffect) {
-        if self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_closed()
-        {
-            effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal;
-            self.settle_on_load_terminal_effect(effect);
-            return;
-        }
-        let observed_epoch = self.kernel.state().process_capacity_epoch();
-        if let Err(mut effect) = self.try_spawn_failed_on_load_coordinator(effect) {
-            effect.retry_after_capacity_epoch = Some(observed_epoch);
-            self.on_load_terminal_effects.push_back(effect);
-        }
-    }
-
-    pub(super) fn process_capacity_release_wake_guard(&self) -> ProcessCapacityReleaseWakeGuard {
-        ProcessCapacityReleaseWakeGuard {
-            directory: self.kernel.state().pid_directory_handle(),
-            observed_epoch: self.kernel.state().process_capacity_epoch(),
-            notified_epoch: Arc::clone(&self.process_capacity_notified_epoch),
-            notifies: Arc::clone(&self.process_capacity_notifies),
-        }
-    }
-
-    pub(super) fn notify_process_capacity_epoch(&self) {
-        fan_out_process_capacity_epoch(
-            self.kernel.state().process_capacity_epoch(),
-            &self.process_capacity_notified_epoch,
-            &self.process_capacity_notifies,
-        );
-    }
-
-    pub(super) fn settle_on_load_terminal_effect(
-        &mut self,
-        effect: OnLoadCoordinatorTerminalEffect,
-    ) {
-        match effect.destination {
-            destination @ OnLoadCoordinatorDestination::CodeService { .. } => {
-                self.finish_on_load_coordinator(destination, effect.module, effect.phase);
-            }
-            OnLoadCoordinatorDestination::Autoload { module, intent } => {
-                self.finish_autoload_coordinator(module, intent, effect.phase);
-            }
-        }
-    }
-
     fn reserve_direct_beam_process<'placement>(
         kernel: &mut crate::ProcessKernel,
         placement_directory: &'placement dreamvm_resources::cross_sched::MigrationOverride,
         scheduler_count: usize,
-        module: Arc<ActivatedExecutionModule>,
+        module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> Result<ReservedBeamProcess<'placement>, DirectSpawnError> {
-        if !module.belongs_to_vm(kernel.state().identity_domain()) {
-            return Err(DirectSpawnError::ForeignModule {
-                module: module.module().module_name().clone(),
-            });
-        }
         let EntryPoint { function, args } = entry;
         let arity = u32::try_from(args.len())
             .map_err(|_| DirectSpawnError::ArityOverflow { arity: args.len() })?;
-        let entry_ip = module
-            .module()
-            .resolve_function(function.atom(), arity)
-            .ok_or_else(|| DirectSpawnError::UndefinedFunction {
-                module: module
-                    .atom(module.module().name)
-                    .expect("an activated module retains its destination name")
-                    .clone(),
+        let entry_ip = module.resolve_function(&function, arity).ok_or_else(|| {
+            DirectSpawnError::UndefinedFunction {
+                module: module.name.clone(),
                 function: function.clone(),
                 arity,
-            })?;
+            }
+        })?;
 
         let identity_domain = kernel.state().identity_domain().clone();
         let admission_home = kernel.state().cross_sched_home();
@@ -1937,15 +1755,6 @@ impl Scheduler {
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn finish_empty_run_queue(&mut self) -> Option<RunResult> {
         self.drain_spawn_intents();
-        // A release can race the slot-entry recovery attempt. Re-read the
-        // shared scalar epoch before reporting an empty run queue; if it
-        // changed, consume that one retry opportunity now. An unchanged epoch
-        // leaves the effect retained and lets the ordinary scheduler notifier
-        // park path wait for the next exact release poke.
-        if self.has_runnable_on_load_terminal_effect() {
-            self.drive_on_load_terminal_effects();
-            return None;
-        }
         Self::profile_scheduler_idle_edge(
             &mut self.kernel,
             &self.env,
@@ -1973,23 +1782,11 @@ impl Scheduler {
         if let Some(drain) = self.io.halt_drain.take() {
             return Some(RunResult::HaltRequested(drain.code));
         }
-        if self.has_pending_on_load_terminal_effect() {
-            let epoch = self.kernel.state().process_capacity_epoch();
-            debug_assert!(
-                self.on_load_terminal_effects
-                    .iter()
-                    .all(|effect| { effect.retry_after_capacity_epoch == Some(epoch) })
-            );
-            return Some(RunResult::ProcessCapacityWait(crate::ProcessCapacityWait {
-                epoch,
-            }));
-        }
         Some(RunResult::Drained)
     }
 
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
-        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         let _vm_global_guard = if !outer_drive_loop {
             Some(self.install_vm_globals())
         } else {
@@ -2155,7 +1952,6 @@ impl Scheduler {
                 // Registries are set once before the loop by VmGlobalGuard.
                 self.enforce_fiber_pending_work_limits();
                 self.resume_completed_traps();
-                self.drive_on_load_terminal_effects();
 
                 if self
                     .env
@@ -2269,7 +2065,10 @@ impl Scheduler {
                         .record(dreamvm_bif_erlang::msacc::MsaccState::Aux, aux_ns);
                 }
                 if let Some(reason) = self.io.pending_node_termination.take() {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     return RunResult::NodeTerminated(reason.into_term());
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return RunResult::NodeTerminated(reason);
                 }
             }
 
@@ -2303,11 +2102,7 @@ impl Scheduler {
             let (kernel, mut slot) = self.split_beam_slot_driver();
             let driven = kernel.drive_next_beam(|scope| {
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let (
-                    task,
-                    mut heap_scope,
-                    mut active_kernel,
-                ) = scope.into_parts();
+                let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let (task, mut active_kernel) = scope.into_parts();
                 let erl_pid = active_kernel.process().pid.clone();
@@ -2406,55 +2201,60 @@ impl Scheduler {
                     "signal-queue hard cap (max_signal_queue_len) breached; terminating \
                      process with {{signal_queue_overflow, N}}"
                 );
-                let overflow_atom = slot
-                    .env
-                    .atom_table
-                    .intern("signal_queue_overflow")
-                    .expect("atom table cap");
-                let reason = Term::tuple(vec![
-                    Term::atom_indexed(overflow_atom),
-                    Term::int(i64::from(
-                        sig_limit.expect("positive cap has a checked limit"),
-                    )),
-                ]);
-                if let Some(effect) = task.take_on_load_terminal_effect(
-                    OnLoadCoordinatorTerminalOutcome::Terminated,
-                ) {
-                    slot.on_load_terminal_effects.push_back(effect);
-                }
-                slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
-                with_active_driver!(
-                    slot,
-                    cleanup_owned_ets_tables,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let reason = {
+                    let overflow_atom = slot
+                        .env
+                        .atom_table
+                        .intern("signal_queue_overflow")
+                        .expect("atom table cap");
+                    Some(Term::tuple(vec![
+                        Term::atom_indexed(overflow_atom),
+                        Term::int(i64::from(
+                            sig_limit.expect("positive cap has a checked limit"),
+                        )),
+                    ]))
+                };
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let reason = slot.build_pending_work_overflow_reason(
                     &mut active_kernel,
+                    task,
                     &mut heap_scope,
-                    &erl_pid,
+                    erly_symbols::Atom::from_utf8(b"signal_queue_overflow")
+                        .expect("static atom is valid UTF-8"),
+                    i64::from(sig_limit.expect("positive cap has a checked limit")),
                 );
-                slot.cleanup_owned_resources(&erl_pid);
-                let node_down = slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason);
-                with_active_driver!(
-                    slot,
-                    emit_exit_trace,
-                    &mut active_kernel,
-                    &mut heap_scope,
-                    &erl_pid,
-                    reason.clone(),
-                );
-                if active_kernel
-                    .exit(ExitReason::Abnormal(reason.clone()))
-                    .expect("active BEAM terminal prevalidation must match its exact lease")
-                    == crate::process_kernel::ResidentTerminalSelection::Deferred
-                {
-                    finish_slot!(RunResult::Waiting(erl_pid));
+                if let Some(reason) = reason {
+                    slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                    slot.cleanup_owned_resources(&erl_pid);
+                    let node_down = slot.apply_application_controller_exit_policy(
+                        &active_kernel,
+                        &erl_pid,
+                        &reason,
+                    );
+                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
+                    if active_kernel
+                        .exit(ExitReason::Abnormal(reason.clone()))
+                        .expect("active BEAM terminal prevalidation must match its exact lease")
+                        == crate::process_kernel::ResidentTerminalSelection::Deferred
+                    {
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    if let Some(node_reason) = node_down {
+                        finish_slot!(RunResult::NodeTerminated(node_reason));
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    let result = Term::from(0i64);
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let result = OwnedTerm::portable_small(0)
+                        .expect("zero belongs to the portable small domain");
+                    finish_slot!(RunResult::Exited(
+                        erl_pid,
+                        ExitReason::Abnormal(reason),
+                        result,
+                    ));
                 }
-                if let Some(node_reason) = node_down {
-                    finish_slot!(RunResult::NodeTerminated(node_reason));
-                }
-                finish_slot!(RunResult::Exited(
-                    erl_pid,
-                    ExitReason::Abnormal(reason),
-                    Term::from(0i64),
-                ));
             }
 
             // The trace-flag and save-calls caches were synced in the entry
@@ -2477,15 +2277,15 @@ impl Scheduler {
             // If the slot-boundary shape moves, keep these two emit points at
             // the true schedule-in and schedule-out edges.
             let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
-                with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
-                    sched_trace_hook(residents, &erl_pid, task.module.module(), task.interp.ip)
+                active_kernel.with_resident_ops(|residents| {
+                    sched_trace_hook(residents, &erl_pid, &task.module, task.interp.ip)
                 })
             } else {
                 None
             };
             if let Some((tracer, exiting, mfa)) = sched_hook {
                 let what = if exiting { "in_exiting" } else { "in" };
-                with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                active_kernel.with_resident_ops(|residents| {
                     dreamvm_bif_erlang::trace::emit_sched_event(
                         residents, &erl_pid, &tracer, what, mfa,
                     );
@@ -2526,10 +2326,10 @@ impl Scheduler {
                 let module = task
                     .interp
                     .current_dispatch_module()
-                    .unwrap_or_else(|| task.module.module());
+                    .unwrap_or(&task.module);
                 let where_term = mfa_term_at_ip(module, task.interp.ip, &slot.env.atom_table);
                 let vm_registries = &slot.env.vm_registries;
-                with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                active_kernel.with_resident_ops(|residents| {
                     dreamvm_bif_erlang::system_profile::emit_runnable_proc(
                         vm_registries,
                         residents,
@@ -2545,12 +2345,7 @@ impl Scheduler {
             // (OTP `sched_active`, `erl_process.c:2946`) -- a scheduler running many
             // back-to-back slots stays active and emits nothing until it next parks.
             // The paired `inactive` fires at the Drained park above.
-            with_active_driver!(
-                slot,
-                profile_scheduler_busy_edge,
-                &mut active_kernel,
-                &mut heap_scope,
-            );
+            slot.profile_scheduler_busy_edge(&mut active_kernel);
 
             // Install the running process's young cons Region as this scheduler
             // thread's current arena. Every Term::cons built during the slot then
@@ -2578,12 +2373,27 @@ impl Scheduler {
                 }
                 arena_guard
             };
-            #[cfg(not(feature = "unsafe-arena"))]
+            #[cfg(all(
+                not(feature = "unsafe-arena"),
+                not(feature = "term-heap-kernel-migration")
+            ))]
             let _alloc_pressure_guard = {
                 let proc = active_kernel.process();
                 dreamvm_gc::arm_alloc_pressure_cap(
                     proc.heap.young_limit(),
                     proc.heap.young_len(),
+                );
+                SnapshotAllocPressureGuard
+            };
+            #[cfg(all(
+                not(feature = "unsafe-arena"),
+                feature = "term-heap-kernel-migration"
+            ))]
+            let _alloc_pressure_guard = {
+                let observation = heap_scope.observation();
+                dreamvm_gc::arm_alloc_pressure_cap(
+                    observation.young_limit,
+                    observation.young_len,
                 );
                 SnapshotAllocPressureGuard
             };
@@ -2607,10 +2417,13 @@ impl Scheduler {
             // owner-aware process-exit calls below.
             #[cfg(feature = "term-heap-kernel-migration")]
             let mut operand_materialization_elapsed = std::time::Duration::ZERO;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let mut owned_return_value = None;
             let (
                 result,
                 mut wakeups,
                 mut signal_wakeups,
+                mut loaded_modules,
                 mut deleted_modules,
                 slot_elapsed,
             ) = loop {
@@ -2618,16 +2431,15 @@ impl Scheduler {
                     iteration_result,
                     iteration_wakeups,
                     iteration_signal_wakeups,
+                    iteration_loaded_modules,
                     iteration_deleted_modules,
                     iteration_elapsed,
                 ) = {
-                // Snapshot the read-mostly slot context handles.
+                // Snapshot the read-mostly slot context handles. The cache refreshes
+                // only when a generation changed; unchanged compute slots avoid the
+                // module/init-args read locks entirely.
                 let init_args_arc = slot.slot_context_cache.init_args(slot.env);
-                let current_dispatch = slot
-                    .slot_context_cache
-                    .acquire_current_dispatch_snapshot(slot.env);
-                let _module_generation = current_dispatch.generation;
-                let module_table = current_dispatch.dispatch;
+                let module_table = slot.slot_context_cache.module_table(slot.env);
                 // Snapshot the runtime scheduler count for this slot's
                 // `system_info` replies (Relaxed: set once at boot, never races a
                 // reader). Bound before `proc_ctx` so the `&mut slot.io`/`&mut
@@ -2664,7 +2476,6 @@ impl Scheduler {
                         key: &current_pid_key,
                     }),
                     process_bif_table: &slot.env.bifs.process_bif_table,
-                    native_entry_lookup: Some(slot.env.as_ref()),
                     atom_table: &slot.env.atom_table,
                     prepared_code: Arc::clone(&slot.env.vm_registries.prepared_code),
                     code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
@@ -2680,7 +2491,8 @@ impl Scheduler {
                     ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
                     ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
                     ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
-                    // Dispatch and generation came from one registry snapshot.
+                    // Dispatch snapshot for this slot. Refreshed from the module
+                    // registry only when code loading/purge bumped the generation.
                     module_table: Some(module_table),
                     code_server: Some(Arc::clone(&slot.env.code_server)),
                     code_path: Some(Arc::clone(&slot.env.code_path)),
@@ -2695,6 +2507,7 @@ impl Scheduler {
                     code_service_observation: Some(Arc::clone(&slot.env.code_service_observation)),
                     #[cfg(not(feature = "test-observability"))]
                     code_service_observation: None,
+                    loaded_modules: std::mem::take(slot.loaded_modules_scratch),
                     deleted_modules: std::mem::take(slot.deleted_modules_scratch),
                     init_args: Some(init_args_arc),
                     init_started_gate: Arc::clone(&slot.env.init_started_gate),
@@ -2775,7 +2588,7 @@ impl Scheduler {
                 }
                 let outcome = Dispatcher::new(
                     &mut task.interp,
-                    task.module.module(),
+                    task.module.as_ref(),
                     &slot.env.bifs.bif_table,
                     Some(&mut proc_ctx),
                 )
@@ -2786,20 +2599,66 @@ impl Scheduler {
                 let slot_elapsed = slot_start.map(|start| start.elapsed());
                 let wakeups = proc_ctx.wakeups;
                 let signal_wakeups = proc_ctx.signal_wakeups;
+                // Drain any modules that the `code:ensure_loaded` / `code:load_file`
+                // intercepts loaded this slot. The intercepts already spliced
+                // them into `proc_ctx.module_table` (the slot's eager snapshot);
+                // here we mirror those loads into `Scheduler::module_table` so
+                // the *next* slot's `ProcessBifCtx` is cloned from a table that
+                // already has them. Without this drain, every cross-slot
+                // first-touch of a freshly-loaded module misses, triggers an
+                // auto-load roundtrip, and the auto-load hook converges -- the
+                // observable behaviour is the same but with an extra round
+                // through `error_handler:undefined_function/3`.
+                let loaded_modules = std::mem::take(&mut proc_ctx.loaded_modules);
                 let deleted_modules = std::mem::take(&mut proc_ctx.deleted_modules);
-                    (
-                        outcome,
-                        wakeups,
-                        signal_wakeups,
-                        deleted_modules,
-                        slot_elapsed,
-                    )
+                (
+                    outcome,
+                    wakeups,
+                    signal_wakeups,
+                    loaded_modules,
+                    deleted_modules,
+                    slot_elapsed,
+                )
                 };
                 #[cfg(feature = "term-heap-kernel-migration")]
                 match iteration_result {
+                    Ok(return_value) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.detach_running_owned_term(
+                            task,
+                            &mut heap_scope,
+                            return_value,
+                        ) {
+                            Ok(detached) => {
+                                owned_return_value = Some(detached);
+                                break (
+                                    Ok(return_value),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.loaded_modules_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     Err(InterpError::OperandMaterializationRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
                         *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -2815,9 +2674,9 @@ impl Scheduler {
                                     Err(InterpError::OperandMaterializationFailed(failure)),
                                     std::mem::take(slot.wakeups_scratch),
                                     std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.loaded_modules_scratch),
                                     std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed
-                                        .map(|_| operand_materialization_elapsed),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
                         }
@@ -2848,11 +2707,130 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::PutRecordMaterializationRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_put_record_materialization(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(InterpError::ModuleInfoMaterializationRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_module_info_materialization(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(InterpError::ResidentExceptionMaterializationRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_resident_exception_materialization(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_resident_exception_unwind(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            Ok(dreamvm_interp::ResidentExceptionUnwindDisposition::Caught) => {
+                                continue;
+                            }
+                            Ok(dreamvm_interp::ResidentExceptionUnwindDisposition::Uncaught(
+                                terminal,
+                            )) => {
+                                break (
+                                    Err(InterpError::ResidentExceptionUncaughtReady { terminal }),
+                                    iteration_wakeups,
+                                    iteration_signal_wakeups,
+                                    iteration_loaded_modules,
+                                    iteration_deleted_modules,
+                                    iteration_elapsed.map(|elapsed| {
+                                        operand_materialization_elapsed + elapsed
+                                    }),
+                                );
+                            }
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(InterpError::ResidentExceptionReady) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        continue;
+                    }
                     other => {
                         break (
                             other,
                             iteration_wakeups,
                             iteration_signal_wakeups,
+                            iteration_loaded_modules,
                             iteration_deleted_modules,
                             iteration_elapsed
                                 .map(|elapsed| operand_materialization_elapsed + elapsed),
@@ -2864,6 +2842,7 @@ impl Scheduler {
                     iteration_result,
                     iteration_wakeups,
                     iteration_signal_wakeups,
+                    iteration_loaded_modules,
                     iteration_deleted_modules,
                     iteration_elapsed,
                 );
@@ -2884,9 +2863,27 @@ impl Scheduler {
                     })
                     .unwrap_or_else(|| atom_undefined_from_table(&slot.env.atom_table))
             });
-            for name in deleted_modules.drain(..) {
-                slot.unregister_module(&name);
+            // A module reloaded THIS slot wins over a delete this slot, so register
+            // the loads first, then remove only the deleted modules that were not
+            // reloaded. This keeps a same-slot `code:delete(M)` + auto-reload (the
+            // deleted module re-loaded on a follow-up call in the same slot) correct
+            // -- M ends up present. The reloaded-name set is built only when a delete
+            // actually happened this slot (rare); the common no-delete slot skips it.
+            let reloaded: std::collections::HashSet<dreamvm_term::AtomIndex> =
+                if deleted_modules.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    loaded_modules.iter().map(|dm| dm.name.clone()).collect()
+                };
+            for dm in loaded_modules.drain(..) {
+                slot.register_module_mirror(dm);
             }
+            for name in deleted_modules.drain(..) {
+                if !reloaded.contains(&name) {
+                    slot.unregister_module(&name);
+                }
+            }
+            *slot.loaded_modules_scratch = loaded_modules;
             *slot.deleted_modules_scratch = deleted_modules;
 
             // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
@@ -2943,12 +2940,12 @@ impl Scheduler {
             // the loop changes.
             if let Some(module) = post_sched_trace_module.as_ref()
                 && let Some((tracer, exiting, mfa)) =
-                    with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
-                        sched_trace_hook(residents, &erl_pid, module.module(), post_slot_ip)
+                    active_kernel.with_resident_ops(|residents| {
+                        sched_trace_hook(residents, &erl_pid, module, post_slot_ip)
                     })
             {
                 let what = if exiting { "out_exiting" } else { "out" };
-                with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                active_kernel.with_resident_ops(|residents| {
                     dreamvm_bif_erlang::trace::emit_sched_event(
                         residents, &erl_pid, &tracer, what, mfa,
                     );
@@ -2997,10 +2994,10 @@ impl Scheduler {
                     let module = task
                         .interp
                         .current_dispatch_module()
-                        .unwrap_or_else(|| task.module.module());
+                        .unwrap_or(&task.module);
                     let where_term = mfa_term_at_ip(module, task.interp.ip, &slot.env.atom_table);
                     let vm_registries = &slot.env.vm_registries;
-                    with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                    active_kernel.with_resident_ops(|residents| {
                         dreamvm_bif_erlang::system_profile::emit_runnable_proc(
                             vm_registries,
                             residents,
@@ -3120,11 +3117,7 @@ impl Scheduler {
                         mon_pid_clone
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
-                        with_active_resident_ops!(
-                            active_kernel,
-                            &mut heap_scope,
-                            |residents| residents.send(&mon_pid_clone, msg)
-                        );
+                        active_kernel.with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
                         // Wake the monitor process if it was parked on receive.
                         if active_kernel
                             .with_process(&mon_pid_clone, |p| p.wake_eligible())
@@ -3180,11 +3173,7 @@ impl Scheduler {
                         })
                 {
                     let mon_pid_clone = mon_pid.clone();
-                    with_active_resident_ops!(
-                        active_kernel,
-                        &mut heap_scope,
-                        |residents| residents.send(&mon_pid_clone, msg)
-                    );
+                    active_kernel.with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
                     // Wake the monitor process if it was parked on receive.
                     if active_kernel
                         .with_process(&mon_pid_clone, |p| p.wake_eligible())
@@ -3237,11 +3226,7 @@ impl Scheduler {
                                 false,
                                 &slot.env.atom_table,
                             );
-                            with_active_resident_ops!(
-                                active_kernel,
-                                &mut heap_scope,
-                                |residents| residents.send(&mon_pid, msg)
-                            );
+                            active_kernel.with_resident_ops(|residents| residents.send(&mon_pid, msg));
                         }
                         // Wake the monitor process if it was parked on receive.
                         if active_kernel
@@ -3263,12 +3248,7 @@ impl Scheduler {
             // its own monitored port and then blocks on `receive` from parking
             // without its DOWN. Owner exit is queued after this point and is
             // picked up by the entry flush.
-            with_active_driver!(
-                slot,
-                flush_port_monitor_downs,
-                &mut active_kernel,
-                &mut heap_scope,
-            );
+            slot.flush_port_monitor_downs(&mut active_kernel);
 
             // Enforce the optional mailbox cap at the same boundary as the
             // `long_message_queue` monitor check above. Zero disables the cap.
@@ -3296,53 +3276,58 @@ impl Scheduler {
                     "mailbox hard cap (max_message_queue_len) breached; terminating \
                      process with {{message_queue_overflow, N}}"
                 );
-                let overflow_atom = slot
-                    .env
-                    .atom_table
-                    .intern("message_queue_overflow")
-                    .expect("atom table cap");
-                let reason = Term::tuple(vec![
-                    Term::atom_indexed(overflow_atom),
-                    Term::int(i64::from(limit.expect("positive cap has a checked limit"))),
-                ]);
-                if let Some(effect) = task.take_on_load_terminal_effect(
-                    OnLoadCoordinatorTerminalOutcome::Terminated,
-                ) {
-                    slot.on_load_terminal_effects.push_back(effect);
-                }
-                slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
-                with_active_driver!(
-                    slot,
-                    cleanup_owned_ets_tables,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let reason = {
+                    let overflow_atom = slot
+                        .env
+                        .atom_table
+                        .intern("message_queue_overflow")
+                        .expect("atom table cap");
+                    Some(Term::tuple(vec![
+                        Term::atom_indexed(overflow_atom),
+                        Term::int(i64::from(limit.expect("positive cap has a checked limit"))),
+                    ]))
+                };
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let reason = slot.build_pending_work_overflow_reason(
                     &mut active_kernel,
+                    task,
                     &mut heap_scope,
-                    &erl_pid,
+                    erly_symbols::Atom::from_utf8(b"message_queue_overflow")
+                        .expect("static atom is valid UTF-8"),
+                    i64::from(limit.expect("positive cap has a checked limit")),
                 );
-                slot.cleanup_owned_resources(&erl_pid);
-                let node_down = slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason);
-                with_active_driver!(
-                    slot,
-                    emit_exit_trace,
-                    &mut active_kernel,
-                    &mut heap_scope,
-                    &erl_pid,
-                    reason.clone(),
-                );
-                if active_kernel
-                    .exit(ExitReason::Abnormal(reason.clone()))
-                    .expect("active BEAM terminal prevalidation must match its exact lease")
-                    == crate::process_kernel::ResidentTerminalSelection::Deferred
-                {
-                    finish_slot!(RunResult::Waiting(erl_pid));
+                if let Some(reason) = reason {
+                    slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                    slot.cleanup_owned_resources(&erl_pid);
+                    let node_down = slot.apply_application_controller_exit_policy(
+                        &active_kernel,
+                        &erl_pid,
+                        &reason,
+                    );
+                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
+                    if active_kernel
+                        .exit(ExitReason::Abnormal(reason.clone()))
+                        .expect("active BEAM terminal prevalidation must match its exact lease")
+                        == crate::process_kernel::ResidentTerminalSelection::Deferred
+                    {
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    if let Some(node_reason) = node_down {
+                        finish_slot!(RunResult::NodeTerminated(node_reason));
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    let result = Term::from(0i64);
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let result = OwnedTerm::portable_small(0)
+                        .expect("zero belongs to the portable small domain");
+                    finish_slot!(RunResult::Exited(
+                        erl_pid,
+                        ExitReason::Abnormal(reason),
+                        result,
+                    ));
                 }
-                if let Some(node_reason) = node_down {
-                    finish_slot!(RunResult::NodeTerminated(node_reason));
-                }
-                finish_slot!(RunResult::Exited(
-                    erl_pid,
-                    ExitReason::Abnormal(reason),
-                    Term::from(0i64),
-                ));
             }
 
             // Halt intercept: the slot may have set a halt request through
@@ -3413,23 +3398,11 @@ impl Scheduler {
             // scratch fields so steady-state slots retain their allocation. The
             // message count feeds wake classification; typed-signal wakes use the
             // same Store-owned membership authority.
-            with_active_driver!(
-                slot,
-                drain_slot_local_message_wakeups,
-                &mut active_kernel,
-                &mut heap_scope,
-                &mut wakeups,
-            );
+            slot.drain_slot_local_message_wakeups(&mut active_kernel, &mut wakeups);
             // Hand the drained (empty, capacity-preserved) buffer back to the
             // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
             *slot.wakeups_scratch = wakeups;
-            with_active_driver!(
-                slot,
-                drain_slot_local_signal_wakeups,
-                &mut active_kernel,
-                &mut heap_scope,
-                &mut signal_wakeups,
-            );
+            slot.drain_slot_local_signal_wakeups(&mut active_kernel, &mut signal_wakeups);
             *slot.signal_wakeups_scratch = signal_wakeups;
 
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
@@ -3710,7 +3683,7 @@ impl Scheduler {
                     // recorded; an explicit `erlang:garbage_collect/0,1` or a
                     // pure allocation-pressure trigger has none, so 0 -- the same
                     // value OTP reports for `erts_garbage_collect(p, 0, ...)`.
-                    with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                    active_kernel.with_resident_ops(|residents| {
                         emit_gc_event(
                             residents,
                             &erl_pid,
@@ -4176,16 +4149,12 @@ impl Scheduler {
                         request.request_id.into_term(),
                         Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
                     ]);
-                    let _ = with_active_resident_ops!(
-                        active_kernel,
-                        &mut heap_scope,
-                        |residents| residents.deliver_send(
-                            &erl_pid,
-                            &Term::pid(request.requester),
-                            &reply,
-                            true,
-                        )
-                    );
+                    let _ = active_kernel.with_resident_ops(|residents| residents.deliver_send(
+                        &erl_pid,
+                        &Term::pid(request.requester),
+                        &reply,
+                        true,
+                    ));
                 }
 
                 // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
@@ -4217,7 +4186,7 @@ impl Scheduler {
                         mon_pid_clone
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
-                        with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                        active_kernel.with_resident_ops(|residents| {
                             emit_gc_monitor_messages(
                                 residents,
                                 &erl_pid,
@@ -4273,7 +4242,7 @@ impl Scheduler {
                         heap_before_gc.saturating_add(gc_snapshot.gc_info.old_heap_size);
                     let live_after = after.heap_size.saturating_add(after.old_heap_size);
                     let reclaimed = live_before.saturating_sub(live_after);
-                    with_active_resident_ops!(active_kernel, &mut heap_scope, |residents| {
+                    active_kernel.with_resident_ops(|residents| {
                         emit_gc_event(
                             residents,
                             &erl_pid,
@@ -4347,36 +4316,22 @@ impl Scheduler {
             // monitors and EXIT signals to linked processes, so observers receive
             // the correct reason rather than never receiving anything.
             if max_heap_killed {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let killed_atom = Term::atom_indexed(
                     slot.env
                         .atom_table
                         .intern("killed")
                         .expect("atom table cap"),
                 );
-                if let Some(effect) = task.take_on_load_terminal_effect(
-                    OnLoadCoordinatorTerminalOutcome::Terminated,
-                ) {
-                    slot.on_load_terminal_effects.push_back(effect);
-                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let killed_atom =
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"));
                 slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &killed_atom);
-                with_active_driver!(
-                    slot,
-                    cleanup_owned_ets_tables,
-                    &mut active_kernel,
-                    &mut heap_scope,
-                    &erl_pid,
-                );
+                slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
                 slot.cleanup_owned_resources(&erl_pid);
                 let node_down =
                     slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &killed_atom);
-                with_active_driver!(
-                    slot,
-                    emit_exit_trace,
-                    &mut active_kernel,
-                    &mut heap_scope,
-                    &erl_pid,
-                    killed_atom.clone(),
-                );
+                slot.emit_exit_trace(&mut active_kernel, &erl_pid, killed_atom.clone());
                 if active_kernel
                     .exit(ExitReason::Abnormal(killed_atom.clone()))
                     .expect("active BEAM terminal prevalidation must match its exact lease")
@@ -4387,10 +4342,15 @@ impl Scheduler {
                 if let Some(reason) = node_down {
                     finish_slot!(RunResult::NodeTerminated(reason));
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let result = Term::from(0i64);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let result = OwnedTerm::portable_small(0)
+                    .expect("zero belongs to the portable small domain");
                 finish_slot!(RunResult::Exited(
                     erl_pid,
                     ExitReason::Abnormal(killed_atom),
-                    Term::from(0i64),
+                    result,
                 ));
             }
 
@@ -4401,54 +4361,44 @@ impl Scheduler {
                     // The return value escapes the dying process, but its
                     // cons cells are arena-resident in the heap `exit_process` drops
                     // below, so detach it into the off-heap form first.
-                    #[cfg(feature = "unsafe-arena")]
+                    #[cfg(all(
+                        feature = "unsafe-arena",
+                        not(feature = "term-heap-kernel-migration")
+                    ))]
                     let return_value = return_value.copy_into(&mut dreamvm_term::Arena::off_heap());
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let return_value = owned_return_value
+                        .take()
+                        .expect("a selected terminal detaches X0 before publication");
                     // KA-3 get_until trampoline: if this is a transient file-device
                     // applier, its return value IS the apply result (`{stop, R, Buf}`
                     // or a continuation). Deliver it to the device before the heap
                     // dies. A no-op for every other process.
-                    post_effect = if let Some(effect) = task.take_on_load_terminal_effect(
-                        OnLoadCoordinatorTerminalOutcome::Returned,
-                    ) {
-                        slot.on_load_terminal_effects.push_back(effect);
-                        PostBeamSlotEffect::None
-                    } else {
-                        PostBeamSlotEffect::ApplyResult {
-                            pid: erl_pid.clone(),
-                            result: return_value.clone(),
-                        }
+                    post_effect = PostBeamSlotEffect::ApplyResult {
+                        pid: erl_pid.clone(),
+                        result: return_value.clone(),
                     };
                     // Post-mortem #4: close ports owned by this process.
                     // OTP: `erts_do_exit_process` -> `erts_port_release` for each
                     // owned port. We close before `exit_process` so the port resources
                     // are freed before monitors/links see the death signal.
                     slot.close_owned_ports(&mut active_kernel, &erl_pid);
-                    with_active_driver!(
-                        slot,
-                        cleanup_owned_ets_tables,
-                        &mut active_kernel,
-                        &mut heap_scope,
-                        &erl_pid,
-                    );
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
                     slot.cleanup_owned_resources(&erl_pid);
                     // A master exiting `normal` only takes the node down for a
                     // `permanent` app; check before exit_process consumes the pid.
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let normal_atom = Term::atom_indexed(
                         slot.env
                             .atom_table
                             .intern("normal")
                             .expect("atom table cap"),
                     );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let normal_atom = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
                     let node_down =
                         slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &normal_atom);
-                    with_active_driver!(
-                        slot,
-                        emit_exit_trace,
-                        &mut active_kernel,
-                        &mut heap_scope,
-                        &erl_pid,
-                        normal_atom.clone(),
-                    );
+                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, normal_atom.clone());
                     if active_kernel
                         .exit(ExitReason::Normal)
                         .expect("active BEAM terminal prevalidation must match its exact lease")
@@ -4546,12 +4496,12 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Err(error @ InterpError::OperandMaterializationFailed(_)) => {
                     // The exact unpublished request was retired before this
-                    // result reached the scheduling boundary. Surface the typed
-                    // VM failure without disguising it as reduction fairness;
-                    // the unchanged Running status lets the withdrawn lease
-                    // restore the process for a clean caller-directed retry.
+                    // result reached the scheduling boundary. Keep the process
+                    // resident and surface the typed VM failure without
+                    // disguising it as reduction fairness.
                     RunResult::Exception(erl_pid, error)
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
                     RunResult::Exception(erl_pid, error)
                 }
@@ -4585,29 +4535,6 @@ impl Scheduler {
                     active_kernel.install_pending_trap(&erl_pid, future);
                     task.interp.ip = resume_ip;
                     RunResult::Waiting(erl_pid)
-                }
-                Err(InterpError::ModuleActivationPending { resume_ip }) => {
-                    // The interpreter retained the exact direct operation and
-                    // X0. Move only its reservation observation into the
-                    // ordinary trap slot, then replay the same instruction
-                    // when close or activation-claim completion wakes it.
-                    let future = task
-                        .interp
-                        .take_module_activation_retry_future()
-                        .expect("module activation park retains one retry receiver");
-                    slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                    if active_kernel.install_pending_trap(&erl_pid, future) {
-                        task.interp.ip = resume_ip;
-                        RunResult::Waiting(erl_pid)
-                    } else {
-                        // Publication did not take ownership. Retire the
-                        // operation/root sidecar as part of the typed failure.
-                        task.interp.cancel_module_activation_retry();
-                        RunResult::Exception(
-                            erl_pid,
-                            InterpError::ModuleActivationRetryInstallFailed,
-                        )
-                    }
                 }
                 Err(InterpError::AwaitingMailbox { resume_ip, spec }) => {
                     // A native body returned `NativeOutcome::AwaitMailbox`.
@@ -4657,15 +4584,67 @@ impl Scheduler {
                     // hibernate/0 retains the caller and implies one live `ok` X
                     // register; hibernate/3 has already discarded the complete
                     // caller and carries the target MFA arity.
-                    with_active_driver!(
-                        slot,
-                        hibernate_park,
-                        &mut active_kernel,
-                        &mut heap_scope,
-                        task,
-                        continuation,
-                    )
+                    slot.hibernate_park(&mut active_kernel, task, continuation)
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(InterpError::ResidentExceptionUncaughtReady { terminal }) => {
+                    let (
+                        class,
+                        _flags,
+                        value,
+                        stacktrace,
+                        caught_reason,
+                        exception_from,
+                    ) = terminal.into_parts();
+                    let exit_reason = ExitReason::from_owned_exit_term(caught_reason.clone());
+                    let log_if_undelivered = matches!(
+                        class,
+                        ExceptionClass::Error | ExceptionClass::Throw
+                    );
+                    let emulator_report = PendingEmulatorErrorReport::capture(
+                        active_kernel.process(),
+                        slot.env.vm_registries.system_flags.system_logger(),
+                    );
+                    post_effect = PostBeamSlotEffect::ApplyException {
+                        pid: erl_pid.clone(),
+                        class,
+                        reason: value.clone(),
+                        stacktrace,
+                        caught_reason: caught_reason.clone(),
+                        exception_from,
+                        log_if_undelivered,
+                        emulator_report,
+                    };
+                    slot.close_owned_ports_with_reason(
+                        &mut active_kernel,
+                        &erl_pid,
+                        &caught_reason,
+                    );
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                    slot.cleanup_owned_resources(&erl_pid);
+                    let node_down = slot.apply_application_controller_exit_policy(
+                        &active_kernel,
+                        &erl_pid,
+                        &caught_reason,
+                    );
+                    slot.emit_exit_trace(
+                        &mut active_kernel,
+                        &erl_pid,
+                        caught_reason.clone(),
+                    );
+                    if active_kernel
+                        .exit(exit_reason.clone())
+                        .expect("active BEAM terminal prevalidation must match its exact lease")
+                        == crate::process_kernel::ResidentTerminalSelection::Deferred
+                    {
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    if let Some(reason) = node_down {
+                        finish_slot!(RunResult::NodeTerminated(reason));
+                    }
+                    RunResult::Exited(erl_pid, exit_reason, value)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Err(InterpError::Exception(exc)) => {
                     // Uncaught-exception trace: surfaces class + reason + first
                     // stack frame. Enable with
@@ -4777,20 +4756,9 @@ impl Scheduler {
                         log_if_undelivered: exc.class == ExceptionClass::Error || promoted_to_error,
                         emulator_report,
                     };
-                    if let Some(effect) = task.take_on_load_terminal_effect(
-                        OnLoadCoordinatorTerminalOutcome::Terminated,
-                    ) {
-                        slot.on_load_terminal_effects.push_back(effect);
-                    }
                     // Post-mortem #4: close ports owned by this process.
                     slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason_term);
-                    with_active_driver!(
-                        slot,
-                        cleanup_owned_ets_tables,
-                        &mut active_kernel,
-                        &mut heap_scope,
-                        &erl_pid,
-                    );
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
                     slot.cleanup_owned_resources(&erl_pid);
                     if is_normal_exit {
                         // `exit(normal)` is a clean process termination, not an
@@ -4803,14 +4771,7 @@ impl Scheduler {
                         // app's node down.
                         let node_down =
                             slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason_term);
-                        with_active_driver!(
-                            slot,
-                            emit_exit_trace,
-                            &mut active_kernel,
-                            &mut heap_scope,
-                            &erl_pid,
-                            reason_term.clone(),
-                        );
+                        slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason_term.clone());
                         if active_kernel
                             .exit(ExitReason::Normal)
                             .expect("active BEAM terminal prevalidation must match its exact lease")
@@ -4850,14 +4811,7 @@ impl Scheduler {
                         // permanent/transient apps (the start-type policy).
                         let node_down =
                             slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &reason_term);
-                        with_active_driver!(
-                            slot,
-                            emit_exit_trace,
-                            &mut active_kernel,
-                            &mut heap_scope,
-                            &erl_pid,
-                            reason_term.clone(),
-                        );
+                        slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason_term.clone());
                         if active_kernel
                             .exit(ExitReason::Abnormal(reason_term))
                             .expect("active BEAM terminal prevalidation must match its exact lease")
@@ -4992,19 +4946,8 @@ impl Scheduler {
                     // sockets, ETS tables) because those are external and must be
                     // released, but resident removal is done via
                     // `remove_process_halted` which skips signal propagation.
-                    if let Some(effect) = task.take_on_load_terminal_effect(
-                        OnLoadCoordinatorTerminalOutcome::Terminated,
-                    ) {
-                        slot.on_load_terminal_effects.push_back(effect);
-                    }
                     slot.close_owned_ports(&mut active_kernel, &erl_pid);
-                    with_active_driver!(
-                        slot,
-                        cleanup_owned_ets_tables,
-                        &mut active_kernel,
-                        &mut heap_scope,
-                        &erl_pid,
-                    );
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
                     slot.cleanup_owned_resources(&erl_pid);
                     active_kernel.remove_halted().expect("active BEAM halt prevalidation must match its exact lease");
                     // The VM stops here rather than draining. OTP's `erts_halt`
@@ -5022,7 +4965,11 @@ impl Scheduler {
                     if let Some(drain) = slot.io.halt_drain.take() {
                         finish_slot!(RunResult::HaltRequested(drain.code));
                     }
-                    RunResult::Exited(erl_pid, ExitReason::Normal, Term::nil())
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    let result = Term::nil();
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let result = OwnedTerm::portable_nil();
+                    RunResult::Exited(erl_pid, ExitReason::Normal, result)
                 }
                 Err(other_err) => {
                     // Interpreter fault (framework invariant violation).
@@ -5073,9 +5020,12 @@ impl Scheduler {
                     reason,
                     stacktrace,
                     caught_reason,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    exception_from,
                     log_if_undelivered,
                     emulator_report,
                 } => {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let delivered = self.route_transient_apply_exception(
                         &pid,
                         class,
@@ -5083,8 +5033,22 @@ impl Scheduler {
                         stacktrace,
                         caught_reason.clone(),
                     );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let delivered = self.route_transient_apply_exception(
+                        &pid,
+                        class,
+                        reason,
+                        stacktrace,
+                        caught_reason.clone(),
+                        exception_from,
+                    );
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if !delivered && log_if_undelivered {
                         self.emit_uncaught_error_report(emulator_report, &caught_reason);
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if !delivered && log_if_undelivered {
+                        drop((emulator_report, caught_reason));
                     }
                 }
                 PostBeamSlotEffect::Autoload { pid, module } => {
@@ -5132,6 +5096,8 @@ impl Scheduler {
             // nominations only after `drive_next_beam` has consumed that lease,
             // so taskless and Rust-host work remains off every BEAM run lane.
             self.drain_resident_signal_wakeups();
+            self.finish_autoload_hook(&slot_result);
+            self.finish_code_operation_hook(&slot_result);
             return slot_result;
         }
     }
@@ -5359,34 +5325,6 @@ impl Scheduler {
         }
     }
 
-    /// Park for one exact process-capacity transition.
-    ///
-    /// The notifier is armed before the scalar epoch is rechecked. A release
-    /// or limit increase in that window therefore either changes the epoch and
-    /// returns immediately or leaves a retained notify permit for the wait.
-    pub fn park_for_process_capacity(&mut self, wait: crate::ProcessCapacityWait) {
-        let notified = Arc::clone(&self.io.sched_inbox_notify).notified_owned();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.kernel.state().process_capacity_epoch() != wait.epoch() {
-            return;
-        }
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(notified));
-            } else {
-                handle.block_on(notified);
-            }
-            return;
-        }
-
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("process-capacity wait runtime")
-            .block_on(notified);
-    }
-
     /// The actual park body for [`park_for_io`]: block up to `max_wait_ms`,
     /// waking early on port data or a cross-scheduler poke. Split out so the
     /// msacc `sleep` span can be timed around it without threading a guard
@@ -5471,13 +5409,9 @@ impl Scheduler {
         let _vm_global_guard = self.install_vm_globals();
         // Once node-down is determined, keep draining already-runnable work
         // before surfacing the first termination reason.
-        let mut node_termination: Option<Term> = None;
+        let mut node_termination: Option<crate::SchedulerRunValue> = None;
         loop {
             match self.run_one_slot(true) {
-                RunResult::ProcessCapacityWait(wait) => {
-                    self.park_for_process_capacity(wait);
-                    continue;
-                }
                 RunResult::Drained => {
                     // Run queue empty: park on the next timer if one is pending,
                     // otherwise the system is genuinely idle.
@@ -5498,10 +5432,6 @@ impl Scheduler {
                     // capped at 10 ms -- so port output wakes the scheduler within
                     // one loop trip instead of spinning at 1 ms intervals.
                     if node_termination.is_none() && self.kernel.beam_task_count() != 0 {
-                        self.park_for_io(10);
-                        continue;
-                    }
-                    if node_termination.is_none() && self.has_pending_on_load_terminal_effect() {
                         self.park_for_io(10);
                         continue;
                     }
@@ -5576,18 +5506,17 @@ impl Scheduler {
     /// exiting -- not a real unsupported opcode, but a scheduler-invariant
     /// violation reusing that variant's shape to signal "this should be
     /// unreachable."
-    pub fn run_entry(&mut self, entry_pid: &DreamPid) -> Result<Term, InterpError> {
+    pub fn run_entry(
+        &mut self,
+        entry_pid: &DreamPid,
+    ) -> Result<crate::SchedulerRunValue, InterpError> {
         let _vm_global_guard = self.install_vm_globals();
         // A node-down verdict enqueues `exit(Master, shutdown)` to the remaining
         // masters. Keep draining so the teardown trees run, then
         // surface the termination once the run lanes empty. The first reason wins.
-        let mut node_termination: Option<Term> = None;
+        let mut node_termination: Option<crate::SchedulerRunValue> = None;
         loop {
             match self.run_one_slot(true) {
-                RunResult::ProcessCapacityWait(wait) => {
-                    self.park_for_process_capacity(wait);
-                    continue;
-                }
                 RunResult::Drained => {
                     // Run queue empty. If a timer is still pending (e.g. the
                     // entry process is parked in `receive ... after T`), park on
@@ -5605,16 +5534,15 @@ impl Scheduler {
                         self.park_for_io(10);
                         continue;
                     }
-                    if node_termination.is_none() && self.has_pending_on_load_terminal_effect() {
-                        self.park_for_io(10);
-                        continue;
-                    }
                     // Node went down: surface it as an exit-class exception
                     // carrying the `{application_terminated, App, Reason}` term.
                     if let Some(reason) = node_termination {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         return Err(InterpError::Exception(dreamvm_error::Exception::exit(
                             reason,
                         )));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        return Err(InterpError::OwnedExit { reason });
                     }
                     // The run queue and the timer wheel both drained without the
                     // entry ever exiting: a scheduler invariant violation. Fail
@@ -5696,16 +5624,22 @@ impl Scheduler {
                 // init:stop/reboot intercept: propagate immediately.
                 RunResult::HaltRequested(code) => {
                     self.begin_vm_shutdown();
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     return Err(InterpError::Exception(dreamvm_error::Exception::exit(
                         dreamvm_term::Term::int(code as i64),
                     )));
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return Err(InterpError::OwnedExit {
+                        reason: OwnedTerm::portable_small(i64::from(code))
+                            .expect("an i32 halt code belongs to the portable small domain"),
+                    });
                 }
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod emulator_logger_tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;

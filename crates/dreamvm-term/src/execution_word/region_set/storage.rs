@@ -1542,6 +1542,13 @@ enum TermBuildNode {
     Tuple {
         fields: Box<[usize]>,
     },
+    NativeRecord {
+        module: usize,
+        name: usize,
+        is_exported: bool,
+        field_names: Box<[usize]>,
+        fields: Box<[usize]>,
+    },
     SingletonMap {
         key: usize,
         value: usize,
@@ -3310,6 +3317,52 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage one native record whose metadata and fields belong to this build.
+    #[doc(hidden)]
+    pub fn native_record(
+        &mut self,
+        module: BuiltTerm<'build>,
+        name: BuiltTerm<'build>,
+        is_exported: bool,
+        fields: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let module = self.validate_value(module)?;
+        let name = self.validate_value(name)?;
+        let mut field_names = Vec::new();
+        let mut field_values = Vec::new();
+        field_names
+            .try_reserve_exact(fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        field_values
+            .try_reserve_exact(fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&field_names, fields.len())
+            || !has_exact_capacity(&field_values, fields.len())
+        {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for (field_name, field_value) in fields.iter().copied() {
+            field_names.push(self.validate_value(field_name)?);
+            field_values.push(self.validate_value(field_value)?);
+        }
+        let field_names = finish_exact_box(field_names, fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let fields = finish_exact_box(field_values, fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::NativeRecord {
+            module,
+            name,
+            is_exported,
+            field_names,
+            fields,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one canonical singleton map whose key and value were minted by
     /// this builder.
     ///
@@ -3404,6 +3457,19 @@ impl<'build> TermBuilder<'build> {
                         visit(field)?;
                     }
                 }
+                TermBuildNode::NativeRecord {
+                    module,
+                    name,
+                    field_names,
+                    fields,
+                    ..
+                } => {
+                    visit(*module)?;
+                    visit(*name)?;
+                    for value in field_names.iter().chain(fields.iter()).copied() {
+                        visit(value)?;
+                    }
+                }
                 TermBuildNode::SingletonMap { key, value } => {
                     visit(*key)?;
                     visit(*value)?;
@@ -3482,6 +3548,14 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
+                TermBuildNode::NativeRecord { .. } => {
+                    placements.push(TermBuildNodePlacement::Cold {
+                        ordinal: cold_descriptors,
+                    });
+                    cold_descriptors = cold_descriptors
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                }
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
                         .as_ref()
@@ -3540,6 +3614,7 @@ impl<'build> TermBuilder<'build> {
                 | TermBuildNode::Pid { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
                 TermBuildNode::SingletonMap { .. } => continue,
+                TermBuildNode::NativeRecord { .. } => continue,
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
                         .as_ref()
@@ -3729,6 +3804,57 @@ impl PreparedTermBuildPlan {
         })
     }
 
+    /// Join resident roots and activated defaults to one native-record build.
+    #[doc(hidden)]
+    pub fn prepare_same_vm_native_record_term_build<ResolveError>(
+        self,
+        literals: Vec<ActivatedModuleLiteralValue>,
+        lease: &SchedulerTermLease,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        root_map: TermBuildRootMap,
+    ) -> Result<
+        PreparedModuleLiteralTermBuild,
+        ModuleLiteralTermBuildPreparationRejection<ResolveError>,
+    > {
+        let literal_count = literals.len();
+        let (roles, shared) = if literals.is_empty() {
+            (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
+        } else {
+            let prepared =
+                ActivatedModuleLiteralValue::prepare_same_vm_process_module_literal_batch_import(
+                    literals, lease,
+                )
+                .map_err(ModuleLiteralTermBuildPreparationRejection::Literal)?;
+            prepared.into_module_literal_batch_parts()
+        };
+        let roles = prepare_module_literal_term_build_roles(roles).map_err(|_| {
+            ModuleLiteralTermBuildPreparationRejection::Plan(
+                TermBuildPlanPreparationRejection::Allocation,
+            )
+        })?;
+        let shared = prepare_module_literal_term_build_sources(shared).map_err(|_| {
+            ModuleLiteralTermBuildPreparationRejection::Plan(
+                TermBuildPlanPreparationRejection::Allocation,
+            )
+        })?;
+        let plan = self
+            .prepare_with_root_binding(
+                resolve_atom,
+                PreparedTermBuildRootBinding::ExistingThenImported {
+                    ordinals: root_map.complete_inventory_ordinals,
+                    imported: literal_count,
+                },
+            )
+            .map_err(ModuleLiteralTermBuildPreparationRejection::Plan)?;
+        Ok(PreparedModuleLiteralTermBuild {
+            imported: PreparedImportedTermBuild {
+                roles,
+                shared,
+                plan,
+            },
+        })
+    }
+
     /// Join an ordered OwnedTerm cohort to one enclosing destination build.
     ///
     /// Builder roots name the supplied roles in order. Portable roles remain
@@ -3855,6 +3981,10 @@ impl PreparedTermBuildPlan {
 enum PreparedTermBuildRootBinding {
     ExistingScratch(Box<[usize]>),
     ImportedRoles(usize),
+    ExistingThenImported {
+        ordinals: Box<[usize]>,
+        imported: usize,
+    },
 }
 
 impl PreparedTermBuildRootBinding {
@@ -3862,6 +3992,9 @@ impl PreparedTermBuildRootBinding {
         match self {
             Self::ExistingScratch(ordinals) => ordinals.len(),
             Self::ImportedRoles(count) => *count,
+            Self::ExistingThenImported { ordinals, imported } => {
+                ordinals.len().saturating_add(*imported)
+            }
         }
     }
 
@@ -3875,6 +4008,16 @@ impl PreparedTermBuildRootBinding {
                 Some(PreparedTermBuildValue::ImportedRole(local))
             }
             Self::ImportedRoles(_) => None,
+            Self::ExistingThenImported { ordinals, imported } => ordinals
+                .get(local)
+                .copied()
+                .map(PreparedTermBuildValue::ExistingRoot)
+                .or_else(|| {
+                    local
+                        .checked_sub(ordinals.len())
+                        .filter(|local| *local < *imported)
+                        .map(PreparedTermBuildValue::ImportedRole)
+                }),
         }
     }
 }
@@ -10940,6 +11083,9 @@ impl RegionSetOwner {
                 TermBuildNode::SingletonMap { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                 }
+                TermBuildNode::NativeRecord { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
+                }
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
                         .as_ref()
@@ -11020,6 +11166,7 @@ impl RegionSetOwner {
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
                 | TermBuildNode::Resource { .. }
@@ -11047,6 +11194,7 @@ impl RegionSetOwner {
                 | TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Binary { .. } => None,
             });
@@ -11313,6 +11461,35 @@ impl RegionSetOwner {
                         &[],
                         *key,
                         *value,
+                        source.descriptor.young_len,
+                        source.descriptor.cold_len,
+                        ordinal,
+                        &faults,
+                        &mut work,
+                    )?;
+                }
+                TermBuildNode::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                    fields,
+                } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_native_record(
+                        &mut draft,
+                        &source,
+                        &destination,
+                        &plan,
+                        existing_roots,
+                        &[],
+                        *module,
+                        *name,
+                        *is_exported,
+                        field_names,
+                        fields,
                         source.descriptor.young_len,
                         source.descriptor.cold_len,
                         ordinal,
@@ -11949,6 +12126,9 @@ impl RegionSetOwner {
                         }
                         TermBuildNode::SingletonMap { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
+                        }
+                        TermBuildNode::NativeRecord { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                         }
                         TermBuildNode::Binary { payload, .. } => {
                             let payload = payload
@@ -15541,6 +15721,7 @@ fn validate_term_build_identities(
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
             | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Binary { .. } => continue,
         };
@@ -15722,6 +15903,122 @@ fn resolve_immediate_term_build_value(
     }
 }
 
+fn resolve_term_build_atom(
+    plan: &PreparedTermBuild,
+    value: usize,
+) -> Result<AtomIndex, RegionSetTermBuildRejection> {
+    let PreparedTermBuildValue::Inline(word) = plan
+        .values
+        .get(value)
+        .copied()
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+    else {
+        return Err(RegionSetTermBuildRejection::AtomIdentity);
+    };
+    let DecodedExecutionWord::Atom(index) = word
+        .decode()
+        .map_err(|_| RegionSetTermBuildRejection::AtomIdentity)?
+    else {
+        return Err(RegionSetTermBuildRejection::AtomIdentity);
+    };
+    crate::atom_registry::resolve(index)
+        .map(|entry| entry.atom_index().clone())
+        .ok_or(RegionSetTermBuildRejection::AtomIdentity)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one native-record descriptor keeps metadata, children, and relocation evidence explicit"
+)]
+fn initialize_term_build_native_record(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    module: usize,
+    name: usize,
+    is_exported: bool,
+    field_names: &[usize],
+    fields: &[usize],
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    descriptor_ordinal: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    if field_names.len() != fields.len() {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let destination_index = first_descriptor_index
+        .checked_add(descriptor_ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let one_based_slot = destination_index
+        .checked_add(1)
+        .and_then(|slot| u32::try_from(slot).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let mut names = Vec::new();
+    let mut children = Vec::new();
+    names
+        .try_reserve_exact(field_names.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    children
+        .try_reserve_exact(fields.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&names, field_names.len())
+        || !has_exact_capacity(&children, fields.len())
+    {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    for field_name in field_names.iter().copied() {
+        names.push(resolve_term_build_atom(plan, field_name)?);
+    }
+    for (index, field) in fields.iter().copied().enumerate() {
+        children.push(resolve_term_build_value(
+            plan,
+            existing_roots,
+            imported_module_literals,
+            field,
+            source,
+            draft.base(),
+            destination,
+            first_direct_index,
+            first_descriptor_index,
+            RelocationWordLocation::DescriptorChild {
+                one_based_slot,
+                index,
+            },
+            work,
+        )?);
+    }
+    let names = finish_exact_box(names, field_names.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let children = finish_exact_box(children, fields.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let record = ResidentDescriptorInput::NativeRecord(
+        ResidentNativeRecordDescriptor::new(
+            resolve_term_build_atom(plan, module)?,
+            resolve_term_build_atom(plan, name)?,
+            is_exported,
+            names,
+            children,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+    );
+    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
+        .map_err(map_term_build_build_rejection)?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        destination_index,
+        DescriptorSlotGeneration::INITIAL,
+        destination_plan,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "one singleton descriptor keeps its destination and relocation evidence explicit"
@@ -15826,6 +16123,7 @@ fn initialize_term_build_nodes(
             TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
             | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::Ref { .. }
             | TermBuildNode::Port { .. }
             | TermBuildNode::Resource { .. }
@@ -15853,6 +16151,7 @@ fn initialize_term_build_nodes(
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
             | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Binary { .. } => None,
         });
@@ -16105,6 +16404,35 @@ fn initialize_term_build_nodes(
                     imported_module_literals,
                     *key,
                     *value,
+                    first_direct_index,
+                    first_descriptor_index,
+                    ordinal,
+                    faults,
+                    work,
+                )?;
+            }
+            TermBuildNode::NativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+                fields,
+            } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_native_record(
+                    draft,
+                    source,
+                    destination,
+                    plan,
+                    existing_roots,
+                    imported_module_literals,
+                    *module,
+                    *name,
+                    *is_exported,
+                    field_names,
+                    fields,
                     first_direct_index,
                     first_descriptor_index,
                     ordinal,
@@ -25758,6 +26086,62 @@ mod tests {
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfClone<_>>::proof;
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSend<_>>::proof;
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSync<_>>::proof;
+    }
+
+    #[test]
+    fn native_record_term_build_publishes_metadata_and_fields_together() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let module = builder.atom(Atom::known("record_builder_module"))?;
+            let name = builder.atom(Atom::known("record_builder_name"))?;
+            let field_name = builder.atom(Atom::known("record_builder_field"))?;
+            let field_value = builder.small(29)?;
+            let record = builder.native_record(module, name, true, &[(field_name, field_value)])?;
+            builder.select_result(record)
+        })
+        .unwrap();
+        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap();
+        let prepared = plan
+            .prepare_same_vm_native_record_term_build(
+                Vec::new(),
+                &domain.lease,
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                root_map,
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap()
+        else {
+            panic!("a native record term build publishes one cold descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::NativeRecord(record) =
+            owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("the published descriptor retains native-record kind");
+        };
+        assert_eq!(record.module.atom().as_str(), "record_builder_module");
+        assert_eq!(record.name.atom().as_str(), "record_builder_name");
+        assert!(record.is_exported);
+        assert_eq!(
+            record.field_names[0].atom().as_str(),
+            "record_builder_field"
+        );
+        assert_eq!(
+            record.children.slots.as_ref(),
+            [ExecutionWord::small(29).unwrap()]
+        );
+        owner.close();
     }
 
     #[test]

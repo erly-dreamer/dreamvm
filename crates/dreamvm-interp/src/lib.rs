@@ -110,11 +110,13 @@ use dreamvm_code_server::{
     ActivatedExecutionModule, CallableGenerationAdmission, CallableGenerationLease,
     CallablePurgeToken, PendingOnLoadExecutionLease, PrepareCallablePurge,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::ResidentException;
 use dreamvm_error::{
     AppEnvLookupError, ApplyFunContinuation, ApplyFunExecution, EtsFoldKind, Exception,
     NativeOutcome,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    ExceptionFlags, OwnedExceptionTermRole, ResidentException, ResidentExceptionInstallMetadata,
 };
 use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
@@ -123,7 +125,7 @@ use dreamvm_ir::{
     Instruction, Label, ModuleAtomIndex, ModuleValue, Operand, Register,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_ir::ModuleTermIndex;
+use dreamvm_ir::{ModuleTermIndex, PortableModuleTermRef};
 use dreamvm_mailbox::SweepAction;
 #[cfg(feature = "test-observability")]
 use dreamvm_native_code::{
@@ -136,7 +138,10 @@ use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Si
 #[cfg(test)]
 use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{ActivatedModuleLiteralValue, ExecutionWord};
+use dreamvm_term::{
+    ActivatedModuleLiteralValue, BuiltTerm, ExecutionWord, OwnedBinaryBytes, OwnedTerm,
+    PreparedTermBuildPlan, RegionSetTermBuildRejection, TermBuilder,
+};
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
@@ -144,9 +149,11 @@ use erly_symbols::Atom;
 use thiserror::Error;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-type ProcessWord = ExecutionWord;
+#[doc(hidden)]
+pub type ProcessWord = ExecutionWord;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-type ProcessWord = Term;
+#[doc(hidden)]
+pub type ProcessWord = Term;
 
 #[cfg(feature = "test-observability")]
 fn enter_interpreter_external_callsite(
@@ -271,6 +278,14 @@ pub enum RecordBuild {
     /// A mandatory field (no default) was left unset on the CREATE path
     /// (`error:{novalue, {{Module,Name},Field}}`).
     Novalue(AtomIndex),
+    /// A portable boxed default belongs to the resident create authority.
+    ResidentDefault,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentRecordFieldSource {
+    Existing(ProcessWord),
+    Activated(ActivatedModuleLiteralValue),
 }
 
 /// Classify a `put_record` id operand into `(record_module, record_name,
@@ -319,7 +334,21 @@ pub fn build_created_record(
         if let Some((_, v)) = supplied.iter().find(|(k, _)| k == field_name) {
             fields.push((field_name.clone(), v.clone()));
         } else if let Some(default) = &field_def.default {
-            fields.push((field_name.clone(), default.as_term().clone()));
+            let value = match default {
+                ModuleValue::Small(value) => Term::int(*value),
+                ModuleValue::Atom(atom) => {
+                    let Some(locus) = activation.module().atom_image.locus_of(atom) else {
+                        return RecordBuild::ResidentDefault;
+                    };
+                    let Some(atom) = activation.atom(locus) else {
+                        return RecordBuild::ResidentDefault;
+                    };
+                    Term::atom(atom.atom().clone())
+                }
+                ModuleValue::Nil => Term::nil(),
+                ModuleValue::Image(_) => return RecordBuild::ResidentDefault,
+            };
+            fields.push((field_name.clone(), value));
         } else {
             // Mandatory field left unset; record the first, keep going so a
             // later badfield can still take priority.
@@ -2473,6 +2502,98 @@ pub enum InterpError {
     #[error("select_val materialization failed: {0}")]
     SelectValMaterializationFailed(#[source] SelectValMaterializationFailure),
 
+    /// A fresh native record requires one scheduler-owned resident build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("put_record requires resident materialization")]
+    PutRecordMaterializationRequested {
+        /// Move-only exact-owner request consumed by the scheduler.
+        request: PutRecordMaterializationRequest,
+    },
+
+    /// The private fresh-record transaction was rejected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("put_record materialization failed: {0}")]
+    PutRecordMaterializationFailed(#[source] PutRecordMaterializationFailure),
+
+    /// Runtime module metadata requires one fused scheduler-owned term build.
+    ///
+    /// No call effect has committed. The scheduler publishes the complete
+    /// answer and retries this exact call site at the same instruction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("module info requires resident materialization")]
+    ModuleInfoMaterializationRequested {
+        /// Move-only exact-generation request consumed by the scheduler.
+        request: ModuleInfoMaterializationRequest,
+    },
+
+    /// The private module-info request or transaction contract was violated.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("module-info materialization failed: {0}")]
+    ModuleInfoMaterializationFailed(#[source] ModuleInfoMaterializationFailure),
+
+    /// One complete process-resident exception requires scheduler-owned build.
+    ///
+    /// The interpreter has committed no exception, register, stack, or
+    /// instruction effect. The scheduler consumes the exact root selection,
+    /// builds every exception role in one transaction, and then re-enters the
+    /// dispatcher so ordinary catch or uncaught routing can consume it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception requires atomic materialization")]
+    ResidentExceptionMaterializationRequested {
+        /// Move-only request consumed by the scheduler terminal.
+        request: ResidentExceptionMaterializationRequest,
+    },
+
+    /// The private resident-exception request or transaction was rejected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception materialization failed: {0}")]
+    ResidentExceptionMaterializationFailed(#[source] ResidentExceptionMaterializationFailure),
+
+    /// One installed resident exception requires scheduler-owned catch unwind.
+    ///
+    /// The interpreter has selected the exact catch continuation and prepared
+    /// the complete symbolic stacktrace plan without mutating registers or
+    /// stacks. The scheduler builds the caught outputs while the exception
+    /// holder remains in the complete running root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception requires atomic catch unwind")]
+    ResidentExceptionUnwindRequested {
+        /// Move-only unwind request consumed by the scheduler terminal.
+        request: ResidentExceptionUnwindRequest,
+    },
+
+    /// The resident-exception unwind transaction was rejected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception unwind failed: {0}")]
+    ResidentExceptionUnwindFailed(#[source] ResidentExceptionUnwindFailure),
+
+    /// One uncaught exception completed its atomic owner-safe terminal.
+    ///
+    /// The dying process heap no longer owns any escaping value. The
+    /// scheduler consumes the purpose-shaped package for exit propagation,
+    /// tracing, reporting, and any transient caller delivery.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception reached its uncaught terminal")]
+    ResidentExceptionUncaughtReady {
+        /// Exact class, flags, and one-backing terminal role cohort.
+        terminal: ResidentExceptionUncaughtTerminal,
+    },
+
+    /// A compiler-internal re-raise published an already resident exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident exception is ready for unwind")]
+    ResidentExceptionReady,
+
     /// Internal owner-resident mailbox construction yielded after one bounded
     /// slice. [`Dispatcher::run`] charges the work, preserves the current
     /// module, and translates this to [`Self::Yielded`] before returning to the
@@ -2712,6 +2833,19 @@ pub enum InterpError {
     /// `exit_process` call that would fan out signals to monitors and links.
     #[error("halt-caller terminated at erlang:halt site")]
     HaltCalled,
+
+    /// A selected scheduler drive stopped with one heap-independent exit value.
+    ///
+    /// This variant is used only after the process resident has retired. It
+    /// preserves the exact node-termination or halt value without recovering a
+    /// legacy owning term or retaining any process heap coordinate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("scheduler drive terminated with an owned exit value")]
+    OwnedExit {
+        /// Exact heap-independent exit value.
+        reason: OwnedTerm,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2724,6 +2858,20 @@ impl From<OperandMaterializationFailure> for InterpError {
 impl From<SelectValMaterializationFailure> for InterpError {
     fn from(failure: SelectValMaterializationFailure) -> Self {
         Self::SelectValMaterializationFailed(failure)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<PutRecordMaterializationFailure> for InterpError {
+    fn from(failure: PutRecordMaterializationFailure) -> Self {
+        Self::PutRecordMaterializationFailed(failure)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<ModuleInfoMaterializationFailure> for InterpError {
+    fn from(failure: ModuleInfoMaterializationFailure) -> Self {
+        Self::ModuleInfoMaterializationFailed(failure)
     }
 }
 
@@ -2963,6 +3111,10 @@ impl ExecutionModuleDispatchBorrow {
 
     fn same_dispatch_owner(&self, owner: &Self) -> bool {
         Arc::ptr_eq(&self.0, &owner.0)
+    }
+
+    fn same_activated_generation(&self, owner: &Self) -> bool {
+        core::ptr::eq(self.activated_module(), owner.activated_module())
     }
 
     fn shared(&self) -> Self {
@@ -3337,6 +3489,8 @@ pub enum InterpreterExecutionRootRole {
     ProcessDictionaryValue,
     /// Most recently caught stacktrace.
     CaughtStacktrace,
+    /// Prebuilt result consumed only by a selected `catch_end` handler.
+    CaughtCatchValue,
     /// One live value in the resident exception holder.
     Exception,
     /// Legacy packed exception-class atom retained by a staged trace event.
@@ -3350,9 +3504,13 @@ pub enum InterpreterExecutionRootRole {
     /// Original X0 retained while a module activation reservation resolves.
     ModuleActivationRetry,
     /// One value awaiting or completing module-operand materialization.
-    ResidentOperand,    /// Stable source and ordered cases for one retried `select_val`.
+    ResidentOperand,
+    /// Stable source and ordered cases for one retried `select_val`.
     ResidentSelectVal,
-
+    /// Resident inputs and result for one retried fresh native-record build.
+    ResidentPutRecord,
+    /// One value awaiting or completing module-info materialization.
+    ResidentModuleInfo,
 }
 
 /// Failure to preserve the exact one-shot operand materialization contract.
@@ -3430,6 +3588,658 @@ pub enum SelectValMaterializationFailure {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[error("select_val case is outside the admitted scalar families")]
     InvalidCaseFamily,
+}
+
+/// Failure to preserve one exact fresh native-record transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum PutRecordMaterializationFailure {
+    /// The request no longer names the holder that reserved it.
+    #[error("stale put_record materialization request")]
+    StaleRequest,
+    /// The process consumed every nonwrapping request generation.
+    #[error("put_record materialization generation exhausted")]
+    GenerationExhausted,
+    /// One portable value does not belong to its retained activated owner.
+    #[error("put_record value has a foreign activated locus")]
+    ForeignLocus,
+    /// Exact holder or recipe allocation failed.
+    #[error("put_record holder allocation failed")]
+    HolderAllocation,
+    /// The destination register cannot be reserved.
+    #[error("put_record destination reservation failed")]
+    DestinationReservation,
+    /// The portable record id is outside the validator-admitted shapes.
+    #[error("put_record record id is not portable")]
+    InvalidRecordId,
+    /// The semantic plan could not be sealed.
+    #[error("put_record term build plan failed")]
+    BuildPlan,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("put_record root inventory admission failed")]
+    RootInventory,
+    /// The fused activated-default and resident-field build could not commit.
+    #[error("put_record native-record install failed")]
+    HeapInstall,
+}
+
+/// Failure to preserve the exact one-shot module-info transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ModuleInfoMaterializationFailure {
+    /// The request no longer names the resident holder that reserved it.
+    #[error("stale module-info materialization request")]
+    StaleRequest,
+    /// The process has consumed every nonwrapping request generation.
+    #[error("module-info materialization generation exhausted")]
+    GenerationExhausted,
+    /// The interpreter could not reserve the unpublished result holder.
+    #[error("module-info result holder allocation failed")]
+    HolderAllocation,
+    /// Required metadata does not belong to the retained activated generation.
+    #[error("module-info metadata is unavailable from the activated generation")]
+    ActivatedLiteralUnavailable,
+    /// The enclosing portable answer could not be planned.
+    #[error("module-info answer plan could not be prepared")]
+    BuildPlan,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("module-info root inventory admission failed")]
+    RootInventory,
+    /// The fused literal and enclosing-term transaction could not commit.
+    #[error("module-info term install failed")]
+    HeapInstall,
+}
+
+/// Failure to preserve one atomic resident-exception publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ResidentExceptionMaterializationFailure {
+    /// The request no longer names the pending resident installation.
+    #[error("stale resident-exception materialization request")]
+    StaleRequest,
+    /// The process consumed every nonwrapping request generation.
+    #[error("resident-exception materialization generation exhausted")]
+    GenerationExhausted,
+    /// The complete semantic build plan could not be prepared.
+    #[error("resident-exception build plan could not be prepared")]
+    BuildPlan,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("resident-exception root inventory admission failed")]
+    RootInventory,
+    /// The prepared exception transaction could not commit.
+    #[error("resident-exception term install failed")]
+    HeapInstall,
+    /// The committed private role tuple could not be projected completely.
+    #[error("resident-exception role projection failed")]
+    RoleProjection,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidentExceptionRootSelection {
+    XPrefix(usize),
+}
+
+/// Typed pre-side-effect request for one complete resident exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an exception request must publish or terminate the resident"]
+pub struct ResidentExceptionMaterializationRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    roots: ResidentExceptionRootSelection,
+    metadata: Option<ResidentExceptionInstallMetadata>,
+    plan: Option<PreparedTermBuildPlan>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentExceptionMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentExceptionMaterializationRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("roots", &self.roots)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionMaterializationRequest {
+    /// Move the complete lower inputs into the scheduler terminal.
+    #[must_use]
+    pub fn into_term_build_parts(
+        mut self,
+    ) -> (
+        Self,
+        usize,
+        PreparedTermBuildPlan,
+        ResidentExceptionInstallMetadata,
+    ) {
+        let root_count = match self.roots {
+            ResidentExceptionRootSelection::XPrefix(count) => count,
+        };
+        let plan = self
+            .plan
+            .take()
+            .expect("an exception request releases its build plan once");
+        let metadata = self
+            .metadata
+            .take()
+            .expect("an exception request releases its metadata once");
+        (self, root_count, plan, metadata)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PendingResidentExceptionMaterialization {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+}
+
+/// Failure to preserve one atomic resident-exception catch unwind.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ResidentExceptionUnwindFailure {
+    /// The request no longer names the installed exception and catch frame.
+    #[error("stale resident-exception unwind request")]
+    StaleRequest,
+    /// The process consumed every nonwrapping request generation.
+    #[error("resident-exception unwind generation exhausted")]
+    GenerationExhausted,
+    /// The symbolic caught-result plan could not be prepared.
+    #[error("resident-exception unwind plan could not be prepared")]
+    BuildPlan,
+    /// The complete exception-root inventory could not be admitted.
+    #[error("resident-exception unwind root inventory admission failed")]
+    RootInventory,
+    /// The caught-result heap transaction could not commit.
+    #[error("resident-exception unwind term build failed")]
+    HeapInstall,
+    /// The committed caught-result tuple could not be projected completely.
+    #[error("resident-exception unwind result projection failed")]
+    ResultProjection,
+    /// The complete uncaught terminal cohort could not detach atomically.
+    #[error("resident-exception uncaught terminal detach failed")]
+    TerminalDetach,
+}
+
+/// Successful terminal selected by one resident-exception unwind.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentExceptionUnwindDisposition {
+    /// A live catch frame atomically received X0 through X3.
+    Caught,
+    /// No catch frame survived, so every escaping role is heap-independent.
+    Uncaught(ResidentExceptionUncaughtTerminal),
+}
+
+/// Purpose-shaped heap-independent package for one uncaught exception.
+///
+/// The ordered cohort contains the original reason, materialized stacktrace,
+/// and final OTP exit reason. Compound roles share one immutable Fragment
+/// backing, which preserves aliases across reporting and signal fanout.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentExceptionUncaughtTerminal {
+    class: dreamvm_error::Class,
+    flags: ExceptionFlags,
+    terms: dreamvm_term::OwnedTermCohort,
+    exception_from: Box<[ResidentExceptionFromMark]>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentExceptionUncaughtTerminal {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentExceptionUncaughtTerminal")
+            .field("class", &self.class)
+            .field("flags", &self.flags)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionUncaughtTerminal {
+    fn new(
+        class: dreamvm_error::Class,
+        flags: ExceptionFlags,
+        terms: dreamvm_term::OwnedTermCohort,
+        exception_from: Vec<ResidentExceptionFromMark>,
+    ) -> Result<Self, ResidentExceptionUnwindFailure> {
+        if terms.len() != 3 {
+            return Err(ResidentExceptionUnwindFailure::ResultProjection);
+        }
+        Ok(Self {
+            class,
+            flags,
+            terms,
+            exception_from: exception_from.into_boxed_slice(),
+        })
+    }
+
+    /// Consume the terminal into its exact named semantic roles.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        dreamvm_error::Class,
+        ExceptionFlags,
+        dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
+        Box<[ResidentExceptionFromMark]>,
+    ) {
+        let mut terms = self.terms.into_terms();
+        let value = terms
+            .next()
+            .expect("an uncaught terminal retains its reason role");
+        let stacktrace = terms
+            .next()
+            .expect("an uncaught terminal retains its stacktrace role");
+        let exit_reason = terms
+            .next()
+            .expect("an uncaught terminal retains its exit-reason role");
+        debug_assert!(terms.next().is_none());
+        (
+            self.class,
+            self.flags,
+            value,
+            stacktrace,
+            exit_reason,
+            self.exception_from,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct ResidentStacktraceFrame {
+    module: Atom,
+    function: Atom,
+    arity: i64,
+    file: Option<String>,
+    line: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct ResidentExceptionFromMark {
+    module: String,
+    function: String,
+    arity: u32,
+    tracer: Pid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionFromMark {
+    /// Consume one scalar trace target without exposing process roots.
+    #[must_use]
+    pub fn into_parts(self) -> (String, String, u32, Pid) {
+        (self.module, self.function, self.arity, self.tracer)
+    }
+}
+
+/// Typed pre-side-effect request for one caught resident exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an unwind request must publish or terminate the resident"]
+pub struct ResidentExceptionUnwindRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    exception_root_count: usize,
+    class: dreamvm_error::Class,
+    flags: ExceptionFlags,
+    target: ResidentExceptionUnwindTarget,
+    exception_trace_marks: Vec<ResidentExceptionFromMark>,
+    plan: Option<PreparedTermBuildPlan>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentExceptionUnwindTarget {
+    Caught {
+        handler_ip: usize,
+        handler_owner: Option<ExecutionModuleOwner>,
+        target_call_depth: usize,
+        target_y_depth: usize,
+        target_stack_words: usize,
+        abandoned_apply_fun: usize,
+    },
+    Uncaught,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentExceptionUnwindRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentExceptionUnwindRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("exception_root_count", &self.exception_root_count)
+            .field(
+                "uncaught",
+                &matches!(&self.target, ResidentExceptionUnwindTarget::Uncaught),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionUnwindRequest {
+    /// Move the complete lower inputs into the scheduler terminal.
+    #[must_use]
+    pub fn into_term_build_parts(mut self) -> (Self, usize, PreparedTermBuildPlan) {
+        let root_count = self.exception_root_count;
+        let plan = self
+            .plan
+            .take()
+            .expect("an exception unwind releases its build plan once");
+        (self, root_count, plan)
+    }
+
+    /// Whether this request must detach an uncaught terminal before retirement.
+    #[must_use]
+    pub fn is_uncaught(&self) -> bool {
+        matches!(&self.target, ResidentExceptionUnwindTarget::Uncaught)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PendingResidentExceptionUnwind {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    handler_ip: Option<usize>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModuleInfoKey {
+    All,
+    Module,
+    Md5,
+    Exports,
+    Functions,
+    Nifs,
+    Attributes,
+    Compile,
+    NativeAddresses,
+    Native,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModuleInfoDispatchSite {
+    CallExt,
+    CallExtOnly,
+    Apply,
+    ApplyLast,
+    CallFun,
+    CallFunLast,
+    Apply2,
+    Apply2Last,
+    Apply3,
+    Apply3Last,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<DispatchSite> for ModuleInfoDispatchSite {
+    fn from(site: DispatchSite) -> Self {
+        match site {
+            DispatchSite::CallExt => Self::CallExt,
+            DispatchSite::CallExtOnly => Self::CallExtOnly,
+            DispatchSite::Apply => Self::Apply,
+            DispatchSite::ApplyLast => Self::ApplyLast,
+            DispatchSite::CallFun => Self::CallFun,
+            DispatchSite::CallFunLast => Self::CallFunLast,
+            DispatchSite::Apply2 { is_tail: false } => Self::Apply2,
+            DispatchSite::Apply2 { is_tail: true } => Self::Apply2Last,
+            DispatchSite::Apply3 { is_tail: false } => Self::Apply3,
+            DispatchSite::Apply3 { is_tail: true } => Self::Apply3Last,
+        }
+    }
+}
+
+/// Typed pre-side-effect request for one complete module-info answer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a module-info request must publish or terminate the resident"]
+pub struct ModuleInfoMaterializationRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    site: ModuleInfoDispatchSite,
+    owner: ExecutionModuleDispatchBorrow,
+    module: Atom,
+    key: ModuleInfoKey,
+    literals: Option<Vec<ActivatedModuleLiteralValue>>,
+    plan: Option<PreparedTermBuildPlan>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ModuleInfoMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ModuleInfoMaterializationRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("module", &self.module)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ModuleInfoMaterializationRequest {
+    /// Move the complete fused lower inputs into the scheduler terminal.
+    #[must_use]
+    pub fn into_term_build_parts(
+        self,
+    ) -> (
+        Self,
+        Vec<ActivatedModuleLiteralValue>,
+        PreparedTermBuildPlan,
+    ) {
+        let mut request = self;
+        let literals = request
+            .literals
+            .take()
+            .expect("a module-info request releases its literal roles once");
+        let plan = request
+            .plan
+            .take()
+            .expect("a module-info request releases its build plan once");
+        (request, literals, plan)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentModuleInfoCohort {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    site: ModuleInfoDispatchSite,
+    owner: ExecutionModuleDispatchBorrow,
+    module: Atom,
+    key: ModuleInfoKey,
+    value: ProcessWord,
+    ready: bool,
+}
+
+/// Allocation-free postcommit coordinate for a module-info result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared module-info target must publish after commit"]
+pub struct PreparedResidentModuleInfoTarget {
+    generation: core::num::NonZeroU64,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// One-shot publication partition for a module-info answer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed module-info answer must publish before retry"]
+pub struct ResidentModuleInfoResultPartition<'slot> {
+    holder: &'slot mut ResidentModuleInfoCohort,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentModuleInfoResultPartition<'_> {
+    /// Publish the fused transaction result without allocation or failure.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(&mut self.holder.value);
+        self.holder.ready = true;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn module_info_atom(name: &'static str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("module-info keys are valid atoms")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_module_info_mfa_list<'build>(
+    builder: &mut TermBuilder<'build>,
+    rows: &[(Atom, u32)],
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for (name, arity) in rows.iter().rev() {
+        let name = builder.atom(name.clone())?;
+        let arity = builder.small(i64::from(*arity))?;
+        let pair = builder.tuple(&[name, arity])?;
+        list = builder.cons(pair, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_module_info_term_build(
+    owner: &ExecutionModuleDispatchBorrow,
+    module_atom: Atom,
+    key: ModuleInfoKey,
+    stripped: bool,
+) -> Result<
+    (Vec<ActivatedModuleLiteralValue>, PreparedTermBuildPlan),
+    ModuleInfoMaterializationFailure,
+> {
+    let module = owner.module();
+    let mut literals = Vec::new();
+    let attributes_role =
+        if !stripped && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Attributes) {
+            module
+                .metadata
+                .attributes
+                .map(|index| {
+                    let role = literals.len();
+                    let literal = owner
+                        .activated_module()
+                        .literal(index)
+                        .ok_or(ModuleInfoMaterializationFailure::ActivatedLiteralUnavailable)?;
+                    literals
+                        .try_reserve(1)
+                        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
+                    literals.push(literal);
+                    Ok(role)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+    let compile_role = if !stripped && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Compile) {
+        module
+            .metadata
+            .compile
+            .map(|index| {
+                let role = literals.len();
+                let literal = owner
+                    .activated_module()
+                    .literal(index)
+                    .ok_or(ModuleInfoMaterializationFailure::ActivatedLiteralUnavailable)?;
+                literals
+                    .try_reserve(1)
+                    .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
+                literals.push(literal);
+                Ok(role)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    let exports = module
+        .metadata
+        .exports
+        .iter()
+        .map(|(name, arity)| (owner.atom(*name).atom().clone(), *arity))
+        .collect::<Vec<_>>();
+    let functions = module
+        .functions
+        .iter()
+        .map(|function| (owner.atom(function.name).atom().clone(), function.arity))
+        .collect::<Vec<_>>();
+    let descriptors = owner.activated_module().nif_descriptors();
+    let mut nifs = Vec::new();
+    nifs.try_reserve_exact(descriptors.len())
+        .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
+    nifs.extend(
+        descriptors
+            .iter()
+            .map(|descriptor| (descriptor.name().atom().clone(), descriptor.arity())),
+    );
+    let md5 = module.metadata.md5.to_vec();
+    let local_root_count = literals.len();
+    let plan = PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
+        let root_or_nil = |builder: &mut TermBuilder<'_>, role: Option<usize>| {
+            if let Some(role) = role {
+                builder.existing(
+                    roots
+                        .get(role)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )
+            } else {
+                builder.nil()
+            }
+        };
+        let answer = match key {
+            ModuleInfoKey::All => {
+                let module_value = builder.atom(module_atom.clone())?;
+                let exports_value = build_module_info_mfa_list(builder, &exports)?;
+                let attributes_value = root_or_nil(builder, attributes_role)?;
+                let compile_value = root_or_nil(builder, compile_role)?;
+                let md5_value = builder.binary(OwnedBinaryBytes::from_vec(md5))?;
+                let rows = [
+                    (module_info_atom("module"), module_value),
+                    (module_info_atom("exports"), exports_value),
+                    (module_info_atom("attributes"), attributes_value),
+                    (module_info_atom("compile"), compile_value),
+                    (module_info_atom("md5"), md5_value),
+                ];
+                let mut list = builder.nil()?;
+                for (name, value) in rows.into_iter().rev() {
+                    let name = builder.atom(name)?;
+                    let pair = builder.tuple(&[name, value])?;
+                    list = builder.cons(pair, list)?;
+                }
+                list
+            }
+            ModuleInfoKey::Module => builder.atom(module_atom)?,
+            ModuleInfoKey::Md5 => builder.binary(OwnedBinaryBytes::from_vec(md5))?,
+            ModuleInfoKey::Exports => build_module_info_mfa_list(builder, &exports)?,
+            ModuleInfoKey::Functions => build_module_info_mfa_list(builder, &functions)?,
+            ModuleInfoKey::Nifs => build_module_info_mfa_list(builder, &nifs)?,
+            ModuleInfoKey::NativeAddresses => builder.nil()?,
+            ModuleInfoKey::Attributes => root_or_nil(builder, attributes_role)?,
+            ModuleInfoKey::Compile => root_or_nil(builder, compile_role)?,
+            ModuleInfoKey::Native => builder.atom(module_info_atom("false"))?,
+        };
+        builder.select_result(answer)
+    })
+    .map_err(|_| ModuleInfoMaterializationFailure::BuildPlan)?;
+    Ok((literals, plan))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3582,6 +4392,114 @@ impl SelectValMaterializationRequest {
         self.activated
             .take()
             .expect("a select_val request releases its activated cohort once")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutRecordMaterializationKind {
+    Record,
+    Exception,
+}
+
+/// Typed pre-side-effect request for one fresh resident native record.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a put_record request must publish or terminate the resident"]
+pub struct PutRecordMaterializationRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    destination: Register,
+    execution_owner: ExecutionModuleDispatchBorrow,
+    definition_owner: Option<ExecutionModuleDispatchBorrow>,
+    existing_input_count: usize,
+    kind: PutRecordMaterializationKind,
+    activated: Option<Vec<ActivatedModuleLiteralValue>>,
+    plan: Option<PreparedTermBuildPlan>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for PutRecordMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PutRecordMaterializationRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("destination", &self.destination)
+            .field("existing_input_count", &self.existing_input_count)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PutRecordMaterializationRequest {
+    /// Move the activated defaults and supplied literals into preparation.
+    #[must_use]
+    pub fn take_activated_values(&mut self) -> Vec<ActivatedModuleLiteralValue> {
+        self.activated
+            .take()
+            .expect("a put_record request releases its activated cohort once")
+    }
+
+    /// Move the sealed native-record or exception build into preparation.
+    #[must_use]
+    pub fn take_plan(&mut self) -> PreparedTermBuildPlan {
+        self.plan
+            .take()
+            .expect("a put_record request releases its term plan once")
+    }
+
+    /// Number of resident holder inputs consumed by the semantic build.
+    #[must_use]
+    pub fn existing_input_count(&self) -> usize {
+        self.existing_input_count
+    }
+
+    /// Whether this transaction constructs the native record or its exception.
+    #[must_use]
+    pub fn constructs_exception(&self) -> bool {
+        self.kind == PutRecordMaterializationKind::Exception
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentPutRecordCohort {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    destination: Register,
+    execution_owner: ExecutionModuleDispatchBorrow,
+    definition_owner: Option<ExecutionModuleDispatchBorrow>,
+    existing_input_count: usize,
+    kind: PutRecordMaterializationKind,
+    values: Box<[ProcessWord]>,
+    ready: bool,
+}
+
+/// Allocation-free coordinate for one validated fresh-record holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentPutRecordTarget {
+    generation: core::num::NonZeroU64,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Sole postcommit result partition for one fresh-record holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentPutRecordResultPartition<'slot> {
+    slot: &'slot mut ProcessWord,
+    ready: &'slot mut bool,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentPutRecordResultPartition<'_> {
+    /// Publish the sole fused build result.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.slot);
+        *self.ready = true;
     }
 }
 
@@ -3857,7 +4775,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 }
 
 impl InterpreterExecutionRootRole {
-    const COUNT: usize = 13;
+    const COUNT: usize = 15;
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4880,6 +5798,38 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Next nonwrapping identity for a SelectVal materialization request.
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_select_val_generation: Option<core::num::NonZeroU64>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_put_record: Option<ResidentPutRecordCohort>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_put_record_generation: Option<core::num::NonZeroU64>,
+
+    /// Allocation-complete root holder for one retried module-info call.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_module_info: Option<ResidentModuleInfoCohort>,
+
+    /// Next nonwrapping identity for a module-info materialization request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_module_info_generation: Option<core::num::NonZeroU64>,
+
+    /// Root-free reservation for one atomic resident-exception transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_resident_exception_materialization: Option<PendingResidentExceptionMaterialization>,
+
+    /// Next nonwrapping identity for resident-exception materialization.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_exception_generation: Option<core::num::NonZeroU64>,
+
+    /// Root-free reservation for one atomic caught-exception unwind.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_resident_exception_unwind: Option<PendingResidentExceptionUnwind>,
+
+    /// Next nonwrapping identity for resident-exception unwind.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_exception_unwind_generation: Option<core::num::NonZeroU64>,
+
+    /// A successful resident unwind has populated X0 through X3 for a handler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    caught_exception_pending: bool,
 
     /// Where the completed value of [`Self::yielding_bif`] must land.
     ///
@@ -5000,6 +5950,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub caught_stacktrace: ProcessWord,
     #[cfg(feature = "term-heap-kernel-migration")]
     caught_stacktrace: ProcessWord,
+
+    /// Atomic exception-unwind output consumed by the selected `catch_end`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    caught_catch_value: Option<ProcessWord>,
 
     /// Class of the most-recently-caught exception, mirroring OTP's
     /// `c_p->freason` as preserved by `handle_error` and re-read by the
@@ -10674,6 +11628,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 resident_select_val: _resident_select_val,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_select_val_generation: _next_resident_select_val_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                resident_put_record: _resident_put_record,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_put_record_generation: _next_resident_put_record_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                resident_module_info: _resident_module_info,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_module_info_generation: _next_resident_module_info_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                pending_resident_exception_materialization: _pending_resident_exception_materialization,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_exception_generation: _next_resident_exception_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                pending_resident_exception_unwind: _pending_resident_exception_unwind,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_exception_unwind_generation: _next_resident_exception_unwind_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                caught_exception_pending: _caught_exception_pending,
             yielding_bif_dst: _yielding_bif_dst,
             yielding_bif_fail: _yielding_bif_fail,
             resume_via_sentinel_return: _resume_via_sentinel_return,
@@ -10681,6 +11653,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_apply_fun: _pending_apply_fun,
             ho_caller_modules: _ho_caller_modules,
             caught_stacktrace: _caught_stacktrace,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                caught_catch_value: _caught_catch_value,
             caught_class: _caught_class,
             trace_flags: _trace_flags,
             pending_exception_from: _pending_exception_from,
@@ -10889,6 +11863,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_select_val: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_select_val_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_put_record: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_put_record_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_module_info: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_resident_exception_materialization: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_exception_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_resident_exception_unwind: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_exception_unwind_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            caught_exception_pending: false,
             yielding_bif_dst: Register::X(0),
             yielding_bif_fail: Label::NO_FAIL,
             resume_via_sentinel_return: false,
@@ -10896,6 +11888,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
             caught_stacktrace: nil.clone(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            caught_catch_value: None,
             caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
             pending_exception_from: Vec::new(),
@@ -11013,7 +12007,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.assert_hibernate_handoff(continuation);
         if let HibernateContinuation::ResumeCaller { .. } = continuation {
             let registry_index = residents
-                .with_exact_current_term_ref(self.x_regs[0], |term| term.atom_registry_index())
+                .exact_current_atom_registry_index(self.x_regs[0])
                 .expect("hibernate/0 X0 must belong to the exact current process heap")
                 .expect("hibernate/0 must carry an atom in X0");
             assert_eq!(
@@ -11032,9 +12026,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_hibernate0_result(&mut self, residents: &mut ResidentOps<'_>, ok: &AtomIndex) {
-        residents.with_exact_current_hibernate_ok(ok, |word| {
-            self.x_regs[0] = word;
-        });
+        residents
+            .with_exact_current_atom_word(ok, |word| {
+                self.x_regs[0] = word;
+            })
+            .expect("the admitted ok atom must fit one execution word");
     }
 
     /// Set the hibernate resume point and clear every dead X register.
@@ -11682,6 +12678,849 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_put_record_materialization(
+        &mut self,
+        destination: Register,
+        execution_owner: ExecutionModuleDispatchBorrow,
+        definition_owner: Option<ExecutionModuleDispatchBorrow>,
+        kind: PutRecordMaterializationKind,
+        existing_inputs: Vec<ProcessWord>,
+        activated: Vec<ActivatedModuleLiteralValue>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<DispatchStep, InterpError> {
+        if self.resident_put_record.is_some() {
+            return Err(PutRecordMaterializationFailure::StaleRequest.into());
+        }
+        match destination {
+            Register::X(index) if usize::from(index) >= X_REG_COUNT => {
+                return Err(PutRecordMaterializationFailure::DestinationReservation.into());
+            }
+            Register::Y(index) if usize::from(index) >= self.y_top => {
+                return Err(PutRecordMaterializationFailure::DestinationReservation.into());
+            }
+            Register::X(_) | Register::Y(_) => {}
+        }
+        let existing_input_count = existing_inputs.len();
+        let value_count = existing_input_count
+            .checked_add(1)
+            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(value_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        values.extend(existing_inputs);
+        values.push(self.nil_word);
+        if values.capacity() != value_count {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        let generation = self
+            .next_resident_put_record_generation
+            .ok_or(PutRecordMaterializationFailure::GenerationExhausted)?;
+        self.next_resident_put_record_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.resident_put_record = Some(ResidentPutRecordCohort {
+            generation,
+            resume_ip: self.ip,
+            destination,
+            execution_owner: execution_owner.shared(),
+            definition_owner: definition_owner.as_ref().map(|owner| owner.shared()),
+            existing_input_count,
+            kind,
+            values: values.into_boxed_slice(),
+            ready: false,
+        });
+        Err(InterpError::PutRecordMaterializationRequested {
+            request: PutRecordMaterializationRequest {
+                generation,
+                resume_ip: self.ip,
+                destination,
+                execution_owner,
+                definition_owner,
+                existing_input_count,
+                kind,
+                activated: Some(activated),
+                plan: Some(plan),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_put_record_request(
+        &self,
+        request: &PutRecordMaterializationRequest,
+    ) -> Result<(), PutRecordMaterializationFailure> {
+        let holder = self
+            .resident_put_record
+            .as_ref()
+            .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
+        let definitions_match = match (&holder.definition_owner, &request.definition_owner) {
+            (Some(holder), Some(request)) => holder.same_activated_generation(request),
+            (None, None) => true,
+            _ => false,
+        };
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.destination != request.destination
+            || !holder
+                .execution_owner
+                .same_dispatch_owner(&request.execution_owner)
+            || !definitions_match
+            || holder.existing_input_count != request.existing_input_count
+            || holder.kind != request.kind
+            || holder.values.len() != holder.existing_input_count + 1
+            || holder.ready
+        {
+            return Err(PutRecordMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_ready_put_record(
+        &mut self,
+        destination: Register,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<Option<ProcessWord>, PutRecordMaterializationFailure> {
+        let Some(holder) = self.resident_put_record.as_ref() else {
+            return Ok(None);
+        };
+        if holder.resume_ip != self.ip
+            || holder.destination != destination
+            || !holder.execution_owner.same_dispatch_owner(owner)
+            || holder.kind != PutRecordMaterializationKind::Record
+            || !holder.ready
+        {
+            return Err(PutRecordMaterializationFailure::StaleRequest);
+        }
+        let holder = self
+            .resident_put_record
+            .take()
+            .expect("a ready put_record holder remains installed");
+        Ok(holder.values.last().copied())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_module_info(
+        &mut self,
+        owner: ExecutionModuleDispatchBorrow,
+        module: Atom,
+        key: ModuleInfoKey,
+        stripped: bool,
+        resume_ip: usize,
+        site: ModuleInfoDispatchSite,
+    ) -> Result<ProcessWord, InterpError> {
+        if let Some(holder) = self.resident_module_info.as_ref() {
+            if holder.resume_ip == resume_ip
+                && holder.site == site
+                && holder.module == module
+                && holder.key == key
+                && holder.owner.same_activated_generation(&owner)
+                && holder.ready
+            {
+                let ready = self
+                    .resident_module_info
+                    .take()
+                    .expect("a matched module-info holder remains present");
+                return Ok(ready.value);
+            }
+            return Err(ModuleInfoMaterializationFailure::StaleRequest.into());
+        }
+
+        let (literals, plan) =
+            prepare_module_info_term_build(&owner, module.clone(), key, stripped)?;
+        let generation = self
+            .next_resident_module_info_generation
+            .ok_or(ModuleInfoMaterializationFailure::GenerationExhausted)?;
+        self.next_resident_module_info_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.resident_module_info = Some(ResidentModuleInfoCohort {
+            generation,
+            resume_ip,
+            site,
+            owner: owner.shared(),
+            module: module.clone(),
+            key,
+            value: self.nil_word,
+            ready: false,
+        });
+        Err(InterpError::ModuleInfoMaterializationRequested {
+            request: ModuleInfoMaterializationRequest {
+                generation,
+                resume_ip,
+                site,
+                owner,
+                module,
+                key,
+                literals: Some(literals),
+                plan: Some(plan),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_module_info_request(
+        &self,
+        request: &ModuleInfoMaterializationRequest,
+    ) -> Result<(), ModuleInfoMaterializationFailure> {
+        let holder = self
+            .resident_module_info
+            .as_ref()
+            .ok_or(ModuleInfoMaterializationFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.site != request.site
+            || holder.module != request.module
+            || holder.key != request.key
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.ready
+        {
+            return Err(ModuleInfoMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn is_ready_module_info_replay(&self, resume_ip: usize, site: ModuleInfoDispatchSite) -> bool {
+        self.resident_module_info.as_ref().is_some_and(|holder| {
+            holder.ready && holder.resume_ip == resume_ip && holder.site == site
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_bif_badarg_materialization(
+        &mut self,
+        module: &'static str,
+        function: &'static str,
+        arity: usize,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        if self.exception.is_some()
+            || self.pending_resident_exception_materialization.is_some()
+            || arity > self.x_regs.len()
+        {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        let plan = PreparedTermBuildPlan::build(arity, |builder, roots| {
+            let mut args = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                args = builder.cons(value, args)?;
+            }
+            let reason = builder.atom(Atom::known("badarg"))?;
+            let module = builder.atom(
+                Atom::from_utf8(module.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let function = builder.atom(
+                Atom::from_utf8(function.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let error_info_key = builder.atom(Atom::known("module"))?;
+            let error_info_value = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_info = builder.singleton_map(error_info_key, error_info_value)?;
+            let roles = builder.tuple(&[reason, module, function, args, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let generation = self
+            .next_resident_exception_generation
+            .ok_or(ResidentExceptionMaterializationFailure::GenerationExhausted)?;
+        self.next_resident_exception_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.pending_resident_exception_materialization =
+            Some(PendingResidentExceptionMaterialization {
+                generation,
+                resume_ip: self.ip,
+            });
+        Ok(InterpError::ResidentExceptionMaterializationRequested {
+            request: ResidentExceptionMaterializationRequest {
+                generation,
+                resume_ip: self.ip,
+                roots: ResidentExceptionRootSelection::XPrefix(arity),
+                metadata: Some(ResidentExceptionInstallMetadata::bif_badarg_with_synthetic_frame()),
+                plan: Some(plan),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_exception_materialization(
+        &self,
+        request: &ResidentExceptionMaterializationRequest,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        let pending = self
+            .pending_resident_exception_materialization
+            .as_ref()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if pending.generation != request.generation
+            || pending.resume_ip != request.resume_ip
+            || self.exception.is_some()
+        {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Validate one exception request before its heap transaction begins.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_exception_materialization(
+        &self,
+        request: &ResidentExceptionMaterializationRequest,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        self.validate_resident_exception_materialization(request)
+    }
+
+    /// Retire one exact unpublished exception request after precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_exception_materialization(
+        &mut self,
+        request: ResidentExceptionMaterializationRequest,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        self.validate_resident_exception_materialization(&request)?;
+        self.pending_resident_exception_materialization
+            .take()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        Ok(())
+    }
+
+    /// Publish one completely installed resident exception after heap commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_exception_materialization(
+        &mut self,
+        request: ResidentExceptionMaterializationRequest,
+        exception: ResidentException,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        self.validate_resident_exception_materialization(&request)?;
+        self.pending_resident_exception_materialization
+            .take()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        self.install_resident_exception(exception);
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_stacktrace_frames(
+        &self,
+        current: &ExecutionModuleDispatchBorrow,
+        omit_raise_site: bool,
+        cap: usize,
+    ) -> Result<Vec<ResidentStacktraceFrame>, ResidentExceptionUnwindFailure> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(cap)
+            .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+        let mut append =
+            |module: &ExecutionModuleDispatchBorrow, function_ip: usize, line_ip: usize| {
+                if frames.len() >= cap {
+                    return;
+                }
+                let Some(function) = module.function_at_ip(function_ip) else {
+                    return;
+                };
+                let location = module.location_at_ip(line_ip);
+                frames.push(ResidentStacktraceFrame {
+                    module: module.atom(module.name).atom().clone(),
+                    function: module.atom(function.name).atom().clone(),
+                    arity: i64::from(function.arity),
+                    file: location.as_ref().map(|location| location.file.to_string()),
+                    line: location.map_or(0, |location| location.line),
+                });
+            };
+        if !omit_raise_site {
+            append(current, self.ip, self.ip);
+        }
+        let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
+        for return_frame in self.call_stack.iter().rev() {
+            let module = match return_frame.return_module.as_ref() {
+                Some(owner) => {
+                    active_module = Some(owner.dispatch_borrow());
+                    active_module
+                        .as_ref()
+                        .expect("a return owner was installed")
+                }
+                None => active_module.as_ref().unwrap_or(current),
+            };
+            append(
+                module,
+                return_frame.return_ip,
+                return_frame.return_ip.saturating_sub(1),
+            );
+        }
+        Ok(frames)
+    }
+
+    /// Reserve one caught exception unwind without mutating live execution.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn request_resident_exception_unwind(
+        &mut self,
+        current: &ExecutionModuleDispatchBorrow,
+        current_owner: &ExecutionModuleOwner,
+    ) -> Result<ResidentExceptionUnwindRequest, ResidentExceptionUnwindFailure> {
+        if self.pending_resident_exception_unwind.is_some() {
+            return Err(ResidentExceptionUnwindFailure::StaleRequest);
+        }
+        let exception = self
+            .exception
+            .as_ref()
+            .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
+        let catch_frame = (!exception.is_panic())
+            .then(|| self.catch_stack.last().cloned())
+            .flatten();
+        let (target, trace_start, builds_catch_value, pending_handler_ip) =
+            if let Some(frame) = catch_frame {
+                let target_call_depth = frame.stack_depth as usize;
+                let abandoned_apply_fun = self
+                    .call_stack
+                    .iter()
+                    .skip(target_call_depth)
+                    .filter(|frame| frame.return_ip == APPLY_FUN_RETURN_SENTINEL)
+                    .count();
+                if abandoned_apply_fun > 0 && self.pending_apply_fun.is_empty() {
+                    (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
+                } else {
+                    let handler_owner = self
+                        .module_catch_stack
+                        .last()
+                        .filter(|handler| !handler.same_owner(current_owner))
+                        .map(ExecutionModuleCatchOwner::execution_owner);
+                    let handler_module = handler_owner
+                        .as_ref()
+                        .map(ExecutionModuleOwner::module)
+                        .unwrap_or(current);
+                    let handler_ip = resolve_label(handler_module, Label(frame.label))
+                        .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+                    let builds_catch_value = matches!(
+                        handler_module.instructions.get(handler_ip),
+                        Some(Instruction::CatchEnd { .. })
+                    );
+                    (
+                        ResidentExceptionUnwindTarget::Caught {
+                            handler_ip,
+                            handler_owner,
+                            target_call_depth,
+                            target_y_depth: frame.y_stack_depth as usize,
+                            target_stack_words: frame.stack_words as usize,
+                            abandoned_apply_fun,
+                        },
+                        target_call_depth,
+                        builds_catch_value,
+                        Some(handler_ip),
+                    )
+                }
+            } else {
+                (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
+            };
+        let uncaught = matches!(&target, ResidentExceptionUnwindTarget::Uncaught);
+        let trace_mark_count = self.call_stack[trace_start..]
+            .iter()
+            .filter(|frame| {
+                frame
+                    .return_trace
+                    .as_ref()
+                    .is_some_and(|mark| mark.exception)
+            })
+            .count();
+        if !uncaught {
+            self.pending_exception_from
+                .try_reserve_exact(trace_mark_count)
+                .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+        }
+        let mut exception_trace_marks = Vec::new();
+        exception_trace_marks
+            .try_reserve_exact(trace_mark_count)
+            .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+        if trace_mark_count != 0 && exception_trace_marks.capacity() != trace_mark_count {
+            return Err(ResidentExceptionUnwindFailure::BuildPlan);
+        }
+        for frame in self.call_stack[trace_start..].iter().rev() {
+            if let Some(mark) = frame.return_trace.as_ref().filter(|mark| mark.exception) {
+                exception_trace_marks.push(ResidentExceptionFromMark {
+                    module: mark.module.clone(),
+                    function: mark.function.clone(),
+                    arity: mark.arity,
+                    tracer: mark.tracer.clone(),
+                });
+            }
+        }
+        let roles = exception.term_roles().collect::<Vec<_>>();
+        let role_index = |role| roles.iter().position(|candidate| *candidate == role);
+        let reason_role = role_index(OwnedExceptionTermRole::Value)
+            .ok_or(ResidentExceptionUnwindFailure::BuildPlan)?;
+        let provided_role = role_index(OwnedExceptionTermRole::ProvidedStacktrace);
+        let captured_role = role_index(OwnedExceptionTermRole::CapturedStack);
+        let prebuilt_role = role_index(OwnedExceptionTermRole::PrebuiltTopFrame);
+        let synthetic_module_role = role_index(OwnedExceptionTermRole::SyntheticModule);
+        let synthetic_function_role = role_index(OwnedExceptionTermRole::SyntheticFunction);
+        let synthetic_args_role = role_index(OwnedExceptionTermRole::SyntheticArgsOrArity);
+        let top_args_role = role_index(OwnedExceptionTermRole::TopFrameArgs);
+        let error_info_role = role_index(OwnedExceptionTermRole::TopFrameErrorInfo);
+        let class = exception.class();
+        let flags = exception.flags();
+        let cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
+            .backtrace_depth
+            .max(1);
+        let frames = if provided_role.is_some() || captured_role.is_some() {
+            Vec::new()
+        } else {
+            self.resident_stacktrace_frames(current, exception.omit_raise_site_frame(), cap)?
+        };
+        let root_count = exception.term_root_count();
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let existing = |builder: &mut TermBuilder<'_>, ordinal: usize| {
+                builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )
+            };
+            let reason = existing(builder, reason_role)?;
+            let stacktrace = if let Some(role) = provided_role.or(captured_role) {
+                existing(builder, role)?
+            } else {
+                let mut built_frames = Vec::new();
+                built_frames
+                    .try_reserve_exact(cap)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                let error_info_extra = if let Some(role) = error_info_role {
+                    let error_info = existing(builder, role)?;
+                    let key = builder.atom(Atom::known("error_info"))?;
+                    let row = builder.tuple(&[key, error_info])?;
+                    let nil = builder.nil()?;
+                    Some(builder.cons(row, nil)?)
+                } else {
+                    None
+                };
+                if let Some(role) = prebuilt_role {
+                    built_frames.push(existing(builder, role)?);
+                } else if let (Some(module), Some(function), Some(args)) = (
+                    synthetic_module_role,
+                    synthetic_function_role,
+                    synthetic_args_role,
+                ) {
+                    let module = existing(builder, module)?;
+                    let function = existing(builder, function)?;
+                    let args = existing(builder, args)?;
+                    let location = match error_info_extra {
+                        Some(location) => location,
+                        None => builder.nil()?,
+                    };
+                    built_frames.push(builder.tuple(&[module, function, args, location])?);
+                }
+                for (ordinal, frame) in frames.iter().enumerate() {
+                    if built_frames.len() >= cap {
+                        break;
+                    }
+                    let module = builder.atom(frame.module.clone())?;
+                    let function = builder.atom(frame.function.clone())?;
+                    let arity_or_args = if ordinal == 0
+                        && synthetic_module_role.is_none()
+                        && let Some(role) = top_args_role
+                    {
+                        existing(builder, role)?
+                    } else {
+                        builder.small(frame.arity)?
+                    };
+                    let mut location = if ordinal == 0 && synthetic_module_role.is_none() {
+                        match error_info_extra {
+                            Some(location) => location,
+                            None => builder.nil()?,
+                        }
+                    } else {
+                        builder.nil()?
+                    };
+                    if let Some(file) = frame.file.as_ref() {
+                        let line_key = builder.atom(Atom::known("line"))?;
+                        let line = builder.small(i64::from(frame.line))?;
+                        let line_row = builder.tuple(&[line_key, line])?;
+                        location = builder.cons(line_row, location)?;
+                        let mut file_value = builder.nil()?;
+                        for character in file.chars().rev() {
+                            let character = builder.small(i64::from(u32::from(character)))?;
+                            file_value = builder.cons(character, file_value)?;
+                        }
+                        let file_key = builder.atom(Atom::known("file"))?;
+                        let file_row = builder.tuple(&[file_key, file_value])?;
+                        location = builder.cons(file_row, location)?;
+                    }
+                    built_frames.push(builder.tuple(&[
+                        module,
+                        function,
+                        arity_or_args,
+                        location,
+                    ])?);
+                }
+                let mut list = builder.nil()?;
+                for frame in built_frames.into_iter().rev() {
+                    list = builder.cons(frame, list)?;
+                }
+                list
+            };
+            let class_value = builder.atom(
+                Atom::from_utf8(class.as_str().as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let terminal_value = if uncaught {
+                match class {
+                    dreamvm_error::Class::Error => builder.tuple(&[reason, stacktrace])?,
+                    dreamvm_error::Class::Throw => {
+                        let nocatch = builder.atom(Atom::known("nocatch"))?;
+                        let promoted = builder.tuple(&[nocatch, reason])?;
+                        builder.tuple(&[promoted, stacktrace])?
+                    }
+                    dreamvm_error::Class::Exit => reason,
+                }
+            } else if builds_catch_value {
+                match class {
+                    dreamvm_error::Class::Throw => reason,
+                    dreamvm_error::Class::Exit => {
+                        let exit = builder.atom(Atom::known("EXIT"))?;
+                        builder.tuple(&[exit, reason])?
+                    }
+                    dreamvm_error::Class::Error => {
+                        let inner = builder.tuple(&[reason, stacktrace])?;
+                        let exit = builder.atom(Atom::known("EXIT"))?;
+                        builder.tuple(&[exit, inner])?
+                    }
+                }
+            } else {
+                builder.nil()?
+            };
+            let outputs = builder.tuple(&[reason, stacktrace, class_value, terminal_value])?;
+            builder.select_result(outputs)
+        })
+        .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+        let generation = self
+            .next_resident_exception_unwind_generation
+            .ok_or(ResidentExceptionUnwindFailure::GenerationExhausted)?;
+        self.next_resident_exception_unwind_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
+            generation,
+            resume_ip: self.ip,
+            handler_ip: pending_handler_ip,
+        });
+        Ok(ResidentExceptionUnwindRequest {
+            generation,
+            resume_ip: self.ip,
+            exception_root_count: root_count,
+            class,
+            flags,
+            target,
+            exception_trace_marks,
+            plan: Some(plan),
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_exception_unwind(
+        &self,
+        request: &ResidentExceptionUnwindRequest,
+    ) -> Result<(), ResidentExceptionUnwindFailure> {
+        let pending = self
+            .pending_resident_exception_unwind
+            .as_ref()
+            .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
+        let handler_ip = match &request.target {
+            ResidentExceptionUnwindTarget::Caught { handler_ip, .. } => Some(*handler_ip),
+            ResidentExceptionUnwindTarget::Uncaught => None,
+        };
+        if pending.generation != request.generation
+            || pending.resume_ip != request.resume_ip
+            || pending.handler_ip != handler_ip
+            || self.exception.is_none()
+        {
+            return Err(ResidentExceptionUnwindFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Validate one unwind request before its heap transaction begins.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_exception_unwind(
+        &self,
+        request: &ResidentExceptionUnwindRequest,
+    ) -> Result<(), ResidentExceptionUnwindFailure> {
+        self.validate_resident_exception_unwind(request)
+    }
+
+    /// Retire one exact unpublished unwind request after precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_exception_unwind(
+        &mut self,
+        request: ResidentExceptionUnwindRequest,
+    ) -> Result<(), ResidentExceptionUnwindFailure> {
+        self.validate_resident_exception_unwind(&request)?;
+        self.pending_resident_exception_unwind
+            .take()
+            .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
+        Ok(())
+    }
+
+    /// Publish one caught or heap-independent uncaught exception terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_exception_unwind(
+        &mut self,
+        request: ResidentExceptionUnwindRequest,
+        outputs: [ProcessWord; 4],
+        non_value: ProcessWord,
+        terminal_terms: Option<dreamvm_term::OwnedTermCohort>,
+    ) -> Result<ResidentExceptionUnwindDisposition, ResidentExceptionUnwindFailure> {
+        self.validate_resident_exception_unwind(&request)?;
+        if request.is_uncaught() != terminal_terms.is_some() {
+            return Err(ResidentExceptionUnwindFailure::ResultProjection);
+        }
+        if terminal_terms
+            .as_ref()
+            .is_some_and(|terminal_terms| terminal_terms.len() != 3)
+        {
+            return Err(ResidentExceptionUnwindFailure::ResultProjection);
+        }
+        self.pending_resident_exception_unwind
+            .take()
+            .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
+        self.exception
+            .take()
+            .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
+        match request.target {
+            ResidentExceptionUnwindTarget::Uncaught => {
+                let terminal = ResidentExceptionUncaughtTerminal::new(
+                    request.class,
+                    request.flags,
+                    terminal_terms.ok_or(ResidentExceptionUnwindFailure::ResultProjection)?,
+                    request.exception_trace_marks,
+                )?;
+                Ok(ResidentExceptionUnwindDisposition::Uncaught(terminal))
+            }
+            ResidentExceptionUnwindTarget::Caught {
+                handler_ip,
+                handler_owner,
+                target_call_depth,
+                target_y_depth,
+                target_stack_words,
+                abandoned_apply_fun,
+            } => {
+                debug_assert!(
+                    self.pending_exception_from.capacity()
+                        >= self.pending_exception_from.len() + request.exception_trace_marks.len()
+                );
+                for mark in request.exception_trace_marks {
+                    self.pending_exception_from.push(PendingExceptionFrom {
+                        module: mark.module,
+                        function: mark.function,
+                        arity: mark.arity,
+                        tracer: mark.tracer,
+                        class: request.class,
+                        value: outputs[0],
+                    });
+                }
+                if abandoned_apply_fun > 0 {
+                    let surviving = self
+                        .pending_apply_fun
+                        .len()
+                        .saturating_sub(abandoned_apply_fun);
+                    self.pending_apply_fun.truncate(surviving);
+                    let caller_surviving = self
+                        .ho_caller_modules
+                        .len()
+                        .saturating_sub(abandoned_apply_fun);
+                    self.ho_caller_modules.truncate(caller_surviving);
+                }
+                self.call_stack.truncate(target_call_depth);
+                self.y_top = target_y_depth;
+                self.restore_stack_words(target_stack_words);
+                if self.y_stack.len() < target_y_depth {
+                    self.y_stack.resize(target_y_depth, self.nil_word);
+                }
+                if self.x_regs.len() < 4 {
+                    self.x_regs.resize(4, self.nil_word);
+                }
+                self.x_regs[0] = non_value;
+                self.x_regs[1] = outputs[0];
+                self.x_regs[2] = outputs[1];
+                self.x_regs[3] = outputs[2];
+                self.caught_stacktrace = outputs[1];
+                self.caught_catch_value = Some(outputs[3]);
+                self.caught_class = request.class;
+                self.caught_exception_pending = true;
+                self.ip = handler_ip;
+                if let Some(owner) = handler_owner {
+                    self.dispatch_module = Some(owner);
+                }
+                Ok(ResidentExceptionUnwindDisposition::Caught)
+            }
+        }
+    }
+
+    /// Validate one request and retain its allocation-free destination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_module_info_target(
+        &self,
+        request: &ModuleInfoMaterializationRequest,
+    ) -> Result<PreparedResidentModuleInfoTarget, ModuleInfoMaterializationFailure> {
+        self.validate_module_info_request(request)?;
+        Ok(PreparedResidentModuleInfoTarget {
+            generation: request.generation,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished request after a precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_module_info(
+        &mut self,
+        request: ModuleInfoMaterializationRequest,
+    ) -> Result<(), ModuleInfoMaterializationFailure> {
+        self.validate_module_info_request(&request)?;
+        self.resident_module_info
+            .take()
+            .ok_or(ModuleInfoMaterializationFailure::StaleRequest)?;
+        Ok(())
+    }
+
+    /// Mint the infallible postcommit partition for one prepared result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_module_info_result_partition(
+        &mut self,
+        target: PreparedResidentModuleInfoTarget,
+    ) -> ResidentModuleInfoResultPartition<'_> {
+        let holder = self
+            .resident_module_info
+            .as_mut()
+            .expect("a prepared module-info target retains its holder");
+        assert_eq!(holder.generation, target.generation);
+        assert!(!holder.ready);
+        ResidentModuleInfoResultPartition {
+            holder,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
     /// Validate one request and retain its allocation-free destination.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -11765,6 +13604,89 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.resident_select_val = Some(retired);
             return Err(SelectValMaterializationFailure::StaleRequest);
         }
+        Ok(())
+    }
+
+    /// Validate one fresh-record request before entering the root scope.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_put_record_target(
+        &self,
+        request: &PutRecordMaterializationRequest,
+    ) -> Result<PreparedResidentPutRecordTarget, PutRecordMaterializationFailure> {
+        self.validate_put_record_request(request)?;
+        Ok(PreparedResidentPutRecordTarget {
+            generation: request.generation,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished fresh-record request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_put_record(
+        &mut self,
+        request: PutRecordMaterializationRequest,
+    ) -> Result<(), PutRecordMaterializationFailure> {
+        self.validate_put_record_request(&request)?;
+        self.resident_put_record
+            .take()
+            .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
+        Ok(())
+    }
+
+    /// Mint the sole postcommit result partition for a fresh record.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_put_record_result_partition(
+        &mut self,
+        target: PreparedResidentPutRecordTarget,
+    ) -> ResidentPutRecordResultPartition<'_> {
+        let holder = self
+            .resident_put_record
+            .as_mut()
+            .expect("a prepared put_record target retains its holder");
+        assert_eq!(holder.generation, target.generation);
+        let result = holder
+            .values
+            .last_mut()
+            .expect("a put_record holder reserves one result slot");
+        ResidentPutRecordResultPartition {
+            slot: result,
+            ready: &mut holder.ready,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Replace one committed semantic failure with its resident exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_put_record_exception(
+        &mut self,
+        request: PutRecordMaterializationRequest,
+    ) -> Result<(), PutRecordMaterializationFailure> {
+        let holder = self
+            .resident_put_record
+            .as_ref()
+            .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.kind != PutRecordMaterializationKind::Exception
+            || !holder.ready
+        {
+            return Err(PutRecordMaterializationFailure::StaleRequest);
+        }
+        let holder = self
+            .resident_put_record
+            .take()
+            .expect("a ready put_record exception holder remains installed");
+        let mut roles = [self.nil_word; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+        roles[0] = *holder
+            .values
+            .last()
+            .expect("a put_record exception reserves one result slot");
+        let exception = ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error)
+            .finish_installed(roles, self.nil_word);
+        self.install_resident_exception(exception);
         Ok(())
     }
 
@@ -12448,6 +14370,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             InterpreterExecutionRootRole::CaughtStacktrace,
             &mut self.caught_stacktrace,
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(value) = self.caught_catch_value.as_mut() {
+            visit(InterpreterExecutionRootRole::CaughtCatchValue, value);
+        }
 
         match lifecycle {
             InterpreterExecutionRootLifecycle::Running { .. } => {
@@ -12497,6 +14423,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::ResidentSelectVal, slot);
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_put_record.as_mut() {
+                    for slot in &mut holder.values {
+                        visit(InterpreterExecutionRootRole::ResidentPutRecord, slot);
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_module_info.as_mut() {
+                    visit(
+                        InterpreterExecutionRootRole::ResidentModuleInfo,
+                        &mut holder.value,
+                    );
+                }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
             | InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
@@ -12525,6 +14464,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_select_val.is_none(),
                     "hibernate root scope excludes select_val materialization"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_module_info.is_none(),
+                    "hibernate root scope excludes module-info materialization"
                 );
             }
         }
@@ -12611,6 +14555,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
         counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
         counts[InterpreterExecutionRootRole::CaughtStacktrace as usize] = 1;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            counts[InterpreterExecutionRootRole::CaughtCatchValue as usize] =
+                usize::from(self.caught_catch_value.is_some());
+        }
 
         match lifecycle {
             InterpreterExecutionRootLifecycle::Running { .. } => {
@@ -12644,6 +14593,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .resident_select_val
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
+                    counts[InterpreterExecutionRootRole::ResidentPutRecord as usize] = self
+                        .resident_put_record
+                        .as_ref()
+                        .map_or(0, |holder| holder.values.len());
+                    counts[InterpreterExecutionRootRole::ResidentModuleInfo as usize] =
+                        usize::from(self.resident_module_info.is_some());
                 }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
@@ -12668,6 +14623,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_operand.is_none(),
                     "hibernate root scope excludes operand materialization"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_module_info.is_none(),
+                    "hibernate root scope excludes module-info materialization"
                 );
             }
         }
@@ -12727,6 +14687,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.exception.is_none(),
             "resident exception publication cannot overwrite a live holder"
         );
+        self.exception = Some(exception);
+    }
+
+    /// Replace one failed resident transaction with its defined exception.
+    ///
+    /// The scheduler calls this only after the unpublished transaction has
+    /// failed or its exact abort rejected a stale request. Every private
+    /// request holder is retired before the replacement becomes visible, so a
+    /// same-IP retry cannot rediscover an abandoned recipe. An exception that
+    /// was being unwound is replaced as part of the same terminal rather than
+    /// leaving two competing exception authorities.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_transaction_failure(&mut self, exception: ResidentException) {
+        self.pending_resident_exception_materialization = None;
+        self.pending_resident_exception_unwind = None;
+        self.resident_module_info = None;
         self.exception = Some(exception);
     }
 
@@ -16105,6 +18082,23 @@ impl DispatchSite {
     }
 }
 
+fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, InterpError>) -> bool {
+    if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
+        return true;
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        matches!(
+            step,
+            Err(InterpError::ModuleInfoMaterializationRequested { .. })
+        )
+    }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        false
+    }
+}
+
 /// Outcome of [`Dispatcher::dispatch_resolved_mfa`].
 ///
 /// `Handled` means the shared chain claimed the MFA (an intercept fired, or it
@@ -16732,7 +18726,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   `docs/stewardship/resilience.md`'s fail-fast-on-invariant
     ///   discipline; see each variant's own doc for the specific
     ///   precondition it guards.
-    pub fn run(mut self) -> Result<Term, InterpError> {
+    pub fn run(mut self) -> Result<ProcessWord, InterpError> {
         #[cfg(feature = "unsafe-jit")]
         {
             // The short borrow ends before the selected mutable slot call.
@@ -16753,8 +18747,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn finish_deferred_message_yield(
         &mut self,
-        result: Result<Term, InterpError>,
-    ) -> Result<Term, InterpError> {
+        result: Result<ProcessWord, InterpError>,
+    ) -> Result<ProcessWord, InterpError> {
         match result {
             Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
                 self.process.charge_raw_reductions(reductions);
@@ -16771,7 +18765,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// call hooks are live (`JIT`). See [`Self::run`] for the per-slot pick. With
     /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
     /// dead code, so the hot loop is identical to the plain interpreter's.
-    fn run_slot<const JIT: bool>(&mut self) -> Result<Term, InterpError> {
+    fn run_slot<const JIT: bool>(&mut self) -> Result<ProcessWord, InterpError> {
         let pending_introspect = self.has_pending_introspect();
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
@@ -17182,6 +19176,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // started (e.g. by `resume_completed_traps` when a trap future resolved
         // with Err). Route it through `raise_exception` so catch/try frames are
         // consulted before the exception propagates to the scheduler.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(exc) = self.process.exception.take() {
             // An Err-resolved trap clears any armed top-level terminate /
             // sentinel-return one-shot: the exception propagates (through the
@@ -17207,6 +19202,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
             }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.process.has_resident_exception() {
+            self.process.terminate_on_resume = false;
+            self.process.resume_via_sentinel_return = false;
+            let current_owner = self.cur_module.owner();
+            let current = current_owner.dispatch_borrow();
+            let request = self
+                .process
+                .request_resident_exception_unwind(&current, current_owner)
+                .map_err(InterpError::ResidentExceptionUnwindFailed)?;
+            self.save_dispatch_module();
+            return Err(InterpError::ResidentExceptionUnwindRequested { request });
         }
         // Top-level trapping-tail-call termination (one-shot). A trapping BIF
         // tail-called as the last expression of a top-level function parked with
@@ -17507,6 +19515,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.save_dispatch_module();
                     return Err(e);
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::PutRecordMaterializationRequested { .. },
+                )) => {
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::ModuleInfoMaterializationRequested { .. },
+                )) => {
+                    // The enclosing call has not executed. Immediate replay
+                    // bears its sole reduction after the fused result commits.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::ResidentExceptionMaterializationRequested { .. },
+                )) => {
+                    // The faulting call has executed and bears this instruction's
+                    // sole reduction charge. Materialization replaces the pending
+                    // scalar fault with its process-resident exception before the
+                    // next dispatch entry, so no same-IP instruction replay occurs.
+                    self.process.fcalls = fcalls;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
                 Err(DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. })) => {
                     // Reservation waiting is preparation for the exact direct
                     // runtime operation. The replayed instruction bears the
@@ -17574,7 +19612,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unreachable!("a staged native apply-fun BifRef fell through MFA dispatch")
             }
         };
-        if matches!(&step, Err(InterpError::ModuleNotLoaded { .. })) {
+        if runtime_dispatch_requires_register_restore(&step) {
             let pending = self
                 .process
                 .pending_apply_fun
@@ -17655,7 +19693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `Err(InterpError::HaltCalled)` so the scheduler skips `exit_process` and
     /// does NOT propagate signals (OTP's `erts_halt` bypasses
     /// `erts_do_exit_process`).
-    fn finalize_step(&mut self, step: DispatchStep) -> Result<Term, InterpError> {
+    fn finalize_step(&mut self, step: DispatchStep) -> Result<ProcessWord, InterpError> {
         match step {
             DispatchStep::Continue => {
                 unreachable!("finalize_step called with Continue")
@@ -19378,7 +21416,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::TryEnd { y } => self.op_try_end(y, module),
 
-            Instruction::Raise { reason, .. } => self.op_raise(reason, module),
+            Instruction::Raise { trace, reason } => self.op_raise(trace, reason, module),
 
             Instruction::MakeFun3(args) => self.op_make_fun3(
                 &args.module,
@@ -24201,6 +26239,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !runtime_bif_may_intercept(module_name, func_name, arity) {
             return None;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "get_module_info" && matches!(arity, 1 | 2) {
+            return Some(self.try_intercept_selected_module_info(arity, site, dest_arity));
+        }
         if module_name == "dreamvm_on_load_coordinator" && func_name == "finish" && arity == 2 {
             if !site.is_direct() {
                 return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
@@ -24542,6 +26584,125 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )))
             }
         })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_module_info_badarg(&mut self, arity: u32) -> InterpError {
+        self.process
+            .request_bif_badarg_materialization("erlang", "get_module_info", arity as usize)
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_selected_module_info(
+        &mut self,
+        arity: u32,
+        site: DispatchSite,
+        dest_arity: u32,
+    ) -> Result<DispatchStep, InterpError> {
+        let ready_replay = self
+            .process
+            .is_ready_module_info_replay(self.process.ip, site.into());
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return Err(self.selected_module_info_badarg(arity));
+        };
+        let module_raw = match ctx
+            .resident_ops
+            .exact_current_atom_registry_index(self.process.x_regs[0])
+        {
+            Ok(Some(raw)) => raw,
+            Ok(None) | Err(_) => return Err(self.selected_module_info_badarg(arity)),
+        };
+        let Some(module_name) = ctx.atom_table.by_raw_index(module_raw) else {
+            return Err(self.selected_module_info_badarg(arity));
+        };
+        let Ok(module_atom) = Atom::from_utf8(module_name.as_bytes()) else {
+            return Err(self.selected_module_info_badarg(arity));
+        };
+        let Some(module_index) = ctx.atom_table.by_name(&module_name) else {
+            return Err(self.selected_module_info_badarg(arity));
+        };
+        let key = if arity == 1 {
+            ModuleInfoKey::All
+        } else {
+            let key_raw = match ctx
+                .resident_ops
+                .exact_current_atom_registry_index(self.process.x_regs[1])
+            {
+                Ok(Some(raw)) => raw,
+                Ok(None) | Err(_) => return Err(self.selected_module_info_badarg(arity)),
+            };
+            let Some(key_name) = ctx.atom_table.by_raw_index(key_raw) else {
+                return Err(self.selected_module_info_badarg(arity));
+            };
+            match key_name.as_ref() {
+                "module" => ModuleInfoKey::Module,
+                "md5" => ModuleInfoKey::Md5,
+                "exports" => ModuleInfoKey::Exports,
+                "functions" => ModuleInfoKey::Functions,
+                "nifs" => ModuleInfoKey::Nifs,
+                "attributes" => ModuleInfoKey::Attributes,
+                "compile" => ModuleInfoKey::Compile,
+                "native_addresses" => ModuleInfoKey::NativeAddresses,
+                "native" => ModuleInfoKey::Native,
+                _ => return Err(self.selected_module_info_badarg(arity)),
+            }
+        };
+        let stripped = ctx
+            .code_server
+            .as_deref()
+            .map(|server| {
+                server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_preloaded(&module_atom)
+            })
+            .unwrap_or(false);
+        let activated = ctx
+            .module_table
+            .as_ref()
+            .and_then(|modules| modules.get(&module_index).cloned())
+            .or_else(|| {
+                ctx.code_server.as_deref().and_then(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .acquire_current_for_dispatch(&module_atom)
+                })
+            });
+        let Some(activated) = activated else {
+            if stripped {
+                self.save_dispatch_module();
+                return Err(InterpError::ModuleNotLoaded {
+                    module: module_index,
+                    resume_ip: self.process.ip,
+                });
+            }
+            return Err(self.selected_module_info_badarg(arity));
+        };
+        let owner = ExecutionModuleOwner::activated(activated).dispatch_borrow();
+        if !ready_replay {
+            trace_call_ext_intercept(site.is_tail(), "erlang", "get_module_info", dest_arity);
+        }
+        match self.process.prepare_module_info(
+            owner,
+            module_atom,
+            key,
+            stripped,
+            self.process.ip,
+            site.into(),
+        ) {
+            Ok(value) => {
+                self.process.x_regs[0] = value;
+                if site.is_tail() {
+                    self.tail_return_step()
+                } else {
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn install_dynamic_apply_args(&mut self, args: &[Term]) -> SmallVec<[Term; 4]> {
@@ -26062,7 +28223,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // one-argument call retries as Arg:F(Args) (for example,
                 // code:ensure_loaded(gen_server) became
                 // gen_server:ensure_loaded(gen_server)).
-                if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
+                if runtime_dispatch_requires_register_restore(&step) {
                     self.process.x_regs[0] = apply_m;
                     self.process.x_regs[1] = apply_f;
                     self.process.x_regs[2] = apply_a;
@@ -26267,7 +28428,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None,
                 ) {
                     MfaDispatchOutcome::Handled(step) => {
-                        if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
+                        if runtime_dispatch_requires_register_restore(&step) {
                             self.restore_dynamic_apply_args(saved);
                         }
                         return Some(step);
@@ -28673,7 +30834,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // advances `ip`. Whether the chain CLAIMS this MFA is only known
             // once it has run, so snapshot first and emit after the claim. The
             // snapshot is taken only while a trace session is live.
-            let mut entry = self.intercept_entry_snapshot(arg_count, is_tail);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let ready_module_info_replay = module_name == "erlang"
+                && func_name == "get_module_info"
+                && matches!(arity, 1 | 2)
+                && self
+                    .process
+                    .is_ready_module_info_replay(self.process.ip, site.into());
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let ready_module_info_replay = false;
+            let mut entry = if ready_module_info_replay {
+                None
+            } else {
+                self.intercept_entry_snapshot(arg_count, is_tail)
+            };
             let outcome = self.run_intercept_chain(
                 module_name,
                 func_name,
@@ -30040,7 +32214,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Recording at the head of op_call_ext makes the ring symmetric
         // across BIF and user-module sites. Fast-path: `None` is the 99%
         // case (same gate as trace_flags).
-        if self.process.save_calls_depth.is_some()
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let ready_module_info_replay = module_name == "erlang"
+            && func_name == "get_module_info"
+            && matches!(dest_arity, 1 | 2)
+            && self
+                .process
+                .is_ready_module_info_replay(self.process.ip, ModuleInfoDispatchSite::CallExt);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let ready_module_info_replay = false;
+        if !ready_module_info_replay
+            && self.process.save_calls_depth.is_some()
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
             let cur_pid = self.process.pid.clone();
@@ -32237,20 +34421,328 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         updates: &[(Operand, Operand)],
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if matches!(src, Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Nil)) {
+            if let Some(value) = self
+                .process
+                .take_ready_put_record(*dst, module)
+                .map_err(InterpError::from)?
+            {
+                store_register(*dst, value, self.process)?;
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+            return self.put_record_create_resident(id, *dst, updates, module);
+        }
+
         let src_term = eval_operand(src, self.process)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = if src_term.is_nil() {
             self.put_record_create(id, updates, module)?
         } else {
             self.put_record_update(src_term, updates)?
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = self.put_record_update(src_term, updates)?;
         store_register(*dst, result, self.process)?;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn put_record_create_resident(
+        &mut self,
+        id: &Operand,
+        destination: Register,
+        updates: &[(Operand, Operand)],
+        execution_owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
+        let badrecord = |process: &mut ProcessImpl<P>,
+                         activated: ActivatedModuleLiteralValue,
+                         owner: ExecutionModuleDispatchBorrow|
+         -> Result<DispatchStep, InterpError> {
+            let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                let id = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let tag = builder.atom(Atom::known("badrecord"))?;
+                let reason = builder.tuple(&[tag, id])?;
+                builder.select_result(reason)
+            })
+            .map_err(|_| PutRecordMaterializationFailure::BuildPlan)?;
+            process.request_put_record_materialization(
+                destination,
+                owner,
+                None,
+                PutRecordMaterializationKind::Exception,
+                Vec::new(),
+                vec![activated],
+                plan,
+            )
+        };
+
+        let id_value = match id {
+            Operand::Literal(value) => value.as_ref(),
+            Operand::Register(_) => {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            }
+        };
+        let activated_id = execution_owner
+            .activated_module()
+            .operand(id_value)
+            .map_err(|_| PutRecordMaterializationFailure::ForeignLocus)?;
+        let executing_module = execution_owner.atom(execution_owner.name).atom().clone();
+        let id_shape = match id_value {
+            ModuleValue::Atom(name) => Some((executing_module, name.clone(), false)),
+            ModuleValue::Image(index) => match execution_owner.module().literal_image.get(*index) {
+                Some(PortableModuleTermRef::Etf(erly_etf::Term::Tuple(pair)))
+                    if pair.len() == 2 =>
+                {
+                    match (&pair[0], &pair[1]) {
+                        (erly_etf::Term::Atom(module), erly_etf::Term::Atom(name)) => {
+                            Some((module.clone(), name.clone(), true))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            ModuleValue::Small(_) | ModuleValue::Nil => None,
+        };
+        let Some((record_module, record_name, external)) = id_shape else {
+            return badrecord(self.process, activated_id, execution_owner.shared());
+        };
+
+        let definition_owner = if external && record_module != executing_module {
+            let Some(module_index) = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.atom_table.by_name(record_module.as_str()))
+            else {
+                return badrecord(self.process, activated_id, execution_owner.shared());
+            };
+            let Some(module) = self.resolve_loaded_module(&module_index) else {
+                return badrecord(self.process, activated_id, execution_owner.shared());
+            };
+            ExecutionModuleOwner::activated(module).dispatch_borrow()
+        } else {
+            execution_owner.shared()
+        };
+        let Some(definition) = definition_owner
+            .module()
+            .records
+            .iter()
+            .find(|definition| {
+                definition_owner
+                    .activated_module()
+                    .atom(definition.name)
+                    .is_some_and(|name| name.atom() == &record_name)
+            })
+            .cloned()
+        else {
+            return badrecord(self.process, activated_id, execution_owner.shared());
+        };
+        if external && !definition.is_exported {
+            return badrecord(self.process, activated_id, execution_owner.shared());
+        }
+
+        let mut supplied = Vec::new();
+        supplied
+            .try_reserve_exact(updates.len())
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        for (field, value) in updates {
+            let Operand::Literal(field) = field else {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            };
+            let ModuleValue::Atom(field) = field.as_ref() else {
+                return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
+            };
+            supplied.push((field.clone(), value));
+        }
+
+        let unknown = supplied.iter().find(|(field, _)| {
+            !definition.fields.iter().any(|definition| {
+                definition_owner
+                    .activated_module()
+                    .atom(definition.name)
+                    .is_some_and(|name| name.atom() == field)
+            })
+        });
+        let mut missing = None;
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(definition.fields.len())
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        for field in &definition.fields {
+            let field_name = definition_owner
+                .activated_module()
+                .atom(field.name)
+                .ok_or(PutRecordMaterializationFailure::ForeignLocus)?
+                .atom();
+            if let Some((_, value)) = supplied.iter().find(|(name, _)| name == field_name) {
+                let source = match value {
+                    Operand::Register(Register::X(index)) => {
+                        let word = self
+                            .process
+                            .x_regs
+                            .get(usize::from(*index))
+                            .copied()
+                            .ok_or(InterpError::RegisterOutOfBounds {
+                                reg: Register::X(*index),
+                            })?;
+                        ResidentRecordFieldSource::Existing(word)
+                    }
+                    Operand::Register(Register::Y(index)) => {
+                        let index_usize = usize::from(*index);
+                        if index_usize >= self.process.y_top {
+                            return Err(InterpError::RegisterOutOfBounds {
+                                reg: Register::Y(*index),
+                            });
+                        }
+                        ResidentRecordFieldSource::Existing(
+                            self.process.y_stack[self.process.y_top - 1 - index_usize],
+                        )
+                    }
+                    Operand::Literal(value) => ResidentRecordFieldSource::Activated(
+                        execution_owner
+                            .activated_module()
+                            .operand(value)
+                            .map_err(|_| PutRecordMaterializationFailure::ForeignLocus)?,
+                    ),
+                };
+                sources.push(source);
+            } else if let Some(default) = field.default.as_ref() {
+                sources.push(ResidentRecordFieldSource::Activated(
+                    definition_owner
+                        .activated_module()
+                        .operand(default)
+                        .map_err(|_| PutRecordMaterializationFailure::ForeignLocus)?,
+                ));
+            } else {
+                missing.get_or_insert_with(|| field_name.clone());
+            }
+        }
+
+        if let Some((field, _)) = unknown {
+            return self.request_resident_record_field_exception(
+                "badfield",
+                &record_module,
+                &record_name,
+                field,
+                destination,
+                execution_owner.shared(),
+                Some(definition_owner),
+            );
+        }
+        if let Some(field) = missing {
+            return self.request_resident_record_field_exception(
+                "novalue",
+                &record_module,
+                &record_name,
+                &field,
+                destination,
+                execution_owner.shared(),
+                Some(definition_owner),
+            );
+        }
+
+        let mut existing = Vec::new();
+        let mut activated = Vec::new();
+        for source in &sources {
+            match source {
+                ResidentRecordFieldSource::Existing(word) => existing.push(*word),
+                ResidentRecordFieldSource::Activated(value) => activated.push(value.clone()),
+            }
+        }
+        let existing_count = existing.len();
+        let plan = PreparedTermBuildPlan::build(sources.len(), |builder, roots| {
+            let module = builder.atom(record_module.clone())?;
+            let name = builder.atom(record_name.clone())?;
+            let mut existing_ordinal = 0usize;
+            let mut activated_ordinal = 0usize;
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(definition.fields.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for (definition, source) in definition.fields.iter().zip(sources.iter()) {
+                let field_name = definition_owner
+                    .activated_module()
+                    .atom(definition.name)
+                    .ok_or(RegionSetTermBuildRejection::AtomIdentity)?;
+                let field_name = builder.atom(field_name.atom().clone())?;
+                let ordinal = match source {
+                    ResidentRecordFieldSource::Existing(_) => {
+                        let ordinal = existing_ordinal;
+                        existing_ordinal += 1;
+                        ordinal
+                    }
+                    ResidentRecordFieldSource::Activated(_) => {
+                        let ordinal = existing_count + activated_ordinal;
+                        activated_ordinal += 1;
+                        ordinal
+                    }
+                };
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                fields.push((field_name, value));
+            }
+            let record = builder.native_record(module, name, definition.is_exported, &fields)?;
+            builder.select_result(record)
+        })
+        .map_err(|_| PutRecordMaterializationFailure::BuildPlan)?;
+        self.process.request_put_record_materialization(
+            destination,
+            execution_owner.shared(),
+            Some(definition_owner),
+            PutRecordMaterializationKind::Record,
+            existing,
+            activated,
+            plan,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_resident_record_field_exception(
+        &mut self,
+        tag: &'static str,
+        record_module: &Atom,
+        record_name: &Atom,
+        field: &Atom,
+        destination: Register,
+        execution_owner: ExecutionModuleDispatchBorrow,
+        definition_owner: Option<ExecutionModuleDispatchBorrow>,
+    ) -> Result<DispatchStep, InterpError> {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let module = builder.atom(record_module.clone())?;
+            let name = builder.atom(record_name.clone())?;
+            let id = builder.tuple(&[module, name])?;
+            let field = builder.atom(field.clone())?;
+            let fvalue = builder.tuple(&[id, field])?;
+            let tag = builder.atom(Atom::known(tag))?;
+            let reason = builder.tuple(&[tag, fvalue])?;
+            builder.select_result(reason)
+        })
+        .map_err(|_| PutRecordMaterializationFailure::BuildPlan)?;
+        self.process.request_put_record_materialization(
+            destination,
+            execution_owner,
+            definition_owner,
+            PutRecordMaterializationKind::Exception,
+            Vec::new(),
+            Vec::new(),
+            plan,
+        )
+    }
+
     /// `put_record` creation path (`Src == nil`). Resolves the record
     /// definition, fills each field from the update list or its default, and
     /// builds the instance. See [`Dispatcher::op_put_record`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn put_record_create(
         &mut self,
         id: &Operand,
@@ -32343,6 +34835,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dreamvm_error::Exception::novalue_no_interner(fvalue),
                 ))
             }
+            RecordBuild::ResidentDefault => Err(InterpError::UnsupportedInstruction {
+                opcode: 189,
+                name: "PutRecord-resident-default",
+            }),
         }
     }
 
@@ -32383,6 +34879,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The UPDATE path has no mandatory-field concept (the instance is
             // self-describing and fully populated), so novalue cannot arise.
             RecordBuild::Novalue(_) => unreachable!("update path yields no novalue"),
+            RecordBuild::ResidentDefault => {
+                unreachable!("update path never consults a portable record default")
+            }
         }
     }
 
@@ -33951,15 +36450,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::CatchEnd`].
     fn op_catch_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.process.caught_exception_pending && self.process.caught_catch_value.is_none() {
+            return Err(InterpError::ResidentExceptionUnwindFailed(
+                ResidentExceptionUnwindFailure::ResultProjection,
+            ));
+        }
         // Pop both the catch frame and its module snapshot.
         self.process.catch_stack.pop();
         self.process.module_catch_stack.pop();
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
-            self.process.y_stack[y_top - 1 - y_idx] = Term::nil();
+            self.process.y_stack[y_top - 1 - y_idx] = self.process.nil_value();
         }
         // Check if we are on the exception path (X[0] == NON_VALUE).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.process.x_regs[0].is_non_value() {
             // X[3] holds the exception class atom.
             let class_atom = self.process.x_regs[3].clone();
@@ -33996,6 +36502,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.x_regs[0] =
                     Term::tuple(vec![dreamvm_term::Term::atom(exit_atom), inner]);
             }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.process.caught_exception_pending {
+            let value = self
+                .process
+                .caught_catch_value
+                .take()
+                .ok_or(ResidentExceptionUnwindFailure::ResultProjection)
+                .map_err(InterpError::ResidentExceptionUnwindFailed)?;
+            self.process.x_regs[0] = value;
+            self.process.caught_exception_pending = false;
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -34065,7 +36582,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
-            self.process.y_stack[y_top - 1 - y_idx] = Term::nil();
+            self.process.y_stack[y_top - 1 - y_idx] = self.process.nil_value();
         }
         // `try_case` is normally reached only through exception unwinding,
         // which sets X[0] to NON_VALUE; OTP guards this with
@@ -34089,6 +36606,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         //
         // Move class atom from X[3] to X[0]. OTP try_case: x(0) = x(3);
         self.process.x_regs[0] = self.process.x_regs[3].clone();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.process.caught_catch_value.take();
+            self.process.caught_exception_pending = false;
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -34108,7 +36630,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let y_idx = *y as usize;
         let y_top = self.process.y_top;
         if y_idx < y_top {
-            self.process.y_stack[y_top - 1 - y_idx] = Term::nil();
+            self.process.y_stack[y_top - 1 - y_idx] = self.process.nil_value();
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -34145,25 +36667,74 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Raise`].
     fn op_raise(
         &mut self,
+        trace: &Operand,
         reason: &Operand,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let reason_val = eval_operand(reason, self.process)?;
-        // Recover the class from the in-flight caught exception (OTP's
-        // `erts_sanitize_freason`), NOT from X[0] -- an intervening `after`
-        // block may have overwritten X[0].
-        let mut exc = match self.process.caught_class {
-            dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason_val),
-            dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason_val),
-            dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason_val),
-        };
-        // Preserve the caught stacktrace VERBATIM, matching OTP's
-        // `c_p->ftrace = raise_trace`. Without this the re-raise would
-        // synthesise a fresh trace at the `after`-block call site instead of
-        // carrying the original one a catch handler would observe.
-        exc.provided_stacktrace = Some(Box::new(self.process.caught_stacktrace.clone()));
-        Err(InterpError::Exception(exc))
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let read = |operand: &Operand| -> Result<ProcessWord, InterpError> {
+                match operand {
+                    Operand::Register(Register::X(index)) => {
+                        let index = usize::from(*index);
+                        if index >= X_REG_COUNT {
+                            return Err(InterpError::RegisterOutOfBounds {
+                                reg: Register::X(*index),
+                            });
+                        }
+                        Ok(self
+                            .process
+                            .x_regs
+                            .get(index)
+                            .copied()
+                            .unwrap_or(self.process.nil_word))
+                    }
+                    Operand::Register(Register::Y(index)) => {
+                        let index = usize::from(*index);
+                        if index >= self.process.y_top {
+                            return Err(InterpError::RegisterOutOfBounds {
+                                reg: Register::Y(*index),
+                            });
+                        }
+                        Ok(self.process.y_stack[self.process.y_top - 1 - index])
+                    }
+                    Operand::Literal(_) => Err(InterpError::ResidentExceptionUnwindFailed(
+                        ResidentExceptionUnwindFailure::BuildPlan,
+                    )),
+                }
+            };
+            let reason = read(reason)?;
+            let trace = read(trace)?;
+            let metadata = ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(
+                self.process.caught_class,
+            );
+            let mut roles =
+                [self.process.nil_word; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+            roles[0] = reason;
+            roles[1] = trace;
+            let exception = metadata.finish_installed(roles, self.process.nil_word);
+            self.process.install_resident_exception(exception);
+            return Err(InterpError::ResidentExceptionReady);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let reason_val = eval_operand(reason, self.process)?;
+            // Recover the class from the in-flight caught exception (OTP's
+            // `erts_sanitize_freason`), NOT from X[0] -- an intervening `after`
+            // block may have overwritten X[0].
+            let mut exc = match self.process.caught_class {
+                dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason_val),
+                dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason_val),
+                dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason_val),
+            };
+            // Preserve the caught stacktrace VERBATIM, matching OTP's
+            // `c_p->ftrace = raise_trace`. Without this the re-raise would
+            // synthesise a fresh trace at the `after`-block call site instead of
+            // carrying the original one a catch handler would observe.
+            exc.provided_stacktrace = Some(Box::new(self.process.caught_stacktrace.clone()));
+            Err(InterpError::Exception(exc))
+        }
     }
 
     /// make_fun3 {lambda, dst, env_list} -- allocate a closure.
@@ -36007,7 +38578,7 @@ pub fn run(
     module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     // `preemptible = false`: the free `run` surface runs to completion with no
     // scheduler to yield into (v0.1 single-call semantics). The scheduler path
     // drives processes via `Dispatcher::run`, which is preemptible.
@@ -36042,7 +38613,7 @@ pub fn call_function(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table)
 }
 
@@ -36069,7 +38640,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<P>(
         Arc::clone(module),
         function,
@@ -36099,7 +38670,7 @@ pub fn call_function_shared(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None, None, None)
 }
 
@@ -36122,7 +38693,7 @@ pub fn call_function_shared_with_bif_table(
     function: AtomIndex,
     args: &[Term],
     bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<LatencyPolicy>(
         module,
         function,
@@ -36152,7 +38723,7 @@ pub fn call_function_shared_with_epoch(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
     code_load_epoch: Arc<CodeLoadEpoch>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<LatencyPolicy>(
         module,
         function,
@@ -36183,7 +38754,7 @@ pub fn call_function_shared_with_epoch_and_bif_table(
     args: &[Term],
     bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
     code_load_epoch: Arc<CodeLoadEpoch>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<LatencyPolicy>(
         module,
         function,
@@ -36227,7 +38798,7 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
     module_table: Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     call_function_inner::<P>(
         Arc::clone(module),
         function,
@@ -36264,7 +38835,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
     module_table: Option<Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
     code_load_epoch: Option<Arc<CodeLoadEpoch>>,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     let arity = args.len() as u32;
 
     let entry_ip = module
@@ -37091,34 +39662,13 @@ fn drain_signals_inner(
 /// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
 /// So a long HO-BIF callback runs to completion within the slot, which is the
 /// BEAM behaviour (a BIF may overrun the reduction boundary).
-/// Whether the C9 `DREAMVM_GC_LEAK_POISON` cons-ownership diagnostic is enabled.
-///
-/// Reads the env var ONCE into a process-lifetime cache. The diagnostic itself
-/// (`op_select_val`'s foreign-cons / poison check) sits on the COMPUTE-BOUND hot
-/// path -- fib's clause selection compiles to `select_val`, executed millions of
-/// times -- so a per-call `std::env::var_os` (which locks the env table and scans
-/// it) is a real hot-path cost. Under `unsafe-arena` that per-call lookup was the
-/// dominant share of an earlier arena-build fib regression: it tripled
-/// `op_select_val`'s code size
-/// (3 -> 14 calls) and ran on every selection. Caching it to a single relaxed
-/// atomic load keeps the diagnostic fully functional (the env var is read once at
-/// startup, the standard pattern for a launch-time debug toggle) while removing
-/// the per-instruction cost.
-#[cfg(feature = "unsafe-arena")]
-#[inline]
-fn leak_poison_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some())
-}
-
 fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     preemptible: bool,
-) -> Result<Term, InterpError> {
+) -> Result<ProcessWord, InterpError> {
     Dispatcher::new(process, module, bif_table, proc_ctx)
         .with_preemptible(preemptible)
         .run()
@@ -44630,14 +47180,7 @@ mod tests {
         }
         assert_eq!(
             keys,
-            vec![
-                "module",
-                "exports",
-                "attributes",
-                "compile",
-                "native",
-                "md5"
-            ],
+            vec!["module", "exports", "attributes", "compile", "md5"],
             "OTP canonical key order must be preserved"
         );
     }

@@ -836,6 +836,59 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Prepare one fused resident-root and activated-default record build.
+    #[doc(hidden)]
+    pub fn prepare_same_vm_native_record_term_build<'heap, 'roots, InventoryError, ResolveError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        literals: Vec<ActivatedModuleLiteralValue>,
+        plan: PreparedTermBuildPlan,
+        root_map: TermBuildRootMap,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots>,
+        ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, ResolveError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::TermDomain)?;
+        let prepared = plan
+            .prepare_same_vm_native_record_term_build(literals, lease, resolve_atom, root_map)
+            .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionModuleLiteralTermBuildInstaller {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            prepared,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     /// Prepare one fused OwnedTerm import and enclosing semantic build.
     ///
     /// Ordered owned values become the builder's exact local root cohort.

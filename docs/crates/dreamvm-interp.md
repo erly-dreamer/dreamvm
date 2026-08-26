@@ -71,50 +71,6 @@ the dispatch loop. The hard-purge kill phase is the case that exercises it: it
 reaps its victims in bounded batches and re-parks the purging process between
 them, from the slot's entry sequence rather than from an instruction.
 
-### Selected resident storage
-
-With `term-heap-kernel-migration`, `ProcessImpl` stores its selected X and Y
-registers, process dictionary, caught trace, pending values, and other named
-resident roles as private `ExecutionWord` slots. Construction begins with
-`ProcessImpl::new_in_term_scope`, which receives the exact current
-`dreamvm_gc::ProcessTermScope` and obtains only its owner-minted nil word.
-Projection, list and tuple traversal, direct construction, and collection later
-rejoin that same `ProcessHeap` through purpose-specific scope operations. The
-interpreter never stores a `RegionSetOwner` or exposes a raw resident word.
-
-The selected in-flight exception is `ResidentException`. Its class, flags,
-stack metadata, role layout, and omit-raise-site flag are scalar. Its required
-reason and optional top-frame arguments, synthetic module, synthetic function,
-synthetic arguments or arity, prebuilt top frame, captured stack, error-info,
-and provided-stacktrace roles occupy one fixed private `ExecutionWord` array.
-Only the complete root visitor can borrow the live prefix. An
-`OwnedException` retains all compound roles in one validated
-`OwnedTermCohort`; scheduler installation uses one ProcessHeap cohort
-transaction before publishing the opaque resident holder.
-
-Yielding BIF continuations retain scalar state, host buffers, and opaque
-`YieldingRootId` values. `ProcessImpl` owns the corresponding generational
-resident slab. Wrapper and slot generations never wrap, released slots are
-allocation-free, and only occupied slots enter root inventory. A
-`YieldingResumeContext` joins the exact slab, `ProcessTermScope`, complete root
-inventory, atom authority, and unpublished result partition. It provides
-method-atomic projection, retain/release, equality, hashing, direct term-plan
-construction, return, and `badarg` operations without lending a word or heap
-owner to the continuation.
-
-Lowered `DreamModule` now carries a `PortableModuleTermImage`. Immediate
-`ModuleValue` entries are small integers, atoms, or nil; compound occurrences
-name an opaque image index whose provenance survives lowering and relocatable
-schema encoding. Runtime activation of that image, literal-index resolution
-into the current ProcessHeap, and literal-specific map import are still in
-progress and are not claimed complete by this crate.
-
-This lower boundary is not the full interpreter cutover. Raw `Term` BIF
-arguments, unactivated literal reads, exit construction, public result types,
-and the remaining interpreter and runtime holders still require complete
-producer-and-consumer conversion. The default runtime continues to use those
-legacy paths until the full holder and terminal inventory is green.
-
 ### VM-scoped services
 
 `ProcessBifCtx` is the interpreter's view of scheduler-owned VM state. It
@@ -432,8 +388,8 @@ it shares both BEAM module and Rust crate with a Rustler declaration.
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
 The scheduler resolves the module through the VM's code path, installs it in the
 code server and dispatch table, and retries. Interpreter-backed higher-order
-callbacks use the staged continuation protocol. The interpreter never reads,
-lowers, or publishes a module synchronously on a recursive dispatch stack.
+callbacks use the staged continuation protocol. A synchronous inline path
+remains only for bounded serverless and test-only callers.
 
 Each VM owns a `CodeLoadEpoch`. Export-call caches compare the epoch and table
 snapshot before reuse. Writers publish the new table before bumping the epoch;
@@ -536,6 +492,20 @@ Direct code-index metadata BIFs remain baseline-only. OTP 29's
 returned list is not itself a reason to invent a cost. `finish_loading/1`
 yields only while waiting for code-load permission or the code-index barrier,
 not as a proportional list walker.
+
+Under the selected term heap, `get_module_info/{1,2}` retains the exact
+activated module generation and requests one scheduler-owned resident build.
+Attr and CInf metadata remain portable image-qualified values until a single
+transaction imports the required roots and constructs the complete answer.
+The request restores the pre-call reduction budget, and the run loop retries
+the same instruction immediately after publication, so the call pays one
+ordinary reduction and introduces no fairness yield. `module_info/1` returns
+the OTP 29 order `module`, `exports`, `attributes`, `compile`, `md5`.
+`module_info/2` accepts `module`, `md5`, `exports`, `functions`, `nifs`,
+`attributes`, `compile`, `native_addresses`, and `native`. Missing or stripped
+Attr and CInf chunks produce `[]`. The `nifs` result preserves the exact
+current generation's ordered `{Name, Arity}` descriptor snapshot.
+`native_addresses` remains `[]`, matching OTP 29's non-native-code result.
 
 High-level `code:*` calls have a different owner in OTP: most run in the
 `code_server` process. `code:all_loaded/0` executes an `ets:select/2` over that
@@ -649,14 +619,11 @@ bound requires a full trampoline rather than loosening the probe.
 Bulk native CPU work uses `NativeOutcome::Yielding`. The interpreter owns the
 continuation in `ProcessImpl`, resumes one slice at slot entry, and charges only
 the reductions that slice reports as completed. An unfinished slice returns the
-ordinary runnable `Yielded` handoff. Under the selected migration, the
-continuation owns no term slots: its `YieldingRootId` values address the opaque
-resident slab described above, and `YieldingResumeContext` is the only semantic
-and publication path. A final return or resident exception is published before
-the complete wrapper retires. The legacy configuration retains mutable `Term`
-roots directly. The scheduler pins the task while either non-`Send`
-continuation is installed. Tail calls and top-level spawned BIFs use the same
-continuation path rather than an asynchronous trap.
+ordinary runnable `Yielded` handoff. A final value resumes the original call;
+a final exception enters normal catch and unwind handling. Retained terms are
+part of the scheduler's GC root set. The scheduler temporarily pins a task while
+this non-`Send` state is installed. Tail calls and top-level spawned BIFs use the
+same continuation path rather than an asynchronous trap.
 
 A `bif` or `gc_bif` opcode may park the same way. Those opcodes do not follow
 the call return convention: each names its own destination register, which may
@@ -687,29 +654,41 @@ replacement-MFA stack contract before the scheduler can collect or park the
 process.
 
 The scheduler feeds both continuations and the ordinary running lifecycle into
-one typed `RootInventory`. Under the selected migration,
-`ProcessImpl::execution_root_counts` declares the exact category counts and
-`visit_execution_roots_mut` lends each `ExecutionWord` slot once. The provider
-covers selected X and Y extents, dictionary keys and values, caught trace,
-every live `ResidentException` role, pending exception values, occupied
-yielding slab slots, and pending apply roots. Interleaved dictionary keys and
-values retain distinct category ranges while preserving owner order.
+one `RootInventory`. `ProcessImpl::gc_root_authorities` exhaustively
+destructures the complete interpreter record, including optional JIT fields,
+before minting sealed public-call, current-native, and parked-parent zero
+authorities. `NativeRecursionContinuation` is the only current parked parent.
+Its exhaustive detached-root assertion permits raw fixnums, code identity, and
+reconstruction metadata, including module and site `Arc`s and a `Vec<usize>`
+continuation stack, but no process-heap term word, Rust stack, future, TLS, raw
+native frame, or opaque scanner. The separate transient `UnwoundFrame` path is
+term-bearing: its `Vec<Term>` stays rooted until interpreter reconstruction
+consumes it. A future term-bearing parent must publish an exact compact
+process-owned `ExecutionWord` spill through the versioned scheduler statepoint
+segment instead. The
+running scope admits its selected X and Y extents, dictionary, caught trace,
+exception, pending exception events, pending apply state, and yielding BIF.
+It also admits any unpublished or ready resident operand and module-info
+result, plus the stable source and ordered case cohort for a retried
+`select_val`. Hibernate asserts that all one-shot holders are absent.
+Fresh native-record construction adds its supplied resident fields and final
+result to the same running inventory. Defaults remain qualified through the
+exact defining `ActivatedExecutionModule`, including a foreign active
+generation, until the scheduler consumes the build request.
+`hibernate/0` admits X0, the full retained Y stack, dictionary, caught trace,
+and pending apply state. `hibernate/3` admits only its arity-sized replacement
+X prefix, dictionary, and caught trace; executable assertions reject exception,
+yielding, pending-apply, and old-stack state at that boundary.
 
-`hibernate/0` admits X0, the retained Y stack, dictionary, caught trace, and
-pending apply state. `hibernate/3` admits only its arity-sized replacement X
-prefix, dictionary, and caught trace. Executable assertions reject exception,
-yielding, pending-apply, and old-stack state at that boundary. The inventory's
-higher-ranked borrow cannot escape or cross a thread, and the same authority
-remains live through the ProcessHeap transaction.
-
-`ProcessImpl::gc_root_authorities` still supplies the scalar absence proofs for
-public-call, current-native, parked-parent, task, and native-owner state.
-`NativeRecursionContinuation` remains the only current parked parent and
-retains reconstruction metadata rather than resident term words. Dynamic
-generated native-statepoint spills and the remaining broad holder conversion
-stay open. This selected provider is no longer Term-only; the default
-configuration retains its separate legacy `Term` root visitor until the full
-runtime switch.
+Slice 5a sends these providers through one representation-neutral category
+seal and supplies a migration-only owner-bound `ExecutionWord` admission.
+Interleaved dictionary keys and values land in distinct exact ranges while
+preserving order, and each mutable provider is enumerated once. The
+public-call, current-native, and parked-parent zero authorities, together with
+the scheduler task and native-owner absence proofs, remain in a typed bundle
+until collection ends. Production interpreter storage remains `Term`, and the
+dynamic native-statepoint arm remains explicitly rejected until a later
+generated vertical supplies its compact spill contract.
 
 `select_val` never projects a portable case into a legacy owning term. The
 interpreter qualifies the optional literal source and every case through the
@@ -723,22 +702,37 @@ therefore the first duplicate case. The scheduler publishes only the scalar
 target and immediately retries the same instruction, which performs the sole
 branch and reduction effect.
 
+Fresh `put_record` construction likewise yields before writing its
+destination. The interpreter resolves the complete definition and retains its
+exact activated owner, then the scheduler imports supplied literals and
+unsupplied defaults alongside supplied resident fields in one native-record
+term build. Validation follows OTP's ordering: an invalid or inaccessible
+definition is `badrecord`, an unknown supplied field overrides a delayed
+`novalue`, and neither failure publishes a partial record. The committed
+failure is a `ResidentException`; a committed record retries the same IP and
+writes its destination once. Record update remains on its existing path.
+
 ## Exceptions and stack traces
 
-In the default configuration, BEAM exceptions remain `Term` values until they
-cross the process boundary. Under the selected migration, `ProcessImpl` stores
-one opaque `ResidentException`: scalar class, flags, and stack metadata remain
-directly inspectable, while every term-bearing role is an owner-qualified
-`ExecutionWord` visited only through the complete root inventory. Detached
-work carries one-backing `OwnedException` and installs it through the exact
-ProcessHeap cohort coordinator. Converting every raw BIF exception, catch and
-raise helper, uncaught exit reason, and public error result remains open.
+BEAM exceptions remain values until they cross the process boundary.
+`ProcessImpl` tracks class, reason, catch state, and captured frames; the
+dispatcher materializes stacktrace terms only when required. Return and catch
+frames carry enough module and Y-stack context to unwind across tail calls and
+module boundaries. The interpreter also maintains the logical Y + saved-CP
+word count at those frame transitions so the collector can enforce OTP's
+combined heap/stack capacity without coupling their Rust storage.
 
-Return and catch frames carry enough module and Y-stack context to unwind
-across tail calls and module boundaries. The interpreter also maintains the
-logical Y + saved-CP word count at those frame transitions so the collector can
-enforce OTP's combined heap/stack capacity without coupling their Rust
-storage. The dispatcher materializes stacktrace terms only when required.
+Under the selected term heap, `ResidentException` is the sole live exception
+holder. A caught transfer first records only scalar handler, stack, trace, and
+generation metadata. The scheduler then lends the complete Exception root
+category to one term build that produces the reason, stacktrace, class, and
+`catch_end` value together. Publication consumes the holder, restores the
+selected frame, and writes X0 through X3 only after the whole build commits.
+`raise/3` retains its supplied value and stacktrace through the same role
+schema, and EEP-54 error information is built as the canonical singleton map.
+Failed preparation or installation becomes an ordinary resident
+`error:system_limit` exception rather than an interpreter panic or a partially
+written handler register file.
 
 Location data comes from the loaded module's line table. Re-raise operations
 preserve the supplied trace where OTP does. BIF failures must attach the
@@ -770,17 +764,6 @@ links and monitors can raise exits, introspection can snapshot the running
 process, and code-purge scans can inspect its live frames. A process parked on
 an asynchronous BIF uses a distinct trap-wait state so an unrelated mailbox
 message does not wake it early.
-
-Selected native trap completion is recipe-only. The scheduler consumes the
-recipe under one nonescaping `ResumeContext` whose destination joins the exact
-current resident, its `ProcessHeap` and `ProcessTermScope`, complete
-`RootInventory`, atom authority, and unpublished X0 partition. Normal results
-arrive as `PreparedTermBuildPlan`; exceptions arrive as one-backing
-`OwnedException`. Preparation and root rewriting finish before the interpreter
-mints the one-shot postcommit result partition or installs
-`ResidentException`. The context's terminal latch records return, raise, or
-failed publication independently of the recipe's Rust return value. Dead,
-stale, cancelled, or abandoned completions retain no raw process word.
 
 The reduction boundary is one of those safe points, not only `receive`. A
 process that surrenders its slot because the budget ran out drains its signal

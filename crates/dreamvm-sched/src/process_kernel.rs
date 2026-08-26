@@ -11,11 +11,6 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{
-    Class as ExceptionClass, OwnedException, ResidentExceptionInstallMetadata,
-    ResumeContextTerminal, ResumeFailure, ResumeFailureKind,
-};
 use dreamvm_fiber::{Desire, FiberFuture, Resume, TimerDeadline};
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
@@ -46,19 +41,13 @@ use dreamvm_process::{
     ProcessState, ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission,
     ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{
-    PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PrevalidatedResidentInboxPublication, PrevalidatedResidentSignalPublication,
-    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
-};
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
+use dreamvm_term::{ExecutionWord, OwnedTerm, SchedulerTermLease};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
@@ -79,6 +68,8 @@ use crate::resident_store::{
 };
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use crate::root_inventory::RunningRootInventory;
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
@@ -357,20 +348,6 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => lease.visit_residents(visit),
             Self::Unleased(store) => store.visit_residents(visit),
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn visit_residents_with_heap_observation(
-        &self,
-        visit: impl for<'resident> FnMut(
-            &'resident dreamvm_process::Process,
-            Option<dreamvm_process::ProcessHeapObservation>,
-        ),
-    ) {
-        match self {
-            Self::Current(lease) => lease.visit_residents_with_heap_observation(visit),
-            Self::Unleased(store) => store.visit_residents_with_heap_observation(visit),
         }
     }
 
@@ -726,7 +703,7 @@ impl ResidentCallbackContext<'_, '_> {
                 access_native_timer: Self::access_native_timer,
                 deliver_port_badsig: Self::deliver_port_badsig,
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
-                prepare_receive_trace: Self::prepare_receive_trace,
+                trace_message_enqueued: Self::trace_message_enqueued,
                 take_pending_self_gc: Self::take_pending_self_gc,
                 take_pending_self_system_task: Self::take_pending_self_system_task,
                 take_pending_self_signal_drain: Self::take_pending_self_signal_drain,
@@ -1136,23 +1113,6 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn fold_staged_entry(&mut self, pid: &DreamPid, entry: dreamvm_process::StagedEntry) {
         match entry {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            dreamvm_process::StagedEntry::Message {
-                cohort,
-                token,
-                priority,
-            } => {
-                // The migration consumer must withdraw the exact target body,
-                // reserve its unpublished heap-only Inbox entry, and enumerate
-                // the scheduler-complete RootInventory before consuming this
-                // sole detached cohort. A known io_reply waiter consumes only
-                // its selected DetachedTerm; every unknown cohort installs its
-                // payload and optional live label once before infallible Inbox
-                // publication. No Term, raw execution word, or Fragment owner
-                // crosses this production seam.
-                self.install_staged_message_into_exact_resident(pid, cohort, token, priority);
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_process::StagedEntry::Message {
                 term,
                 token,
@@ -2987,13 +2947,32 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    fn prepare_receive_trace(
-        &mut self,
-        target: &DreamPid,
-    ) -> Option<dreamvm_process::PreparedReceiveTrace> {
-        let hook = self.state.receive_trace_hook()?;
-        let target = self.read_process(target, |process| process.map(|p| p.pid.clone()))?;
-        Some(dreamvm_process::PreparedReceiveTrace::new(hook, target))
+    fn trace_message_enqueued(&mut self, target: &DreamPid, message: &Term) {
+        let Some(hook) = self.state.receive_trace_hook() else {
+            return;
+        };
+        let Some(target) = self.read_process(target, |process| process.map(|p| p.pid.clone()))
+        else {
+            return;
+        };
+        // The re-entered hook keeps whatever current resident this context
+        // has. A boundary context has none, which is the same current the
+        // table backend passes its own trace hook.
+        let current = self
+            .residents
+            .current_process()
+            .map(|process| process.pid.clone());
+        let key = current.as_ref().map(|current| {
+            LocalPidKey::validated(self.state.identity_domain(), current)
+                .expect("a leased resident has local VM provenance")
+        });
+        let current = current
+            .as_ref()
+            .zip(key.as_ref())
+            .map(|(pid, key)| CurrentResident::new(pid, key));
+        ResidentOps::with_callbacks(self, &Self::CALLBACKS, current, |residents| {
+            hook(residents, &target, message)
+        });
     }
 
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
@@ -3176,13 +3155,8 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         Self::seal_ingress_and_ingest(self, pid)
     }
 
-    fn trace_message_enqueued(&mut self, target: &DreamPid, message: &Term) {
-        let Some(prepared) = Self::prepare_receive_trace(self, target) else {
-            return;
-        };
-        ResidentOps::with_callbacks(self, &Self::CALLBACKS, None, |residents| {
-            prepared.invoke(residents, message);
-        });
+    fn trace_message_enqueued(&mut self, target: &DreamPid, msg: &Term) {
+        Self::trace_message_enqueued(self, target, msg);
     }
 
     fn route_or_deliver_introspect_reply(
@@ -4099,6 +4073,127 @@ pub(crate) enum ResidentTerminalSelection {
     Deferred,
 }
 
+/// Why one running process value could not become heap-independent.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) enum RunningOwnedTermDetachFailure {
+    RootInventory,
+    Detach(dreamvm_gc::ProcessOwnedTermDetachFailure),
+}
+
+/// Why one root-free terminal plan could not become a heap-independent value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) enum RunningOwnedTermBuildFailure {
+    BuildPlan,
+    RootMap,
+    RootInventory,
+    Preparation,
+    Build,
+    Detach(dreamvm_gc::ProcessOwnedTermDetachFailure),
+}
+
+/// Sequential-trace action selected before one running message detaches.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunningMessageTokenAction {
+    /// Internal delivery retains the receiver's active token unchanged.
+    Preserve,
+    /// User send resets a tokenless receiver or installs the sender snapshot.
+    UserSend,
+}
+
+/// Heap-independent message cohort detached at one instruction boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) struct RunningDetachedMessage {
+    pub(crate) roots: dreamvm_gc::ProcessDetachedMessageRootBatch,
+    pub(crate) token: dreamvm_process::InboxMessageTokenPurpose,
+}
+
+/// Why one running message cohort could not become heap-independent.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) enum RunningMessageDetachFailure {
+    Detach(dreamvm_term::RegionSetFragmentDetachRejection),
+}
+
+/// Why a selected destination-owned message could not become visible.
+///
+/// Every failure occurs before the inbox publication terminal. A reservation
+/// is cancelled while it is still current, and the destination process keeps
+/// its exact Store membership.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Debug)]
+pub(crate) enum ResidentMailboxPublicationFailure {
+    Resident(ResidentSeatError),
+    NativeOwner(TasklessGcBlock),
+    UnsupportedExecution(ResidentExecutionKind),
+    OutputAllocation,
+    Reservation,
+    RootInventory,
+    ImportPreparation,
+    HeapInstall,
+}
+
+/// Owner-side result of one selected mailbox publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Debug)]
+pub(crate) struct ResidentMailboxPublicationOutcome {
+    pub(crate) target: DreamPid,
+    pub(crate) retirement_incident: bool,
+}
+
+/// Import one immutable message owner under an already reserved destination.
+///
+/// `scope` is the complete destination inventory for the resident lifecycle.
+/// The output word remains private until the caller consumes its opaque inbox
+/// reservation after this function returns.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_selected_owned_mailbox_message<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    inventory: RunningRootInventory<'roots>,
+    atom_table: &AtomTable,
+    message: OwnedTerm,
+    output: &mut [ExecutionWord],
+) -> Result<bool, ResidentMailboxPublicationFailure> {
+    use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as PreparationFailure;
+
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_same_vm_owned_term_import_batch_install(
+        term_lease,
+        vec![message],
+        |atom| atom_table.intern(atom.as_str()),
+        output,
+        |admission| {
+            let inventory = inventory.admit(admission)?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(ResidentMailboxPublicationFailure::RootInventory);
+        }
+        Err(
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::OwnedTerm(_)
+            | PreparationFailure::OutputArity { .. }
+            | PreparationFailure::RootScratchAllocationFailure,
+        ) => return Err(ResidentMailboxPublicationFailure::ImportPreparation),
+    };
+    let retained_zero_roots = retained_zero_roots
+        .expect("a prepared mailbox import admitted its complete destination inventory");
+    let commit = prepared
+        .install_import_batch()
+        .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
+    drop(retained_zero_roots);
+    Ok(commit.retirement_incident)
+}
+
 /// Result of selecting one off-slot resident terminal before external cleanup.
 pub(crate) enum ResidentTerminalStart {
     Missing,
@@ -4789,28 +4884,6 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     terminal: &'scope mut Option<PreparedBeamTerminal>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-enum PreparedRunningResidentInboxPublication {
-    Message(PreparedResidentInboxPublication),
-    Signal(PreparedResidentSignalPublication),
-}
-
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-enum PrevalidatedRunningResidentInboxPublication {
-    Message(PrevalidatedResidentInboxPublication),
-    Signal(PrevalidatedResidentSignalPublication),
-}
-
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-enum RunningResidentInboxPublicationFailure {
-    Credit(ResidentInboxPublicationCreditRejection),
-    RootInventory(TasklessGcBlock),
-    Install(ResidentInboxPublicationInstallFailure),
-}
-
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
@@ -5017,14 +5090,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(heap, &mut inventory))
     }
 
-    /// Lend one complete selected running root inventory beside the exact
-    /// heap scope already held by the active scheduler slot.
+    /// Lend one complete selected running holder scope to a heap transaction.
     ///
-    /// The migration Process has no heap field. The caller therefore retains
-    /// its single `ProcessTermScope` while this method withdraws only the
-    /// mutable process and interpreter root holders. The higher-ranked
-    /// callback prevents any root slot or inventory capability from escaping
-    /// the transaction.
+    /// The callback receives only the scheduler lease and an unadmitted scope.
+    /// Its heap transaction must consume the scope through
+    /// [`RunningRootInventory::admit`], which couples every category placement
+    /// to the heap's narrow owner-bound validator.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn with_running_root_inventory<R>(
         &mut self,
@@ -5032,7 +5103,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         x_extent: usize,
         y_extent: usize,
         plan: RootCountPlan,
-        run: impl for<'roots> FnOnce(&dreamvm_term::SchedulerTermLease, RootInventory<'roots>) -> R,
+        run: impl for<'roots> FnOnce(
+            &dreamvm_term::SchedulerTermLease,
+            RunningRootInventory<'roots>,
+        ) -> R,
     ) -> Result<R, TasklessGcBlock> {
         let Self {
             context,
@@ -5059,7 +5133,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 fibers,
             },
         };
-        let term_lease = context.state.term_domain_lease();
+        let lease = context.state.term_domain_lease();
         let authorities = BeamResidentRootAuthorities {
             state: context.state.gc_root_authorities(),
             store: store_roots.reborrow(),
@@ -5073,81 +5147,170 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             y_extent,
             authorities,
         );
-        let inventory = RootInventory::collect(scope, plan)
-            .expect("an exact running root plan matches its inventory");
-        Ok(run(term_lease, inventory))
+        Ok(run(lease, RunningRootInventory::new(scope, plan)))
     }
 
-    /// Install and publish one exact current-resident message or signal.
+    /// Detach one running process value under its complete root inventory.
     ///
-    /// Credit validation completes before the complete root inventory is
-    /// borrowed. A successful heap commit returns only into this private
-    /// straight line: the inventory borrow ends, the same resident is
-    /// immediately reborrowed, and the owner-qualified postcommit token is
-    /// consumed before this method can return its contained retirement report.
+    /// The returned owner contains no process word or heap coordinate. The
+    /// source remains rooted and valid until the caller commits a terminal.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn install_and_publish_running_resident_inbox(
+    pub(crate) fn detach_running_owned_term(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        publication: PreparedRunningResidentInboxPublication,
-    ) -> Result<bool, RunningResidentInboxPublicationFailure> {
-        let publication = match publication {
-            PreparedRunningResidentInboxPublication::Message(publication) => self
-                .process()
-                .prevalidate_scheduler_resident_message(publication)
-                .map(PrevalidatedRunningResidentInboxPublication::Message),
-            PreparedRunningResidentInboxPublication::Signal(publication) => self
-                .process()
-                .prevalidate_scheduler_resident_signal(publication)
-                .map(PrevalidatedRunningResidentInboxPublication::Signal),
-        }
-        .map_err(RunningResidentInboxPublicationFailure::Credit)?;
+        value: dreamvm_term::ExecutionWord,
+    ) -> Result<dreamvm_term::OwnedTerm, RunningOwnedTermDetachFailure> {
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let atom_table = self.context.state.arc_atom_table();
-        let postcommit = self
-            .with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                move |term_lease, inventory| {
-                    let (roots, retained_zero_roots) =
-                        inventory.into_process_region_install_parts();
-                    let installed = match publication {
-                        PrevalidatedRunningResidentInboxPublication::Message(publication) => {
-                            publication
-                                .install_for_scheduler_terminal(heap_scope, term_lease, roots)
-                        }
-                        PrevalidatedRunningResidentInboxPublication::Signal(publication) => {
-                            publication.install_for_scheduler_terminal(
-                                heap_scope,
-                                term_lease,
-                                roots,
-                                &atom_table,
-                            )
-                        }
-                    };
-                    drop(retained_zero_roots);
-                    installed
-                },
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let detached = heap_scope
+                    .detach_owned_term(term_lease, value)
+                    .map_err(RunningOwnedTermDetachFailure::Detach);
+                drop(inventory);
+                detached
+            },
+        )
+        .map_err(|_| RunningOwnedTermDetachFailure::RootInventory)?
+    }
+
+    /// Detach one running payload and its optional live trace label together.
+    ///
+    /// Detachment is read-only. A user-send trace clock advances only after
+    /// the complete payload and label cohort is heap-independent, so a failed
+    /// detach cannot double-charge the same-IP retry. The returned token
+    /// purpose carries scalar metadata only; the detached cohort retains the
+    /// exact label role and any payload-label aliasing.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn detach_running_message(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        payload: dreamvm_term::ExecutionWord,
+        io_reply_tag: &AtomIndex,
+        action: RunningMessageTokenAction,
+    ) -> Result<RunningDetachedMessage, RunningMessageDetachFailure> {
+        let live_label = match action {
+            RunningMessageTokenAction::Preserve => None,
+            RunningMessageTokenAction::UserSend => self
+                .process()
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .map(|token| token.label),
+        };
+        let roots = heap_scope
+            .detach_message_root_batch(
+                self.context.state.term_domain_lease(),
+                payload,
+                live_label,
+                io_reply_tag,
             )
-            .map_err(RunningResidentInboxPublicationFailure::RootInventory)?
-            .map_err(RunningResidentInboxPublicationFailure::Install)?;
-        let retirement_incident = self
-            .process_mut()
-            .publish_scheduler_resident_inbox_postcommit(postcommit);
-        Ok(retirement_incident)
+            .map_err(RunningMessageDetachFailure::Detach)?;
+        let token = match action {
+            RunningMessageTokenAction::Preserve => {
+                dreamvm_process::InboxMessageTokenPurpose::Preserve
+            }
+            RunningMessageTokenAction::UserSend => {
+                match self.process_mut().advance_seq_trace_for_send() {
+                    Some(token) => {
+                        debug_assert_eq!(Some(token.label), live_label);
+                        dreamvm_process::InboxMessageTokenPurpose::Install(
+                            dreamvm_process::InboxSeqTraceTokenMetadata::new(
+                                token.serial_prev,
+                                token.serial_curr,
+                                token.send,
+                                token.recv,
+                                token.print,
+                                token.timestamp,
+                                token.monotonic_timestamp,
+                                token.strict_monotonic_timestamp,
+                                token.sender,
+                            ),
+                        )
+                    }
+                    None => {
+                        debug_assert!(live_label.is_none());
+                        dreamvm_process::InboxMessageTokenPurpose::Reset
+                    }
+                }
+            }
+        };
+        Ok(RunningDetachedMessage { roots, token })
+    }
+
+    /// Build one scalar-only scheduler terminal and detach it before any
+    /// process-exit publication.
+    ///
+    /// The semantic plan has no process-value inputs. Its heap commit still
+    /// admits the complete running root inventory, and the resulting private
+    /// word is detached under the same term-domain lease before it can escape
+    /// this method.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn build_running_owned_terminal(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<dreamvm_term::OwnedTerm, RunningOwnedTermBuildFailure> {
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let root_map = root_plan
+            .terminal_term_build_root_map()
+            .map_err(|_| RunningOwnedTermBuildFailure::RootMap)?;
+        let atom_table = self.context.state.arc_atom_table();
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope
+                    .prepare_term_build(
+                        term_lease,
+                        plan,
+                        root_map,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory
+                                .admit(admission)
+                                .map_err(|_| RunningOwnedTermBuildFailure::RootInventory)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, RunningOwnedTermBuildFailure>(roots)
+                        },
+                    )
+                    .map_err(|_| RunningOwnedTermBuildFailure::Preparation)?;
+                let retained_zero_roots =
+                    retained_zero_roots.ok_or(RunningOwnedTermBuildFailure::RootInventory)?;
+                let commit = prepared
+                    .build()
+                    .map_err(|_| RunningOwnedTermBuildFailure::Build)?;
+                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                let mut output = heap_scope.nil();
+                built.publish_into(&mut output);
+                let detached = heap_scope
+                    .detach_owned_term(term_lease, output)
+                    .map_err(RunningOwnedTermBuildFailure::Detach)?;
+                drop(retained_zero_roots);
+                Ok(detached)
+            },
+        )
+        .map_err(|_| RunningOwnedTermBuildFailure::RootInventory)?
     }
 
     /// Materialize one module operand while retaining the withdrawn run lease.
     ///
     /// Every portable value uses the activated-module batch transaction with
-    /// the complete running RootInventory, then publishes through the
-    /// interpreter's one-shot private cohort partition. The terminal only marks
-    /// the holder ready; the same-IP Move consumer performs the reserved write,
-    /// advances once, and retires the holder without scheduler fairness.
+    /// the complete running root inventory, then publishes through the
+    /// interpreter's one-shot private cohort partition. The terminal only
+    /// marks the holder ready. The same-IP Move consumer performs the reserved
+    /// write, advances once, and retires the holder without scheduler fairness.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn install_running_operand_materialization(
         &mut self,
@@ -5155,49 +5318,62 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::OperandMaterializationRequest,
     ) -> Result<(), dreamvm_interp::OperandMaterializationFailure> {
+        use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+        use dreamvm_interp::OperandMaterializationFailure;
+
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_operand_target(&request)?;
             let mut literals = Vec::new();
             literals
                 .try_reserve_exact(1)
-                .map_err(|_| dreamvm_interp::OperandMaterializationFailure::RootInventory)?;
+                .map_err(|_| OperandMaterializationFailure::RootInventory)?;
             literals.push(request.activated_value());
+
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            let built = self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let (roots, retained_zero_roots) =
-                            inventory.into_process_region_install_parts();
-                        let prepared = heap_scope
-                            .prepare_same_vm_module_literal_batch_install(
-                                term_lease,
-                                literals,
-                                |admission| {
-                                    for word in roots.iter().copied() {
-                                        admission.admit(word)?;
-                                    }
-                                    Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
-                                },
-                            )
-                            .map_err(|_| {
-                                dreamvm_interp::OperandMaterializationFailure::RootInventory
-                            })?;
-                        let commit = prepared.install().map_err(|_| {
-                            dreamvm_interp::OperandMaterializationFailure::HeapInstall
-                        })?;
-                        let (built, _report, _retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        Ok::<_, dreamvm_interp::OperandMaterializationFailure>(built)
-                    },
-                )
-                .map_err(|_| dreamvm_interp::OperandMaterializationFailure::RootInventory)??;
-            Ok::<_, dreamvm_interp::OperandMaterializationFailure>((prepared_target, built))
+            self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                        term_lease,
+                        literals,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(OperandMaterializationFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::Literal(_)) => {
+                            return Err(OperandMaterializationFailure::ActivatedLiteralUnavailable);
+                        }
+                        Err(
+                            PreparationFailure::TermDomain(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => return Err(OperandMaterializationFailure::HeapInstall),
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a prepared operand transaction admitted its root inventory");
+                    let commit = prepared
+                        .install()
+                        .map_err(|_| OperandMaterializationFailure::HeapInstall)?;
+                    let (built, _report, _retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok::<_, OperandMaterializationFailure>(built)
+                },
+            )
+            .map_err(|_| OperandMaterializationFailure::RootInventory)??;
+            Ok::<_, OperandMaterializationFailure>((prepared_target, built))
         })();
 
         match transaction {
@@ -5313,199 +5489,471 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Atomically construct and publish one selected yielding value.
-    ///
-    /// The interpreter first reserves an unpublished destination and maps the
-    /// continuation-local root IDs into its occupied slab category. The exact
-    /// scheduler inventory then admits every resident root, the RegionSet
-    /// transaction rewrites them together, and only the infallible postcommit
-    /// tail mints the private destination partition and publishes the opaque
-    /// result.
+    /// Build one fresh native record or its OTP semantic exception atomically.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn install_running_yielding_term_plan(
+    pub(crate) fn install_running_put_record_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        local_roots: &[dreamvm_error::YieldingRootId],
-        target: dreamvm_error::YieldingBuildTarget,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let prepared_target = task.interp.prepare_resident_yielding_build_target(target)?;
-        let category_ordinals = task
-            .interp
-            .resident_yielding_root_category_ordinals(local_roots)?;
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let atom_table = self.context.state.arc_atom_table();
-        let built = self
-            .with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let root_map = inventory
-                        .term_build_root_map(
-                            crate::root_inventory::RootCategory::YieldingBif,
-                            category_ordinals,
-                        )
-                        .map_err(|_| dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-                    let (roots, retained_zero_roots) =
-                        inventory.into_process_region_install_parts();
-                    let prepared = heap_scope
-                        .prepare_term_build(
+        mut request: dreamvm_interp::PutRecordMaterializationRequest,
+    ) -> Result<(), dreamvm_interp::PutRecordMaterializationFailure> {
+        use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::PutRecordMaterializationFailure;
+
+        let transaction = (|| {
+            let prepared_target = task.interp.prepare_resident_put_record_target(&request)?;
+            let input_count = request.existing_input_count();
+            let literals = request.take_activated_values();
+            let plan = request.take_plan();
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .put_record_input_term_build_root_map(input_count)
+                .map_err(|_| PutRecordMaterializationFailure::RootInventory)?;
+            let atom_table = self.context.state.arc_atom_table();
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_native_record_term_build(
                             term_lease,
+                            literals,
                             plan,
                             root_map,
                             |atom| atom_table.intern(atom.as_str()),
                             |admission| {
-                                for word in roots.iter().copied() {
-                                    admission.admit(word)?;
-                                }
-                                Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
                             },
-                        )
-                        .map_err(|failure| match failure {
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Inventory(_)
-                            | dreamvm_gc::ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure => {
-                                dreamvm_error::YieldingResumeFailure::RootInventory
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(PutRecordMaterializationFailure::RootInventory);
                             }
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Plan(_)
-                            | dreamvm_gc::ProcessRegionTermBuildPreparationFailure::TermDomain(_) => {
-                                dreamvm_error::YieldingResumeFailure::Build
-                            }
-                        })?;
-                    let commit = prepared
-                        .build()
-                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
-                    drop(retained_zero_roots);
-                    Ok::<_, dreamvm_error::YieldingResumeFailure>(built)
-                },
-            )
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)??;
-        task.interp
-            .resident_yielding_build_result_partition(prepared_target)
-            .publish(built);
-        Ok(())
+                            Err(
+                                PreparationFailure::Build(_)
+                                | PreparationFailure::TermDomain(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => return Err(PutRecordMaterializationFailure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a put_record build admitted its complete inventory");
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| PutRecordMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _objects, _words, _retirement_incident) =
+                            commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, PutRecordMaterializationFailure>(built)
+                    },
+                )
+                .map_err(|_| PutRecordMaterializationFailure::RootInventory)??;
+            Ok::<_, PutRecordMaterializationFailure>((prepared_target, built))
+        })();
+
+        match transaction {
+            Ok((prepared_target, built)) => {
+                let exception = request.constructs_exception();
+                task.interp
+                    .resident_put_record_result_partition(prepared_target)
+                    .publish(built);
+                if exception {
+                    task.interp.finish_resident_put_record_exception(request)
+                } else {
+                    drop(request);
+                    Ok(())
+                }
+            }
+            Err(failure) => match task.interp.abort_resident_put_record(request) {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
+        }
     }
 
-    /// Atomically advance one purpose-bound resident map snapshot.
+    /// Build one complete `module_info/1,2` answer in a single heap commit.
     ///
-    /// The exact retained map and accumulator are translated into the complete
-    /// running RootInventory. A role-specific Store transaction then replaces
-    /// the RegionSet and returns only an opaque built result plus scalar
-    /// progress. The result publishes through the same one-shot retained-root
-    /// partition as every other yielding build.
+    /// Imported Attr and CInf roots never become separately published process
+    /// values. The fused lower imports zero, one, or two exact-generation
+    /// literal roles and constructs the enclosing answer while the complete
+    /// running inventory is withdrawn.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn install_running_yielding_map_snapshot_step(
+    pub(crate) fn install_running_module_info_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        snapshot: dreamvm_error::YieldingMapSnapshotId,
-        accumulator: dreamvm_error::YieldingRootId,
-    ) -> Result<dreamvm_error::YieldingMapSnapshotStep, dreamvm_error::YieldingResumeFailure> {
-        let prepared = task
-            .interp
-            .prepare_resident_yielding_map_snapshot_step(snapshot, accumulator)?;
-        let category_ordinals = task.interp.resident_yielding_root_category_ordinals(&[
-            prepared.map_root(),
-            prepared.accumulator_root(),
-        ])?;
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        request: dreamvm_interp::ModuleInfoMaterializationRequest,
+    ) -> Result<(), dreamvm_interp::ModuleInfoMaterializationFailure> {
+        use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ModuleInfoMaterializationFailure;
+
+        let (request, literals, plan) = request.into_term_build_parts();
         let atom_table = self.context.state.arc_atom_table();
-        let checkpoint = prepared.checkpoint();
-        let direction = match prepared.direction() {
-            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
-                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
-            }
-            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
-                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
-            }
-        };
-        let role = match prepared.role() {
-            dreamvm_error::YieldingMapSnapshotRole::Association => {
-                dreamvm_term::RegionSetPersistentMapSnapshotRole::Association
-            }
-            dreamvm_error::YieldingMapSnapshotRole::Key => {
-                dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
-            }
-            dreamvm_error::YieldingMapSnapshotRole::Value => {
-                dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
-            }
-        };
-        let step = self
-            .with_running_root_inventory(
+        let transaction = (|| {
+            let prepared_target = task.interp.prepare_resident_module_info_target(&request)?;
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            self.with_running_root_inventory(
                 task,
                 x_extent,
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
-                    let complete_ordinals = inventory
-                        .complete_root_ordinals(
-                            crate::root_inventory::RootCategory::YieldingBif,
-                            category_ordinals,
-                        )
-                        .map_err(|_| dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-                    let [map_root_ordinal, accumulator_root_ordinal] =
-                        complete_ordinals.as_ref()
-                    else {
-                        return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
+                        term_lease,
+                        literals,
+                        plan,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(ModuleInfoMaterializationFailure::RootInventory);
+                        }
+                        Err(
+                            PreparationFailure::Build(_)
+                            | PreparationFailure::TermDomain(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => return Err(ModuleInfoMaterializationFailure::HeapInstall),
                     };
-                    let (roots, retained_zero_roots) =
-                        inventory.into_process_region_install_parts();
-                    let step = heap_scope
-                        .install_persistent_map_snapshot_step(
-                            term_lease,
-                            *map_root_ordinal,
-                            *accumulator_root_ordinal,
-                            checkpoint,
-                            direction,
-                            role,
-                            |atom| Ok::<_, core::convert::Infallible>(
-                                atom_table.intern(atom.as_str()),
-                            ),
-                            |admission| {
-                                for word in roots.iter().copied() {
-                                    admission.admit(word)?;
-                                }
-                                Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
-                            },
-                        )
-                        .map_err(|failure| match failure {
-                            dreamvm_gc::ProcessRegionPersistentMapPairFailure::Inventory(_)
-                            | dreamvm_gc::ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure => {
-                                dreamvm_error::YieldingResumeFailure::RootInventory
-                            }
-                            dreamvm_gc::ProcessRegionPersistentMapPairFailure::TermDomain(_) => {
-                                dreamvm_error::YieldingResumeFailure::Projection
-                            }
-                            dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(_) => {
-                                dreamvm_error::YieldingResumeFailure::Build
-                            }
-                        })?;
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a prepared module-info transaction admitted its inventory");
+                    let commit = prepared
+                        .install()
+                        .map_err(|_| ModuleInfoMaterializationFailure::HeapInstall)?;
+                    let (built, _report, _objects, _words, _retirement_incident) =
+                        commit.into_parts();
                     drop(retained_zero_roots);
-                    Ok::<_, dreamvm_error::YieldingResumeFailure>(step)
+                    Ok::<_, ModuleInfoMaterializationFailure>(built)
                 },
             )
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)??;
-        match step {
-            dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::End => {
-                Ok(dreamvm_error::YieldingMapSnapshotStep::End)
-            }
-            dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::Advanced {
-                commit,
-                next_checkpoint,
-                has_more,
-            } => {
-                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+            .map_err(|_| ModuleInfoMaterializationFailure::RootInventory)??;
+            Ok::<_, ModuleInfoMaterializationFailure>((prepared_target, built))
+        })();
+
+        match transaction {
+            Ok((prepared_target, built)) => {
+                drop(request);
                 task.interp
-                    .resident_yielding_map_snapshot_result_partition(prepared, next_checkpoint)
+                    .resident_module_info_result_partition(prepared_target)
                     .publish(built);
-                Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
+                Ok(())
             }
+            Err(failure) => match task.interp.abort_resident_module_info(request) {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
         }
+    }
+
+    /// Install one complete resident exception in a single heap transaction.
+    ///
+    /// The request names an exact X-register prefix in the immutable running
+    /// root plan. Preparation validates that prefix against the complete root
+    /// inventory, the term build commits once, and fixed stack scratch
+    /// partitions the private result tuple into semantic exception roles. No
+    /// partially projected role becomes visible to the interpreter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_resident_exception_materialization(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ResidentExceptionMaterializationRequest,
+    ) -> Result<(), dreamvm_interp::ResidentExceptionMaterializationFailure> {
+        use dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY;
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentExceptionMaterializationFailure;
+
+        let (request, root_count, plan, metadata) = request.into_term_build_parts();
+        let atom_table = self.context.state.arc_atom_table();
+        let transaction = (|| {
+            task.interp
+                .prepare_resident_exception_materialization(&request)?;
+            if metadata.term_count() > RESIDENT_EXCEPTION_TERM_CAPACITY {
+                return Err(ResidentExceptionMaterializationFailure::RoleProjection);
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .x_register_prefix_term_build_root_map(root_count)
+                .map_err(|_| ResidentExceptionMaterializationFailure::RootInventory)?;
+            self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_term_build(
+                        term_lease,
+                        plan,
+                        root_map,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(ResidentExceptionMaterializationFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::Plan(_)) => {
+                            return Err(ResidentExceptionMaterializationFailure::BuildPlan);
+                        }
+                        Err(
+                            PreparationFailure::TermDomain(_)
+                            | PreparationFailure::Pins(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => {
+                            return Err(ResidentExceptionMaterializationFailure::HeapInstall);
+                        }
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a prepared resident-exception transaction admitted its inventory");
+                    let commit = prepared
+                        .build()
+                        .map_err(|_| ResidentExceptionMaterializationFailure::HeapInstall)?;
+                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok::<_, ResidentExceptionMaterializationFailure>(built)
+                },
+            )
+            .map_err(|_| ResidentExceptionMaterializationFailure::RootInventory)??;
+            let owner_nil = heap_scope.nil();
+            let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+            match metadata.term_count() {
+                1 => {
+                    let mut roles = [owner_nil; 1];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..1].copy_from_slice(&roles);
+                }
+                2 => {
+                    let mut roles = [owner_nil; 2];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..2].copy_from_slice(&roles);
+                }
+                3 => {
+                    let mut roles = [owner_nil; 3];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..3].copy_from_slice(&roles);
+                }
+                4 => {
+                    let mut roles = [owner_nil; 4];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..4].copy_from_slice(&roles);
+                }
+                5 => {
+                    let mut roles = [owner_nil; 5];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..5].copy_from_slice(&roles);
+                }
+                6 => {
+                    let mut roles = [owner_nil; 6];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..6].copy_from_slice(&roles);
+                }
+                7 => {
+                    let mut roles = [owner_nil; 7];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut roles)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                    installed[..7].copy_from_slice(&roles);
+                }
+                RESIDENT_EXCEPTION_TERM_CAPACITY => {
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut installed)
+                        .map_err(|_| ResidentExceptionMaterializationFailure::RoleProjection)?;
+                }
+                _ => return Err(ResidentExceptionMaterializationFailure::RoleProjection),
+            }
+            let exception = metadata.finish_installed(installed, owner_nil);
+            Ok::<_, ResidentExceptionMaterializationFailure>(exception)
+        })();
+
+        match transaction {
+            Ok(exception) => task
+                .interp
+                .finish_resident_exception_materialization(request, exception),
+            Err(failure) => match task
+                .interp
+                .abort_resident_exception_materialization(request)
+            {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
+        }
+    }
+
+    /// Build and publish the complete caught-exception register cohort.
+    ///
+    /// The installed exception remains part of the exact running inventory
+    /// until the stacktrace and class outputs commit. Only then does the
+    /// interpreter consume the holder, unwind scalar stacks, and publish X0
+    /// through X3 in one infallible terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_resident_exception_unwind(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ResidentExceptionUnwindRequest,
+    ) -> Result<
+        dreamvm_interp::ResidentExceptionUnwindDisposition,
+        dreamvm_interp::ResidentExceptionUnwindFailure,
+    > {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentExceptionUnwindFailure;
+
+        let (request, exception_root_count, plan) = request.into_term_build_parts();
+        let atom_table = self.context.state.arc_atom_table();
+        let transaction = (|| {
+            task.interp.prepare_resident_exception_unwind(&request)?;
+            if task.interp.resident_exception_root_count() != exception_root_count {
+                return Err(ResidentExceptionUnwindFailure::StaleRequest);
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_map = root_plan
+                .exception_term_build_root_map()
+                .map_err(|_| ResidentExceptionUnwindFailure::RootInventory)?;
+            self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_term_build(
+                        term_lease,
+                        plan,
+                        root_map,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(ResidentExceptionUnwindFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::Plan(_)) => {
+                            return Err(ResidentExceptionUnwindFailure::BuildPlan);
+                        }
+                        Err(
+                            PreparationFailure::TermDomain(_)
+                            | PreparationFailure::Pins(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => return Err(ResidentExceptionUnwindFailure::HeapInstall),
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a prepared exception-unwind transaction admitted its inventory");
+                    let commit = prepared
+                        .build()
+                        .map_err(|_| ResidentExceptionUnwindFailure::HeapInstall)?;
+                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                    let owner_nil = heap_scope.nil();
+                    let mut outputs = [owner_nil; 4];
+                    heap_scope
+                        .unpack_built_tuple_into(built, &mut outputs)
+                        .map_err(|_| ResidentExceptionUnwindFailure::ResultProjection)?;
+                    let non_value = heap_scope.non_value();
+                    let terminal_terms = if request.is_uncaught() {
+                        Some(
+                            heap_scope
+                                .detach_owned_term_cohort(
+                                    term_lease,
+                                    &[outputs[0], outputs[1], outputs[3]],
+                                )
+                                .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
+                        )
+                    } else {
+                        None
+                    };
+                    drop(retained_zero_roots);
+                    Ok::<_, ResidentExceptionUnwindFailure>((outputs, non_value, terminal_terms))
+                },
+            )
+            .map_err(|_| ResidentExceptionUnwindFailure::RootInventory)?
+        })();
+
+        match transaction {
+            Ok((outputs, non_value, terminal_terms)) => task
+                .interp
+                .finish_resident_exception_unwind(request, outputs, non_value, terminal_terms),
+            Err(failure) => match task.interp.abort_resident_exception_unwind(request) {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
+        }
+    }
+
+    /// Publish the defined exception after a resident transaction fails.
+    ///
+    /// The owner-minted `system_limit` immediate is preferred. If atom-table
+    /// admission or execution-word packing fails, owner-minted nil provides an
+    /// allocation-free emergency reason. Publication retires every private
+    /// request holder and replaces an exception whose unwind failed, so the
+    /// interpreter can re-enter ordinary catch or uncaught routing without a
+    /// stuck same-IP request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_resident_transaction_failure(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) {
+        let owner_nil = heap_scope.nil();
+        let system_limit = self
+            .context
+            .state
+            .arc_atom_table()
+            .intern("system_limit")
+            .ok()
+            .and_then(|atom| heap_scope.atom(&atom).ok());
+        let exception = match system_limit {
+            Some(value) => dreamvm_error::ResidentExceptionInstallMetadata::resume_system_limit()
+                .finish_owner_minted_value(value, owner_nil),
+            None => dreamvm_error::ResidentExceptionInstallMetadata::resume_emergency_nil()
+                .finish_owner_minted_value(owner_nil, owner_nil),
+        };
+        task.interp.finish_resident_transaction_failure(exception);
     }
 
     /// Lend the exact running root scope to schema-failure unit tests.
@@ -5563,6 +6011,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(heap, scope))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn with_hibernate_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -5620,7 +6069,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Production collection uses [`Self::with_hibernate_root_inventory`].
     /// This test-only twin lets the root schema compare the safe and arena
     /// admission predicates against the same lease-bound Task and Process.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn with_hibernate_root_scope_for_test<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -5746,18 +6195,9 @@ struct PreparedBeamTerminal {
 /// A native-only build drives it directly and therefore does not link the
 /// interpreter, loader, code server, ETS, ports, distribution, or BIF
 /// implementation crates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum KernelShutdownAuthority {
-    Standalone,
-    EmbeddedActive,
-    EmbeddedConsumed,
-}
-
 pub struct ProcessKernel {
-    /// Resident heaps drop before the scheduler term-domain lease in `state`.
-    pub(crate) residents: ResidentStore,
     pub(crate) state: ProcessState,
-    shutdown_authority: KernelShutdownAuthority,
+    pub(crate) residents: ResidentStore,
     /// Narrow VM identity and registered-name authority borrowed by each slot.
     pub(crate) services: ProcessServices,
     atom_table: Arc<AtomTable>,
@@ -5828,84 +6268,13 @@ fn assert_process_kernel_is_send() {
     assert_send::<ProcessKernel>();
 }
 
-/// Consuming authority for one embedded kernel's final resident drain.
-///
-/// The scheduler acquires this only from `EmbeddedActive`. Acquisition moves
-/// the kernel to `EmbeddedConsumed` before any resident cleanup can unwind, so
-/// the lower destructor can neither repeat nor substitute the standalone
-/// fallback.
-#[cfg(feature = "beam")]
-pub(crate) struct EmbeddedKernelShutdown<'kernel> {
-    kernel: &'kernel mut ProcessKernel,
-}
-
-#[cfg(feature = "beam")]
-impl EmbeddedKernelShutdown<'_> {
-    pub(crate) fn settle_resident_recovery(&mut self) -> Result<(), ResidentSeatError> {
-        self.kernel.settle_resident_recovery()
-    }
-
-    pub(crate) fn resident_pids(&self) -> Vec<DreamPid> {
-        self.kernel.resident_pids()
-    }
-
-    pub(crate) fn take_on_load_terminal_effect(
-        &mut self,
-        pid: &DreamPid,
-    ) -> Option<crate::task::OnLoadCoordinatorTerminalEffect> {
-        self.kernel
-            .with_beam_task_mut(pid, |task| {
-                task.take_on_load_terminal_effect(
-                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
-                )
-            })
-            .flatten()
-    }
-
-    pub(crate) fn halt_resident(&mut self, pid: &DreamPid) {
-        match self
-            .kernel
-            .select_resident_halt(pid)
-            .expect("an embedded shutdown resident retains terminal authority")
-        {
-            ResidentTerminalStart::Ready(selected) => {
-                self.kernel.finish_selected_resident_terminal(selected);
-            }
-            ResidentTerminalStart::Missing => {}
-            ResidentTerminalStart::Deferred => {
-                unreachable!("VM-halt selection never defers a host terminal")
-            }
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.kernel.residents.is_empty()
-            && self.kernel.host_attachments.is_vacant()
-            && self.kernel.fibers.is_empty()
-    }
-}
-
 impl Drop for ProcessKernel {
     fn drop(&mut self) {
-        match self.shutdown_authority {
-            KernelShutdownAuthority::EmbeddedConsumed => {
-                assert!(
-                    self.residents.is_empty()
-                        && self.host_attachments.is_vacant()
-                        && self.fibers.is_empty(),
-                    "a consumed embedded kernel reaches Drop with an empty resident graph"
-                );
-                return;
-            }
-            KernelShutdownAuthority::EmbeddedActive => {
-                panic!("an embedded ProcessKernel reached Drop without scheduler shutdown")
-            }
-            KernelShutdownAuthority::Standalone => {}
-        }
         let already_panicking = std::thread::panicking();
-        // A standalone native runtime destroys the complete kernel on its
-        // final owner thread. Embedded kernels are consumed by Scheduler's
-        // higher-layer journaled shutdown and never enter this fallback.
+        // A scheduler runtime destroys the complete kernel on its final owner
+        // thread. Close every remaining resident there so host and fiber
+        // payloads retain their home-thread destruction contract, every
+        // directory generation reaches Dead, and every +P seat is released.
         // Each close contains its own attachment and body destructors; this
         // outer boundary retains the first resumed panic while allowing the
         // sweep to settle later residents as well.
@@ -5917,27 +6286,6 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
-    #[cfg(feature = "beam")]
-    pub(crate) fn activate_embedded_shutdown_authority(&mut self) {
-        assert_eq!(
-            self.shutdown_authority,
-            KernelShutdownAuthority::Standalone,
-            "a ProcessKernel embeds into one scheduler exactly once"
-        );
-        self.shutdown_authority = KernelShutdownAuthority::EmbeddedActive;
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn consume_embedded_shutdown_authority(&mut self) -> EmbeddedKernelShutdown<'_> {
-        assert_eq!(
-            self.shutdown_authority,
-            KernelShutdownAuthority::EmbeddedActive,
-            "scheduler shutdown consumes one active embedded kernel"
-        );
-        self.shutdown_authority = KernelShutdownAuthority::EmbeddedConsumed;
-        EmbeddedKernelShutdown { kernel: self }
-    }
-
     /// Restore the exact membership saved by one unwind-abandoned lease.
     ///
     /// Shutdown is an owner-entry boundary just like the run loop. It must
@@ -5950,7 +6298,7 @@ impl ProcessKernel {
     }
 
     /// Halt every resident while containing each independent terminal panic.
-    pub(crate) fn shutdown_residents_contained(&mut self) -> std::thread::Result<()> {
+    fn shutdown_residents_contained(&mut self) -> std::thread::Result<()> {
         // A unit-test fixture may move a completely drained Scheduler back to
         // its joiner after its claimed owner thread has finished. There is no
         // resident or exact attachment left to destroy in that state, so the
@@ -6070,7 +6418,6 @@ impl ProcessKernel {
         else {
             return Err(NativeSpawnError::SchedulerGone);
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = lease.with_exact_resident(|resident| {
             debug_assert_eq!(resident.process().pid, *caller);
             let mut context = ResidentCallbackContext {
@@ -6082,22 +6429,6 @@ impl ProcessKernel {
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
                 Some(CurrentResident::new(caller, &current_key)),
-                |residents| residents.request_native_spawn(ty, init_args, name),
-            )
-        });
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let result = lease.with_exact_resident(|resident, mut heap_scope| {
-            debug_assert_eq!(resident.process().pid, *caller);
-            let mut context = ResidentCallbackContext {
-                state: &mut self.state,
-                residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            ResidentOps::with_callbacks_with_current_heap(
-                &mut context,
-                &ResidentCallbackContext::CALLBACKS,
-                CurrentResident::new(caller, &current_key),
-                &mut heap_scope,
                 |residents| residents.request_native_spawn(ty, init_args, name),
             )
         });
@@ -6121,7 +6452,6 @@ impl ProcessKernel {
         let Self {
             state,
             residents,
-            shutdown_authority: _,
             services,
             atom_table: _,
             host_op_tx: _,
@@ -6440,7 +6770,6 @@ impl ProcessKernel {
         let Self {
             state,
             residents,
-            shutdown_authority: _shutdown_authority,
             services: _services,
             atom_table: _atom_table,
             host_op_tx: _host_op_tx,
@@ -6487,6 +6816,205 @@ impl ProcessKernel {
                 fibers,
             },
         ))
+    }
+
+    /// Publish one selected heap-independent value into an exact local mailbox.
+    ///
+    /// Capacity and FIFO position are reserved while the destination resident
+    /// is withdrawn. The complete destination root inventory then participates
+    /// in one import transaction, after which publication is infallible. An
+    /// import failure cancels the still-current reservation before restoring
+    /// the resident's exact prior membership.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_owned_message(
+        &mut self,
+        target: &DreamPid,
+        message: OwnedTerm,
+        token: dreamvm_process::InboxMessageTokenPurpose,
+        priority: bool,
+        wake_target: bool,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = self
+            .split_resident_gc_owner(target)
+            .map_err(ResidentMailboxPublicationFailure::NativeOwner)?;
+        let Some(mut lease) = residents
+            .lease_pid(target)
+            .map_err(ResidentMailboxPublicationFailure::Resident)?
+        else {
+            return Ok(None);
+        };
+        let kind = lease.execution_kind();
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+
+        let transaction = match kind {
+            ResidentExecutionKind::Beam => {
+                let native_owner = TaskNativeOwnerAuthority { absence };
+                lease
+                    .with_active_beam(|scope| {
+                        let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                        let mut output = Vec::new();
+                        output
+                            .try_reserve_exact(1)
+                            .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
+                        output.push(heap_scope.non_value());
+                        let mut output = output.into_boxed_slice();
+                        let reservation = resident
+                            .process_mut()
+                            .inbox
+                            .reserve_message_insertion(token, priority, output.len())
+                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+
+                        let target = resident.process().pid.clone();
+                        let x_extent = task.interp.x_regs.len();
+                        let y_extent = task.interp.y_stack.len();
+                        let plan = RootCountPlan::running(
+                            resident.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let authorities = BeamResidentRootAuthorities {
+                            state: state_roots,
+                            store,
+                        };
+                        let mut task_roots = task.split_gc_roots();
+                        let scope = RootScope::split_running(
+                            resident.process_mut(),
+                            &mut task_roots,
+                            native_owner,
+                            x_extent,
+                            y_extent,
+                            authorities,
+                        );
+                        let inventory = RunningRootInventory::new(scope, plan);
+                        let retirement_incident = match install_selected_owned_mailbox_message(
+                            &mut heap_scope,
+                            term_lease,
+                            inventory,
+                            &atom_table,
+                            message,
+                            &mut output,
+                        ) {
+                            Ok(retirement_incident) => retirement_incident,
+                            Err(error) => {
+                                resident
+                                    .process_mut()
+                                    .inbox
+                                    .cancel_message_insertion(reservation)
+                                    .expect("an exclusive destination retains its reservation");
+                                return Err(error);
+                            }
+                        };
+                        resident.process_mut().inbox.publish_reserved_messages(
+                            reservation,
+                            output,
+                            None,
+                        );
+                        let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                            kind,
+                            resident.process_mut(),
+                            wake_target,
+                        );
+                        Ok((
+                            ResidentMailboxPublicationOutcome {
+                                target,
+                                retirement_incident,
+                            },
+                            wake,
+                            disposition,
+                        ))
+                    })
+                    .map_err(ResidentMailboxPublicationFailure::UnsupportedExecution)?
+            }
+            ResidentExecutionKind::Taskless => {
+                let native_owner = TasklessNativeOwnerAuthority { absence };
+                lease
+                    .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                        let mut output = Vec::new();
+                        output
+                            .try_reserve_exact(1)
+                            .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
+                        output.push(heap_scope.non_value());
+                        let mut output = output.into_boxed_slice();
+                        let reservation = process
+                            .inbox
+                            .reserve_message_insertion(token, priority, output.len())
+                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+
+                        let target = process.pid.clone();
+                        let plan = RootCountPlan::taskless(process);
+                        let authorities = TasklessResidentRootAuthorities {
+                            state: state_roots,
+                            store,
+                        };
+                        let scope = RootScope::split_taskless(process, authorities, native_owner);
+                        let inventory = RunningRootInventory::new(scope, plan);
+                        let retirement_incident = match install_selected_owned_mailbox_message(
+                            &mut heap_scope,
+                            term_lease,
+                            inventory,
+                            &atom_table,
+                            message,
+                            &mut output,
+                        ) {
+                            Ok(retirement_incident) => retirement_incident,
+                            Err(error) => {
+                                process
+                                    .inbox
+                                    .cancel_message_insertion(reservation)
+                                    .expect("an exclusive destination retains its reservation");
+                                return Err(error);
+                            }
+                        };
+                        process
+                            .inbox
+                            .publish_reserved_messages(reservation, output, None);
+                        let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                            kind,
+                            process,
+                            wake_target,
+                        );
+                        Ok((
+                            ResidentMailboxPublicationOutcome {
+                                target,
+                                retirement_incident,
+                            },
+                            wake,
+                            disposition,
+                        ))
+                    })
+                    .map_err(|block| match block {
+                        crate::resident_store::ResidentRootAuthorityBlock::Execution(kind) => {
+                            ResidentMailboxPublicationFailure::UnsupportedExecution(kind)
+                        }
+                    })?
+            }
+            ResidentExecutionKind::Fiber
+            | ResidentExecutionKind::RustHost
+            | ResidentExecutionKind::PendingSpawn => Err(
+                ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+            ),
+        };
+
+        let disposition = transaction
+            .as_ref()
+            .map_or(PeerDisposition::Restore, |(_, _, disposition)| *disposition);
+        match disposition {
+            PeerDisposition::Restore => lease
+                .restore_origin()
+                .map_err(ResidentMailboxPublicationFailure::Resident)?,
+            PeerDisposition::Parked => lease.finish_parked(),
+            PeerDisposition::Queued { front } => {
+                let _queued = lease.finish_queued(front);
+            }
+        }
+        let (outcome, wake, _) = transaction?;
+        if wake == ResidentDeliveryWake::Owner {
+            residents.queue_wakeup(outcome.target.clone());
+        }
+        Ok(Some(outcome))
     }
 
     /// Number of native-owner absence proofs requested from this kernel.
@@ -6552,7 +7080,6 @@ impl ProcessKernel {
         Self {
             state,
             residents,
-            shutdown_authority: KernelShutdownAuthority::Standalone,
             services,
             atom_table,
             host_op_tx,
@@ -6944,21 +7471,7 @@ impl ProcessKernel {
         );
         resource_owner_registry.fire_owner_down(&pid);
         let walk_reason = reason.clone();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let retirement = lease.with_exact_resident(|resident| {
-            let mut context = ResidentCallbackContext {
-                state,
-                residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            if halted {
-                dreamvm_process::remove_process_halted(&mut context, &pid)
-            } else {
-                dreamvm_process::exit_process(&mut context, &pid, walk_reason)
-            }
-        });
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let retirement = lease.with_exact_resident(|resident, _heap_scope| {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
@@ -9859,460 +10372,6 @@ impl ProcessKernel {
         Ok(stats)
     }
 
-    /// Atomically install one destination-scoped native-trap return while the
-    /// exact resident remains parked.
-    ///
-    /// The complete mutable RootInventory includes the old X0. The direct
-    /// RegionSet transaction rewrites that inventory and returns one opaque
-    /// unpublished result. Only after every inventory borrow has ended does
-    /// the interpreter mint its one-shot X0 partition and consume the result.
-    /// This method deliberately leaves the resident `TrapWaiting`; the outer
-    /// resume terminal publishes `Runnable` only after it has inspected the
-    /// context latch, including an unwind from arbitrary recipe code.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn install_parked_trap_return(
-        &mut self,
-        pid: &DreamPid,
-        plan: PreparedTermBuildPlan,
-    ) -> Result<(), ResumeFailure> {
-        let atom_table = Arc::clone(&self.atom_table);
-        let (state, residents, absence) = self
-            .split_resident_gc_owner(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
-        else {
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        };
-        if lease.prevalidate_gc_root_scope().is_err() {
-            lease
-                .restore_origin()
-                .expect("a rejected trap destination restores its exact origin");
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        }
-        let state_roots = state.gc_root_authorities();
-        let native_owner = TaskNativeOwnerAuthority { absence };
-        let installed = lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                if resident.process().status != ProcessStatus::TrapWaiting
-                    || resident.process().pending_trap.is_some()
-                    || task.interp.has_resident_exception()
-                {
-                    return Err(ResumeFailure::new(
-                        ResumeFailureKind::DestinationUnavailable,
-                        false,
-                    ));
-                }
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let mut task_roots = task.split_gc_roots();
-                let scope = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task_roots,
-                    native_owner,
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let inventory = RootInventory::collect(scope, root_plan).map_err(|_| {
-                    ResumeFailure::new(ResumeFailureKind::RootInventory, false)
-                })?;
-                let (roots, retained_zero_roots) = inventory.into_process_region_install_parts();
-                let root_map = TermBuildRootMap::from_complete_inventory_ordinals(
-                    roots.len(),
-                    Box::new([]),
-                )
-                .expect("a detached trap recipe exposes no resident root handles");
-                let prepared = heap_scope
-                    .prepare_term_build(
-                        state.term_domain_lease(),
-                        plan,
-                        root_map,
-                        |atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            for word in roots.iter().copied() {
-                                admission.admit(word)?;
-                            }
-                            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
-                        },
-                    )
-                    .map_err(|failure| {
-                        let kind = match failure {
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
-                            ) => ResumeFailureKind::AtomResolution,
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Plan(_) => {
-                                ResumeFailureKind::Build
-                            }
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Inventory(_)
-                            | dreamvm_gc::ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure => {
-                                ResumeFailureKind::RootInventory
-                            }
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::TermDomain(_) => {
-                                ResumeFailureKind::DestinationUnavailable
-                            }
-                        };
-                        ResumeFailure::new(kind, false)
-                    })?;
-                let commit = prepared.build().map_err(|_| {
-                    ResumeFailure::new(ResumeFailureKind::Install, false)
-                })?;
-                let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                drop(retained_zero_roots);
-                task.interp.trap_resume_result_partition().publish(built);
-                Ok::<_, ResumeFailure>(retirement_incident)
-            })
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        lease
-            .restore_origin()
-            .expect("a parked trap return restores exact resident membership");
-        installed.map(|_retirement_incident| ())
-    }
-
-    /// Atomically build one fresh exception reason into a parked trap resident.
-    ///
-    /// The complete mutable RootInventory and all five heap-policy words join
-    /// the same direct RegionSet replacement as the reason graph. Generic
-    /// class metadata remains scalar until the committed opaque result fills
-    /// the fixed resident holder without allocation. The holder is published
-    /// only after every inventory borrow has ended.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn install_parked_trap_fresh_exception(
-        &mut self,
-        pid: &DreamPid,
-        class: ExceptionClass,
-        plan: PreparedTermBuildPlan,
-    ) -> Result<(), ResumeFailure> {
-        let metadata = ResidentExceptionInstallMetadata::fresh_reason(class);
-        let atom_table = Arc::clone(&self.atom_table);
-        let (state, residents, absence) = self
-            .split_resident_gc_owner(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
-        else {
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        };
-        if lease.prevalidate_gc_root_scope().is_err() {
-            lease
-                .restore_origin()
-                .expect("a rejected fresh trap exception destination restores its exact origin");
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        }
-        let state_roots = state.gc_root_authorities();
-        let native_owner = TaskNativeOwnerAuthority { absence };
-        let installed = lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                if resident.process().status != ProcessStatus::TrapWaiting
-                    || resident.process().pending_trap.is_some()
-                    || task.interp.has_resident_exception()
-                {
-                    return Err(ResumeFailure::new(
-                        ResumeFailureKind::DestinationUnavailable,
-                        false,
-                    ));
-                }
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let mut task_roots = task.split_gc_roots();
-                let scope = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task_roots,
-                    native_owner,
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let inventory = RootInventory::collect(scope, root_plan).map_err(|_| {
-                    ResumeFailure::new(ResumeFailureKind::RootInventory, false)
-                })?;
-                let (roots, retained_zero_roots) = inventory.into_process_region_install_parts();
-                let root_map = TermBuildRootMap::from_complete_inventory_ordinals(
-                    roots.len(),
-                    Box::new([]),
-                )
-                .expect("a detached trap recipe exposes no resident root handles");
-                let prepared = heap_scope
-                    .prepare_term_build(
-                        state.term_domain_lease(),
-                        plan,
-                        root_map,
-                        |atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            for word in roots.iter().copied() {
-                                admission.admit(word)?;
-                            }
-                            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
-                        },
-                    )
-                    .map_err(|failure| {
-                        let kind = match failure {
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::AtomResolution(_),
-                            ) => ResumeFailureKind::AtomResolution,
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Plan(_) => {
-                                ResumeFailureKind::Build
-                            }
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::Inventory(_)
-                            | dreamvm_gc::ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure => {
-                                ResumeFailureKind::RootInventory
-                            }
-                            dreamvm_gc::ProcessRegionTermBuildPreparationFailure::TermDomain(_) => {
-                                ResumeFailureKind::DestinationUnavailable
-                            }
-                        };
-                        ResumeFailure::new(kind, false)
-                    })?;
-                let commit = prepared.build().map_err(|_| {
-                    ResumeFailure::new(ResumeFailureKind::Install, false)
-                })?;
-                let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                let owner_nil = heap_scope.nil();
-                drop(retained_zero_roots);
-                let resident_exception =
-                    built.into_fresh_resident_exception(metadata, owner_nil);
-                task.interp.install_resident_exception(resident_exception);
-                Ok::<_, ResumeFailure>(retirement_incident)
-            })
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        lease
-            .restore_origin()
-            .expect("a parked fresh trap exception restores exact resident membership");
-        installed.map(|_retirement_incident| ())
-    }
-
-    /// Atomically install one owned exception into a parked trap resident.
-    ///
-    /// Every live exception role is filled in one unpublished fixed-capacity
-    /// array by the existing one-backing ProcessHeap cohort transaction. The
-    /// complete old root inventory commits first. Only its live output prefix
-    /// is then joined to the opaque resident holder and published before the
-    /// lease returns to parked membership.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn install_parked_trap_exception(
-        &mut self,
-        pid: &DreamPid,
-        exception: OwnedException,
-    ) -> Result<(), ResumeFailure> {
-        let (metadata, terms) = exception.into_resident_install_parts().into_parts();
-        let atom_table = Arc::clone(&self.atom_table);
-        let (state, residents, absence) = self
-            .split_resident_gc_owner(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
-        else {
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        };
-        if lease.prevalidate_gc_root_scope().is_err() {
-            lease
-                .restore_origin()
-                .expect("a rejected trap exception destination restores its exact origin");
-            return Err(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            ));
-        }
-        let state_roots = state.gc_root_authorities();
-        let native_owner = TaskNativeOwnerAuthority { absence };
-        let installed = lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                if resident.process().status != ProcessStatus::TrapWaiting
-                    || resident.process().pending_trap.is_some()
-                    || task.interp.has_resident_exception()
-                {
-                    return Err(ResumeFailure::new(
-                        ResumeFailureKind::DestinationUnavailable,
-                        false,
-                    ));
-                }
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let mut task_roots = task.split_gc_roots();
-                let scope = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task_roots,
-                    native_owner,
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let inventory = RootInventory::collect(scope, root_plan).map_err(|_| {
-                    ResumeFailure::new(ResumeFailureKind::RootInventory, false)
-                })?;
-                let (roots, retained_zero_roots) = inventory.into_process_region_install_parts();
-                let owner_nil = heap_scope.nil();
-                let mut outputs =
-                    [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
-                let term_count = metadata.term_count();
-                let prepared = heap_scope
-                    .prepare_same_vm_owned_term_cohort_install(
-                        state.term_domain_lease(),
-                        terms,
-                        |atom| atom_table.intern(atom.as_str()),
-                        &mut outputs[..term_count],
-                        |admission| {
-                            for word in roots.iter().copied() {
-                                admission.admit(word)?;
-                            }
-                            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
-                        },
-                    )
-                    .map_err(|failure| {
-                        let kind = match failure {
-                            dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(
-                                dreamvm_term::OwnedTermCohortPreparationRejection::AtomResolution(_),
-                            ) => ResumeFailureKind::AtomResolution,
-                            dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
-                            | dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity { .. } => {
-                                ResumeFailureKind::Build
-                            }
-                            dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(_)
-                            | dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure => {
-                                ResumeFailureKind::RootInventory
-                            }
-                            dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_) => {
-                                ResumeFailureKind::DestinationUnavailable
-                            }
-                        };
-                        ResumeFailure::new(kind, false)
-                    })?;
-                let commit = prepared.install().map_err(|failure| {
-                    ResumeFailure::new(
-                        ResumeFailureKind::Install,
-                        failure.retirement_incident,
-                    )
-                })?;
-                let retirement_incident = commit.retirement_incident;
-                drop(retained_zero_roots);
-                let resident_exception = metadata.finish_installed(outputs, owner_nil);
-                task.interp.install_resident_exception(resident_exception);
-                Ok::<_, ResumeFailure>(retirement_incident)
-            })
-            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        lease
-            .restore_origin()
-            .expect("a parked trap exception restores exact resident membership");
-        installed.map(|_retirement_incident| ())
-    }
-
-    /// Publish the one resident terminal selected after a native recipe has
-    /// returned or unwound.
-    ///
-    /// A committed return or raise only changes scheduling membership here,
-    /// after the ResumeContext latch proves what was already published. A
-    /// failed or unattempted recipe receives a value-only resident exception.
-    /// `system_limit` is used when the destination atom table can resolve it;
-    /// the owner-minted nil fallback keeps even atom-table exhaustion defined
-    /// and allocation-free. No consumed recipe can leave a resultless runnable
-    /// resident.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn finish_parked_trap_resume(
-        &mut self,
-        pid: &DreamPid,
-        terminal: ResumeContextTerminal,
-    ) -> bool {
-        let system_limit = self.atom_table.intern("system_limit").ok();
-        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
-            return false;
-        };
-        if lease.prevalidate_gc_root_scope().is_err() {
-            lease
-                .restore_origin()
-                .expect("a rejected trap terminal restores its exact origin");
-            return false;
-        }
-        let settled = lease.with_active_beam(|scope| {
-            let (task, heap_scope, _store, mut resident) = scope.into_parts();
-            if resident.process().status != ProcessStatus::TrapWaiting
-                || resident.process().pending_trap.is_some()
-            {
-                return false;
-            }
-            match terminal {
-                ResumeContextTerminal::Returned => {
-                    if task.interp.has_resident_exception() {
-                        return false;
-                    }
-                }
-                ResumeContextTerminal::Raised => {
-                    if !task.interp.has_resident_exception() {
-                        return false;
-                    }
-                }
-                ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
-                    if task.interp.has_resident_exception() {
-                        return false;
-                    }
-                    let owner_nil = heap_scope.nil();
-                    let (metadata, value) = match system_limit
-                        .as_ref()
-                        .and_then(|atom| heap_scope.atom(atom).ok())
-                    {
-                        Some(value) => (
-                            ResidentExceptionInstallMetadata::resume_system_limit(),
-                            value,
-                        ),
-                        None => (
-                            ResidentExceptionInstallMetadata::resume_emergency_nil(),
-                            owner_nil,
-                        ),
-                    };
-                    task.interp.install_resident_exception(
-                        metadata.finish_owner_minted_value(value, owner_nil),
-                    );
-                }
-            }
-            resident.process_mut().status = ProcessStatus::Runnable;
-            true
-        });
-        match settled {
-            Ok(true) => lease.finish_queued(false),
-            Ok(false) | Err(_) => {
-                lease
-                    .restore_origin()
-                    .expect("an unsettled trap terminal restores its exact origin");
-                false
-            }
-        }
-    }
-
     /// Collect the state owned by a process with no interpreter frame.
     #[cfg(feature = "beam")]
     fn collect_taskless_process(
@@ -10444,6 +10503,14 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn beam_task_count(&self) -> usize {
         self.residents.beam_task_count()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn beam_module_named(
+        &self,
+        name: &dreamvm_term::AtomIndex,
+    ) -> Option<Arc<dreamvm_ir::DreamModule>> {
+        self.residents.beam_module_named(name)
     }
 
     #[cfg(feature = "beam")]
@@ -10939,7 +11006,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn resident_snapshot(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         let mut snapshots = Vec::with_capacity(self.residents.resident_count());
-        let mut visit = |process: &dreamvm_process::Process, stack_heap_words: u64| {
+        self.residents.visit_residents(|process| {
             let state = match &process.status {
                 ProcessStatus::Created => "Created",
                 ProcessStatus::Runnable => "Runnable",
@@ -10971,21 +11038,9 @@ impl ProcessKernel {
                         )
                     }),
                 reductions: process.reductions,
-                stack_heap_words,
+                stack_heap_words: (process.heap.young_len() + process.heap.old_len()) as u64,
             });
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.residents.visit_residents(|process| {
-            visit(
-                process,
-                (process.heap.young_len() + process.heap.old_len()) as u64,
-            );
         });
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.residents
-            .visit_residents_with_heap_observation(|process, heap| {
-                visit(process, heap.map_or(0, |heap| heap.live_words as u64));
-            });
         snapshots
     }
 
@@ -11216,8 +11271,7 @@ impl ProcessKernel {
             return Ok(None);
         };
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            return lease.with_exact_resident(|resident| {
+            lease.with_exact_resident(|resident| {
                 let mut context = ResidentCallbackContext {
                     state: &mut self.state,
                     residents: ResidentAccess::Current(resident),
@@ -11227,22 +11281,6 @@ impl ProcessKernel {
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
                     Some(CurrentResident::new(pid, &current_key)),
-                    run,
-                );
-                (value, context.current_disposition.get())
-            });
-            #[cfg(feature = "term-heap-kernel-migration")]
-            lease.with_exact_resident(|resident, mut heap_scope| {
-                let mut context = ResidentCallbackContext {
-                    state: &mut self.state,
-                    residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                };
-                let value = ResidentOps::with_callbacks_with_current_heap(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                    CurrentResident::new(pid, &current_key),
-                    &mut heap_scope,
                     run,
                 );
                 (value, context.current_disposition.get())
@@ -11396,19 +11434,11 @@ impl ProcessKernel {
         let mut process_count = 0usize;
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.residents.visit_residents(|process| {
             process_count += 1;
             total_heap_words += process.heap.young_len() + process.heap.old_len();
             total_message_queue_len += process.inbox.message_len();
         });
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.residents
-            .visit_residents_with_heap_observation(|process, heap| {
-                process_count += 1;
-                total_heap_words += heap.map_or(0, |heap| heap.live_words);
-                total_message_queue_len += process.inbox.message_len();
-            });
         dreamvm_bif_traits::MemoryStats {
             process_count,
             total_heap_words,
@@ -11465,7 +11495,6 @@ impl ProcessKernel {
                 let current_key =
                     dreamvm_process::LocalPidKey::validated(state.identity_domain(), pid)
                         .expect("an installed Rust host belongs to this VM");
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let outcome = lease.with_exact_resident(|resident| {
                     let mut context = ResidentCallbackContext {
                         state: &mut *state,
@@ -11476,21 +11505,6 @@ impl ProcessKernel {
                         &mut context,
                         &ResidentCallbackContext::CALLBACKS,
                         Some(dreamvm_process::CurrentResident::new(pid, &current_key)),
-                        |residents| host.drive(residents),
-                    )
-                });
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let outcome = lease.with_exact_resident(|resident, mut heap_scope| {
-                    let mut context = ResidentCallbackContext {
-                        state: &mut *state,
-                        residents: ResidentAccess::Current(resident),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                    };
-                    ResidentOps::with_callbacks_with_current_heap(
-                        &mut context,
-                        &ResidentCallbackContext::CALLBACKS,
-                        dreamvm_process::CurrentResident::new(pid, &current_key),
-                        &mut heap_scope,
                         |residents| host.drive(residents),
                     )
                 });
@@ -11883,17 +11897,7 @@ impl ProcessKernel {
                 );
                 resource_owner_registry.fire_owner_down(pid);
                 let walk_reason = reason.clone();
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let retirement = lease.with_exact_resident(|resident| {
-                    let mut context = ResidentCallbackContext {
-                        state,
-                        residents: ResidentAccess::Current(resident),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                    };
-                    dreamvm_process::exit_process(&mut context, pid, walk_reason)
-                });
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let retirement = lease.with_exact_resident(|resident, _heap_scope| {
                     let mut context = ResidentCallbackContext {
                         state,
                         residents: ResidentAccess::Current(resident),
@@ -12382,21 +12386,6 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
-    }
-
-    #[cfg(feature = "beam")]
-    #[test]
-    fn embedded_shutdown_authority_is_consumed_once() {
-        let mut kernel = claimed_kernel();
-        kernel.activate_embedded_shutdown_authority();
-        {
-            let shutdown = kernel.consume_embedded_shutdown_authority();
-            assert!(shutdown.is_empty());
-        }
-        let repeated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = kernel.consume_embedded_shutdown_authority();
-        }));
-        assert!(repeated.is_err(), "embedded shutdown cannot be reacquired");
     }
 
     /// Render one resident's BEAM-observable state with PIDs normalised to
