@@ -173,6 +173,41 @@ impl TermRef<'_> {
         })
     }
 
+    /// Lend one whole-byte resident binary for this callback invocation.
+    ///
+    /// Leased storage is borrowed directly. Inline storage uses bounded
+    /// call-local fallback bytes. Partial bitstrings, match contexts, and
+    /// non-binary values return `Ok(None)` without invoking `read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when resident
+    /// storage is malformed.
+    pub fn with_binary_bytes<R>(
+        self,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_binary_bytes(read)
+    }
+
+    /// Lend one exact resident binary byte window.
+    ///
+    /// Invalid windows and non-binary values return `Ok(None)` without
+    /// invoking `read`. A valid zero-length window invokes `read` once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when resident
+    /// storage is malformed.
+    pub fn with_binary_window<R>(
+        self,
+        start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_binary_window(start, len, read)
+    }
+
     /// Copy one whole-byte resident binary into owned bytes.
     ///
     /// # Errors
@@ -1239,6 +1274,8 @@ inventory::collect!(BifRegistration);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+    use dreamvm_term as term_crate;
 
     struct EmptyArgs;
 
@@ -1429,6 +1466,35 @@ mod tests {
 
     const _: BifFn = echo_argument;
 
+    fn resident_binary(bytes: Vec<u8>) -> ResidentArgs {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select_result(binary)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        ResidentArgs { owner, lease, word }
+    }
+
     #[test]
     fn empty_argument_cohort_has_no_owning_term_array() {
         let brand = NativeCallBrand::new();
@@ -1438,6 +1504,46 @@ mod tests {
 
         assert!(args.is_empty());
         assert_eq!(bif_cost_arg_len(args, 0), 1);
+    }
+
+    #[test]
+    fn term_ref_facade_lends_scoped_binary_bytes_and_windows() {
+        let expected = (0_u8..65).collect::<Vec<_>>();
+        let resident = resident_binary(expected.clone());
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let callbacks = Cell::new(0_usize);
+
+        args.with_term_ref(0, |binary| {
+            assert_eq!(
+                binary
+                    .with_binary_bytes(|bytes| {
+                        callbacks.set(callbacks.get() + 1);
+                        bytes.to_vec()
+                    })
+                    .unwrap(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                binary
+                    .with_binary_window(7, 4, |bytes| {
+                        callbacks.set(callbacks.get() + 1);
+                        bytes.to_vec()
+                    })
+                    .unwrap(),
+                Some(expected[7..11].to_vec())
+            );
+            let before = callbacks.get();
+            assert_eq!(
+                binary
+                    .with_binary_window(64, 2, |_| callbacks.set(callbacks.get() + 1))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(callbacks.get(), before);
+        })
+        .unwrap();
+        assert_eq!(callbacks.get(), 2);
     }
 
     #[test]

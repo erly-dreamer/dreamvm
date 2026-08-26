@@ -236,10 +236,13 @@ referenced allocation and lease.
   `RegionSetTermRef` without exposing a raw word or owner. Its bounded
   structural-length projection preserves exact binary, tuple, and map sizes,
   caps list-spine inspection at the caller's limit, and keeps the nonzero
-  fallback for other term families. Its yielding-BIF projections return the
-  length of a whole-byte binary view or copy one bounded byte window into
-  caller-owned scratch. A partial bitstring, nonbinary value, or unavailable
-  window changes no caller storage;
+  fallback for other term families. Its binary projections lend a
+  byte-aligned leased backing directly through a higher-ranked callback. An
+  inline value decodes into a call-local 64-byte array. Partial bitstrings,
+  match contexts, nonbinary values, and unavailable windows do not invoke the
+  callback. The owned whole-binary and caller-buffer window operations now
+  reuse this scoped projection, so a rejected copy still changes no caller
+  storage;
 - `detach_message_root_batch` creates one exact move-only mailbox cohort;
 - `prepare_fragment_root_install` admits a sealed Fragment root batch;
 - `prepare_same_vm_owned_term_install`,
@@ -249,13 +252,13 @@ referenced allocation and lease.
 - `prepare_term_build` consumes a `PreparedTermBuildPlan` into unpublished
   destination slots.
 
-The copied binary observations are a correctness-first kernel seam, not the
-selected native authoring endpoint. A byte-aligned leased binary has directly
-borrowable backing and must eventually be lent through a lexical scoped
-callback. An inline binary is packed into semantic words and therefore needs
-bounded call-scope fallback storage. That split must back selected
-`DecodeRef<'a>` without exposing the lease, descriptor, owner, or execution
-word, and without giving a borrowed slice an unconstrained temporary lifetime.
+The scoped binary observations are an internal kernel seam, not the selected
+native authoring endpoint. Their higher-ranked callback prevents a leased
+slice or inline fallback from escaping the exact owner borrow. They expose no
+lease, descriptor, owner, match-context source, or execution word. This packet
+does not activate the selected SDK `DecodeRef<'a>` path; that authoring adapter
+must preserve its own call lifetime over the kernel callback before it can
+replace the current public codec boundary.
 
 The direct plan builder also admits canonical `Ref`, `Port`, `Pid`, and
 `ResourceRef` identities and exact signed or unsigned machine integers. Local

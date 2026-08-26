@@ -1275,12 +1275,13 @@ rather than reinterpreting the backing.
 root slab, and prepared build plans are kernel capabilities, not the intended
 native authoring API. Ordinary Rust code continues to author typed `#[bif]`
 functions through `DecodeRef`, `Decode`, `Encode`, `TermRef`, `OwnedTerm`, and
-the standard return and raise verbs. The selected lower projection currently
-copies whole binary observations and bounded binary windows. SDK activation
-must instead borrow byte-aligned leased storage for the lexical call scope and
-provide bounded call-scope fallback storage for inline packed binaries. It
-must preserve the `DecodeRef<'a>` lifetime without exposing a word, lease, or
-storage descriptor.
+the standard return and raise verbs. The selected lower and lexical BIF
+facades now lend a byte-aligned lease through a higher-ranked callback and use
+a 64-byte call-local fallback for inline packed binaries. Neither surface
+coerces a match context or exposes a word, lease, owner, or storage descriptor.
+Owned and caller-buffer copies reuse that authority. This does not activate
+the selected SDK `DecodeRef<'a>` path; its complete authoring adapter must
+still preserve the public decode lifetime over the scoped callback.
 
 A call with no live structural borrow may allocate directly in the process
 heap through rewritable root slots. When a structural borrow is live, the call

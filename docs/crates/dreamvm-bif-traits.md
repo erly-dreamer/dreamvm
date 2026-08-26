@@ -136,11 +136,14 @@ cannot return a word, owner, slot, or storage projection. A body projects
 individual arguments as copyable, non-`Send`, non-`Sync` `TermRef` handles.
 The handle exposes canonical atom, owned numeric and binary-string
 observations, total order, small, nil, equality, hash, tuple, and cons
-operations, never an execution word or atom registry index. Its current
-whole-binary observation is an owned, correctness-first kernel projection.
-The selected typed SDK does not activate on that copy: byte-aligned leased
-storage must instead be borrowed for the lexical call scope, with bounded
-call-scope fallback storage for inline packed binaries.
+operations, never an execution word or atom registry index. Its
+`with_binary_bytes` and `with_binary_window` methods lend byte-aligned leased
+storage through higher-ranked callbacks and use bounded call-local fallback
+storage for inline packed binaries. Partial bitstrings, match contexts, and
+invalid windows do not invoke the callback. The owned observation delegates to
+that same boundary. These kernel facades do not activate the selected typed
+SDK `DecodeRef` path; the public authoring adapter remains a separate complete
+consumer cut.
 
 `NativeCall` shares the same private brand as its `BifArgs`. A synchronous
 return or resident exception is staged through its hidden backend before the

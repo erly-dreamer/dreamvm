@@ -33,6 +33,37 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
     let library = fs::read_to_string(manifest.join("src/lib.rs")).expect("term crate surface");
+    let scoped_projection = storage
+        .split_once("pub fn with_binary_bytes<R>(")
+        .expect("scoped binary projection start")
+        .1
+        .split_once("/// Copy one whole-byte resident binary into host-owned bytes.")
+        .expect("scoped binary projection end")
+        .0;
+
+    for required in [
+        "for<'bytes> FnOnce(&'bytes [u8]) -> R",
+        "pub fn with_binary_window<R>(",
+        "let mut inline = [0_u8; 64];",
+        ".accessible_bytes()",
+    ] {
+        assert!(
+            scoped_projection.contains(required),
+            "scoped binary projection must retain {required}"
+        );
+    }
+    for forbidden in [
+        "BinaryOwnerLease",
+        "clone_exact",
+        "into_fragment_source_storage",
+        "pub fn binary_owner",
+        "unsafe",
+    ] {
+        assert!(
+            !scoped_projection.contains(forbidden),
+            "scoped bytes recovered binary-owner authority: {forbidden}"
+        );
+    }
 
     for symbol in [
         "pub(crate) struct BinaryOwnerLease",

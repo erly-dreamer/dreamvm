@@ -144,6 +144,12 @@ into `OwnedTerm` first. `Term` remains the raw escape hatch; `decode_arg` and
 `encode_return` support dynamic conversion when a body intentionally chooses
 that lower-level form.
 
+The selected execution kernel has an internal higher-ranked scoped binary
+projection, including direct leased windows and bounded inline fallback. It is
+not yet wired to this SDK's `DecodeRef` or `TermRef` facade. The current public
+codec behavior remains unchanged until that complete authoring adapter moves
+together with its selected call-lifetime consumer.
+
 Module docs label each group as `candidate` or `experimental`. Both may change
 before 1.0; candidate APIs have a more settled shape.
 
