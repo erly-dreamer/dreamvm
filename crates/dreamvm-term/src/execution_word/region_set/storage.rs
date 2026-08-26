@@ -36641,6 +36641,37 @@ mod tests {
         }
 
         owner
+            .with_owner_term_ref_pair(leased, many, |leased, inline| {
+                let paired = leased
+                    .with_binary_window(0, 64, |leased_bytes| {
+                        inline.with_binary_window(0, 64, |inline_bytes| {
+                            callbacks.set(callbacks.get() + 1);
+                            assert_eq!(leased_bytes, &payload[1..65]);
+                            assert_eq!(leased_bytes.as_ptr(), payload[1..65].as_ptr());
+                            assert_eq!(inline_bytes, inline_many);
+                        })
+                    })
+                    .unwrap()
+                    .expect("leased window");
+                assert_eq!(paired.unwrap(), Some(()));
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(leased, leased, |left, right| {
+                let same_root = left
+                    .with_binary_window(1, 4, |left_bytes| {
+                        right.with_binary_window(2, 4, |right_bytes| {
+                            assert_eq!(left_bytes, &payload[2..6]);
+                            assert_eq!(right_bytes, &payload[3..7]);
+                        })
+                    })
+                    .unwrap()
+                    .expect("left same-root window");
+                assert_eq!(same_root.unwrap(), Some(()));
+            })
+            .unwrap();
+
+        owner
             .overwrite_direct_execution_for_test(
                 DirectSpace::Young,
                 leased_index + 1,

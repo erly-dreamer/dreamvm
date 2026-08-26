@@ -137,7 +137,9 @@ resident word. Its bounded scalar projections expose only whole-byte binary
 lengths and windows or small integers. A binary window is lent through an
 HRTB callback. The object-safe destination must invoke that callback exactly
 once when it reports success and not at all when it reports absence; the
-context rejects every contradictory result as `BackendInvariant`.
+context rejects every contradictory result as `BackendInvariant`. The paired
+form applies the same law to two windows and permits both roots to name the
+same resident value.
 `length/1` has a dedicated terminal
 that installs the original argument and `erl_erts_errors` metadata in the late
 improper-list exception without reconstructing a detached argument list.

@@ -1755,6 +1755,17 @@ pub trait YieldingBinaryWindowVisitor {
     fn visit(&mut self, bytes: &[u8]);
 }
 
+/// Object-safe receiver for two destination-scoped resident binary windows.
+///
+/// The destination may invoke this visitor exactly once when both windows are
+/// available. Neither byte slice can escape the call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait YieldingBinaryWindowPairVisitor {
+    /// Observe two exact resident byte windows together.
+    fn visit(&mut self, left: &[u8], right: &[u8]);
+}
+
 /// Scheduler-owned operations for one bounded yielding slice.
 ///
 /// The implementation joins the exact resident root slab, process heap,
@@ -1824,6 +1835,20 @@ pub trait YieldingResumeDestination {
         visitor: &mut dyn YieldingBinaryWindowVisitor,
     ) -> Result<bool, YieldingResumeFailure> {
         let _ = (root, start, len, visitor);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Lend two exact byte windows without exposing resident backing.
+    fn visit_binary_window_pair(
+        &mut self,
+        left: YieldingRootId,
+        left_start: usize,
+        right: YieldingRootId,
+        right_start: usize,
+        len: usize,
+        visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (left, left_start, right, right_start, len, visitor);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2093,6 +2118,71 @@ impl<'resume> YieldingResumeContext<'resume> {
         let available = self
             .destination
             .visit_binary_window(root, start, len, &mut bridge);
+        match available {
+            Ok(available) if !bridge.repeated && available == bridge.result.is_some() => {
+                Ok(bridge.result)
+            }
+            Ok(_) => Err(YieldingResumeFailure::BackendInvariant),
+            Err(error) if bridge.result.is_none() && !bridge.repeated => Err(error),
+            Err(_) => Err(YieldingResumeFailure::BackendInvariant),
+        }
+    }
+
+    /// Lend two exact resident binary windows for one callback.
+    ///
+    /// The callback runs exactly once when both windows are available and does
+    /// not run when either is unavailable. A backend that violates either law
+    /// is rejected as [`YieldingResumeFailure::BackendInvariant`]. The two
+    /// roots may be the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects either root projection, or the destination violates
+    /// the callback protocol.
+    pub fn with_binary_window_pair<R>(
+        &mut self,
+        left: YieldingRootId,
+        left_start: usize,
+        right: YieldingRootId,
+        right_start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8], &'bytes [u8]) -> R,
+    ) -> Result<Option<R>, YieldingResumeFailure> {
+        self.require_active()?;
+
+        struct Bridge<F, R> {
+            read: Option<F>,
+            result: Option<R>,
+            repeated: bool,
+        }
+
+        impl<F, R> YieldingBinaryWindowPairVisitor for Bridge<F, R>
+        where
+            F: for<'bytes> FnOnce(&'bytes [u8], &'bytes [u8]) -> R,
+        {
+            fn visit(&mut self, left: &[u8], right: &[u8]) {
+                let Some(read) = self.read.take() else {
+                    self.repeated = true;
+                    return;
+                };
+                self.result = Some(read(left, right));
+            }
+        }
+
+        let mut bridge = Bridge {
+            read: Some(read),
+            result: None,
+            repeated: false,
+        };
+        let available = self.destination.visit_binary_window_pair(
+            left,
+            left_start,
+            right,
+            right_start,
+            len,
+            &mut bridge,
+        );
         match available {
             Ok(available) if !bridge.repeated && available == bridge.result.is_some() => {
                 Ok(bridge.result)
@@ -3702,6 +3792,53 @@ mod selected_yielding_resume_tests {
             }
         }
 
+        fn visit_binary_window_pair(
+            &mut self,
+            left: YieldingRootId,
+            left_start: usize,
+            right: YieldingRootId,
+            right_start: usize,
+            len: usize,
+            visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            self.validate(left)?;
+            self.validate(right)?;
+            let bytes = [10_u8, 20, 30, 40];
+            let Some(left_end) = left_start.checked_add(len) else {
+                return Ok(false);
+            };
+            let Some(right_end) = right_start.checked_add(len) else {
+                return Ok(false);
+            };
+            let Some(left) = bytes.get(left_start..left_end) else {
+                return Ok(false);
+            };
+            let Some(right) = bytes.get(right_start..right_end) else {
+                return Ok(false);
+            };
+            match self.window_behavior {
+                WindowBehavior::Available => {
+                    visitor.visit(left, right);
+                    Ok(true)
+                }
+                WindowBehavior::Unavailable => Ok(false),
+                WindowBehavior::TrueWithoutVisit => Ok(true),
+                WindowBehavior::FalseAfterVisit => {
+                    visitor.visit(left, right);
+                    Ok(false)
+                }
+                WindowBehavior::ErrorAfterVisit => {
+                    visitor.visit(left, right);
+                    Err(YieldingResumeFailure::Projection)
+                }
+                WindowBehavior::Repeated => {
+                    visitor.visit(left, right);
+                    visitor.visit(left, right);
+                    Ok(true)
+                }
+            }
+        }
+
         fn small_integer(
             &mut self,
             candidate: YieldingRootId,
@@ -3846,6 +3983,65 @@ mod selected_yielding_resume_tests {
                 .unwrap(),
             Some(0)
         );
+    }
+
+    #[test]
+    fn scoped_binary_window_pair_is_one_shot_and_allows_the_same_root() {
+        let valid = root(1, 0, 1);
+        let foreign = root(2, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context
+                .with_binary_window_pair(valid, 0, valid, 2, 2, |left, right| {
+                    (left.to_vec(), right.to_vec())
+                })
+                .unwrap(),
+            Some((vec![10, 20], vec![30, 40]))
+        );
+        let mut callbacks = 0;
+        assert_eq!(
+            context.with_binary_window_pair(valid, 0, foreign, 0, 1, |_, _| {
+                callbacks += 1;
+            }),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(callbacks, 0);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+
+        for behavior in [
+            WindowBehavior::TrueWithoutVisit,
+            WindowBehavior::FalseAfterVisit,
+            WindowBehavior::ErrorAfterVisit,
+            WindowBehavior::Repeated,
+        ] {
+            destination.window_behavior = behavior;
+            let mut context = YieldingResumeContext::new(&mut destination);
+            let mut callbacks = 0;
+            assert_eq!(
+                context.with_binary_window_pair(valid, 0, valid, 0, 1, |_, _| {
+                    callbacks += 1;
+                }),
+                Err(YieldingResumeFailure::BackendInvariant)
+            );
+            assert!(callbacks <= 1, "the paired HRTB callback remains one-shot");
+        }
+
+        destination.window_behavior = WindowBehavior::Unavailable;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        let mut callbacks = 0;
+        assert_eq!(
+            context
+                .with_binary_window_pair(valid, 0, valid, 0, 1, |_, _| callbacks += 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(callbacks, 0);
     }
 
     #[test]

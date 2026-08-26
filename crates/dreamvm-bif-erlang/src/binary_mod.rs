@@ -42,6 +42,312 @@ fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
 
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_longest_common_tests {
+    use core::num::NonZeroU64;
+
+    use super::{COMMON_REDUCTIONS_PER_SLICE, CommonDirection, LongestCommonContinuation};
+    use dreamvm_error::{
+        YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowPairVisitor,
+        YieldingBuildTarget, YieldingEquality, YieldingListCell, YieldingMapSnapshotId,
+        YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeDestination,
+        YieldingResumeFailure, YieldingResumeTerminal, YieldingRootId,
+    };
+
+    fn root(slot: usize) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(NonZeroU64::MIN, slot, NonZeroU64::MIN)
+    }
+
+    struct Destination {
+        binaries: Vec<Vec<u8>>,
+        visits: usize,
+        returned: bool,
+        available: bool,
+    }
+
+    impl YieldingResumeDestination for Destination {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn binary_len(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            panic!("selected longest-common must use the paired visitor")
+        }
+
+        fn visit_binary_window_pair(
+            &mut self,
+            left: YieldingRootId,
+            left_start: usize,
+            right: YieldingRootId,
+            right_start: usize,
+            len: usize,
+            visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            if !self.available {
+                return Ok(false);
+            }
+            let (_, left_index, _) = left.resident_parts();
+            let (_, right_index, _) = right.resident_parts();
+            let left_end = left_start
+                .checked_add(len)
+                .ok_or(YieldingResumeFailure::Projection)?;
+            let right_end = right_start
+                .checked_add(len)
+                .ok_or(YieldingResumeFailure::Projection)?;
+            let Some(left) = self
+                .binaries
+                .get(left_index)
+                .and_then(|bytes| bytes.get(left_start..left_end))
+            else {
+                return Ok(false);
+            };
+            let Some(right) = self
+                .binaries
+                .get(right_index)
+                .and_then(|bytes| bytes.get(right_start..right_end))
+            else {
+                return Ok(false);
+            };
+            self.visits += 1;
+            visitor.visit(left, right);
+            Ok(true)
+        }
+
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            assert!(roots.is_empty());
+            assert_eq!(target, YieldingBuildTarget::Return);
+            assert!(!self.returned);
+            self.returned = true;
+            Ok(())
+        }
+
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+    }
+
+    fn continuation(direction: CommonDirection, lengths: &[usize]) -> LongestCommonContinuation {
+        LongestCommonContinuation {
+            direction,
+            list: root(lengths.len()),
+            binaries: lengths
+                .iter()
+                .enumerate()
+                .map(|(index, length)| (root(index), *length))
+                .collect(),
+            min_len: lengths.iter().copied().min().unwrap(),
+            setup_complete: true,
+            position: 0,
+            binary_index: 1,
+        }
+    }
+
+    #[test]
+    fn paired_prefix_preserves_mismatch_charging_and_same_root() {
+        let mut first = vec![b'x'; 64];
+        let mut second = first.clone();
+        second[63] = b'y';
+        let mut destination = Destination {
+            binaries: vec![first.clone(), second],
+            visits: 0,
+            returned: false,
+            available: true,
+        };
+        let mut continuation = continuation(CommonDirection::Prefix, &[64, 64]);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 50 }
+        ));
+        assert_eq!(continuation.position, 63);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+
+        destination.binaries = vec![std::mem::take(&mut first)];
+        destination.returned = false;
+        destination.visits = 0;
+        let mut continuation = LongestCommonContinuation {
+            direction: CommonDirection::Prefix,
+            list: root(1),
+            binaries: vec![(root(0), 64), (root(0), 64)],
+            min_len: 64,
+            setup_complete: true,
+            position: 0,
+            binary_index: 1,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 51 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.position, 64);
+        assert_eq!(destination.visits, 1);
+    }
+
+    #[test]
+    fn paired_suffix_and_mixed_inline_leased_shapes_keep_direction() {
+        let first = [vec![b'a'], vec![b'x'; 64]].concat();
+        let second = [vec![b'b'], vec![b'x'; 64]].concat();
+        let mut destination = Destination {
+            binaries: vec![first, second],
+            visits: 0,
+            returned: false,
+            available: true,
+        };
+        let mut continuation = continuation(CommonDirection::Suffix, &[65, 65]);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 51 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.position, 64);
+
+        destination.binaries = vec![vec![b'x'; 64], vec![b'x'; 65]];
+        destination.returned = false;
+        destination.visits = 0;
+        let mut continuation = continuation(CommonDirection::Prefix, &[64, 65]);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 51 }
+        ));
+        assert_eq!(continuation.position, 64);
+    }
+
+    #[test]
+    fn paired_windows_keep_the_otp_budget_and_reject_without_advancing() {
+        let bytes = vec![b'x'; 5_057];
+        let mut destination = Destination {
+            binaries: vec![bytes.clone(), bytes],
+            visits: 0,
+            returned: false,
+            available: true,
+        };
+        let mut continuation = continuation(CommonDirection::Prefix, &[5_057, 5_057]);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { reductions }
+                if reductions == COMMON_REDUCTIONS_PER_SLICE as u32
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(continuation.position, 5_056);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 0 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.position, 5_057);
+
+        let mut destination = Destination {
+            binaries: vec![vec![b'x'; 64], vec![b'x'; 64]],
+            visits: 0,
+            returned: false,
+            available: false,
+        };
+        let mut continuation = continuation(CommonDirection::Prefix, &[64, 64]);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context),
+            Err(YieldingResumeFailure::Projection)
+        ));
+        assert_eq!(continuation.position, 0);
+        assert_eq!(continuation.binary_index, 1);
+        assert_eq!(destination.visits, 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CompiledPattern resource
 // ---------------------------------------------------------------------------
@@ -1149,8 +1455,6 @@ impl YieldingBifContinuation for LongestCommonContinuation {
         }
 
         let mut remaining_bits = COMMON_BITS_PER_SLICE as isize;
-        let mut first = [0_u8; COMMON_STRIDE_BYTES];
-        let mut other = [0_u8; COMMON_STRIDE_BYTES];
         while self.position < self.min_len {
             if remaining_bits < 0 {
                 return Ok(YieldingBifStep::Yielded {
@@ -1169,19 +1473,26 @@ impl YieldingBifContinuation for LongestCommonContinuation {
                 CommonDirection::Prefix => self.position,
                 CommonDirection::Suffix => other_len - self.position - stride,
             };
-            if !context.copy_binary_window(first_root, first_start, &mut first[..stride])?
-                || !context.copy_binary_window(other_root, other_start, &mut other[..stride])?
-            {
-                return Err(YieldingResumeFailure::Projection);
-            }
-            let matched = match self.direction {
-                CommonDirection::Prefix => (0..stride)
-                    .find(|&offset| first[offset] != other[offset])
-                    .unwrap_or(stride),
-                CommonDirection::Suffix => (0..stride)
-                    .find(|&offset| first[stride - 1 - offset] != other[stride - 1 - offset])
-                    .unwrap_or(stride),
-            };
+            let direction = self.direction;
+            let matched = context
+                .with_binary_window_pair(
+                    first_root,
+                    first_start,
+                    other_root,
+                    other_start,
+                    stride,
+                    |first, other| match direction {
+                        CommonDirection::Prefix => (0..stride)
+                            .find(|&offset| first[offset] != other[offset])
+                            .unwrap_or(stride),
+                        CommonDirection::Suffix => (0..stride)
+                            .find(|&offset| {
+                                first[stride - 1 - offset] != other[stride - 1 - offset]
+                            })
+                            .unwrap_or(stride),
+                    },
+                )?
+                .ok_or(YieldingResumeFailure::Projection)?;
             if matched != stride {
                 self.min_len = self.position + matched;
             }
@@ -2239,7 +2550,7 @@ pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception
 // Unit tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

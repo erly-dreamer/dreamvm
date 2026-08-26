@@ -57,6 +57,23 @@ fn scoped_binary_bridge_reaches_the_installed_resident_root() {
     assert!(projection.contains("with_binary_window(start, len"));
     assert!(!projection.contains("Vec<u8>"));
     assert!(!projection.contains("copy_binary_window"));
+
+    let pair_bridge = section(
+        error,
+        "pub fn with_binary_window_pair<R>",
+        "pub fn small_integer",
+    );
+    assert!(pair_bridge.contains("impl for<'bytes> FnOnce(&'bytes [u8], &'bytes [u8]) -> R"));
+    assert!(pair_bridge.contains("YieldingResumeFailure::BackendInvariant"));
+
+    let pair_projection = section(
+        interp,
+        "pub fn visit_resident_yielding_binary_window_pair",
+        "pub fn resident_yielding_small_integer",
+    );
+    assert!(pair_projection.contains("with_term_ref_pair"));
+    assert_eq!(pair_projection.matches(".with_binary_window(").count(), 2);
+    assert!(!pair_projection.contains("Vec<u8>"));
 }
 
 #[test]
@@ -90,4 +107,19 @@ fn selected_crc_lends_each_window_without_copy_scratch() {
     assert!(!selected.contains("copy_binary_window"));
     assert!(!selected.contains("Vec::new()"));
     assert!(checksum.contains("scoped_crc32_hashes_otp_slice_boundary_without_copying"));
+}
+
+#[test]
+fn selected_longest_common_compares_paired_windows_without_scratch() {
+    let binary = include_str!("../../dreamvm-bif-erlang/src/binary_mod.rs");
+    let selected = section(
+        binary,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for LongestCommonContinuation",
+        "binary:part/{2,3}",
+    );
+
+    assert!(selected.contains(".with_binary_window_pair("));
+    assert!(!selected.contains("copy_binary_window"));
+    assert!(!selected.contains("[0_u8; COMMON_STRIDE_BYTES]"));
+    assert!(binary.contains("paired_windows_keep_the_otp_budget_and_reject_without_advancing"));
 }

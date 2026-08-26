@@ -415,7 +415,9 @@ retained binary as a GC root and follows OTP 29.0.5
 `COMMON_LOOP_FACTOR`: comparisons use 64-byte cache-line strides, charge ten
 matched bit-work units per reduction, and trap after a stride crosses the
 40,000-unit scheduler budget. Resumption retains the exact binary index,
-position, and direction.
+position, and direction. Under the selected heap, each stride compares two
+destination-scoped windows in place. Prefix order, reverse suffix order, and
+mismatch charging remain identical without continuation scratch buffers.
 
 `binary:join/2` keeps the input list cursor, separator, and partially copied
 binary as GC roots. It borrows each payload and copies directly into the final
@@ -783,7 +785,8 @@ this scope page.
 The selected `binary:longest_common_prefix/1`,
 `binary:longest_common_suffix/1`, and `binary:join/2` continuations retain only
 opaque resident root IDs and host-owned lengths, offsets, or output bytes.
-Every activation copies bounded binary windows through the destination scope.
+Longest-common comparison lends paired windows through the destination scope;
+join and binary-to-list retain their bounded copy APIs.
 The one-element `binary:join/2` path returns its original resident binary root
 instead of rebuilding an equal value.
 

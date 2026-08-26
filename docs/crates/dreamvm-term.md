@@ -658,6 +658,12 @@ changing the source authority. Relocation clones the closed binary lease by
 source slot, so rollback and commit retain the same allocation and final drop
 authority without an opaque owner.
 
+Owner-joined term refs may nest two scoped binary-window callbacks while both
+views remain in the same lexical owner borrow. This covers same-root and mixed
+inline and leased windows without exposing either backing. The projection API
+makes no allocation guarantee: direct leased storage preserves its pointer,
+while inline representation remains free to use bounded local materialization.
+
 The same exhaustive traversal now drives a private consuming stopped
 collection over the already admitted B5 universe. It marks exact young and old
 object starts and cold descriptor slots, validates every family, coordinate,

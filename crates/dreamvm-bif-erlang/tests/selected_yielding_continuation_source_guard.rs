@@ -63,6 +63,15 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
             "legacy continuation must be excluded from selected builds: {legacy}"
         );
     }
+
+    let selected_common = binary
+        .split("#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for LongestCommonContinuation")
+        .nth(1)
+        .and_then(|tail| tail.split("binary:part/{2,3}").next())
+        .expect("selected longest-common continuation remains delimited");
+    assert!(selected_common.contains(".with_binary_window_pair("));
+    assert!(!selected_common.contains("let mut first = [0_u8;"));
+    assert!(!selected_common.contains("let mut other = [0_u8;"));
 }
 
 #[test]

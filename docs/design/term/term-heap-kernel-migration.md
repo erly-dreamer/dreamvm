@@ -1415,10 +1415,13 @@ execution words and exposes only occupied slots to `RootInventory`; the
 continuation has no selected word visitor. While the process is withdrawn, the
 scheduler constructs one destination-scoped resume context and runs one slice.
 Binary windows are lent through an HRTB callback from the installed slab root,
-and map or term builds join the slab's local ordinals to the complete running
-inventory before publication. Yield restores the continuation, completion
-retires it before dispatcher replay, and the reported slice charge is applied
-once. A selected deferred builder retains
+and paired comparison validates both root identities before nesting two such
+callbacks. Same-root pairs are valid; a stale, released, foreign, malformed, or
+unavailable side invokes no semantic callback. Map or term builds join the
+slab's local ordinals to the complete running inventory before publication.
+Yield restores the continuation, completion retires it before dispatcher
+replay, and the reported slice charge is applied once. A selected deferred
+builder retains
 its exact `ExecutionWord` fields and supplies the immutable count and complete
 mutable enumeration. Neither protocol is converted to a Fragment or hidden
 behind an uncounted root exemption.

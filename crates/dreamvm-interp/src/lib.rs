@@ -15132,6 +15132,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map(|window| window.is_some())
     }
 
+    /// Lend two exact retained binary windows to one object-safe visitor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn visit_resident_yielding_binary_window_pair(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        left: dreamvm_error::YieldingRootId,
+        left_start: usize,
+        right: dreamvm_error::YieldingRootId,
+        right_start: usize,
+        len: usize,
+        visitor: &mut dyn dreamvm_error::YieldingBinaryWindowPairVisitor,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        let roots = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        let left = roots.word(left)?;
+        let right = roots.word(right)?;
+        scope
+            .with_term_ref_pair(left, right, |left, right| {
+                left.with_binary_window(left_start, len, |left_bytes| {
+                    right.with_binary_window(right_start, len, |right_bytes| {
+                        visitor.visit(left_bytes, right_bytes);
+                    })
+                })
+                .and_then(|window| match window {
+                    Some(right_window) => right_window,
+                    None => Ok(None),
+                })
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map(|window| window.is_some())
+    }
+
     /// Project one retained small integer into host scalar state.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

@@ -674,7 +674,9 @@ generations before joining the process term scope, while the complete root
 inventory visits only occupied slots. A scoped binary-window request delegates
 from the installed slab word through `RegionSetTermRef`; borrowed storage never
 leaves the callback, and a released, stale, or foreign ID fails before the
-callback runs. Return builds and late `length/1`
+callback runs. The paired request validates both IDs first, joins both words in
+one process term scope, and nests their bounded projections so an unavailable
+side invokes no continuation callback. Return builds and late `length/1`
 exceptions settle through the same resident transaction authority.
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried

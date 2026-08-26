@@ -6845,6 +6845,26 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn visit_binary_window_pair(
+        &mut self,
+        left: dreamvm_error::YieldingRootId,
+        left_start: usize,
+        right: dreamvm_error::YieldingRootId,
+        right_start: usize,
+        len: usize,
+        visitor: &mut dyn dreamvm_error::YieldingBinaryWindowPairVisitor,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.visit_resident_yielding_binary_window_pair(
+            self.heap_scope,
+            left,
+            left_start,
+            right,
+            right_start,
+            len,
+            visitor,
+        )
+    }
+
     fn small_integer(
         &mut self,
         root: dreamvm_error::YieldingRootId,

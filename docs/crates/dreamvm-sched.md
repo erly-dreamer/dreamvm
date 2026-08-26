@@ -878,6 +878,9 @@ publishes map steps, builds, returns, guard branches, or exceptions through the
 existing resident partitions. One continuation slice runs per entry. Its
 reported reductions are charged once, a yielded continuation is restored and
 requeued, and a completed continuation is retired before dispatcher replay.
+Single and paired binary visitors stay inside this destination scope. The
+paired operation validates both roots before lending either window, including
+when both IDs name the same root.
 
 The global lock order is:
 
