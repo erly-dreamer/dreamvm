@@ -206,7 +206,6 @@ impl OwnedExceptionTermLayout {
     ///
     /// Returns [`OwnedExceptionTermLayoutRejection::ConflictingTopFrame`] when
     /// both the synthetic MFA form and the prebuilt non-MFA form are present.
-    #[must_use]
     pub fn new(
         top_frame_args: bool,
         synthetic_top_frame: bool,
@@ -367,11 +366,37 @@ pub struct ResidentExceptionInstallMetadata {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentExceptionInstallMetadata {
+    /// Prepare one OTP `error:badarg` with a synthetic BIF top frame.
+    ///
+    /// The atomic transaction supplies the reason, synthetic module,
+    /// function, argument list, and EEP-54 error-info map in that exact role
+    /// order. This is the shared resident form for BIF and runtime-intercept
+    /// argument failures that raise outside a BEAM callee frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixed synthetic-frame role schema is invalid.
+    #[must_use]
+    pub fn bif_badarg_with_synthetic_frame() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(3),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
+                .expect("a synthetic MFA frame cannot conflict with a prebuilt frame"),
+        }
+    }
+
     /// Prepare metadata for one freshly built generic exception reason.
     ///
     /// This is the destination-resident equivalent of [`Exception::error`],
     /// [`Exception::exit`], and [`Exception::throw`]. It carries no reason
     /// value: the exact process transaction supplies that sole live role.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal value-only role schema is invalid.
     #[must_use]
     pub fn fresh_reason(class: Class) -> Self {
         let flags = match class {
@@ -390,12 +415,45 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare one compiler-internal re-raise with a provided stacktrace.
+    ///
+    /// The process already owns both the reason and the caught trace. The
+    /// interpreter copies those two owner-qualified words into this exact
+    /// value-plus-provided-trace schema without allocating or rebuilding the
+    /// trace, matching OTP's `i_raise` preservation of `ftrace`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed value-plus-provided-trace layout conflicts
+    /// internally. That layout is constant and accepts no caller geometry.
+    #[must_use]
+    pub fn reraised_with_provided_stacktrace(class: Class) -> Self {
+        let flags = match class {
+            Class::Error => ExceptionFlags::generic_error(),
+            Class::Exit => ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE),
+            Class::Throw => ExceptionFlags::new()
+                .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_THROWN),
+        };
+        Self {
+            class,
+            flags,
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, true)
+                .expect("a value and provided trace cannot conflict"),
+        }
+    }
+
     /// Prepare the fixed OTP `error:system_limit` metadata used when a
     /// consumed native-resume transaction cannot publish its requested value.
     ///
     /// The scheduler must supply the exact destination-resolved
     /// `system_limit` atom word as the sole live output. This constructor
     /// carries no term, atom-table, heap, or publication authority.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal value-only role schema is invalid.
     #[must_use]
     pub fn resume_system_limit() -> Self {
         Self {
@@ -416,6 +474,10 @@ impl ResidentExceptionInstallMetadata {
     /// cannot resolve `system_limit` after a native recipe has already been
     /// consumed. Its sole value is the exact owner-minted nil word, so it
     /// cannot allocate, fail atom admission, or retain a foreign owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal value-only role schema is invalid.
     #[must_use]
     pub fn resume_emergency_nil() -> Self {
         Self {
@@ -469,6 +531,11 @@ impl ResidentExceptionInstallMetadata {
     /// recipe is consumed but no requested destination value committed. It is
     /// deliberately separate from [`Self::finish_installed`], whose sole
     /// production caller follows a complete OwnedTerm cohort commit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the metadata does not describe exactly the required value
+    /// role.
     #[must_use]
     pub fn finish_owner_minted_value(
         self,
@@ -532,7 +599,6 @@ impl OwnedExceptionResidentInstallParts {
     /// the scheduler pass the cohort directly to the atomic ProcessHeap
     /// coordinator. No caller can split compound exception fields across
     /// independent heap-copy transactions.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentExceptionInstallMetadata, OwnedTermCohort) {
         (
             ResidentExceptionInstallMetadata {
@@ -589,7 +655,20 @@ impl ResidentException {
         self.layout.term_count()
     }
 
+    /// Decode the complete semantic role order without exposing value slots.
+    #[must_use]
+    pub fn term_roles(&self) -> OwnedExceptionTermRoleIter {
+        OwnedExceptionTermRoleIter {
+            layout: self.layout,
+            ordinal: 0,
+        }
+    }
+
     /// Lend every live role to the sole complete RootInventory consumer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal role schema does not name every live slot.
     pub fn visit_term_roots_mut<'roots>(
         &'roots mut self,
         mut visit: impl FnMut(OwnedExceptionTermRole, &'roots mut ExecutionWord),
@@ -652,6 +731,11 @@ pub struct OwnedException {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedException {
     /// Join scalar metadata to one validated atomic term cohort.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OwnedExceptionConstructionRejection`] when the cohort length
+    /// does not match the declared role schema.
     pub fn from_term_cohort(
         class: Class,
         flags: ExceptionFlags,
@@ -1883,6 +1967,61 @@ mod tests {
             assert_eq!(resident.flags().bits(), expected_bits);
             assert_eq!(resident.stack_trace(), &StackTrace::empty());
             assert_eq!(resident.term_root_count(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_bif_badarg_schema_names_every_atomic_role() {
+        let metadata = ResidentExceptionInstallMetadata::bif_badarg_with_synthetic_frame();
+        assert_eq!(metadata.term_count(), 5);
+        assert_eq!(
+            metadata.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::SyntheticModule,
+                OwnedExceptionTermRole::SyntheticFunction,
+                OwnedExceptionTermRole::SyntheticArgsOrArity,
+                OwnedExceptionTermRole::TopFrameErrorInfo,
+            ]
+        );
+
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let mut installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+        for (ordinal, value) in installed[..metadata.term_count()].iter_mut().enumerate() {
+            *value = dreamvm_term::execution_word_proof()
+                .small(i64::try_from(ordinal + 1).unwrap())
+                .unwrap();
+        }
+        let resident = metadata.finish_installed(installed, nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 3);
+        assert_eq!(
+            resident.term_roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::SyntheticModule,
+                OwnedExceptionTermRole::SyntheticFunction,
+                OwnedExceptionTermRole::SyntheticArgsOrArity,
+                OwnedExceptionTermRole::TopFrameErrorInfo,
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_reraise_schema_preserves_value_and_provided_trace() {
+        for class in [Class::Error, Class::Exit, Class::Throw] {
+            let metadata =
+                ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(class);
+            assert_eq!(metadata.term_count(), 2);
+            assert_eq!(
+                metadata.roles().collect::<Vec<_>>(),
+                [
+                    OwnedExceptionTermRole::Value,
+                    OwnedExceptionTermRole::ProvidedStacktrace,
+                ]
+            );
         }
     }
 

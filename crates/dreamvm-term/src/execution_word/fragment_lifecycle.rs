@@ -120,11 +120,11 @@ fn arm_owned_term_cohort_storage_fault(point: OwnedTermCohortStorageFault) {
 fn take_owned_term_cohort_storage_fault(point: OwnedTermCohortStorageFault) -> bool {
     #[cfg(test)]
     {
-        return OWNED_TERM_COHORT_STORAGE_FAULT.with(|armed| {
+        OWNED_TERM_COHORT_STORAGE_FAULT.with(|armed| {
             (armed.get() == Some(point))
                 .then(|| armed.set(None))
                 .is_some()
-        });
+        })
     }
     #[cfg(not(test))]
     {
@@ -3143,8 +3143,9 @@ impl SealedFragmentBacking {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
-        Ok(match self.external_identity_owner(resolved)? {
-            Some(owner) => Some(match owner.clone_exact() {
+        Ok(self
+            .external_identity_owner(resolved)?
+            .map(|owner| match owner.clone_exact() {
                 FragmentExternalIdentityOwner::Ref(identity) => {
                     B5ExternalIdentityHandoff::Ref(identity)
                 }
@@ -3154,9 +3155,7 @@ impl SealedFragmentBacking {
                 FragmentExternalIdentityOwner::Pid(identity) => {
                     B5ExternalIdentityHandoff::Pid(identity)
                 }
-            }),
-            None => None,
-        })
+            }))
     }
 
     pub(super) fn retained_binary_lease_observation(
@@ -3705,6 +3704,12 @@ impl OwnedTermCohort {
     /// Validation clones no owner. Exact retained storage is allocated
     /// fallibly after the one-backing law succeeds; every input owner retires
     /// normally if that allocation rejects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an exact cohort rejection when the input is empty, its compound
+    /// roles do not share one backing, or exact retained storage cannot be
+    /// allocated.
     pub fn new(terms: Vec<OwnedTerm>) -> Result<Self, OwnedTermCohortRejection> {
         if terms.is_empty() {
             return Err(OwnedTermCohortRejection::Empty);
@@ -3772,6 +3777,11 @@ impl OwnedTermCohort {
     ///
     /// Portable atoms are resolved before any heap-copy transit. The cohort's
     /// constructor already proved that every compound role shares one backing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the resolver's error, an atom identity mismatch, or an invalid
+    /// retained root rejection before any source enters transfer.
     pub fn prepare_same_vm_process_cohort_install<ResolveError>(
         self,
         mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
@@ -3846,13 +3856,10 @@ impl OwnedTermCohort {
         debug_assert_eq!(roles.len(), role_count);
         debug_assert_eq!(shared_roots.len(), shared_count);
         let roles = roles.into_boxed_slice();
-        let shared = match shared_fragment {
-            Some(fragment) => Some(PreparedSharedOwnedTermCohort {
-                fragment,
-                roots: shared_roots.into_boxed_slice(),
-            }),
-            None => None,
-        };
+        let shared = shared_fragment.map(|fragment| PreparedSharedOwnedTermCohort {
+            fragment,
+            roots: shared_roots.into_boxed_slice(),
+        });
         Ok(PreparedOwnedTermCohort { roles, shared })
     }
 }
@@ -3872,6 +3879,22 @@ impl Iterator for OwnedTermCohortIter {
 impl ExactSizeIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Borrow the canonical identity of a portable atom.
+    ///
+    /// Compound values and the other portable immediate families return
+    /// `None`. This exposes semantic identity only: no execution word,
+    /// Fragment coordinate, backing owner, or process affinity leaves the
+    /// owned value. Process signal routing uses this narrow observation to
+    /// preserve the `normal` and direct `kill` sentinel cases before a reason
+    /// enters a recipient heap.
+    #[must_use]
+    pub fn as_portable_atom(&self) -> Option<&Atom> {
+        match &self.storage {
+            OwnedTermStorage::Inline(value) => value.as_atom(),
+            OwnedTermStorage::FragmentRoot(_) => None,
+        }
+    }
+
     /// Wrap one operation-scoped shared root selected from a persistent map.
     ///
     /// This private constructor exists only so the purpose-bound map-pair
@@ -3891,6 +3914,12 @@ impl OwnedTerm {
     /// roles over one backing retain one copy source and preserve aliases;
     /// roles over different backings remain independent sources for the one
     /// destination candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a preparation rejection when portable atom resolution fails,
+    /// retained roots are invalid, grouping counters overflow, or exact batch
+    /// storage cannot be allocated.
     pub fn prepare_same_vm_process_import_batch<ResolveError>(
         terms: Vec<Self>,
         mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
@@ -4016,7 +4045,6 @@ impl OwnedTerm {
     }
 
     /// Retain one canonical atom identity without a source VM's packed index.
-    #[must_use]
     pub fn portable_atom(atom: Atom) -> Self {
         Self {
             storage: OwnedTermStorage::Inline(PortableImmediate::atom(atom)),
@@ -4024,7 +4052,6 @@ impl OwnedTerm {
     }
 
     /// Retain canonical nil.
-    #[must_use]
     pub fn portable_nil() -> Self {
         Self {
             storage: OwnedTermStorage::Inline(PortableImmediate::nil()),
@@ -4037,6 +4064,11 @@ impl OwnedTerm {
     /// checked later by the destination heap-copy admission. Atom resolution
     /// happens before root scratch or Fragment consumption and the returned
     /// canonical identity is checked before it can enter the prepared value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the resolver's error, an atom identity mismatch, or an invalid
+    /// retained Fragment root rejection before destination mutation.
     pub fn prepare_same_vm_process_install<ResolveError>(
         self,
         resolve_atom: impl OwnedTermAtomResolver<Error = ResolveError>,
@@ -4112,6 +4144,10 @@ impl PreparedSharedOwnedTermImport {
         retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
     }
 
+    pub(super) fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
     pub(super) fn reject_heap_copy_destination(
         self,
         rejection: TermDomainClockRejection,
@@ -4161,10 +4197,10 @@ impl PreparedSharedModuleLiteralImport {
                 .resolve()
                 .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
             let SharedFragmentRoot { fragment, root } = selected_root;
-            if let Some(expected_fragment) = &retained_fragment {
-                if !Arc::ptr_eq(&expected_fragment.backing, &fragment.backing) {
-                    return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
-                }
+            if let Some(expected_fragment) = &retained_fragment
+                && !Arc::ptr_eq(&expected_fragment.backing, &fragment.backing)
+            {
+                return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
             }
 
             let declared_root_count =
@@ -4327,6 +4363,16 @@ impl DetachedTerm {
     /// through the existing shared authority, retains the exact checked root,
     /// and drops every sibling capability. No root coordinate is reconstructed
     /// or exposed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication rejection when sharing the unique Fragment or
+    /// resolving and retaining its selected root fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internally created detached small no longer satisfies
+    /// the canonical signed i61 invariant.
     pub fn into_owned(self) -> Result<OwnedTerm, OwnedTermPublicationRejection> {
         match self.storage {
             DetachedTermStorage::Inline(DetachedInlineTerm::Small(value)) => {
@@ -4431,6 +4477,11 @@ impl SealedUniqueFragment {
     /// Sharing and complete root publication are the only two fallible phases.
     /// Either rejection retires the consumed unique backing. Success reuses the
     /// published root batch directly, with no second root container allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication rejection when the unique backing cannot be
+    /// shared or its complete exported-root cohort cannot be retained.
     pub fn into_owned_roots(self) -> Result<OwnedTermRootGroup, OwnedTermPublicationRejection> {
         let shared = self
             .into_shared()
@@ -9779,7 +9830,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FragmentBinarySourceGroup>(), 48);
         assert_eq!(std::mem::size_of::<FragmentManifestBuilder>(), 56);
         assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
-        assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 128);
+        assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 136);
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
             (19 + 7) * std::mem::size_of::<AtomicU64>(),

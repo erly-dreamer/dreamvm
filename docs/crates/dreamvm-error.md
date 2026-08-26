@@ -73,6 +73,13 @@ cohort whose arity does not match the schema. Resident installation consumes
 the intact cohort and scalar metadata together, so callers cannot publish
 exception fields through separate heap transactions.
 
+`ResidentExceptionInstallMetadata` also defines two allocation-complete
+resident schemas used by selected interpreter terminals. BIF `badarg` joins
+the reason, synthetic MFA frame, arguments, and EEP-54 error-info map in one
+ordered transaction. Re-raise joins the original reason and provided
+stacktrace without rebuilding the caught trace. The resident holder can expose
+their typed role order to the complete root inventory, but never its raw slots.
+
 With `unsafe-arena` enabled, `Exception::detach_from_arena` performs the same
 copy for an escaping in-place exception. `term_roots_mut` visits every
 collectable term so the copying collector can trace and rewrite it. Adding a
@@ -229,6 +236,11 @@ Its exact key is pole + MFA + native package + Rust origin.
 so an executable-level census can distinguish linked declarations without
 using function-pointer addresses. Cross-inventory composition belongs to the
 executable composition root, not this foundation crate.
+
+Under `term-heap-kernel-migration`, `BifFn` and `BifRegistration` are absent.
+The selected stateless executable inventory lives in `dreamvm-bif-traits` and
+does not admit an owning `Term` argument slice. Declaration metadata,
+visibility, and the shared cost-policy vocabulary remain in this crate.
 
 ## Other public types
 

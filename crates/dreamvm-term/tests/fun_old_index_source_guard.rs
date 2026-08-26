@@ -146,6 +146,10 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             &["old_index: resolution.old_index,", "&args.old_index,"],
         ),
         (
+            "crates/dreamvm-code-server/src/registry.rs",
+            &["fun.old_index,"],
+        ),
+        (
             "crates/dreamvm-ir/src/lib.rs",
             &["old_index: first.old_index,"],
         ),
@@ -155,11 +159,10 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
                 "i32::try_from(lambda.old_index)",
                 "if lambda.old_index != ordinal_u32 {",
                 "old_index: i32::try_from(lambda.old_index)",
+                "old_index: declaration.old_index,",
                 "let source_ordinal = usize::try_from(lambda.old_index)",
                 "old_index: first.old_index,",
                 "let ordinal = usize::try_from(lambda.old_index)",
-                "old_index: first.old_index,",
-                "old_index: new_fun.old_index,",
             ],
         ),
         (
@@ -167,6 +170,9 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             &[
                 "if row.old_index",
                 "|| args.old_index != first.old_index",
+                "let ordinal = usize::try_from(fun.old_index).map_err(|_| {",
+                "|| fun.old_index != row.old_index",
+                "self.i32(local_fun.old_index);",
                 "self.i32(row.old_index);",
                 "self.i32(args.old_index);",
                 "|| args.old_index != first.old_index",
@@ -175,6 +181,10 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         (
             "crates/dreamvm-term/src/execution_word/region_set/storage/fragment_copy.rs",
             &["old_index: projection.old_index,"],
+        ),
+        (
+            "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs",
+            &["fun.old_index,", "fun.old_index,"],
         ),
         (
             "crates/dreamvm-term/src/execution_word/region_set/storage.rs",
@@ -212,7 +222,6 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
     );
     for crate_name in [
         "dreamvm",
-        "dreamvm-code-server",
         "dreamvm-code-server-cluster",
         "dreamvm-host-runtime",
         "dreamvm-jit-cranelift",
@@ -313,7 +322,6 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
 
     for crate_name in [
         "dreamvm",
-        "dreamvm-code-server",
         "dreamvm-code-server-cluster",
         "dreamvm-gc",
         "dreamvm-host-runtime",

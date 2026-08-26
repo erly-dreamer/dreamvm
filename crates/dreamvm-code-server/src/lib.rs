@@ -14,10 +14,14 @@
 //! [`CodeServer::ensure_loaded`].
 //!
 //! ```
+//! use std::sync::Arc;
+//!
+//! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_code_server::{CodePath, CodeServer};
+//! use dreamvm_term::VmIdentityDomain;
 //!
 //! let path = CodePath::from_dirs([]);
-//! let server = CodeServer::new();
+//! let server = CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()));
 //! assert!(path.is_empty());
 //! assert!(server.is_empty());
 //! ```
@@ -95,6 +99,9 @@ pub use activated_module::ActivatedExecutionModule;
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use activated_module::ActivatedModuleOperandRejection;
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+pub use activated_module::ActivatedNifDescriptor;
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,

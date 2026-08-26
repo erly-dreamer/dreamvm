@@ -114,7 +114,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_term::{BifRef, Term};
+use dreamvm_term::BifRef;
 use erly_symbols::{Atom, Mfa};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
@@ -385,6 +385,11 @@ pub struct PortableModuleAtomImage {
 
 impl PortableModuleAtomImage {
     /// Retain one exact ordered image, rejecting duplicate identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the image is too large, its bookkeeping storage
+    /// cannot be reserved, or one canonical identity occurs more than once.
     pub fn new(atoms: Vec<Atom>) -> Result<Self, IrError> {
         u32::try_from(atoms.len()).map_err(|_| IrError::ModuleAtomImageIndexOverflow)?;
         let mut seen = FxHashSet::default();
@@ -402,6 +407,11 @@ impl PortableModuleAtomImage {
     }
 
     /// Build an image while retaining the first occurrence of each identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the image is too large or its bookkeeping
+    /// storage cannot be reserved.
     pub fn deduplicated(atoms: impl IntoIterator<Item = Atom>) -> Result<Self, IrError> {
         let builder = PortableAtomImageBuilder::new();
         for atom in atoms {
@@ -454,8 +464,7 @@ impl PortableModuleAtomImage {
     pub fn indices(&self) -> impl ExactSizeIterator<Item = ModuleAtomIndex> + '_ {
         (0..self.atoms.len()).map(|ordinal| ModuleAtomIndex {
             image: self.id,
-            ordinal: u32::try_from(ordinal)
-                .expect("a constructed atom image has only representable loci"),
+            ordinal: ordinal as u32,
         })
     }
 
@@ -4013,11 +4022,10 @@ const SELECT_VAL_INDEX_NONE: u32 = u32::MAX;
 
 impl SelectValIndex {
     #[inline]
-    fn lookup(&self, value: &Term) -> Option<Label> {
+    fn lookup(&self, value: i64) -> Option<Label> {
         match self {
             SelectValIndex::DenseInt { min, labels } => {
-                let n = value.as_int()?;
-                let offset = n.checked_sub(*min)? as usize;
+                let offset = value.checked_sub(*min)? as usize;
                 labels.get(offset).copied().flatten()
             }
         }
@@ -4090,6 +4098,11 @@ impl DreamModule {
     }
 
     /// Borrow the canonical module name.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal constructor violated the atom-image
+    /// membership invariant for the module-name locus.
     #[must_use]
     pub fn module_name(&self) -> &Atom {
         self.atom(self.name)
@@ -4142,6 +4155,11 @@ impl DreamModule {
     /// compile info, md5, exports). The production loader path goes through
     /// [`lower`], which populates [`ModuleMetadata`] from
     /// `dreamvm_loader::ModuleRepr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the module, a function, or an executable instruction carries
+    /// an atom locus minted by another image.
     pub fn with_defaults(
         atom_image: PortableModuleAtomImage,
         name: ModuleAtomIndex,
@@ -4314,7 +4332,7 @@ impl DreamModule {
     /// - `None` when `ip` has no index, so the caller should keep the linear
     ///   fallback.
     #[inline]
-    pub fn select_val_index_lookup(&self, ip: usize, value: &Term) -> Option<Option<Label>> {
+    pub fn select_val_index_lookup(&self, ip: usize, value: i64) -> Option<Option<Label>> {
         let slot = *self.select_val_index_slots.get(ip)?;
         if slot == SELECT_VAL_INDEX_NONE {
             return None;
@@ -4475,6 +4493,11 @@ impl DreamModule {
     /// `apply`, `apply_last`, and the by-name lookup helpers). When more
     /// than one function shares a `(name, arity)`, the first in code order
     /// wins, matching `Iterator::find`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal constructor violated the atom-image
+    /// membership invariant for a function-name locus.
     pub fn resolve_function(&self, name: &Atom, arity: u32) -> Option<usize> {
         let index = self.function_index.get_or_init(|| {
             let mut map =
@@ -4520,6 +4543,11 @@ impl DreamModule {
     /// `module_info/0,1`); only hand-synthesised test modules
     /// ([`DreamModule::with_defaults`]) have empty exports, and those rely on
     /// the unguarded resolution to dispatch across synthesised modules.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal constructor violated the atom-image
+    /// membership invariant for a function or export-name locus.
     pub fn resolve_exported_function(&self, name: &Atom, arity: u32) -> Option<usize> {
         // Export metadata absent (hand-synthesised module): no gate.
         if self.metadata.exports.is_empty() {
@@ -4609,7 +4637,7 @@ impl DreamModule {
             .local_funs
             .canonical_projection(index, arity)?;
         Some(LocalFunResolution {
-            function: last.function.clone(),
+            function: last.function,
             fun_label: last.fun_label,
             old_index: first.old_index,
             old_uniq: first.old_uniq,
@@ -5400,6 +5428,53 @@ mod tests {
             module.resolve_exported_function(&function_at_lookup, 3),
             None
         );
+    }
+
+    #[test]
+    fn dense_select_val_lookup_accepts_only_a_scalar_small() {
+        let module_atom: Atom = "select_index".parse().expect("valid atom");
+        let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone()]).unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let mut cases = (-2_i64..14)
+            .enumerate()
+            .map(|(ordinal, value)| {
+                (
+                    ModuleValue::Small(value),
+                    Label(u32::try_from(ordinal + 1).unwrap()),
+                )
+            })
+            .collect::<Vec<_>>();
+        cases.push((ModuleValue::Small(3), Label(99)));
+        let module = DreamModule::with_defaults(
+            atom_image,
+            module_name,
+            vec![],
+            vec![Instruction::SelectVal {
+                src: Operand::Register(Register::X(0)),
+                fail: Label(100),
+                cases,
+            }],
+            LabelOffsets::new(),
+        );
+
+        assert_eq!(module.select_val_index_lookup(0, -2), Some(Some(Label(1))));
+        assert_eq!(module.select_val_index_lookup(0, 3), Some(Some(Label(6))));
+        assert_eq!(module.select_val_index_lookup(0, 14), Some(None));
+        assert_eq!(module.select_val_index_lookup(1, 3), None);
+    }
+
+    #[test]
+    fn dense_select_val_lookup_source_has_no_owning_term_boundary() {
+        let source = include_str!("lib.rs");
+        let signature = source
+            .split("pub fn select_val_index_lookup")
+            .nth(1)
+            .and_then(|tail| tail.split('{').next())
+            .expect("the dense select lookup remains present");
+        let owning_term = ["value: &", "Term"].concat();
+
+        assert!(signature.contains("value: i64"));
+        assert!(!signature.contains(&owning_term));
     }
 
     fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {

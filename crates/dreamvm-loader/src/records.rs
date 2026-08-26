@@ -28,8 +28,7 @@
 //! stays in `erly-beam-disasm`.
 //!
 //! Inline defaults remain raw `erly_etf::Term` values. LitT-backed defaults
-//! retain their exact source index beside the resolved portable value so IR
-//! lowering cannot replace occurrence provenance with semantic equality.
+//! retain their exact source index beside the resolved portable value.
 
 use erly_beam_disasm::LiteralIndex;
 use erly_etf::Term;
@@ -85,7 +84,7 @@ pub enum RawRecordDefault {
     Literal {
         /// Source table identity, independent of value equality.
         index: LiteralIndex,
-        /// Resolved portable value used while validating and activating the image.
+        /// Resolved value retained for later provenance validation.
         value: Term,
     },
 }
@@ -157,7 +156,7 @@ enum Op {
     Atom(Option<Atom>),
     /// An `i`-tag inline integer default value.
     Int(Term),
-    /// A `z=4` literal-table default value (resolved).
+    /// A `z=4` literal-table default with exact source provenance.
     Literal { index: LiteralIndex, value: Term },
     /// A `z=1` list of operands.
     List(Vec<Op>),
@@ -815,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn retains_exact_literal_indices_for_equal_record_defaults() {
+    fn retains_distinct_indices_for_equal_literal_defaults() {
         let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 2);
         // call_last/3, sample, false,
         // [field, {literal, LitT[0]}, field, {literal, LitT[1]}].
@@ -834,7 +833,7 @@ mod tests {
         ]);
         let equal = Term::SmallInteger(41);
         let defs = decode_recs_chunk(&bytes, &atoms(), &[equal.clone(), equal])
-            .expect("equal literal values at distinct indices must decode");
+            .expect("equal values at distinct indices must decode");
 
         let Some(RawRecordDefault::Literal { index: first, .. }) = &defs[0].fields[0].default
         else {

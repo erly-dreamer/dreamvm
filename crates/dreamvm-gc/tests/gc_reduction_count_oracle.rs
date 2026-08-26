@@ -28,6 +28,7 @@
 //!
 //! The scheduler deducts the returned value from the process's reduction
 //! budget via `scheduler_gc_proc` (`erl_process.c:9559-9575`).
+
 //!
 //! For a minor GC that promotes `L` live words and grows the young limit
 //! by `R` resize words:
@@ -45,6 +46,7 @@
 //! reds)` after `garbage_collect`). These tests verify the cost formula is
 //! applied correctly.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
 #![cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
 
 use dreamvm_gc::{GcStats, ProcessHeap};

@@ -1958,7 +1958,7 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         ("semantic_hash_prepared_operation(", 1),
         ("semantic_equal_prepared_operation(", 1),
         ("PreparedSemanticOperation::try_prepare_with_limit(", 2),
-        ("LiveRegionSemanticSource::new(", 3),
+        ("LiveRegionSemanticSource::new(", 6),
     ] {
         assert_eq!(
             region_production.matches(definition).count(),
@@ -1970,7 +1970,7 @@ fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
         crate_production
             .matches("LiveRegionSemanticSource::new(")
             .count(),
-        3,
+        6,
         "recursive term source census must retain only the prepared live callers"
     );
     assert_eq!(
@@ -2021,7 +2021,6 @@ fn selected_maps_snapshot_continuations_retain_only_opaque_roots_and_scalars() {
         "Arc<",
         "map: YieldingRootId",
         "ordinal: usize",
-        "role: YieldingMapSnapshotRole",
         ".resume()",
     ] {
         assert!(
@@ -2035,6 +2034,16 @@ fn selected_maps_snapshot_continuations_retain_only_opaque_roots_and_scalars() {
             "selected maps snapshot continuation must not expose raw Term through {raw_term_spelling}"
         );
     }
+
+    let continuation = production
+        .split_once("struct MapSnapshotContinuation")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn reductions_for").map(|(body, _)| body))
+        .expect("selected maps snapshot continuation body");
+    assert!(
+        !continuation.contains("role: YieldingMapSnapshotRole"),
+        "the continuation must not duplicate its purpose-bound snapshot role"
+    );
 
     let construction =
         fs::read_to_string(workspace.join("crates/dreamvm-bif-maps/src/construction.rs"))
@@ -2077,7 +2086,7 @@ fn yielding_map_snapshot_selector_uses_only_bounded_physical_progress() {
     for required in [
         "PersistentMapSnapshotCheckpoint::Flat",
         "PersistentMapSnapshotCheckpoint::Hamt",
-        "self.map.cursor_from_checkpoint(checkpoint)",
+        ".cursor_from_checkpoint(checkpoint)",
         "self.map.cursor_rev()",
         "self.map.iter().nth(physical_ordinal)",
         "PERSISTENT_FLAT_MAP_LIMIT",

@@ -462,8 +462,9 @@ cloning the Arc-backed atom on every resolution.
 Module-local caches are derived from immutable module data:
 
 - function, exported-function, and entry-offset indexes are built lazily;
-- dense bounded small-integer `select_val` tables receive an index, while
-  small or sparse tables retain their linear representation;
+- dense bounded small-integer `select_val` tables receive an index whose
+  lookup accepts only the already-projected `i64` scalar, while small or sparse
+  tables retain their linear representation;
 - external user-code callsites cache an entry offset under both the VM code
   epoch and module-table snapshot identity; and
 - the optional JIT can mark interpreter-only callsites in a monotone bitmap.

@@ -1917,7 +1917,6 @@ name = "dreamvm-gc"
 version = "0.8.0-dev"
 dependencies = [
  "criterion",
- "dreamvm-error",
  "dreamvm-term",
  "erly-etf",
  "rustc-hash",

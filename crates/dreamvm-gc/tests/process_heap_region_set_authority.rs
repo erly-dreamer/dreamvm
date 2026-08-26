@@ -344,12 +344,18 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!("prepare_module_literal_hamt_", "stores("),
-            BTreeMap::from([(
-                "crates/dreamvm-term/src/execution_word/region_set/storage/fragment_copy.rs"
-                    .to_owned(),
-                2,
-            )]),
-            "the HAMT preparation helper has one definition and one literal planner caller",
+            BTreeMap::from([
+                (
+                    "crates/dreamvm-term/src/execution_word/region_set/storage/fragment_copy.rs"
+                        .to_owned(),
+                    2,
+                ),
+                (
+                    "crates/dreamvm-term/tests/fragment_heap_copy_source_guard.rs".to_owned(),
+                    1,
+                ),
+            ]),
+            "the HAMT helper has one definition, one caller, and one exact source guard",
         ),
         (
             concat!("pub fn activate_module_literal_", "image"),
@@ -364,12 +370,16 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             BTreeMap::from([
                 ("crates/dreamvm-code-server/src/registry.rs".to_owned(), 1),
                 (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    5,
+                ),
+                (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     4,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    4,
+                    9,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
@@ -470,37 +480,63 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    8,
+                    17,
                 ),
             ]),
             "the ProcessHeap coordinator is the sole production caller, beside accepted binary and bitstring lower proofs",
         ),
         (
             concat!("pub fn prepare_term_", "build"),
-            BTreeMap::from([("crates/dreamvm-gc/src/heap.rs".to_owned(), 1)]),
-            "the direct builder has one complete-inventory preparation capability",
+            BTreeMap::from([("crates/dreamvm-gc/src/heap.rs".to_owned(), 2)]),
+            "the direct and pinned builders have complete-inventory preparation capabilities",
         ),
         (
             concat!("prepare_same_vm_process_term_", "build"),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 4),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    8,
+                    18,
                 ),
             ]),
-            "the semantic plan has one lower seam plus accepted binary and bitstring proofs",
+            "semantic plans use only direct or transient-pin complete-inventory seams",
         ),
         (
             concat!(".prepare_term_", "build("),
             BTreeMap::from([
                 (
+                    "crates/dreamvm-bif-crypto/src/certificate_result.rs".to_owned(),
+                    2,
+                ),
+                (
+                    "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    5,
+                ),
+                (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    7,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_term_build_transaction.rs"
+                        .to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
             ]),
-            "only focused proofs and the scheduler complete-inventory transaction consume the direct builder",
+            "only focused transactions and scheduler publication consume the direct builder",
         ),
         (
             concat!("builder.", "existing("),
@@ -509,15 +545,26 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-bif-lists/src/search.rs".to_owned(), 1),
                 ("crates/dreamvm-bif-lists/src/sequence.rs".to_owned(), 2),
                 (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    5,
+                ),
+                (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     4,
                 ),
                 (
-                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                    "crates/dreamvm-gc/tests/process_owned_term_term_build_transaction.rs"
+                        .to_owned(),
                     2,
                 ),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 6),
+                (
+                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                    15,
+                ),
             ]),
-            "resident builder edges can originate only from the complete inventory ordinal seam",
+            "resident builder edges originate only from typed local-root cohorts",
         ),
         (
             concat!("prepare_same_vm_process_cohort_", "install"),
@@ -595,18 +642,29 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     2,
                 ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
+                    1,
+                ),
                 ("crates/dreamvm-process/src/inbox.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
             ]),
-            "the owned-cohort resolver seam has exact Inbox and scheduler transactions plus focused proofs",
+            "the owned-cohort resolver seam has the Inbox transaction plus focused proofs",
         ),
         (
             concat!("prepare_same_vm_owned_term_", "install"),
             BTreeMap::from([
+                (
+                    "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
+                    1,
+                ),
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     11,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
+                    1,
                 ),
             ]),
             "the resolver-bearing ProcessHeap seam has only focused proof consumers",
@@ -621,7 +679,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    5,
+                    6,
                 ),
             ]),
             "multi-source owned values have one preparation definition, one ProcessHeap caller, the purpose-bound persistent-map pair consumer, and focused term proofs",
@@ -645,6 +703,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     3,
                 ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
             ]),
             "only the complete-inventory ProcessHeap definition and focused proof prepare a multi-source import",
         ),
@@ -655,25 +714,28 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!(".install_", "import_batch()"),
-            BTreeMap::from([(
-                "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
-                2,
-            )]),
-            "only focused complete-inventory proofs consume the multi-source terminal before BifArgs wiring",
+            BTreeMap::from([
+                (
+                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    2,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+            ]),
+            "only focused proofs and the scheduler consume the multi-source terminal",
         ),
         (
             concat!("prepared.into_", "import_parts()"),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                1,
+                2,
             )]),
-            "the prepared multi-source role cohort has one exact lower extractor",
+            "the prepared multi-source role cohort has only exact lower extractors",
         ),
         (
             concat!("source.into_import_heap_copy_", "transit(binding)"),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                3,
+                4,
             )]),
             "grouped term, module, and purpose-bound persistent-map pair sources enter transit only through atomic multi-source installers",
         ),
@@ -685,10 +747,12 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("OwnedException::from_term_", "cohort("),
             BTreeMap::from([
+                ("crates/dreamvm-bif-crypto/src/trap_resume.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
                 ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
                 ("crates/dreamvm-error/src/lib.rs".to_owned(), 1),
             ]),
-            "only the focused exception and resume proofs construct the opaque holder",
+            "only focused exception and trap tests construct the opaque holder",
         ),
         (
             concat!("pub fn into_resident_install_", "parts("),
@@ -697,11 +761,8 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!(".into_resident_install_", "parts()"),
-            BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
-            ]),
-            "only focused proofs and the scheduler exception transaction consume resident parts",
+            BTreeMap::from([("crates/dreamvm-error/src/exception.rs".to_owned(), 3)]),
+            "only focused exception proofs consume the retired resident-parts path",
         ),
         (
             concat!("let (metadata, terms) = parts.", "into_parts()"),
@@ -718,8 +779,8 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!("self.terms.into_", "terms()"),
-            BTreeMap::new(),
-            "OwnedException must preserve the intact cohort for the atomic ProcessHeap coordinator",
+            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
+            "only the uncaught interpreter terminal may consume exception roles directly",
         ),
         (
             concat!("pub fn finish_", "installed("),
@@ -729,26 +790,24 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("metadata.finish_", "installed("),
             BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 4),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
             ]),
-            "only focused proofs and the post-cohort scheduler commit finish resident outputs",
+            "only focused proofs and exact interpreter or scheduler commits finish resident outputs",
         ),
         (
             concat!("finish_owner_minted_", "value("),
             BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 4),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
             ]),
             "only focused proofs and the infallible scheduler failure terminal mint a scalar exception",
         ),
         (
             concat!("install_resident_", "exception("),
-            BTreeMap::from([
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
-            ]),
-            "the resident exception slot has one bounded seam and only the scheduler destination terminals",
+            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 3)]),
+            "only the interpreter's bounded resident exception terminals install the slot",
         ),
         (
             concat!("interp.visit_execution_roots_", "mut"),
@@ -935,19 +994,21 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
     assert_eq!(
         rust_source_token_census(workspace, concat!("ResumeContext::", "new(")),
         BTreeMap::from([
+            ("crates/dreamvm-bif-crypto/src/cacerts.rs".to_owned(), 1),
+            ("crates/dreamvm-bif-crypto/src/trap_resume.rs".to_owned(), 1,),
             ("crates/dreamvm-bif-maps/src/snapshot.rs".to_owned(), 4),
-            ("crates/dreamvm-error/src/lib.rs".to_owned(), 5),
-            ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
+            ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
+            ("crates/dreamvm-error/src/lib.rs".to_owned(), 6),
         ]),
-        "only focused lower proofs and the scheduler Ready terminal may mint a resume context"
+        "only focused test probes may mint the retired synchronous resume context"
     );
     assert_eq!(
         rust_source_token_census(workspace, concat!("impl ResumeDestination ", "for")),
         BTreeMap::from([
+            ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
             ("crates/dreamvm-error/src/lib.rs".to_owned(), 1),
-            ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
         ]),
-        "only focused proofs and the scheduler exact-resident adapter implement ResumeDestination"
+        "only focused test probes implement the retired synchronous resume destination"
     );
 
     let error = fs::read_to_string(workspace.join("crates/dreamvm-error/src/lib.rs"))
@@ -991,25 +1052,46 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
             concat!("TermBuildRootMap::from_complete_inventory_", "ordinals("),
             BTreeMap::from([
                 (
+                    "crates/dreamvm-bif-crypto/src/certificate_result.rs".to_owned(),
+                    2,
+                ),
+                (
+                    "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
+                    5,
+                ),
+                (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
+                    7,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-gc/tests/process_owned_term_term_build_transaction.rs"
+                        .to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 3),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    4,
+                    16,
                 ),
             ]),
-            "only typed map proofs and the scheduler complete-inventory composition mint local-root maps",
+            "only typed transaction proofs and complete-inventory composition mint local-root maps",
         ),
         (
             concat!("trap_resume_result_", "partition("),
-            BTreeMap::from([
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
-            ]),
-            "the scheduler mints the sole unpublished X0 partition after the inventory transaction",
+            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
+            "the interpreter mints the sole unpublished X0 partition after the transaction",
         ),
         (
             concat!("install_parked_trap_", "return("),
@@ -1105,8 +1187,8 @@ fn current_term_ref_capabilities_have_exact_recursive_callers() {
     let unary = rust_source_token_census(workspace, concat!("with_exact_current_", "term_ref("));
     assert_eq!(
         unary,
-        BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
-        "private ProcessImpl hibernate validation is the sole unary semantic reader"
+        BTreeMap::new(),
+        "the retired unary semantic reader must have no production caller"
     );
 
     let pair =
@@ -1121,8 +1203,8 @@ fn current_term_ref_capabilities_have_exact_recursive_callers() {
         rust_source_token_census(workspace, concat!("with_exact_current_hibernate_", "ok("));
     assert_eq!(
         hibernate_ok,
-        BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
-        "private ProcessImpl hibernate preparation is the sole scalar-mint consumer"
+        BTreeMap::new(),
+        "the retired hibernate scalar-mint seam must have no production caller"
     );
 }
 

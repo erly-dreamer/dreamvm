@@ -18,8 +18,6 @@ unsafe-arena = ["dreamvm-term/unsafe-arena"]
 # private ExecutionWord through a safe branded backend. Mutually exclusive
 # with `unsafe-arena` through dreamvm-term's feature-unification guard.
 term-heap-kernel-migration = [
-    "dep:dreamvm-error",
-    "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]
 # Maintainer-only, counter-first major/full-collection and process-density
@@ -31,7 +29,6 @@ term-major-density-packet = ["term-heap-kernel-migration"]
 test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]
-dreamvm-error = { path = "../dreamvm-error", optional = true }
 dreamvm-term = { path = "../dreamvm-term" }
 rustc-hash = { workspace = true }
 

@@ -496,7 +496,7 @@ impl BinaryOwnerLease {
     }
 
     fn try_from_prepared_iter(
-        bytes: impl Iterator<Item = u8> + ExactSizeIterator,
+        bytes: impl ExactSizeIterator<Item = u8>,
     ) -> Result<Self, triomphe::AllocError> {
         let owner = ThinArc::try_from_header_and_iter((), bytes)?;
         let retained_byte_charge = owner.slice.len();

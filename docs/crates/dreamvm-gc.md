@@ -77,6 +77,20 @@ The lower transaction boundary is current for these typed inputs:
 - direct `PreparedTermBuildPlan` construction into unpublished resident
   output slots.
 
+The same boundary now supports three enclosing transactions. A lexical
+`RegionSetPinnedTerm` can join a direct build without becoming a published
+root. Activated module literals and ordered `OwnedTerm` inputs can each be
+imported as private builder roles while an enclosing result is built and
+published through the same owner replacement. The module-literal route admits
+the ordered Attr and CInf roles; the owned route preserves backing cohorts and
+aliases.
+
+`ProcessTermScope` also owns the lower publication helpers needed by resident
+holders. It mints and recognizes the interpreter-only non-value sentinel,
+detaches one value or one shared-backing cohort, and unpacks an opaque built
+tuple into a fixed unpublished output array only after validating its complete
+shape. These helpers expose no execution word beyond caller-owned slots.
+
 Each preparation validates the exact scheduler term domain, resolves atoms,
 checks output arity, obtains the complete destination root inventory, and
 reserves root scratch before consuming a source or publishing a result. Typed
@@ -89,8 +103,8 @@ RegionSet and generation state. Full retirement and reuse require a trace of
 every selected root, reachable interior, descriptor child, and retained lease.
 The current lower coordinators prove those transactions for their admitted
 inputs; they do not establish the final all-holder collection graph or switch
-the default collector. Module-literal activation and import are not claimed by
-this checkpoint. Attachment remains a separate 5c selection.
+the default collector. Module-literal activation and import are implemented for
+the selected lower boundary. Attachment remains a separate 5c selection.
 
 Slice 5b is complete only when every selected runtime holder and producer uses
 this boundary, the complete root inventory drives minor, major, full,

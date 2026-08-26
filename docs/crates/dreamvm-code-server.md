@@ -81,6 +81,20 @@ result contract. Candidate-generation exhaustion therefore collapses to
 `NotPurged` only on this older compatibility surface; hook-aware staged callers
 retain the precise error.
 
+Selected VM activation reserves the complete module name before atom or
+literal work begins. `reserve_module_activation` burns a nonwrapping
+generation and returns one move-only `ModuleActivationClaim`. The claim admits
+the portable atom image and activates the complete term image outside the
+registry lock, then becomes an allocation-complete prepared candidate.
+`stage_activated` consumes that candidate without ordinary user-data failure.
+Batch reservation, preparation, stage, and abort remain all-or-none.
+
+While a reservation is live, mutations of that module return the exact
+`ModuleActivationRetry`; read-only queries continue to observe committed
+generations. Claim drop, explicit abort, close, preparation failure, and
+rejected stage publish `Aborted` and wake waiters. Successful stage publishes
+`Completed` only after the complete activated owner enters pending storage.
+
 The candidate generation is staging authority, not the durable committed
 generation selected by ADR 0042. Raw BEAM identity is source provenance and
 cannot become either identity. When this VM was constructed with an exact
@@ -123,9 +137,15 @@ it admits.
 Publication creates one private `CallableGenerationRecord` per generation,
 keyed by this code server's identity and the nonwrapping candidate generation.
 Two loads of identical bytes therefore remain distinct lifecycle records, and
-the same `Arc<DreamModule>` loaded into two code servers does not share
-authority. Raw module ownership, a name, and a digest are hints, never
-admission authority.
+the same portable module activated in two code servers does not share
+authority. Pending, current, old, callable, on-load, NIF, and purge state retain
+the exact `Arc<ActivatedExecutionModule>` for that VM and generation. Raw
+module ownership, a name, and a digest are hints, never admission authority.
+
+Each activated owner also retains the generation's ordered NIF descriptor
+snapshot. Entries carry the VM-qualified function atom and arity selected from
+that generation's `nif_start` function heads. Reflection therefore follows the
+retained current or old generation rather than a mutable global registry.
 
 Local-fun admission compares the closure's logical ErlFunEntry identity with
 current first. An identical-byte reload is therefore current even when old has
@@ -486,6 +506,11 @@ wrapping a binary, which is what `-vsn(<<"1.2.3">>)` and every Elixir
 `@vsn "1.2.3"` compile to. Shapes that are not version text (the MD5 integer
 a module without a `-vsn` directive carries, a non-UTF-8 binary) yield no
 version and no drift verdict, rather than a fabricated one.
+
+Version observation resolves the exact Attr locus in the portable module-term
+image and reads the ETF graph directly. A missing, foreign-image, local-fun, or
+malformed locus yields no version. This path constructs no VM term and borrows
+no process heap.
 
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.

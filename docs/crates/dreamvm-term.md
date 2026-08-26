@@ -243,6 +243,20 @@ referenced allocation and lease.
 - `prepare_term_build` consumes a `PreparedTermBuildPlan` into unpublished
   destination slots.
 
+The direct plan builder also admits canonical `Ref`, `Port`, `Pid`, and
+`ResourceRef` identities and exact signed or unsigned machine integers. Local
+identities are qualified against the destination VM before allocation;
+external identities retain their node-incarnation leases. Integers stay inline
+when they fit i61 and otherwise become normalized resident big integers.
+
+Three purpose-bound extensions preserve the same single-transaction law.
+`RegionSetPinnedTerm` captures one opaque lexical resident value for an
+enclosing build without publishing another root. Fused module-literal builds
+import up to the ordered Attr and CInf roles while constructing their enclosing
+value. Fused `OwnedTerm` builds import an arbitrary ordered cohort and construct
+its enclosing value. In every case imported roles exist only as private build
+inputs; the sole published result is the enclosing destination-owned root.
+
 Every preparation receives the scheduler's complete mutable
 `ExecutionWord` root inventory before it consumes a source. It resolves atoms,
 checks arity and provenance, reserves scratch, and returns typed failure with
@@ -262,9 +276,9 @@ The exact local Fragment manifest carriers are Binary, Resource, MagicRef, and
 ordinary External `Pid`, `Port`, and `Ref` ownership. Each locus has one typed
 owner and one contained terminal. Portable module activation uses a separate
 private manifest limited to Binary and ordinary External identity owners. Its
-portable-image activation and opaque generation-qualified value seam are in
-progress; no CodeServer publication, ProcessHeap literal installation, or
-literal-specific map importer is claimed complete here.
+complete image activation, generation-qualified value seam, ProcessHeap
+literal installation, and fused literal-specific enclosing builds are
+implemented under the selected feature.
 
 A sealed Fragment stores the separate private `FragmentStorageWord`. Its local
 boxed and cons edges name a one-based segment and word offset in the same
@@ -884,7 +898,7 @@ changed existing-key put installs the whole incoming key and value pair. An
 exact same-storage value reuses the exact HAMT root and returns the incoming
 pair unused. An absent-key put converts key and value into independently
 retireable backings and acquires leases before atomic publication. Bulk source
-construction keeps the first strict-key position and rightmost value, merge
+construction keeps the rightmost strict-key pair, merge
 makes the right-hand value win, ETF rejects exact duplicates, and
 `update_existing` raises the OTP `badkey` exception without publication when
 absent. Cross-VM transfer
@@ -907,6 +921,12 @@ immutable backing. `DetachedTerm` is move-only and carries the corresponding
 portable immediate or one selected unique Fragment root. A consuming promotion
 may publish that root as `OwnedTerm`. Neither owner exposes an execution word,
 raw Fragment root, or manifest authority.
+
+The process coordinator can detach one resident value or an ordered cohort.
+Compound cohort roles enter one root-batch copy, preserve cross-role aliases,
+and share one immutable backing. It also supplies owner-minted nil, non-value,
+small, and atom words, and can unpack one opaque newly built tuple into a fixed
+unpublished output cohort before caller-visible publication.
 
 Slice 5b completes the canonical `fragment-v1` build, seal, unique and explicit
 shared ownership, transfer, heap-copy installation, cancellation,

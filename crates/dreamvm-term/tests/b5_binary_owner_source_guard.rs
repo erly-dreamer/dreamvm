@@ -96,9 +96,11 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         "one validated Fragment binary locus reacquires a B5 owner"
     );
     assert_eq!(
-        lifecycle.matches(".clone_exact()").count(),
+        lifecycle
+            .matches("self.binary_owner()?.clone_exact()")
+            .count(),
         1,
-        "the mixed contained-owner wrapper is the sole lifecycle clone caller"
+        "the contained binary-owner wrapper is the sole lifecycle binary clone caller"
     );
     assert_eq!(
         planner.matches(".clone_exact()").count(),

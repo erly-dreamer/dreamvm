@@ -160,13 +160,11 @@ pub struct LoadedModuleInfo {
     pub on_load: Option<Mfa>,
 }
 
-/// Portable LitT roots retained before any runtime VM identity exists.
+/// Portable LitT roots retained before a runtime VM identity exists.
 ///
-/// Exact decoded table order is the root namespace. Instruction and record
-/// occurrences retain [`LiteralIndex`] values into this one immutable image;
-/// equal values at different indices therefore remain distinct roots. Runtime
-/// activation joins the image to one exact term domain and never wraps each
-/// occurrence in a separately owned term.
+/// Source order is the root namespace. Equal values at distinct table
+/// positions remain distinct roots, and decoded instruction and record
+/// occurrences name them with [`LiteralIndex`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortableModuleLiteralImage {
     roots: Arc<[Term]>,
@@ -187,20 +185,20 @@ impl PortableModuleLiteralImage {
         self.roots.len()
     }
 
-    /// Whether the module carries no LitT roots.
+    /// Whether the image contains no LitT roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
     }
 
-    /// Borrow the exact portable root named by one decoded occurrence.
+    /// Borrow the exact root named by one decoded occurrence.
     #[must_use]
     pub fn get(&self, index: LiteralIndex) -> Option<&Term> {
         let index = usize::try_from(index.get()).ok()?;
         self.roots.get(index)
     }
 
-    /// Iterate exact LitT roots in source order.
+    /// Iterate exact roots in source order.
     pub fn iter(&self) -> std::slice::Iter<'_, Term> {
         self.roots.iter()
     }
@@ -258,8 +256,8 @@ pub struct ModuleRepr {
     pub attributes: Option<Term>,
     /// Compile info from the `CInf` chunk; `None` when stripped.
     ///
-    /// This is the raw ETF term emitted by the compiler. IR lowering appends
-    /// it to the module's portable image for later runtime activation.
+    /// This is the raw ETF term emitted by the compiler. IR lowering converts
+    /// it to the runtime term used by `erlang:get_module_info/2`.
     pub compile_info: Option<Term>,
     /// Module identity digest per `beam_lib:md5/1`.
     ///
@@ -269,8 +267,8 @@ pub struct ModuleRepr {
     pub md5: [u8; 16],
     /// Native-record definitions from the `"Recs"` chunk (OTP 29 typed
     /// records); empty when the module defines none. Inline defaults retain
-    /// their portable ETF values, while `z=4` defaults retain the exact LitT
-    /// index and resolved value for provenance validation during lowering.
+    /// their portable values. LitT-backed defaults retain their exact source
+    /// index and resolved value.
     pub records: Vec<RawRecordDef>,
 }
 

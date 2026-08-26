@@ -33,20 +33,25 @@
 // workload of boxed and compound terms rather than the immediate integers used
 // here (integers are immediates, so neither collector copies anything for
 // them). See `docs/perf/status.md`.
-
 #![allow(missing_docs)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::hint::black_box;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_gc::ProcessHeap;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
 // Bench constants
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const HEAP_SIZES: &[usize] = &[100, 1_000, 10_000];
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const LIVE_FRACTIONS: &[(&str, f64)] = &[("0pct", 0.0), ("50pct", 0.5), ("100pct", 1.0)];
 
 // ---------------------------------------------------------------------------
@@ -57,6 +62,7 @@ const LIVE_FRACTIONS: &[(&str, f64)] = &[("0pct", 0.0), ("50pct", 0.5), ("100pct
 /// how many of those terms appear in the root set (i.e. are "live").
 ///
 /// Terms are integers for cheapness; the liveness check is `Term::eq`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn make_heap_with_roots(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<Term>) {
     let live_count = ((size as f64) * live_fraction).round() as usize;
 
@@ -77,6 +83,7 @@ fn make_heap_with_roots(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<Te
 /// Build a heap primed for major GC: allocate `size` terms, run a minor GC
 /// to populate old-gen with survivors, then allocate another `size` batch
 /// into young-gen. The timed region only performs the major GC.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn make_heap_for_major_gc(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<Term>) {
     let (mut heap, roots) = make_heap_with_roots(size, live_fraction);
 
@@ -97,6 +104,7 @@ fn make_heap_for_major_gc(size: usize, live_fraction: f64) -> (ProcessHeap, Vec<
 // Benchmark group: minor GC
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_gc_minor(c: &mut Criterion) {
     let mut group = c.benchmark_group("gc_minor");
 
@@ -125,6 +133,7 @@ fn bench_gc_minor(c: &mut Criterion) {
 // Benchmark group: major GC
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bench_gc_major(c: &mut Criterion) {
     let mut group = c.benchmark_group("gc_major");
 
@@ -149,5 +158,10 @@ fn bench_gc_major(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_group!(benches, bench_gc_minor, bench_gc_major);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 criterion_main!(benches);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn main() {}

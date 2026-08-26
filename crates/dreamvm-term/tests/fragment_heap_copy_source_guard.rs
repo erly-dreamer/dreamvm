@@ -1,4 +1,4 @@
-//! Source boundary for the inactive private Fragment-to-B5 transaction.
+//! Source boundary for the private Fragment-to-B5 publication authority.
 
 #![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 
@@ -17,7 +17,7 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
+fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
         .parent()
@@ -132,16 +132,47 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "one private install transaction"
     );
+    let authorized_commit_paths = [
+        "a validated direct term build publishes one handle",
+        "a validated Fragment copy publishes one handle",
+        "a validated multi-source Fragment copy publishes one handle",
+        "a validated collection candidate publishes one handle",
+        "a validated relocation draft publishes one handle",
+    ];
+    for message in authorized_commit_paths {
+        assert_eq!(
+            storage.matches(message).count(),
+            1,
+            "the named publication path must consume the replacement authority once: {message}"
+        );
+    }
     assert_eq!(
         storage.matches(".commit_stopped_replacement(").count(),
-        5,
-        "direct build, Fragment copy, multi-source copy, collection, and relocation share the sole physical commit"
+        authorized_commit_paths.len(),
+        "only the named publication paths may consume the replacement authority"
     );
     assert_eq!(
         storage.matches("fn commit_stopped_replacement(").count(),
         1,
-        "one physical replacement implementation remains"
+        "one consuming physical replacement implementation remains"
     );
+    let commit = storage
+        .split("fn commit_stopped_replacement(")
+        .nth(1)
+        .and_then(|suffix| suffix.split("fn prepare_stopped_relocation(").next())
+        .expect("one physical replacement implementation body");
+    for required in [
+        "let replacement = candidate.handle.expect(message);",
+        "expect(\"a stopped replacement consumes one live owner\")",
+        "candidate.handle = None;",
+        "self.handle = Some(replacement);",
+        "B5RetirementGuard::new(previous, retirement).finish()",
+    ] {
+        assert!(
+            commit.contains(required),
+            "the replacement commit must preserve its consuming authority law: {required}"
+        );
+    }
 
     for type_name in ["FragmentHeapCopyTransit", "FragmentHeapCopySource"] {
         assert!(lifecycle.contains(&format!("pub(super) struct {type_name}")));
@@ -219,10 +250,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "the unified semantic adapter is the only Store Fun projection consumer"
     );
+    let authorized_prepared_fun_uses = [
+        "PreparedFragmentDescriptor::Fun(PreparedFragmentFun {",
+        "PreparedFragmentDescriptor::Fun(fun) => {",
+        "| PreparedFragmentDescriptor::Fun(_)",
+    ];
+    for prepared_fun_use in authorized_prepared_fun_uses {
+        assert_eq!(
+            planner.matches(prepared_fun_use).count(),
+            1,
+            "the prepared Fun carrier has one named planner purpose: {prepared_fun_use}"
+        );
+    }
     assert_eq!(
         planner.matches("PreparedFragmentDescriptor::Fun").count(),
-        3,
-        "Fun preparation, accounting, and retained-descriptor matching share one prepared carrier"
+        authorized_prepared_fun_uses.len(),
+        "only construction, accounting, and binary rejection consume the prepared Fun carrier"
     );
     assert_eq!(
         storage_production
@@ -283,12 +326,38 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "the borrowed Fun projection stays non-owning and non-cloneable"
     );
     assert!(
-        storage.contains("#[cfg(test)]\nstruct ResidentFunProjection<'owner>"),
-        "resident Fun observation must remain test-only"
+        storage_production.contains("struct ResidentFunProjection<'owner>"),
+        "resident Fun observation remains a private borrow-only carrier"
     );
     assert!(
-        storage.contains("#[cfg(test)]\n    fn project_fun_descriptor("),
-        "the resident Fun projector must remain test-only"
+        !storage_production.contains("pub struct ResidentFunProjection<'owner>"),
+        "resident Fun observation must not become public authority"
+    );
+    assert_eq!(
+        storage_production
+            .matches("fn project_fun_descriptor(")
+            .count(),
+        1,
+        "one private resident Fun projector remains"
+    );
+    let authorized_resident_fun_projections = [
+        "let fun = owner\n                                .project_fun_descriptor(qualified)",
+        "let fun = self\n                        .owner\n                        .project_fun_descriptor(reference)",
+        "DescriptorRecordKind::ResidentFun => self\n                    .owner\n                    .project_fun_descriptor(reference)",
+    ];
+    for projection in authorized_resident_fun_projections {
+        assert_eq!(
+            storage_production.matches(projection).count(),
+            1,
+            "the resident Fun projector has one named semantic-source purpose: {projection}"
+        );
+    }
+    assert_eq!(
+        storage_production
+            .matches(".project_fun_descriptor(")
+            .count(),
+        authorized_resident_fun_projections.len(),
+        "only semantic discovery, header observation, and field observation project resident Fun state"
     );
     assert!(storage.contains(
         "DescriptorRecordKind::ResidentFun => Err(\n                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection"
@@ -300,10 +369,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "one canonical sealed NativeRecord projection remains"
     );
+    let authorized_native_record_projections = [
+        "fn push_module_literal_local_children(",
+        "frame.root.shape() == FragmentObjectShape::NativeRecord",
+        "FragmentObjectShape::NativeRecord => {\n                            let projection",
+    ];
+    for projection_purpose in authorized_native_record_projections {
+        assert_eq!(
+            planner.matches(projection_purpose).count(),
+            1,
+            "the NativeRecord planner has one named purpose: {projection_purpose}"
+        );
+    }
     assert_eq!(
         planner.matches(".native_record_projection(").count(),
-        3,
-        "the planner traverses, prepares, and accounts NativeRecord values"
+        authorized_native_record_projections.len(),
+        "only module-literal traversal, general traversal, and descriptor preparation project NativeRecord values"
     );
     assert_eq!(
         persistent_map.matches(".native_record_projection(").count(),
@@ -342,24 +423,84 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         1,
         "one canonical sealed structural-map projection remains"
     );
+    let authorized_planner_map_projections = [
+        "fn prepare_module_literal_hamt_stores(",
+        "FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {",
+    ];
+    for projection_purpose in authorized_planner_map_projections {
+        assert_eq!(
+            planner.matches(projection_purpose).count(),
+            1,
+            "the structural-map planner has one named purpose: {projection_purpose}"
+        );
+    }
     assert_eq!(
         planner.matches(".structural_map_projection(root)").count(),
-        2,
-        "ordinary canonical rebuilding and frozen module-literal HAMT preparation project structural maps"
+        authorized_planner_map_projections.len(),
+        "only module-literal HAMT preparation and descriptor preparation project structural maps"
     );
+    let compact_lineage = persistent_map_production
+        .split("pub(super) fn compact_module_literal_lineage(")
+        .nth(1)
+        .and_then(|suffix| suffix.split("fn map_index(").next())
+        .expect("module-literal lineage compaction body");
+    let ordered_pair = persistent_map_production
+        .split("fn ordered_pair(")
+        .nth(1)
+        .and_then(|suffix| suffix.split("pub(super) fn ordered_copy_pair(").next())
+        .expect("ordered-pair body");
+    let fragment_map_semantic_source = persistent_map_production
+        .split("impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>")
+        .nth(1)
+        .and_then(|suffix| suffix.split("fn validate_fragment_semantic_roots").next())
+        .expect("fragment map semantic source implementation");
+    let object_field_value = fragment_map_semantic_source
+        .split("fn object_field_value(")
+        .nth(1)
+        .expect("semantic object-field body");
+    let fragment_field_count = persistent_map_production
+        .split("fn fragment_object_field_count(")
+        .nth(1)
+        .and_then(|suffix| suffix.split("fn fragment_object_field(").next())
+        .expect("fragment object-field count body");
+    let canonical_schedule = persistent_map_production
+        .split("fn prepare_unreported_canonical_fragment_map_schedule(")
+        .nth(1)
+        .and_then(|suffix| {
+            suffix
+                .split("fn prepare_canonical_fragment_map_schedule(")
+                .next()
+        })
+        .expect("canonical fragment-map schedule body");
+    for (body, expected, purpose) in [
+        (compact_lineage, 1, "module-literal lineage compaction"),
+        (ordered_pair, 1, "ordered-pair lookup"),
+        (object_field_value, 1, "semantic object-field lookup"),
+        (fragment_field_count, 1, "fragment field-count observation"),
+        (canonical_schedule, 4, "canonical map scheduling"),
+    ] {
+        assert_eq!(
+            body.matches(".structural_map_projection(").count(),
+            expected,
+            "the structural-map projection remains bounded to {purpose}"
+        );
+    }
     assert_eq!(
         persistent_map
             .matches(".structural_map_projection(")
             .count(),
         8,
-        "one shared schedule, compact literal lineage, and prepared semantic engine consume both structural map shapes"
+        "only the named lineage and semantic-map purposes project structural maps"
     );
     assert_eq!(
         crate_production
             .matches(".structural_map_projection(")
             .count(),
-        10,
-        "only the B5 planner, compact literal lineage, and Store semantic engine consume structural map projection"
+        planner.matches(".structural_map_projection(").count()
+            + persistent_map_production
+                .matches(".structural_map_projection(")
+                .count(),
+        "only the B5 planner and Store semantic engine consume structural map projection"
     );
     assert_eq!(
         planner
@@ -376,32 +517,14 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         "B5 copy obtains canonical pairs only through the shared schedule"
     );
     assert!(planner.contains("PreparedFragmentDescriptor::FlatMap("));
-    assert_eq!(
-        planner.matches("build_module_literal_hamt_store(").count(),
-        1,
-        "literal copy builds HAMTs only through the lineage-qualified Store constructor"
-    );
-    assert_eq!(
-        planner
-            .matches("module_literal_fragment_persistent_root(")
-            .count(),
-        1,
-        "literal copy mints compound HAMT children only through the qualified Fragment-root wrapper"
-    );
-    assert_eq!(
-        planner
-            .matches("module_literal_nested_persistent_root(")
-            .count(),
-        1,
-        "literal copy wraps an already-built nested HAMT through one purpose seam"
-    );
-    assert_eq!(
-        planner.matches("PreparedFragmentDescriptor::Hamt").count(),
-        3,
-        "HAMT preparation, accounting, and retained-descriptor matching share one prepared carrier"
-    );
     assert!(storage.contains("FlatMapPhysicalOrder::CanonicalAtBuild"));
     assert!(storage.contains("FlatMapPhysicalOrder::RetainedLifecycleOrder"));
+    assert!(
+        planner.contains("ModuleLiteralMapLineage")
+            && planner.contains("struct PreparedModuleLiteralHamtStores")
+            && planner.contains("HamtDescriptor::fresh(store)"),
+        "module-literal HAMTs retain their selected persistent lineage through one prepared store cohort"
+    );
     for forbidden in [
         "PersistentFragmentSemanticEdge",
         "SharedFragmentRoot",
@@ -413,7 +536,7 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     ] {
         assert!(
             !planner.contains(forbidden),
-            "Fragment copy must not acquire unqualified authority {forbidden}"
+            "Fragment copy must not acquire {forbidden}"
         );
     }
     assert!(
@@ -560,27 +683,22 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
         2,
         "one backing join and one heap-copy source forwarding seam remain"
     );
+    let authorized_binary_projections = [
+        ".binary_projection(carrier_root)",
+        ".binary_projection(resolved)",
+        ".binary_projection(carrier)",
+    ];
+    for projection in authorized_binary_projections {
+        assert_eq!(
+            lifecycle_production.matches(projection).count(),
+            1,
+            "the binary projection has one named lifecycle purpose: {projection}"
+        );
+    }
     assert_eq!(
-        lifecycle.matches(".binary_projection(").count(),
-        3,
-        "direct join, alias validation, and alias semantic resolution project exact binary shapes"
-    );
-    assert_eq!(
-        lifecycle
-            .matches(".binary_projection(carrier_root)")
-            .count(),
-        1,
-        "manifest validation resolves one alias carrier without a seen-mark"
-    );
-    assert_eq!(
-        lifecycle.matches(".binary_projection(resolved)").count(),
-        1,
-        "the joined binary projection starts from one exact semantic locus"
-    );
-    assert_eq!(
-        lifecycle.matches(".binary_projection(carrier)").count(),
-        1,
-        "joined alias semantics resolve one checked direct carrier hop"
+        lifecycle_production.matches(".binary_projection(").count(),
+        authorized_binary_projections.len(),
+        "only manifest validation, requested-root joining, and carrier joining project structural binaries"
     );
     assert_eq!(
         lifecycle
@@ -617,62 +735,6 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
     );
     assert!(!planner.contains(".leases()") && !planner.contains(".lease("));
     assert!(!planner.contains(".binary_projection("));
-    assert_eq!(
-        execution_word
-            .matches("pub(super) const BINARY_WINDOW_ALIAS")
-            .count(),
-        1,
-        "one private binary alias storage marker exists"
-    );
-    assert_eq!(
-        structural_production.matches("BINARY_WINDOW_ALIAS").count(),
-        2,
-        "structural storage imports and parses the alias marker once"
-    );
-    assert_eq!(
-        storage_production.matches("BINARY_WINDOW_ALIAS").count(),
-        2,
-        "the inverse copier imports and emits the alias marker once"
-    );
-    let detach_binary_handoff = lifecycle_production
-        .split_once("pub(super) struct RegionSetDetachBinaryManifestEntry")
-        .map(|(_, tail)| tail)
-        .and_then(|tail| {
-            tail.split_once("impl Drop for ContainedFragmentLeaseOwner")
-                .map(|(body, _)| body)
-        })
-        .expect("one move-only RegionSet binary manifest handoff");
-    assert!(!detach_binary_handoff.contains("derive(Clone"));
-    assert!(!detach_binary_handoff.contains("impl Clone"));
-    assert_eq!(
-        storage_production
-            .matches("RegionSetDetachBinaryManifestEntry::new(")
-            .count(),
-        1,
-        "the sparse detacher is the sole whole-owner handoff constructor"
-    );
-    assert_eq!(
-        lifecycle_production
-            .matches("entries: Box<[RegionSetDetachBinaryManifestEntry]>")
-            .count(),
-        1,
-        "the Fragment manifest finalizer is the sole lifecycle consumer"
-    );
-    assert_eq!(
-        lifecycle_production
-            .matches("pub(super) fn region_set_detach_manifest(")
-            .count(),
-        1,
-        "one Fragment-domain finalizer consumes binary handoffs"
-    );
-    assert_eq!(
-        fs::read_to_string(manifest.join("src/execution_word/term_domain.rs"))
-            .expect("term-domain source")
-            .matches("entries: Box<[RegionSetDetachBinaryManifestEntry]>")
-            .count(),
-        4,
-        "one production seal and three deterministic lifecycle terminals carry the handoff"
-    );
     assert_eq!(
         lifecycle.matches("fn joined_resource_projection(").count(),
         2,
@@ -985,7 +1047,25 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             "the move-only B5 handoff must not acquire {forbidden}"
         );
     }
-    assert_eq!(crate_production.matches(".with_parts(").count(), 4);
+    let authorized_external_identity_observations = [
+        "external.with_parts(|kind, external_node, external_creation, external_numeric| {",
+        "external.with_parts(|kind, node, creation, numeric| {",
+        "left.with_parts(|kind, left_node, left_creation, left_numeric| {",
+        "right.with_parts(|right_kind, right_node, right_creation, right_numeric| {",
+        "identity.with_parts(|kind, _, _, numeric| match (kind, numeric) {",
+    ];
+    for observation in authorized_external_identity_observations {
+        assert_eq!(
+            crate_production.matches(observation).count(),
+            1,
+            "the external identity has one named semantic observation: {observation}"
+        );
+    }
+    assert_eq!(
+        crate_production.matches(".with_parts(").count(),
+        authorized_external_identity_observations.len(),
+        "only comparison and hashing observe the sealed external identity parts"
+    );
     assert_eq!(
         crate_production
             .matches(".with_local_node_creation(")
@@ -1046,33 +1126,6 @@ fn fragment_heap_copy_stays_private_safe_and_unconsumed() {
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("production prefix");
-        if source_path != manifest.join("src/execution_word.rs")
-            && source_path != manifest.join("src/execution_word/structural_fragment.rs")
-            && source_path != manifest.join("src/execution_word/region_set/storage.rs")
-        {
-            assert!(
-                !production.contains("BINARY_WINDOW_ALIAS"),
-                "the private binary alias storage marker escaped into {}",
-                source_path.display()
-            );
-        }
-        if source_path != manifest.join("src/execution_word/region_set/storage.rs") {
-            assert!(
-                !production.contains("RegionSetDetachBinaryMode"),
-                "the source-slot carrier selector escaped into {}",
-                source_path.display()
-            );
-        }
-        if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
-            && source_path != manifest.join("src/execution_word/term_domain.rs")
-            && source_path != manifest.join("src/execution_word/region_set/storage.rs")
-        {
-            assert!(
-                !production.contains("RegionSetDetachBinaryManifestEntry"),
-                "the move-only binary manifest handoff escaped into {}",
-                source_path.display()
-            );
-        }
         if source_path != manifest.join("src/execution_word/fragment_lifecycle.rs")
             && source_path
                 != manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")

@@ -1838,11 +1838,11 @@ impl FragmentCopyPlan {
                 );
             let post_schedule_control_inline_bytes = object_control_inline_bytes
                 .max(final_control_inline_bytes)
-                .checked_add(
-                    (module_literal_hamt_report.store_index_capacity != 0)
-                        .then_some(size_of::<HashMap<usize, Arc<PersistentMapStore>>>())
-                        .unwrap_or(0),
-                )
+                .checked_add(if module_literal_hamt_report.store_index_capacity != 0 {
+                    size_of::<HashMap<usize, Arc<PersistentMapStore>>>()
+                } else {
+                    0
+                })
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
 
             FragmentCopyPlanningReport {

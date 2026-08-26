@@ -3,3 +3,9 @@ error[E0599]: no function or associated item named `new` found for struct `dream
   |
 4 |     let _ = RegionSetOwner::new();
   |                             ^^^ function or associated item not found in `dreamvm_term::RegionSetOwner`
+  |
+note: if you're trying to build a new `dreamvm_term::RegionSetOwner`, consider using `dreamvm_term::RegionSetOwner::new_empty` which returns `Result<dreamvm_term::RegionSetOwner, dreamvm_term::RegionSetOwnerBuildRejection>`
+ --> src/execution_word/region_set/storage.rs
+  |
+  |     pub fn new_empty(lease: &SchedulerTermLease) -> Result<Self, RegionSetOwnerBuildRejection> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

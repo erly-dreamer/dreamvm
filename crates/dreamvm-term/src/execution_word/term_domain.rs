@@ -520,11 +520,24 @@ impl SchedulerTermLease {
         self.state.snapshot()
     }
 
+    /// Observe immutable Fragment ownership without exposing publication authority.
+    ///
+    /// The snapshot contains only scalar lifecycle and retained-storage counts.
+    /// It is intended for boundary tests which must prove that queued owners
+    /// retain a Fragment through their final clone and retire it exactly once.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fragment_lifecycle_snapshot(
+        &self,
+    ) -> super::fragment_lifecycle::FragmentLifecycleSnapshot {
+        self.state.fragment_domain.lifecycle_snapshot()
+    }
+
     #[cfg(test)]
     pub(super) fn fragment_lifecycle_snapshot_for_test(
         &self,
     ) -> super::fragment_lifecycle::FragmentLifecycleSnapshot {
-        self.state.fragment_domain.lifecycle_snapshot()
+        self.fragment_lifecycle_snapshot()
     }
 
     /// Whether this scheduler lease belongs to the exact VM semantic domain.
@@ -952,6 +965,14 @@ impl FragmentHeapCopyDestination {
     reason = "the private RegionSet path is not embedded in production storage"
 )]
 impl PublicationTargetMarker {
+    pub(super) fn pin_receipt(&self) -> PublicationTargetReceipt {
+        PublicationTargetReceipt {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+        }
+    }
+
     pub(super) fn current_vm_wire_identity(
         &self,
     ) -> Result<(erly_symbols::Atom, u32), TermDomainClockRejection> {

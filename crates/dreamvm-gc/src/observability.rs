@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::GcStats;
 
 /// Exact caller-thread counts for garbage-collection requests and passes.
@@ -107,6 +108,7 @@ thread_local! {
         }) };
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy)]
 pub(crate) enum GcRequestKind {
     Minor,
@@ -114,16 +116,19 @@ pub(crate) enum GcRequestKind {
     Hibernate,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy)]
 pub(crate) enum GcPassKind {
     Minor,
     MajorFullSweep,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn count_from_usize(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn record_request(kind: GcRequestKind, root_slots: usize) {
     GC_OBSERVATION.with(|cell| {
         let mut counts = cell.get();
@@ -140,6 +145,7 @@ pub(crate) fn record_request(kind: GcRequestKind, root_slots: usize) {
     });
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn record_minor_escalation() {
     GC_OBSERVATION.with(|cell| {
         let mut counts = cell.get();
@@ -148,6 +154,7 @@ pub(crate) fn record_minor_escalation() {
     });
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn record_completed_pass(kind: GcPassKind, stats: &GcStats) {
     GC_OBSERVATION.with(|cell| {
         let mut counts = cell.get();
@@ -196,6 +203,7 @@ pub fn take_gc_observation() -> GcObservationSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use std::time::Duration;
 
     use super::*;
@@ -261,6 +269,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn observation_arithmetic_saturates() {
         GC_OBSERVATION.with(|cell| {

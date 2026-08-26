@@ -646,6 +646,7 @@ impl ModuleActivationClaim {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn try_into_prepared(
         mut self,
     ) -> Result<PreparedActivatedModuleCandidate, ModuleActivationClaim> {
@@ -682,6 +683,15 @@ impl ModuleActivationClaim {
     /// claim retains the exact VM atom-admission table selected at CodeServer
     /// construction, so independently prepared same-arity data cannot be
     /// paired with this reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact terminal-reservation, foreign-VM, allocation, atom,
+    /// or portable-literal activation failure without publishing a candidate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if crate-private claim state was transferred or prepared twice.
     pub fn prepare_activation(
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -786,6 +796,11 @@ impl ModuleActivationClaim {
 
     /// Consume a successfully activated claim into its allocation-complete
     /// pending-stage candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleActivationNotPrepared`] when activation did not
+    /// complete successfully on this claim.
     pub fn into_prepared(
         self,
     ) -> Result<PreparedActivatedModuleCandidate, ModuleActivationNotPrepared> {
@@ -819,6 +834,11 @@ impl ModuleActivationBatchClaim {
     /// Failure returns every claim in an owner-bearing rejection. Success
     /// fills only containers allocated during reservation and returns a
     /// typestate whose final conversion is infallible.
+    ///
+    /// # Errors
+    ///
+    /// Returns an owner-bearing rejection when any member fails activation or
+    /// the private batch state is incomplete.
     pub fn prepare_all(
         mut self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -857,7 +877,6 @@ impl ActivatedModuleBatchClaim {
     /// Move the allocation-complete activated batch into final stage authority.
     ///
     /// This operation performs no validation, allocation, or fallible work.
-    #[must_use]
     pub fn into_prepared(self) -> PreparedActivatedModuleBatchCandidate {
         PreparedActivatedModuleBatchCandidate {
             candidates: self.candidates,
@@ -3023,16 +3042,7 @@ impl CodeServer {
             .expect("a validated publication token retains its candidate");
         debug_assert_eq!(pending.generation, token.generation);
         let interception_module = pending.info.name.as_str().to_owned();
-        let attributes = pending
-            .module
-            .module()
-            .metadata
-            .attributes
-            .and_then(|index| pending.module.module().literal_image.get(index));
-        let vsn = crate::nif_interception::vsn_from_portable_attributes(match attributes {
-            Some(dreamvm_ir::PortableModuleTermRef::Etf(attributes)) => Some(attributes),
-            Some(dreamvm_ir::PortableModuleTermRef::LocalFun(_)) | None => None,
-        });
+        let vsn = crate::nif_interception::vsn_from_module(pending.module.module());
         PreparedStagedCommit {
             interception_module,
             vsn,
@@ -3848,9 +3858,7 @@ impl CodeServer {
         let control = match self.modules.entry(name.clone()) {
             Entry::Vacant(_) => return None,
             Entry::Occupied(mut occupied) => {
-                let Some(reservation) = occupied.get().activation_reservation.as_ref() else {
-                    return None;
-                };
+                let reservation = occupied.get().activation_reservation.as_ref()?;
                 let control = Arc::clone(&reservation.control);
                 if control.resolution().is_some() {
                     let remove_entry = {
@@ -3933,6 +3941,7 @@ impl CodeServer {
     /// pending code.
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
     pub fn stage_activated(
         &mut self,
         mut candidate: PreparedActivatedModuleCandidate,
@@ -4008,6 +4017,7 @@ impl CodeServer {
     /// or visible to ordinary code queries.
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
     pub fn complete_activated_direct(
         &mut self,
         mut candidate: PreparedActivatedModuleCandidate,
@@ -5047,11 +5057,14 @@ impl CodeServer {
     /// Mirrors OTP's `code:stick_dir/1`, which inserts one `{{sticky, M},
     /// true}` record per `.beam` in the directory. The per-module flag is the
     /// unit of stickiness, not the directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry while an invisible candidate owns
+    /// the module name.
     pub fn stick_module(&mut self, name: Atom) -> Result<(), ModuleActivationRetry> {
-        if self.module_activation_is_reserved(&name) {
-            return Err(self
-                .module_activation_retry(&name)
-                .expect("a reserved activation has one retry control"));
+        if let Some(retry) = self.probe_module_activation_retry(&name) {
+            return Err(retry);
         }
         self.sticky_modules.insert(name);
         Ok(())
@@ -5061,11 +5074,14 @@ impl CodeServer {
     ///
     /// Mirrors OTP's `code:unstick_dir/1`, which deletes the `{sticky, M}`
     /// record per `.beam`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry while an invisible candidate owns
+    /// the module name.
     pub fn unstick_module(&mut self, name: &Atom) -> Result<(), ModuleActivationRetry> {
-        if self.module_activation_is_reserved(name) {
-            return Err(self
-                .module_activation_retry(name)
-                .expect("a reserved activation has one retry control"));
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return Err(retry);
         }
         self.sticky_modules.remove(name);
         Ok(())
@@ -5110,11 +5126,14 @@ impl CodeServer {
     /// are never passed through `load_module/2`. Registering them here makes
     /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly. OTP
     /// marks every preloaded module sticky as part of the same startup insert.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry while an invisible candidate owns
+    /// the module name.
     pub fn register_preloaded(&mut self, name: Atom) -> Result<(), ModuleActivationRetry> {
-        if self.module_activation_is_reserved(&name) {
-            return Err(self
-                .module_activation_retry(&name)
-                .expect("a reserved activation has one retry control"));
+        if let Some(retry) = self.probe_module_activation_retry(&name) {
+            return Err(retry);
         }
         self.sticky_modules.insert(name.clone());
         self.preloaded_set.insert(name);
@@ -5145,6 +5164,11 @@ impl CodeServer {
     ///
     /// Called by `ensure_loaded` after a successful on-disk load so that
     /// `code:is_loaded/1` can return the absolute path (a charlist).
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry while an invisible candidate owns
+    /// the module name.
     pub fn set_source_path(
         &mut self,
         name: &Atom,
@@ -5161,15 +5185,18 @@ impl CodeServer {
     /// `cover_compiled`). OTP records `File` verbatim in the module database;
     /// this preserves the distinction so `code:which/1` reports an atom for an
     /// atom filename.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact activation retry while an invisible candidate owns
+    /// the module name.
     pub fn set_loaded_filename(
         &mut self,
         name: &Atom,
         filename: LoadedFilename,
     ) -> Result<(), ModuleActivationRetry> {
-        if self.module_activation_is_reserved(name) {
-            return Err(self
-                .module_activation_retry(name)
-                .expect("a reserved activation has one retry control"));
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return Err(retry);
         }
         if let Some(entry) = self.modules.get_mut(name) {
             entry.source_path = Some(filename);
@@ -5852,19 +5879,18 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
 #[path = "registry_activation_claim_tests.rs"]
 mod activation_claim_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label};
     use dreamvm_loader::ModuleRepr;
     use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::{MagicPayload, OffHeapTerm, Term, VmIdentityDomain};
+    use dreamvm_term::VmIdentityDomain;
     use erly_symbols::Atom;
 
     struct NoopNativeCodeFactory;
@@ -5990,142 +6016,6 @@ mod tests {
 
     fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
         make_module_with_md5(name, 0)
-    }
-
-    struct HostileModuleMetadata {
-        drops: Arc<AtomicUsize>,
-        panic_payload_drops: Arc<AtomicUsize>,
-    }
-
-    struct HostileModulePanicPayload(Arc<AtomicUsize>);
-
-    impl Drop for HostileModulePanicPayload {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    impl Drop for HostileModuleMetadata {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::SeqCst);
-            std::panic::panic_any(HostileModulePanicPayload(Arc::clone(
-                &self.panic_payload_drops,
-            )));
-        }
-    }
-
-    struct HostileModuleFixture {
-        module: Arc<DreamModule>,
-        info: LoadedModuleInfo,
-        weak: [Weak<HostileModuleMetadata>; 2],
-        drops: Arc<AtomicUsize>,
-        panic_payload_drops: Arc<AtomicUsize>,
-    }
-
-    fn make_hostile_module(name: &str) -> HostileModuleFixture {
-        let (module, info) = make_module(name);
-        let drops = Arc::new(AtomicUsize::new(0));
-        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
-        let first = Arc::new(HostileModuleMetadata {
-            drops: Arc::clone(&drops),
-            panic_payload_drops: Arc::clone(&panic_payload_drops),
-        });
-        let second = Arc::new(HostileModuleMetadata {
-            drops: Arc::clone(&drops),
-            panic_payload_drops: Arc::clone(&panic_payload_drops),
-        });
-        let weak = [Arc::downgrade(&first), Arc::downgrade(&second)];
-        let vm = VmIdentityDomain::new();
-        let attributes = OffHeapTerm::detach(&Term::tuple(vec![
-            Term::magic_reference(vm.mint_ref_words(&[91]).unwrap(), MagicPayload::new(first)),
-            Term::magic_reference(vm.mint_ref_words(&[92]).unwrap(), MagicPayload::new(second)),
-        ]));
-        let mut module = Arc::try_unwrap(module).expect("the synthetic module is unaliased");
-        module.metadata.attributes = Some(attributes);
-        HostileModuleFixture {
-            module: Arc::new(module),
-            info,
-            weak,
-            drops,
-            panic_payload_drops,
-        }
-    }
-
-    #[test]
-    fn unadmitted_synthetic_module_contains_hostile_magic_metadata() {
-        let HostileModuleFixture {
-            module,
-            info: _,
-            weak,
-            drops,
-            panic_payload_drops,
-        } = make_hostile_module("unadmitted_hostile_metadata");
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(module))).is_ok());
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
-        assert!(weak.iter().all(|program| program.upgrade().is_none()));
-    }
-
-    #[test]
-    fn staged_abort_contains_hostile_magic_metadata_and_removes_candidate() {
-        let mut server = CodeServer::new();
-        let HostileModuleFixture {
-            module,
-            info,
-            weak,
-            drops,
-            panic_payload_drops,
-        } = make_hostile_module("aborted_hostile_metadata");
-        let name = info.name.clone();
-        let token = server
-            .stage_module(module, info, None)
-            .expect("the synthetic hostile module stages");
-        assert!(server.pending_module(&name).is_some());
-        server
-            .abort_staged_module(token)
-            .expect("the exact staged candidate aborts");
-        assert!(server.pending_module(&name).is_none());
-        assert!(!server.is_registered(&name));
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
-        assert!(weak.iter().all(|program| program.upgrade().is_none()));
-    }
-
-    #[test]
-    fn old_retirement_contains_hostile_magic_metadata_and_preserves_current() {
-        let mut server = CodeServer::new();
-        let HostileModuleFixture {
-            module: hostile,
-            info: hostile_info,
-            weak,
-            drops,
-            panic_payload_drops,
-        } = make_hostile_module("retired_hostile_metadata");
-        let name = hostile_info.name.clone();
-        assert_eq!(
-            server.load_module(hostile, hostile_info),
-            LoadResult::Loaded
-        );
-        let (replacement, replacement_info) = make_module("retired_hostile_metadata");
-        let replacement_alias = Arc::clone(&replacement);
-        assert_eq!(
-            server.load_module(replacement, replacement_info),
-            LoadResult::Upgraded
-        );
-        assert!(server.has_old_code(&name));
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-
-        server.complete_old_callable_purge_for_test(&name);
-        assert!(!server.has_old_code(&name));
-        assert!(Arc::ptr_eq(
-            &server
-                .lookup_current(&name)
-                .expect("the replacement current survives old retirement"),
-            &replacement_alias
-        ));
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
-        assert!(weak.iter().all(|program| program.upgrade().is_none()));
     }
 
     #[test]

@@ -73,7 +73,8 @@ use self::fragment_copy::{
 use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedTerm, DetachedTermStorage, FragmentHeapCopyAdmissionFailure,
     FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource, FragmentHeapCopyTransferFailure,
-    FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, OwnedTerm, PreparedOwnedTerm,
+    FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, OwnedTerm,
+    OwnedTermCohortAtomResolver, OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm,
     PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
     PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
     PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
@@ -97,7 +98,8 @@ use super::super::persistent_map_store::{
     PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
     SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
     SemanticValue, SemanticWorkspaceBudget, SemanticWorkspaceScratchBudget,
-    semantic_equal_prepared_operation, semantic_hash_prepared_operation,
+    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
+    semantic_hash_prepared_operation,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -114,10 +116,11 @@ use super::super::structural_fragment::{
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
 use super::super::term_domain::{
-    ActivatedModuleLiteralInline, FragmentHeapCopyDestination, PreparedModuleLiteralValue,
+    ActivatedModuleLiteralInline, ActivatedModuleLiteralValue, FragmentHeapCopyDestination,
+    ModuleLiteralValueBatchPreparationRejection, PreparedModuleLiteralValue,
     PreparedModuleLiteralValueBatch, PreparedModuleLiteralValueBatchRole,
-    PreparedModuleLiteralValueStorage, PublicationTargetMarker, SchedulerTermLease,
-    TermDomainClockRejection,
+    PreparedModuleLiteralValueStorage, PublicationTargetMarker, PublicationTargetReceipt,
+    SchedulerTermLease, TermDomainClockRejection,
 };
 use super::super::{
     BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedExecutionWord,
@@ -1424,7 +1427,6 @@ pub struct OwnedBinaryBytes {
 
 impl OwnedBinaryBytes {
     /// Seal one plain host byte buffer for a destination-scoped build.
-    #[must_use]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
@@ -1470,6 +1472,16 @@ impl OwnedBitstringBytes {
     /// Whole-byte payloads remain valid and later delegate to the canonical
     /// binary builder path. A partial final byte must already have all unused
     /// low bits cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an exact extent or padding rejection when `bit_len` cannot be
+    /// represented by the supplied bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a remainder modulo eight cannot fit in `u8`, which would
+    /// violate an arithmetic invariant.
     pub fn try_from_vec(
         bytes: Vec<u8>,
         bit_len: u64,
@@ -1505,17 +1517,34 @@ enum TermBuildValue {
 #[derive(Clone, Copy)]
 enum PreparedTermBuildValue {
     ExistingRoot(usize),
+    ImportedRole(usize),
     Inline(ExecutionWord),
     Node(usize),
 }
 
 enum TermBuildNode {
+    Ref {
+        identity: Ref,
+    },
+    Port {
+        identity: Port,
+    },
+    Resource {
+        descriptor: Option<ContainedResourceDescriptor>,
+    },
+    Pid {
+        identity: Pid,
+    },
     Cons {
         head: usize,
         tail: usize,
     },
     Tuple {
         fields: Box<[usize]>,
+    },
+    SingletonMap {
+        key: usize,
+        value: usize,
     },
     BigInt {
         sign: ResidentBigIntSign,
@@ -1769,6 +1798,106 @@ pub struct PreparedTermBuild {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// One destination-resolved enclosing build plus its exact activated literals.
+///
+/// The purpose type can only enter the fused module-literal RegionSet
+/// transaction. Its builder roots name ordered literal roles, never complete
+/// process-inventory ordinals or standalone execution words.
+#[doc(hidden)]
+#[must_use = "a prepared module-literal build must install or retire"]
+pub struct PreparedModuleLiteralTermBuild {
+    imported: PreparedImportedTermBuild,
+}
+
+/// One destination-resolved OwnedTerm cohort plus its enclosing build.
+///
+/// Imported roles remain private builder inputs. The purpose type can publish
+/// only the enclosing selected result through one RegionSet replacement.
+#[doc(hidden)]
+#[must_use = "a prepared owned-term build must install or retire"]
+pub struct PreparedOwnedTermTermBuild {
+    imported: PreparedImportedTermBuild,
+}
+
+enum PreparedImportedTermBuildRole {
+    Inline(DetachedInlineTerm),
+    SharedRoot { source: usize, root: usize },
+}
+
+enum PreparedImportedTermBuildSource {
+    ModuleLiteral(PreparedSharedModuleLiteralImport),
+    OwnedTerm(PreparedSharedOwnedTermImport),
+}
+
+struct PreparedImportedTermBuild {
+    roles: Box<[PreparedImportedTermBuildRole]>,
+    shared: Box<[PreparedImportedTermBuildSource]>,
+    plan: PreparedTermBuild,
+}
+
+impl PreparedImportedTermBuildSource {
+    fn root_count(&self) -> usize {
+        match self {
+            Self::ModuleLiteral(source) => source.root_count(),
+            Self::OwnedTerm(source) => source.root_count(),
+        }
+    }
+
+    fn retire_contained(self) -> bool {
+        match self {
+            Self::ModuleLiteral(source) => source.retire_contained(),
+            Self::OwnedTerm(source) => source.retire_contained(),
+        }
+    }
+
+    fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> super::super::fragment_lifecycle::FragmentHeapCopyClockFailure {
+        match self {
+            Self::ModuleLiteral(source) => source.reject_heap_copy_destination(rejection),
+            Self::OwnedTerm(source) => source.reject_heap_copy_destination(rejection),
+        }
+    }
+
+    fn into_import_heap_copy_transit(
+        self,
+        destination: super::super::term_domain::FragmentHeapCopyBinding,
+    ) -> FragmentHeapCopyTransit {
+        match self {
+            Self::ModuleLiteral(source) => source.into_import_heap_copy_transit(destination),
+            Self::OwnedTerm(source) => source.into_import_heap_copy_transit(destination),
+        }
+    }
+}
+
+/// Why activated literals and one enclosing semantic build could not prepare.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ModuleLiteralTermBuildPreparationRejection<ResolveError> {
+    /// The purpose transaction supports at most the Attr and CInf roles.
+    LiteralRoleArity {
+        /// Maximum accepted literal roles.
+        maximum: usize,
+        /// Number supplied by the caller.
+        observed: usize,
+    },
+    /// Exact literal VM, role, backing, or lineage qualification rejected.
+    Literal(ModuleLiteralValueBatchPreparationRejection),
+    /// The enclosing semantic plan could not resolve against its destination.
+    Plan(TermBuildPlanPreparationRejection<ResolveError>),
+}
+
+/// Why owned roles and one enclosing semantic build could not prepare.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum OwnedTermTermBuildPreparationRejection<ResolveError> {
+    /// Owned-value atom, root, grouping, or storage preparation rejected.
+    OwnedTerm(OwnedTermImportBatchPreparationRejection<ResolveError>),
+    /// The enclosing semantic plan could not resolve against its destination.
+    Plan(TermBuildPlanPreparationRejection<ResolveError>),
+}
+
 /// Nonescaping construction surface for one direct RegionSet transaction.
 ///
 /// Existing values are admitted against the exact destination owner before
@@ -1803,6 +1932,12 @@ pub enum RegionSetTermBuildRejection {
     ExistingValue(RegionSetTermRefRejection),
     /// One supplied atom index did not match its canonical registry identity.
     AtomIdentity,
+    /// A VM-local reference belonged to another VM identity domain.
+    RefIdentity,
+    /// A VM-local port belonged to another VM identity domain.
+    PortIdentity,
+    /// A VM-local PID belonged to another VM identity domain.
+    PidIdentity,
     /// A built handle did not belong to the current lexical builder.
     InvalidBuiltTerm,
     /// No result root was selected, or a result was selected more than once.
@@ -1897,6 +2032,51 @@ pub struct RegionSetTermBuildCommit {
     pub retirement_incident: bool,
 }
 
+/// Successful fused activated-literal import and enclosing term build.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct RegionSetModuleLiteralTermBuildCommit {
+    /// Rewritten complete preexisting roots after the sole owner replacement.
+    pub rewritten_existing_roots: Box<[ExecutionWord]>,
+    /// Exact destination-owned enclosing result root.
+    pub exported_root: ExecutionWord,
+    /// Imported literal graph and binary virtual-heap observation.
+    pub report: RegionSetFragmentInstallReport,
+    /// Number of direct objects constructed around the imported roles.
+    pub constructed_objects: usize,
+    /// Number of direct words constructed around the imported roles.
+    pub constructed_words: usize,
+    /// A contained old or literal-source owner panicked after publication.
+    pub retirement_incident: bool,
+}
+
+/// Successful fused OwnedTerm import and enclosing term build.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct RegionSetOwnedTermTermBuildCommit {
+    /// Rewritten complete preexisting roots after the sole owner replacement.
+    pub rewritten_existing_roots: Box<[ExecutionWord]>,
+    /// Exact destination-owned enclosing result root.
+    pub exported_root: ExecutionWord,
+    /// Imported role graph and binary virtual-heap observation.
+    pub report: RegionSetFragmentInstallReport,
+    /// Number of direct objects constructed around the imported roles.
+    pub constructed_objects: usize,
+    /// Number of direct words constructed around the imported roles.
+    pub constructed_words: usize,
+    /// A contained old or imported-source owner panicked after publication.
+    pub retirement_incident: bool,
+}
+
+struct RegionSetImportedTermBuildCommit {
+    rewritten_existing_roots: Box<[ExecutionWord]>,
+    exported_root: ExecutionWord,
+    report: RegionSetFragmentInstallReport,
+    constructed_objects: usize,
+    constructed_words: usize,
+    retirement_incident: bool,
+}
+
 /// One purpose-bound immutable map snapshot step.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -1940,6 +2120,26 @@ pub enum RegionSetTermProjectionRejection {
     },
 }
 
+/// One host-owned numeric observation from a lexical resident term.
+#[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)]
+pub enum RegionSetNumber {
+    /// Signed small integer.
+    Small(i64),
+    /// Canonical arbitrary-precision integer.
+    BigInt(NumBigInt),
+    /// Finite floating-point value.
+    Float(f64),
+}
+
+enum ResidentSelectValScalar<'owner> {
+    Small(i64),
+    BigInt(&'owner ResidentBigIntDescriptor),
+    Float(u64),
+    Atom(u32),
+    Other,
+}
+
 fn map_live_semantic_rejection(
     rejection: PersistentMapRejection,
 ) -> RegionSetTermProjectionRejection {
@@ -1978,8 +2178,83 @@ pub struct RegionSetTermRef<'owner> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Move-only transaction-local reference to one owner-joined resident value.
+///
+/// A pin carries no projection or publication API. Its only consumer joins it
+/// back to the exact RegionSet marker while preparing one atomic term build.
+#[doc(hidden)]
+#[must_use = "a resident pin must enter one prepared build or retire"]
+pub struct RegionSetPinnedTerm {
+    stamp: PublicationTargetReceipt,
+    word: ExecutionWord,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// Why a transaction-local resident pin could not rejoin its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetPinnedTermRejection {
+    /// The pin belongs to another term domain.
+    ForeignDomain,
+    /// The pin names another RegionSet generation.
+    OwnerGenerationMismatch,
+    /// The pin names an earlier lexical owner epoch.
+    ScopeEpochMismatch,
+    /// The captured word no longer validates as a root of this owner.
+    StaleRoot(RegionRootValidationRejection),
+}
+
+/// Why an ordered pin cohort could not become private transaction scratch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetPinnedTermBatchRejection {
+    /// One pin failed exact owner requalification.
+    Pin {
+        /// Pin ordinal in caller order.
+        index: usize,
+        /// Exact requalification rejection.
+        rejection: RegionSetPinnedTermRejection,
+    },
+    /// The complete inventory iterator disagreed with its sealed count.
+    CompleteRootCountMismatch {
+        /// Count sealed by the complete inventory owner.
+        expected: usize,
+        /// Number of roots produced by the iterator.
+        observed: usize,
+    },
+    /// Exact combined scratch could not be allocated.
+    Allocation,
+}
+
 impl RegionSetTermRef<'_> {
+    /// Capture this value for one later terminal build in the same call.
+    ///
+    /// The returned pin is opaque and move-only. Rejoining it validates the
+    /// exact term domain, owner generation, scope epoch, and captured root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection only if the borrowed owner marker is
+    /// unexpectedly unavailable.
+    pub fn pin(&self) -> Result<RegionSetPinnedTerm, RegionSetTermProjectionRejection> {
+        let stamp = self
+            .owner
+            .publication_marker()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .pin_receipt();
+        Ok(RegionSetPinnedTerm {
+            stamp,
+            word: self.word,
+            _thread_bound: PhantomData,
+        })
+    }
+
     /// Project a signed small integer.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
     #[must_use]
     pub fn as_small(&self) -> Option<i64> {
         match self
@@ -1992,10 +2267,84 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    /// Project canonical atom identity without exposing its registry index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an atom immediate names no
+    /// canonical registry entry.
+    pub fn as_atom(&self) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        let Some(index) = self.atom_registry_index() else {
+            return Ok(None);
+        };
+        crate::atom_registry::resolve(index)
+            .map(|entry| Some(entry.atom_index().atom().clone()))
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Project one finite number into host-owned scalar vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a resident numeric descriptor is
+    /// malformed or its owned projection cannot be allocated.
+    pub fn as_number(&self) -> Result<Option<RegionSetNumber>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(Some(RegionSetNumber::Small(value)));
+        }
+        let Some(descriptor) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        match descriptor {
+            ResidentDescriptorView::BigInt(value) => {
+                let digit_count = value
+                    .limbs
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let mut digits = Vec::new();
+                digits
+                    .try_reserve_exact(digit_count)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                for limb in value.limbs.iter().copied() {
+                    digits.push(limb as u32);
+                    digits.push((limb >> 32) as u32);
+                }
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                let sign = match value.sign {
+                    ResidentBigIntSign::Positive => NumBigIntSign::Plus,
+                    ResidentBigIntSign::Negative => NumBigIntSign::Minus,
+                };
+                Ok(Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
+                    sign, &digits,
+                ))))
+            }
+            ResidentDescriptorView::Float(value) => {
+                Ok(Some(RegionSetNumber::Float(f64::from_bits(value.bits))))
+            }
+            ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::MagicRef(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
     /// Project the process-wide atom registry index encoded by an immediate.
     ///
     /// The index is not canonical atom identity. The caller must join it to
     /// its exact atom-table context before using atom equality or ordering.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
     #[must_use]
     pub fn atom_registry_index(&self) -> Option<u32> {
         match self
@@ -2009,6 +2358,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Whether this term is the empty list immediate.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
     #[must_use]
     pub fn is_nil(&self) -> bool {
         matches!(
@@ -2019,7 +2373,99 @@ impl RegionSetTermRef<'_> {
         )
     }
 
+    /// Compare one resident source with a validator-admitted `select_val` case.
+    ///
+    /// OTP admits homogeneous integer, float, or atom case tables. This narrow
+    /// comparison reads only immediate fields or one checked resident numeric
+    /// descriptor. It allocates no semantic traversal workspace. Integer and
+    /// atom equality is exact, while finite floats preserve OTP's exact signed
+    /// zero distinction.
+    ///
+    /// `Ok(None)` means the proposed case is outside the validator-admitted
+    /// scalar families. A source outside the case's family is an ordinary
+    /// `Ok(Some(false))` miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident descriptor is
+    /// malformed for its exact owner.
+    pub fn select_val_exact_scalar_equal(
+        &self,
+        case: &RegionSetTermRef<'_>,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        let source = self.select_val_scalar()?;
+        let case = case.select_val_scalar()?;
+        let equal = match case {
+            ResidentSelectValScalar::Small(case) => match source {
+                ResidentSelectValScalar::Small(source) => source == case,
+                ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::BigInt(case) => match source {
+                ResidentSelectValScalar::BigInt(source) => {
+                    source.sign == case.sign && source.limbs == case.limbs
+                }
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Float(case) => match source {
+                ResidentSelectValScalar::Float(source) => source == case,
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Atom(case) => match source {
+                ResidentSelectValScalar::Atom(source) => source == case,
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Other => return Ok(None),
+        };
+        Ok(Some(equal))
+    }
+
+    fn select_val_scalar(
+        &self,
+    ) -> Result<ResidentSelectValScalar<'_>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(ResidentSelectValScalar::Small(value));
+        }
+        if let Some(index) = self.atom_registry_index() {
+            return Ok(ResidentSelectValScalar::Atom(index));
+        }
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::BigInt(value)) => ResidentSelectValScalar::BigInt(value),
+            Some(ResidentDescriptorView::Float(value)) => {
+                ResidentSelectValScalar::Float(value.bits)
+            }
+            Some(
+                ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => ResidentSelectValScalar::Other,
+        })
+    }
+
     /// Compare two lexical resident roots with BEAM `=:=` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
     pub fn exact_equal(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -2028,6 +2474,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare two lexical resident roots with BEAM `==` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
     pub fn equivalent_equal(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -2035,8 +2486,80 @@ impl RegionSetTermRef<'_> {
         self.semantic_equal(other, SemanticEquality::Equivalent)
     }
 
+    /// Compare two resident values under the BEAM total-term order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
+    pub fn total_cmp(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|budget| {
+            Ok((
+                LiveRegionSemanticSource::new(self.owner, self.word, budget)?,
+                LiveRegionSemanticSource::new(other.owner, other.word, budget)?,
+            ))
+        })
+        .map_err(map_live_semantic_rejection)?;
+        semantic_compare_prepared_operation(&operation)
+            .map(|(order, _)| order)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Copy one whole-byte resident binary into host-owned bytes.
+    ///
+    /// Bitstrings and every non-binary family return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when storage is malformed, byte extent
+    /// conversion overflows, or the output buffer cannot be allocated.
+    pub fn as_binary_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|budget| {
+            LiveRegionSemanticSource::new(self.owner, self.word, budget)
+        })
+        .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = operation
+            .prepared()
+            .root_value()
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(None);
+        }
+        let byte_len = usize::try_from(binary.bit_len() / 8)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(byte_len)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        for index in 0..byte_len {
+            let start = u64::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(8))
+                .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+            let (chunk, width) = binary
+                .chunk_bits(start)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if width < 8 {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            bytes.push((chunk >> 56) as u8);
+        }
+        Ok(Some(bytes))
+    }
+
     /// Hash this lexical root under the same exact law used by resident
     /// equality buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is malformed or
+    /// the bounded semantic workspace cannot be prepared.
     pub fn exact_hash(&self) -> Result<u64, RegionSetTermProjectionRejection> {
         self.exact_hash_with_limit(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }
@@ -2087,6 +2610,11 @@ impl RegionSetTermRef<'_> {
     /// Project the arity of one direct tuple.
     ///
     /// Returns `Ok(None)` for every other term family.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the root or tuple descriptor is
+    /// malformed for this exact owner.
     pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         let Some((_, _, _, arity)) = self.direct_tuple()? else {
             return Ok(None);
@@ -2098,6 +2626,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// Returns `Ok(None)` for every other term family. The child view cannot
     /// escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed tuple storage or an index
+    /// outside the tuple's exact arity.
     pub fn with_tuple_element<R>(
         &self,
         index: usize,
@@ -2126,6 +2659,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// Returns `Ok(None)` for every other term family. Both child views share
     /// this exact owner borrow and cannot escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the cons root or either child word
+    /// is malformed for this exact owner.
     pub fn with_cons<R>(
         &self,
         read: impl for<'child> FnOnce(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> R,
@@ -2176,6 +2714,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// Payload-bearing MagicRef and every other family return `Ok(None)`.
     /// The identity cannot escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the external reference or its
+    /// owner-joined descriptor is malformed.
     pub fn with_ordinary_ref<R>(
         &self,
         read: impl for<'identity> FnOnce(&'identity Ref) -> R,
@@ -2215,6 +2758,33 @@ impl RegionSetTermRef<'_> {
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => Ok(None),
         }
+    }
+
+    fn external_descriptor(
+        &self,
+    ) -> Result<Option<ResidentDescriptorView<'_>>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference(one_based_slot)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        self.owner
+            .project_descriptor(qualified)
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }
 
     fn tuple_element_word(
@@ -2348,6 +2918,11 @@ impl<'build> TermBuilder<'build> {
     /// The opaque handle names only the exact continuation-local cohort. The
     /// scheduler maps it to the complete inventory before heap mutation; no
     /// global ordinal or execution word is exposed here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the handle is outside this local cohort
+    /// or the semantic-plan value table cannot grow.
     pub fn existing(
         &mut self,
         root: TermBuildRoot<'build>,
@@ -2359,6 +2934,11 @@ impl<'build> TermBuilder<'build> {
     }
 
     /// Stage one signed small immediate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when `value` is outside the signed i61 range
+    /// or the semantic-plan value table cannot grow.
     pub fn small(&mut self, value: i64) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         ExecutionWord::small(value).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         self.push_value(TermBuildValue::Small(value))
@@ -2368,13 +2948,113 @@ impl<'build> TermBuilder<'build> {
     ///
     /// The scheduler resolves this identity through the exact destination atom
     /// authority before it permits heap or root mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the semantic-plan value table cannot
+    /// grow.
     pub fn atom(&mut self, atom: Atom) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.push_value(TermBuildValue::Atom(atom))
     }
 
     /// Stage canonical nil.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the semantic-plan value table cannot
+    /// grow.
     pub fn nil(&mut self) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.push_value(TermBuildValue::Nil)
+    }
+
+    /// Stage one canonical ordinary reference identity.
+    ///
+    /// The identity keeps its canonical `erly-symbols` value and either its
+    /// exact VM domain or external node-incarnation lease. A local identity is
+    /// qualified against the destination VM before candidate allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node or value storage cannot be
+    /// allocated. A foreign local identity rejects later at destination
+    /// installation without mutating the owner or its complete root cohort.
+    pub fn reference(
+        &mut self,
+        identity: Ref,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Ref { identity });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage one canonical port identity.
+    ///
+    /// The identity keeps its canonical `erly-symbols` value and either its
+    /// exact VM domain or external node-incarnation lease. A local identity is
+    /// qualified against the destination VM before candidate allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node or value storage cannot be
+    /// allocated. A foreign local identity rejects later at destination
+    /// installation without mutating the owner or its complete root cohort.
+    pub fn port(
+        &mut self,
+        identity: Port,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Port { identity });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage one DREAM-native resource identity.
+    ///
+    /// The resident descriptor retains the supplied `ResourceRef` allocation
+    /// identity. Build, relocation, rollback, and retirement never invoke the
+    /// explicit close operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node or value storage cannot be
+    /// allocated.
+    pub fn resource(
+        &mut self,
+        resource: ResourceRef,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Resource {
+            descriptor: Some(ContainedResourceDescriptor::new(resource)),
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage one typed process identity in the resident PID descriptor family.
+    ///
+    /// External identities retain their exact node-incarnation lease. A local
+    /// identity is qualified against the destination VM before candidate
+    /// allocation begins.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node or value storage cannot be
+    /// allocated. A foreign local identity rejects later at destination
+    /// installation without mutating the owner or its complete root cohort.
+    pub fn pid(&mut self, identity: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Pid { identity });
+        self.push_value(TermBuildValue::Node(node))
     }
 
     /// Stage one whole-byte binary from a move-only host payload.
@@ -2382,6 +3062,11 @@ impl<'build> TermBuilder<'build> {
     /// The payload is consumed into the semantic plan. Values through the B5
     /// 512-bit inline limit become direct inline windows. Larger values retain
     /// one exact young-generation binary lease in the same atomic install.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the binary exceeds the system bit limit,
+    /// accounting overflows, or exact plan storage cannot be allocated.
     pub fn binary(
         &mut self,
         bytes: OwnedBinaryBytes,
@@ -2402,6 +3087,11 @@ impl<'build> TermBuilder<'build> {
     /// the B5 512-bit inline limit become direct bit-binary windows. Larger
     /// values retain one exact young-generation binary lease in the same
     /// atomic install.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the bitstring exceeds the system limit,
+    /// accounting overflows, or exact plan storage cannot be allocated.
     pub fn bitstring(
         &mut self,
         payload: OwnedBitstringBytes,
@@ -2455,6 +3145,11 @@ impl<'build> TermBuilder<'build> {
     /// descriptor storage is retained. A boxed value owns one normalized
     /// least-significant-limb-first magnitude and is published only by the
     /// surrounding atomic RegionSet transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when normalized limb counts overflow or exact
+    /// plan storage cannot be allocated.
     pub fn bigint(
         &mut self,
         value: NumBigInt,
@@ -2491,7 +3186,85 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage one exact signed machine integer.
+    ///
+    /// Values in the canonical i61 execution-word range stay inline. Every
+    /// other value, including [`i64::MIN`], becomes one normalized resident
+    /// bigint descriptor without narrowing or sign reconstruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node, magnitude, or value storage
+    /// cannot be allocated.
+    pub fn signed_integer(
+        &mut self,
+        value: i64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if ExecutionWord::small(value).is_ok() {
+            return self.small(value);
+        }
+        let sign = if value.is_negative() {
+            ResidentBigIntSign::Negative
+        } else {
+            ResidentBigIntSign::Positive
+        };
+        self.stage_scalar_bigint(sign, value.unsigned_abs())
+    }
+
+    /// Stage one exact unsigned machine integer.
+    ///
+    /// Values in the nonnegative i61 execution-word range stay inline. Larger
+    /// values, including [`u64::MAX`], become one normalized positive resident
+    /// bigint descriptor without narrowing through `i64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node, magnitude, or value storage
+    /// cannot be allocated.
+    pub fn unsigned_integer(
+        &mut self,
+        value: u64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if let Ok(value) = i64::try_from(value)
+            && ExecutionWord::small(value).is_ok()
+        {
+            return self.small(value);
+        }
+        self.stage_scalar_bigint(ResidentBigIntSign::Positive, value)
+    }
+
+    fn stage_scalar_bigint(
+        &mut self,
+        sign: ResidentBigIntSign,
+        magnitude: u64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if magnitude == 0 {
+            return self.small(0);
+        }
+        let mut limbs = Vec::new();
+        limbs
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&limbs, 1) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        limbs.push(magnitude);
+        let limbs =
+            finish_exact_box(limbs, 1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::BigInt { sign, limbs });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one cons whose children were minted by this builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when either child belongs to another builder
+    /// or exact node and value storage cannot be allocated.
     pub fn cons(
         &mut self,
         head: BuiltTerm<'build>,
@@ -2508,6 +3281,11 @@ impl<'build> TermBuilder<'build> {
     }
 
     /// Stage one tuple whose fields were minted by this builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when a field belongs to another builder,
+    /// tuple geometry overflows, or exact plan storage cannot be allocated.
     pub fn tuple(
         &mut self,
         fields: &[BuiltTerm<'build>],
@@ -2532,7 +3310,38 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage one canonical singleton map whose key and value were minted by
+    /// this builder.
+    ///
+    /// A one-pair map has no ordering or duplicate-key ambiguity. It is the
+    /// narrow general map constructor needed by EEP-54 `error_info` metadata
+    /// and remains part of the enclosing atomic RegionSet transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when either child belongs to another builder
+    /// or exact node and value storage cannot be allocated.
+    pub fn singleton_map(
+        &mut self,
+        key: BuiltTerm<'build>,
+        value: BuiltTerm<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let key = self.validate_value(key)?;
+        let value = self.validate_value(value)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::SingletonMap { key, value });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Select the sole result installed by this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the value belongs to another builder or
+    /// a result was already selected.
     pub fn select_result(
         &mut self,
         value: BuiltTerm<'build>,
@@ -2595,10 +3404,19 @@ impl<'build> TermBuilder<'build> {
                         visit(field)?;
                     }
                 }
-                TermBuildNode::BigInt { .. } | TermBuildNode::Binary { .. } => {}
+                TermBuildNode::SingletonMap { key, value } => {
+                    visit(*key)?;
+                    visit(*value)?;
+                }
+                TermBuildNode::Ref { .. }
+                | TermBuildNode::Port { .. }
+                | TermBuildNode::Resource { .. }
+                | TermBuildNode::Pid { .. }
+                | TermBuildNode::BigInt { .. }
+                | TermBuildNode::Binary { .. } => {}
             }
         }
-        if marks.iter().any(|mark| *mark == 0) {
+        if marks.contains(&0) {
             return Err(RegionSetTermBuildRejection::UnreachableNode);
         }
 
@@ -2637,7 +3455,26 @@ impl<'build> TermBuilder<'build> {
                         )
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
+                TermBuildNode::Ref { .. }
+                | TermBuildNode::Port { .. }
+                | TermBuildNode::Resource { .. }
+                | TermBuildNode::Pid { .. } => {
+                    placements.push(TermBuildNodePlacement::Cold {
+                        ordinal: cold_descriptors,
+                    });
+                    cold_descriptors = cold_descriptors
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                }
                 TermBuildNode::BigInt { .. } => {
+                    placements.push(TermBuildNodePlacement::Cold {
+                        ordinal: cold_descriptors,
+                    });
+                    cold_descriptors = cold_descriptors
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                }
+                TermBuildNode::SingletonMap { .. } => {
                     placements.push(TermBuildNodePlacement::Cold {
                         ordinal: cold_descriptors,
                     });
@@ -2697,7 +3534,12 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?,
                 ),
+                TermBuildNode::Ref { .. }
+                | TermBuildNode::Port { .. }
+                | TermBuildNode::Resource { .. }
+                | TermBuildNode::Pid { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
+                TermBuildNode::SingletonMap { .. } => continue,
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
                         .as_ref()
@@ -2738,6 +3580,11 @@ impl PreparedTermBuildPlan {
     /// The higher-ranked brand prevents the builder, its root handles, and its
     /// built-value handles from escaping. No destination owner is borrowed and
     /// no atom is admitted while the callback runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the callback's build rejection or a final reachability,
+    /// capacity, geometry, or result-selection rejection from plan sealing.
     pub fn build(
         local_root_count: usize,
         build: impl for<'build> FnOnce(
@@ -2761,15 +3608,191 @@ impl PreparedTermBuildPlan {
     /// Every canonical atom and local-root mapping is resolved before the
     /// returned value can enter RegionSet mutation. The plan itself carries no
     /// destination word or atom index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a preparation rejection for root-map arity or ordinal errors,
+    /// atom resolution or identity mismatch, invalid immediates, or allocation
+    /// and counter overflow.
     pub fn prepare_same_vm_process_term_build<ResolveError>(
         self,
-        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
         root_map: TermBuildRootMap,
     ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
-        if self.local_root_count != root_map.complete_inventory_ordinals.len() {
+        self.prepare_with_root_binding(
+            resolve_atom,
+            PreparedTermBuildRootBinding::ExistingScratch(root_map.complete_inventory_ordinals),
+        )
+    }
+
+    /// Resolve this semantic plan against a private transient-pin suffix.
+    ///
+    /// The complete process inventory remains the prefix of the transaction's
+    /// combined scratch. Local builder roots name only the following pin
+    /// suffix, so preparing this plan does not widen the published inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a preparation rejection for local-root arity, combined-count
+    /// overflow, exact ordinal-scratch allocation, atom resolution or identity
+    /// mismatch, or invalid immediates.
+    pub fn prepare_same_vm_process_term_build_with_transient_pins<ResolveError>(
+        self,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        complete_root_count: usize,
+        transient_pin_count: usize,
+    ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
+        let combined_root_count = complete_root_count
+            .checked_add(transient_pin_count)
+            .ok_or(TermBuildPlanPreparationRejection::Allocation)?;
+        let mut pin_ordinals = Vec::new();
+        pin_ordinals
+            .try_reserve_exact(transient_pin_count)
+            .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
+        if !has_exact_capacity(&pin_ordinals, transient_pin_count) {
+            return Err(TermBuildPlanPreparationRejection::Allocation);
+        }
+        pin_ordinals.extend(complete_root_count..combined_root_count);
+        let pin_ordinals = finish_exact_box(pin_ordinals, transient_pin_count)
+            .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
+        self.prepare_with_root_binding(
+            resolve_atom,
+            PreparedTermBuildRootBinding::ExistingScratch(pin_ordinals),
+        )
+    }
+
+    /// Join zero, one, or two activated literal roles to one enclosing build.
+    ///
+    /// Builder roots name the supplied roles in order. They never name the
+    /// process root inventory, and the returned purpose type can only enter
+    /// the fused module-literal RegionSet transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed arity, literal qualification, atom resolution, plan,
+    /// capacity, or allocation rejection before destination mutation.
+    pub fn prepare_same_vm_module_literal_term_build<ResolveError>(
+        self,
+        literals: Vec<ActivatedModuleLiteralValue>,
+        lease: &SchedulerTermLease,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<
+        PreparedModuleLiteralTermBuild,
+        ModuleLiteralTermBuildPreparationRejection<ResolveError>,
+    > {
+        const MAXIMUM_LITERAL_ROLES: usize = 2;
+
+        let literal_count = literals.len();
+        if literal_count > MAXIMUM_LITERAL_ROLES {
+            return Err(
+                ModuleLiteralTermBuildPreparationRejection::LiteralRoleArity {
+                    maximum: MAXIMUM_LITERAL_ROLES,
+                    observed: literal_count,
+                },
+            );
+        }
+        let (roles, shared): (
+            Box<[PreparedModuleLiteralValueBatchRole]>,
+            Box<[PreparedSharedModuleLiteralImport]>,
+        ) = if literals.is_empty() {
+            (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
+        } else {
+            let prepared =
+                ActivatedModuleLiteralValue::prepare_same_vm_process_module_literal_batch_import(
+                    literals, lease,
+                )
+                .map_err(ModuleLiteralTermBuildPreparationRejection::Literal)?;
+            prepared.into_module_literal_batch_parts()
+        };
+        let roles = prepare_module_literal_term_build_roles(roles).map_err(|_| {
+            ModuleLiteralTermBuildPreparationRejection::Plan(
+                TermBuildPlanPreparationRejection::Allocation,
+            )
+        })?;
+        let shared = prepare_module_literal_term_build_sources(shared).map_err(|_| {
+            ModuleLiteralTermBuildPreparationRejection::Plan(
+                TermBuildPlanPreparationRejection::Allocation,
+            )
+        })?;
+        let plan = self
+            .prepare_with_root_binding(
+                resolve_atom,
+                PreparedTermBuildRootBinding::ImportedRoles(literal_count),
+            )
+            .map_err(ModuleLiteralTermBuildPreparationRejection::Plan)?;
+        Ok(PreparedModuleLiteralTermBuild {
+            imported: PreparedImportedTermBuild {
+                roles,
+                shared,
+                plan,
+            },
+        })
+    }
+
+    /// Join an ordered OwnedTerm cohort to one enclosing destination build.
+    ///
+    /// Builder roots name the supplied roles in order. Portable roles remain
+    /// inline, while compound roles sharing one immutable backing retain one
+    /// import source. No role can escape independently of the selected result.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed owned-value, atom-resolution, plan, capacity, or exact
+    /// storage rejection before destination mutation.
+    pub fn prepare_same_vm_owned_term_term_build<Resolve, ResolveError>(
+        self,
+        owned: Vec<OwnedTerm>,
+        mut resolve_atom: Resolve,
+    ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
+    where
+        Resolve: TermBuildAtomResolver<Error = ResolveError>
+            + OwnedTermCohortAtomResolver<Error = ResolveError>,
+    {
+        let role_count = owned.len();
+        let (roles, shared) = if owned.is_empty() {
+            (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
+        } else {
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, |atom| {
+                OwnedTermCohortAtomResolver::resolve(&mut resolve_atom, atom)
+            })
+            .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
+            let (roles, shared) = prepared.into_import_parts();
+            let roles = prepare_owned_term_build_roles(roles).map_err(|_| {
+                OwnedTermTermBuildPreparationRejection::OwnedTerm(
+                    OwnedTermImportBatchPreparationRejection::Storage,
+                )
+            })?;
+            let shared = prepare_owned_term_build_sources(shared).map_err(|_| {
+                OwnedTermTermBuildPreparationRejection::OwnedTerm(
+                    OwnedTermImportBatchPreparationRejection::Storage,
+                )
+            })?;
+            (roles, shared)
+        };
+        let plan = self
+            .prepare_with_root_binding(
+                resolve_atom,
+                PreparedTermBuildRootBinding::ImportedRoles(role_count),
+            )
+            .map_err(OwnedTermTermBuildPreparationRejection::Plan)?;
+        Ok(PreparedOwnedTermTermBuild {
+            imported: PreparedImportedTermBuild {
+                roles,
+                shared,
+                plan,
+            },
+        })
+    }
+
+    fn prepare_with_root_binding<ResolveError>(
+        self,
+        mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
+        if self.local_root_count != root_binding.len() {
             return Err(TermBuildPlanPreparationRejection::RootMapArity {
                 expected: self.local_root_count,
-                observed: root_map.complete_inventory_ordinals.len(),
+                observed: root_binding.len(),
             });
         }
 
@@ -2783,17 +3806,12 @@ impl PreparedTermBuildPlan {
         }
         for value in self.values {
             let value = match value {
-                TermBuildValue::ExistingRoot(local) => {
-                    let complete = root_map
-                        .complete_inventory_ordinals
-                        .get(local)
-                        .copied()
-                        .ok_or(TermBuildPlanPreparationRejection::RootMapArity {
-                            expected: self.local_root_count,
-                            observed: root_map.complete_inventory_ordinals.len(),
-                        })?;
-                    PreparedTermBuildValue::ExistingRoot(complete)
-                }
+                TermBuildValue::ExistingRoot(local) => root_binding.resolve(local).ok_or(
+                    TermBuildPlanPreparationRejection::RootMapArity {
+                        expected: self.local_root_count,
+                        observed: root_binding.len(),
+                    },
+                )?,
                 TermBuildValue::Small(value) => {
                     let word = ExecutionWord::small(value)
                         .map_err(TermBuildPlanPreparationRejection::ImmediateWord)?;
@@ -2832,6 +3850,123 @@ impl PreparedTermBuildPlan {
             _thread_bound: PhantomData,
         })
     }
+}
+
+enum PreparedTermBuildRootBinding {
+    ExistingScratch(Box<[usize]>),
+    ImportedRoles(usize),
+}
+
+impl PreparedTermBuildRootBinding {
+    fn len(&self) -> usize {
+        match self {
+            Self::ExistingScratch(ordinals) => ordinals.len(),
+            Self::ImportedRoles(count) => *count,
+        }
+    }
+
+    fn resolve(&self, local: usize) -> Option<PreparedTermBuildValue> {
+        match self {
+            Self::ExistingScratch(ordinals) => ordinals
+                .get(local)
+                .copied()
+                .map(PreparedTermBuildValue::ExistingRoot),
+            Self::ImportedRoles(count) if local < *count => {
+                Some(PreparedTermBuildValue::ImportedRole(local))
+            }
+            Self::ImportedRoles(_) => None,
+        }
+    }
+}
+
+impl PreparedModuleLiteralTermBuild {
+    fn into_imported(self) -> PreparedImportedTermBuild {
+        self.imported
+    }
+}
+
+impl PreparedOwnedTermTermBuild {
+    fn into_imported(self) -> PreparedImportedTermBuild {
+        self.imported
+    }
+}
+
+fn prepare_module_literal_term_build_roles(
+    roles: Box<[PreparedModuleLiteralValueBatchRole]>,
+) -> Result<Box<[PreparedImportedTermBuildRole]>, ()> {
+    let role_count = roles.len();
+    let mut imported = Vec::new();
+    imported.try_reserve_exact(role_count).map_err(|_| ())?;
+    if !has_exact_capacity(&imported, role_count) {
+        return Err(());
+    }
+    imported.extend(roles.into_vec().into_iter().map(|role| match role {
+        PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Small(value)) => {
+            PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Small(value))
+        }
+        PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Atom(atom)) => {
+            PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Atom(atom))
+        }
+        PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Nil) => {
+            PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil)
+        }
+        PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } => {
+            PreparedImportedTermBuildRole::SharedRoot { source, root }
+        }
+    }));
+    finish_exact_box(imported, role_count).map_err(|_| ())
+}
+
+fn prepare_owned_term_build_roles(
+    roles: Box<[PreparedOwnedTermImportRole]>,
+) -> Result<Box<[PreparedImportedTermBuildRole]>, ()> {
+    let role_count = roles.len();
+    let mut imported = Vec::new();
+    imported.try_reserve_exact(role_count).map_err(|_| ())?;
+    if !has_exact_capacity(&imported, role_count) {
+        return Err(());
+    }
+    imported.extend(roles.into_vec().into_iter().map(|role| match role {
+        PreparedOwnedTermImportRole::Inline(inline) => {
+            PreparedImportedTermBuildRole::Inline(inline)
+        }
+        PreparedOwnedTermImportRole::SharedRoot { source, root } => {
+            PreparedImportedTermBuildRole::SharedRoot { source, root }
+        }
+    }));
+    finish_exact_box(imported, role_count).map_err(|_| ())
+}
+
+fn prepare_module_literal_term_build_sources(
+    shared: Box<[PreparedSharedModuleLiteralImport]>,
+) -> Result<Box<[PreparedImportedTermBuildSource]>, ()> {
+    prepare_imported_term_build_sources(
+        shared.into_vec(),
+        PreparedImportedTermBuildSource::ModuleLiteral,
+    )
+}
+
+fn prepare_owned_term_build_sources(
+    shared: Box<[PreparedSharedOwnedTermImport]>,
+) -> Result<Box<[PreparedImportedTermBuildSource]>, ()> {
+    prepare_imported_term_build_sources(
+        shared.into_vec(),
+        PreparedImportedTermBuildSource::OwnedTerm,
+    )
+}
+
+fn prepare_imported_term_build_sources<Source>(
+    shared: Vec<Source>,
+    wrap: impl FnMut(Source) -> PreparedImportedTermBuildSource,
+) -> Result<Box<[PreparedImportedTermBuildSource]>, ()> {
+    let source_count = shared.len();
+    let mut imported = Vec::new();
+    imported.try_reserve_exact(source_count).map_err(|_| ())?;
+    if !has_exact_capacity(&imported, source_count) {
+        return Err(());
+    }
+    imported.extend(shared.into_iter().map(wrap));
+    finish_exact_box(imported, source_count).map_err(|_| ())
 }
 
 /// Typed prepublication rejection from one Fragment root-batch import.
@@ -3038,7 +4173,6 @@ pub struct RegionSetDetachedSelectedReply {
 impl RegionSetDetachedSelectedReply {
     /// Consume the matched identity, selected value, and optional Fragment
     /// detach report. Inline-only cohorts have no Fragment report.
-    #[must_use]
     pub fn into_parts(self) -> (Ref, DetachedTerm, Option<RegionSetFragmentDetachReport>) {
         (self.reply_as, self.detached, self.report)
     }
@@ -3071,6 +4205,11 @@ impl RegionSetDetachedMessageCommit {
     /// The source-scoped classifier already validated every Fragment role,
     /// so the compound arm is infallible. Consuming an inline body retires the
     /// optional payload and label Fragment immediately.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal message classifier retained a compound body
+    /// without its sealed Fragment or recorded an unresolvable typed root.
     #[must_use]
     pub fn into_selected_reply(self) -> Option<RegionSetDetachedSelectedReply> {
         let Self {
@@ -3299,7 +4438,13 @@ struct MultiFragmentHeapCopyFailure {
 }
 
 enum MultiFragmentOutputPlan {
-    ExportSelectedRoots { expected: usize },
+    ExportSelectedRoots {
+        expected: usize,
+    },
+    ImportedTermBuild {
+        roles: Box<[PreparedImportedTermBuildRole]>,
+        plan: PreparedTermBuild,
+    },
     PersistentMapSnapshot(PersistentMapSnapshotBuildPlan),
 }
 
@@ -5871,6 +7016,19 @@ impl RegionSetOwner {
         ExecutionWord::nil()
     }
 
+    /// Mint the interpreter-private non-value sentinel under this exact
+    /// process owner.
+    ///
+    /// The sentinel is lawful only in interpreter control slots such as X0
+    /// during catch transfer. It is never a BEAM value and term projection
+    /// continues to reject it.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn non_value_word(&self) -> ExecutionWord {
+        let _ = self;
+        ExecutionWord::non_value()
+    }
+
     /// Mint one signed small integer under this exact process owner.
     ///
     /// # Errors
@@ -6146,6 +7304,10 @@ impl RegionSetOwner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::unnecessary_fold,
+        reason = "every source must retire even after an earlier retirement incident"
+    )]
     fn install_persistent_map_snapshot_step_inner<ResolveError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -6865,6 +8027,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::unnecessary_fold,
+        reason = "every prepared source must retire before transaction rejection returns"
+    )]
     fn install_prepared_same_vm_module_literal_batch_inner(
         &mut self,
         lease: &SchedulerTermLease,
@@ -7121,6 +8287,310 @@ impl RegionSetOwner {
         }
     }
 
+    /// Import activated literal roles and construct their enclosing result in
+    /// one stopped RegionSet replacement.
+    ///
+    /// The prepared builder's local roots name the ordered literal roles.
+    /// Neither those roots nor any intermediate imported value is published
+    /// independently of the enclosing result.
+    #[doc(hidden)]
+    pub fn install_prepared_same_vm_module_literal_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedModuleLiteralTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<RegionSetModuleLiteralTermBuildCommit, RegionSetFragmentInstallFailure> {
+        let commit = self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+        )?;
+        Ok(RegionSetModuleLiteralTermBuildCommit {
+            rewritten_existing_roots: commit.rewritten_existing_roots,
+            exported_root: commit.exported_root,
+            report: commit.report,
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    #[cfg(test)]
+    fn install_prepared_same_vm_module_literal_term_build_with_fault(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedModuleLiteralTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        fault: OwnedTermImportBatchFaultPoint,
+    ) -> Result<RegionSetModuleLiteralTermBuildCommit, RegionSetFragmentInstallFailure> {
+        let commit = self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::selected(fault),
+        )?;
+        Ok(RegionSetModuleLiteralTermBuildCommit {
+            rewritten_existing_roots: commit.rewritten_existing_roots,
+            exported_root: commit.exported_root,
+            report: commit.report,
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    /// Import OwnedTerm roles and construct their enclosing result in one
+    /// stopped RegionSet replacement.
+    ///
+    /// The prepared builder's local roots name the ordered owned roles. No
+    /// imported role is published independently of the enclosing result.
+    #[doc(hidden)]
+    pub fn install_prepared_same_vm_owned_term_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<RegionSetOwnedTermTermBuildCommit, RegionSetFragmentInstallFailure> {
+        let commit = self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+        )?;
+        Ok(RegionSetOwnedTermTermBuildCommit {
+            rewritten_existing_roots: commit.rewritten_existing_roots,
+            exported_root: commit.exported_root,
+            report: commit.report,
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    #[cfg(test)]
+    fn install_prepared_same_vm_owned_term_term_build_with_fault(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        fault: OwnedTermImportBatchFaultPoint,
+    ) -> Result<RegionSetOwnedTermTermBuildCommit, RegionSetFragmentInstallFailure> {
+        let commit = self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::selected(fault),
+        )?;
+        Ok(RegionSetOwnedTermTermBuildCommit {
+            rewritten_existing_roots: commit.rewritten_existing_roots,
+            exported_root: commit.exported_root,
+            report: commit.report,
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    #[allow(
+        clippy::unnecessary_fold,
+        reason = "every imported source must retire before a rejected fused transaction returns"
+    )]
+    fn install_prepared_imported_term_build_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedImportedTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        fn reject_sources(
+            sources: Box<[PreparedImportedTermBuildSource]>,
+            rejection: FragmentHeapCopyRejection,
+        ) -> RegionSetFragmentInstallFailure {
+            let retirement_incident = sources
+                .into_vec()
+                .into_iter()
+                .fold(false, |incident, source| {
+                    source.retire_contained() || incident
+                });
+            RegionSetFragmentInstallFailure {
+                rejection: map_fragment_install_rejection(rejection),
+                retirement_incident,
+            }
+        }
+
+        let PreparedImportedTermBuild {
+            roles,
+            shared,
+            plan,
+        } = prepared;
+        let constructed_objects = plan.nodes.len();
+        let constructed_words = plan.direct_words;
+        let mut shared = Some(shared);
+        let selected_root_count = shared
+            .as_ref()
+            .expect("prepared sources remain live")
+            .iter()
+            .try_fold(0usize, |total, source| {
+                total.checked_add(source.root_count())
+            })
+            .ok_or_else(|| {
+                reject_sources(
+                    shared.take().expect("prepared sources remain live"),
+                    FragmentHeapCopyRejection::Capacity,
+                )
+            })?;
+        if let Err(rejection) = faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch) {
+            return Err(reject_sources(
+                shared.take().expect("prepared sources remain live"),
+                rejection,
+            ));
+        }
+        let source_count = shared.as_ref().expect("prepared sources remain live").len();
+        if let Err(rejection) =
+            faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch)
+        {
+            return Err(reject_sources(
+                shared.take().expect("prepared sources remain live"),
+                rejection,
+            ));
+        }
+        let mut transits = Vec::<FragmentHeapCopyTransit>::new();
+        if transits.try_reserve_exact(source_count).is_err()
+            || !has_exact_capacity(&transits, source_count)
+        {
+            return Err(reject_sources(
+                shared.take().expect("prepared sources remain live"),
+                FragmentHeapCopyRejection::Allocation,
+            ));
+        }
+        let mut remaining_sources = shared
+            .take()
+            .expect("prepared sources enter transit once")
+            .into_vec()
+            .into_iter();
+        let mut source_ordinal = 0usize;
+        while let Some(source) = remaining_sources.next() {
+            source_ordinal = source_ordinal
+                .checked_add(1)
+                .expect("prepared source count remains bounded");
+            if let Err(rejection) = faults.check(
+                OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(source_ordinal),
+            ) {
+                let current_incident = source.retire_contained();
+                let previous_incident = transits.drain(..).fold(false, |incident, transit| {
+                    transit.retire_contained() || incident
+                });
+                let remaining_incident = remaining_sources.fold(false, |incident, remaining| {
+                    remaining.retire_contained() || incident
+                });
+                return Err(RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(rejection),
+                    retirement_incident: current_incident
+                        || previous_incident
+                        || remaining_incident,
+                });
+            }
+            let (_, binding) = match self.begin_fragment_heap_copy(lease) {
+                Ok(pair) => pair,
+                Err(rejection) => {
+                    let terminal = source.reject_heap_copy_destination(rejection);
+                    let previous_incident = transits.drain(..).fold(false, |incident, transit| {
+                        transit.retire_contained() || incident
+                    });
+                    let remaining_incident =
+                        remaining_sources.fold(false, |incident, remaining| {
+                            let terminal = remaining.reject_heap_copy_destination(rejection);
+                            terminal.retirement_panicked || incident
+                        });
+                    return Err(RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::TermDomain(rejection),
+                        retirement_incident: terminal.retirement_panicked
+                            || previous_incident
+                            || remaining_incident,
+                    });
+                }
+            };
+            transits.push(source.into_import_heap_copy_transit(binding));
+        }
+
+        let identity = match self.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(rejection) => {
+                let retirement_incident = transits.into_iter().fold(false, |incident, transit| {
+                    transit.retire_contained() || incident
+                });
+                return Err(RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::TermDomain(rejection),
+                    retirement_incident,
+                });
+            }
+        };
+        for (index, root) in existing_roots.iter().copied().enumerate() {
+            if let Err(rejection) = self.shallow_validate_root_word(&identity, root) {
+                let retirement_incident = transits.into_iter().fold(false, |incident, transit| {
+                    transit.retire_contained() || incident
+                });
+                return Err(RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::Root { index, rejection },
+                    retirement_incident,
+                });
+            }
+        }
+        let handle = self
+            .handle
+            .take()
+            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
+        let owner = Self {
+            handle: Some(handle),
+        };
+        match owner.install_multi_fragment_copy_with_output(
+            lease,
+            existing_roots,
+            transits,
+            MultiFragmentOutputPlan::ImportedTermBuild { roles, plan },
+            binary_vheap_base,
+            &faults,
+        ) {
+            Ok(mut success) => {
+                self.handle = success.owner.handle.take();
+                let [exported_root] = success.exported_roots.as_ref() else {
+                    unreachable!("one fused imported build publishes one enclosing root")
+                };
+                Ok(RegionSetImportedTermBuildCommit {
+                    rewritten_existing_roots: success.existing_roots,
+                    exported_root: *exported_root,
+                    report: RegionSetFragmentInstallReport {
+                        exported_roots: selected_root_count,
+                        replacement_young_binary_words: success.replacement_young_binary_words,
+                        replacement_old_binary_words: success.replacement_old_binary_words,
+                        imported_young_binary_words: success.imported_binary_vheap.young_words,
+                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                    },
+                    constructed_objects,
+                    constructed_words,
+                    retirement_incident: success.retirement_incident.is_some(),
+                })
+            }
+            Err(mut failure) => {
+                self.handle = failure.owner.handle.take();
+                Err(RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(failure.rejection),
+                    retirement_incident: failure.retirement_incident.is_some(),
+                })
+            }
+        }
+    }
+
     /// Install one prepared ordered owned-term cohort into this same-VM owner.
     ///
     /// Inline words and the complete output scratch are prepared before the
@@ -7261,6 +8731,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::unnecessary_fold,
+        reason = "every prepared source must retire before transaction rejection returns"
+    )]
     fn install_prepared_same_vm_owned_term_import_batch_inner(
         &mut self,
         lease: &SchedulerTermLease,
@@ -7877,6 +9351,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the atomic install boundary keeps its checked root, source, policy, and fault inputs explicit"
+    )]
     fn install_fragment_transit_inner(
         &mut self,
         lease: &SchedulerTermLease,
@@ -8202,8 +9680,9 @@ impl RegionSetOwner {
     }
 
     #[allow(
+        clippy::too_many_arguments,
         clippy::result_large_err,
-        reason = "typed failure returns the exact B5 owner and root cohort without boxing"
+        reason = "the atomic install boundary keeps checked inputs explicit and returns exact owner authority"
     )]
     fn install_fragment_copy_inner(
         mut self,
@@ -8390,8 +9869,9 @@ impl RegionSetOwner {
     }
 
     #[allow(
+        clippy::unnecessary_fold,
         clippy::result_large_err,
-        reason = "the purpose transaction returns the exact stopped owner without boxing"
+        reason = "all sources must retire on rejection and the typed failure returns exact owner authority"
     )]
     fn install_multi_fragment_copy_with_output(
         mut self,
@@ -8711,6 +10191,26 @@ impl RegionSetOwner {
         }))
     }
 
+    /// Observe whether one owner-local control slot holds non-value.
+    ///
+    /// Every other word is validated as a BEAM value in this exact owner.
+    /// This does not turn non-value into a projectable term or make it legal
+    /// in a message, map, tuple, or durable holder.
+    #[doc(hidden)]
+    pub fn is_owner_non_value(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<bool, RegionSetTermRefRejection> {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        if matches!(decoded, DecodedExecutionWord::NonValue) {
+            return Ok(true);
+        }
+        self.validate_owner_term_word(word)?;
+        Ok(false)
+    }
+
     /// Lend two sibling words through one exact immutable owner borrow.
     ///
     /// This is the minimum complete authority for equality and ordering over
@@ -8737,6 +10237,72 @@ impl RegionSetOwner {
                 _thread_bound: PhantomData,
             },
         ))
+    }
+
+    /// Join transaction-local pins after one complete root inventory.
+    ///
+    /// The returned scratch is ordered as the complete inventory prefix
+    /// followed by pins in caller order. It may only enter one prepared term
+    /// build. No pin exposes its captured execution word independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first foreign, stale, or allocation rejection before heap
+    /// mutation.
+    #[doc(hidden)]
+    pub fn combine_complete_roots_and_pins(
+        &self,
+        identity: &RegionRootScanIdentity,
+        complete_root_count: usize,
+        complete_roots: impl Iterator<Item = ExecutionWord>,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<Box<[ExecutionWord]>, RegionSetPinnedTermBatchRejection> {
+        let marker =
+            self.publication_marker()
+                .map_err(|_| RegionSetPinnedTermBatchRejection::Pin {
+                    index: 0,
+                    rejection: RegionSetPinnedTermRejection::StaleRoot(
+                        RegionRootValidationRejection::OwnerStorageMalformed,
+                    ),
+                })?;
+        for (index, pin) in pins.iter().enumerate() {
+            let rejection = if !marker.same_domain(&pin.stamp) {
+                Some(RegionSetPinnedTermRejection::ForeignDomain)
+            } else if marker.generation() != pin.stamp.generation() {
+                Some(RegionSetPinnedTermRejection::OwnerGenerationMismatch)
+            } else if marker.epoch() != pin.stamp.epoch() {
+                Some(RegionSetPinnedTermRejection::ScopeEpochMismatch)
+            } else {
+                self.shallow_validate_root_word(identity, pin.word)
+                    .err()
+                    .map(RegionSetPinnedTermRejection::StaleRoot)
+            };
+            if let Some(rejection) = rejection {
+                return Err(RegionSetPinnedTermBatchRejection::Pin { index, rejection });
+            }
+        }
+        let combined_len = complete_root_count
+            .checked_add(pins.len())
+            .ok_or(RegionSetPinnedTermBatchRejection::Allocation)?;
+        let mut combined = Vec::new();
+        combined
+            .try_reserve_exact(combined_len)
+            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)?;
+        if !has_exact_capacity(&combined, combined_len) {
+            return Err(RegionSetPinnedTermBatchRejection::Allocation);
+        }
+        combined.extend(complete_roots);
+        if combined.len() != complete_root_count {
+            return Err(
+                RegionSetPinnedTermBatchRejection::CompleteRootCountMismatch {
+                    expected: complete_root_count,
+                    observed: combined.len(),
+                },
+            );
+        }
+        combined.extend(pins.into_iter().map(|pin| pin.word));
+        finish_exact_box(combined, combined_len)
+            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
     }
 
     /// Atomically advance one caller-owned list cursor into two resident slots.
@@ -9306,6 +10872,7 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
+        validate_term_build_identities(&source, &plan.nodes)?;
         for index in source.descriptor.young_len..source.descriptor.young_capacity {
             if source
                 .start(DirectSpace::Young, index)
@@ -9352,8 +10919,26 @@ impl RegionSetOwner {
         record_kinds.extend(source.record_kinds());
         for node in &plan.nodes {
             match node {
+                TermBuildNode::Ref { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentRef);
+                }
+                TermBuildNode::Port { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentPort);
+                }
+                TermBuildNode::Resource { descriptor } => {
+                    if descriptor.is_none() {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    }
+                    record_kinds.push(DescriptorRecordKind::ResidentResource);
+                }
+                TermBuildNode::Pid { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentPid);
+                }
                 TermBuildNode::BigInt { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentBigInt);
+                }
+                TermBuildNode::SingletonMap { .. } => {
+                    record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                 }
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
@@ -9434,7 +11019,36 @@ impl RegionSetOwner {
                 ),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::Ref { .. }
+                | TermBuildNode::Port { .. }
+                | TermBuildNode::Resource { .. }
+                | TermBuildNode::Pid { .. }
                 | TermBuildNode::BigInt { .. } => None,
+            });
+        }
+        let mut resource_descriptors = Vec::new();
+        resource_descriptors
+            .try_reserve_exact(node_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&resource_descriptors, node_count) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for node in &mut plan.nodes {
+            resource_descriptors.push(match node {
+                TermBuildNode::Resource { descriptor } => Some(
+                    descriptor
+                        .take()
+                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                ),
+                TermBuildNode::Ref { .. }
+                | TermBuildNode::Port { .. }
+                | TermBuildNode::Pid { .. }
+                | TermBuildNode::Cons { .. }
+                | TermBuildNode::Tuple { .. }
+                | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::BigInt { .. }
+                | TermBuildNode::Binary { .. } => None,
             });
         }
 
@@ -9444,6 +11058,112 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match node {
+                TermBuildNode::Ref { identity } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let destination_index = source
+                        .descriptor
+                        .cold_len
+                        .checked_add(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_plan = write_resident_descriptor_record(
+                        &mut draft,
+                        destination_index,
+                        ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                            identity: identity.clone(),
+                        }),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    initialize_relocated_descriptor_slot(
+                        &mut draft,
+                        destination_index,
+                        DescriptorSlotGeneration::INITIAL,
+                        destination_plan,
+                        &faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
+                TermBuildNode::Port { identity } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let destination_index = source
+                        .descriptor
+                        .cold_len
+                        .checked_add(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_plan = write_resident_descriptor_record(
+                        &mut draft,
+                        destination_index,
+                        ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                            identity: identity.clone(),
+                        }),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    initialize_relocated_descriptor_slot(
+                        &mut draft,
+                        destination_index,
+                        DescriptorSlotGeneration::INITIAL,
+                        destination_plan,
+                        &faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
+                TermBuildNode::Resource { .. } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let destination_index = source
+                        .descriptor
+                        .cold_len
+                        .checked_add(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let descriptor = resource_descriptors
+                        .get_mut(node_index)
+                        .and_then(Option::take)
+                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let destination_plan = write_resident_descriptor_record(
+                        &mut draft,
+                        destination_index,
+                        ResidentDescriptorInput::Resource(descriptor),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    initialize_relocated_descriptor_slot(
+                        &mut draft,
+                        destination_index,
+                        DescriptorSlotGeneration::INITIAL,
+                        destination_plan,
+                        &faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
+                TermBuildNode::Pid { identity } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let destination_index = source
+                        .descriptor
+                        .cold_len
+                        .checked_add(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_plan = write_resident_descriptor_record(
+                        &mut draft,
+                        destination_index,
+                        ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                            identity: identity.clone(),
+                        }),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    initialize_relocated_descriptor_slot(
+                        &mut draft,
+                        destination_index,
+                        DescriptorSlotGeneration::INITIAL,
+                        destination_plan,
+                        &faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
                 TermBuildNode::Cons { head, tail } => {
                     let TermBuildNodePlacement::Direct {
                         offset,
@@ -9464,10 +11184,13 @@ impl RegionSetOwner {
                         let word = resolve_term_build_value(
                             &plan,
                             existing_roots,
+                            &[],
                             value,
                             &source,
                             draft.base(),
                             &destination,
+                            source.descriptor.young_len,
+                            source.descriptor.cold_len,
                             RelocationWordLocation::Direct {
                                 space: DirectSpace::Young,
                                 index: field_index,
@@ -9517,10 +11240,13 @@ impl RegionSetOwner {
                         let word = resolve_term_build_value(
                             &plan,
                             existing_roots,
+                            &[],
                             value,
                             &source,
                             draft.base(),
                             &destination,
+                            source.descriptor.young_len,
+                            source.descriptor.cold_len,
                             RelocationWordLocation::Direct {
                                 space: DirectSpace::Young,
                                 index: field_index,
@@ -9573,6 +11299,26 @@ impl RegionSetOwner {
                         &faults,
                     )
                     .map_err(map_term_build_relocation_rejection)?;
+                }
+                TermBuildNode::SingletonMap { key, value } => {
+                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_singleton_map(
+                        &mut draft,
+                        &source,
+                        &destination,
+                        &plan,
+                        existing_roots,
+                        &[],
+                        *key,
+                        *value,
+                        source.descriptor.young_len,
+                        source.descriptor.cold_len,
+                        ordinal,
+                        &faults,
+                        &mut work,
+                    )?;
                 }
                 TermBuildNode::Binary {
                     kind,
@@ -9727,10 +11473,13 @@ impl RegionSetOwner {
         let exported_root = resolve_term_build_value(
             &plan,
             existing_roots,
+            &[],
             plan.root,
             &source,
             draft.base(),
             &destination,
+            source.descriptor.young_len,
+            source.descriptor.cold_len,
             RelocationWordLocation::Root(existing_roots.len()),
             &mut work,
         )?;
@@ -9785,6 +11534,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the atomic copy plan keeps destination, roots, source, policy, and fault evidence explicit"
+    )]
     fn prepare_fragment_heap_copy(
         &self,
         lease: &SchedulerTermLease,
@@ -10001,6 +11754,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the atomic multi-source plan keeps destination, roots, policy, output, and fault evidence explicit"
+    )]
     fn prepare_multi_fragment_heap_copy(
         &self,
         lease: &SchedulerTermLease,
@@ -10027,6 +11784,10 @@ impl RegionSetOwner {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
+            validate_term_build_identities(&source, &plan.nodes)
+                .map_err(map_term_build_fragment_rejection)?;
+        }
         for word in existing_roots.iter().copied() {
             match word
                 .decode()
@@ -10121,6 +11882,9 @@ impl RegionSetOwner {
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
         let (additional_direct_words, additional_descriptors) = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => (0, 0),
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
+                (plan.direct_words, plan.cold_descriptors)
+            }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
                 (plan.direct_words(), plan.nested_stores.len())
             }
@@ -10160,15 +11924,60 @@ impl RegionSetOwner {
                     .kind()
             }));
         }
-        record_kinds.extend(core::iter::repeat_n(
-            DescriptorRecordKind::HamtMap,
-            additional_descriptors,
-        ));
+        match output_plan {
+            MultiFragmentOutputPlan::ExportSelectedRoots { .. } => {}
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
+                for node in &plan.nodes {
+                    match node {
+                        TermBuildNode::Ref { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentRef);
+                        }
+                        TermBuildNode::Port { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentPort);
+                        }
+                        TermBuildNode::Resource { descriptor } => {
+                            if descriptor.is_none() {
+                                return Err(FragmentHeapCopyRejection::Destination);
+                            }
+                            record_kinds.push(DescriptorRecordKind::ResidentResource);
+                        }
+                        TermBuildNode::Pid { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentPid);
+                        }
+                        TermBuildNode::BigInt { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentBigInt);
+                        }
+                        TermBuildNode::SingletonMap { .. } => {
+                            record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
+                        }
+                        TermBuildNode::Binary { payload, .. } => {
+                            let payload = payload
+                                .as_ref()
+                                .ok_or(FragmentHeapCopyRejection::Destination)?;
+                            if payload.is_leased() {
+                                record_kinds.push(DescriptorRecordKind::ResidentBinaryLease);
+                            }
+                        }
+                        TermBuildNode::Cons { .. } | TermBuildNode::Tuple { .. } => {}
+                    }
+                }
+            }
+            MultiFragmentOutputPlan::PersistentMapSnapshot(_) => {
+                record_kinds.extend(core::iter::repeat_n(
+                    DescriptorRecordKind::HamtMap,
+                    additional_descriptors,
+                ));
+            }
+        }
+        if record_kinds.len() != descriptor.cold_len {
+            return Err(FragmentHeapCopyRejection::Destination);
+        }
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
             .map_err(map_fragment_build_rejection)?;
         import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
         let output_root_count = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => exported_root_count,
+            MultiFragmentOutputPlan::ImportedTermBuild { .. } => 1,
             MultiFragmentOutputPlan::PersistentMapSnapshot(_) => 1,
         };
         let mut exported_roots = Vec::new();
@@ -10246,8 +12055,67 @@ impl RegionSetOwner {
         let fragment_direct_end = first_direct;
         let fragment_descriptor_end = first_descriptor;
         let mut imported_snapshot_roots = None;
+        let mut imported_module_literal_roots = None;
         let additional_starts: &[DirectStartShape] = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => &[],
+            MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => {
+                let mut literal_roots = Vec::new();
+                literal_roots
+                    .try_reserve_exact(roles.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if !has_exact_capacity(&literal_roots, roles.len()) {
+                    return Err(FragmentHeapCopyRejection::Allocation);
+                }
+                for role in roles.iter() {
+                    let word = match role {
+                        PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Small(value)) => {
+                            ExecutionWord::small(*value)
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+                        }
+                        PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Atom(atom)) => {
+                            ExecutionWord::atom(atom.index())
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+                        }
+                        PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil) => {
+                            Ok(ExecutionWord::nil())
+                        }
+                        PreparedImportedTermBuildRole::SharedRoot { source, root } => {
+                            let plan = plans
+                                .get(*source)
+                                .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                            let object = plan
+                                .exported()
+                                .get(*root)
+                                .and_then(|object| plan.objects().get(*object))
+                                .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                            fragment_root_word(plan, object.root, draft.base(), &direct)
+                        }
+                    }?;
+                    literal_roots.push(word);
+                }
+                let exported_root = initialize_term_build_nodes(
+                    &mut draft,
+                    &source,
+                    &direct,
+                    plan,
+                    &rewritten_existing_roots,
+                    &literal_roots,
+                    fragment_direct_end,
+                    fragment_descriptor_end,
+                    &faults,
+                    &mut work,
+                )
+                .map_err(map_term_build_fragment_rejection)?;
+                first_direct = first_direct
+                    .checked_add(plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                first_descriptor = first_descriptor
+                    .checked_add(plan.cold_descriptors)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                exported_roots.push(exported_root);
+                imported_module_literal_roots = Some(literal_roots);
+                &plan.direct_starts
+            }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
                 for (ordinal, descriptor_input) in plan.nested_stores.iter_mut().enumerate() {
                     let index = fragment_descriptor_end
@@ -10523,20 +12391,58 @@ impl RegionSetOwner {
                 }
             }
         }
+        if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
+            for placement in plan.node_placements.iter().copied() {
+                let reachable = match placement {
+                    TermBuildNodePlacement::Direct { offset, .. }
+                    | TermBuildNodePlacement::Binary { offset, .. } => {
+                        let index = fragment_direct_end
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        reachability.object_marks(DirectSpace::Young).get(index) == Some(&1)
+                    }
+                    TermBuildNodePlacement::Cold { ordinal } => {
+                        let index = fragment_descriptor_end
+                            .checked_add(ordinal)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        reachability.descriptors.get(index) == Some(&1)
+                    }
+                };
+                if !reachable {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+            }
+        }
         let imported_binary_vheap = match imported_snapshot_roots {
             Some((roots, len)) => {
                 trace_b5_reachability(&candidate_source, &roots[..len])
                     .map_err(map_fragment_import_scan_rejection)?
                     .binary_vheap
             }
-            None => reachability.binary_vheap,
+            None => match imported_module_literal_roots.as_deref() {
+                Some(roots) if !roots.is_empty() => {
+                    trace_b5_reachability(&candidate_source, roots)
+                        .map_err(map_fragment_import_scan_rejection)?
+                        .binary_vheap
+                }
+                Some(_) => B5BinaryVHeapScan::default(),
+                None => reachability.binary_vheap,
+            },
         };
         if imported_binary_vheap.old_words != 0 || imported_binary_vheap.old_leases != 0 {
             return Err(FragmentHeapCopyRejection::Destination);
         }
+        let additional_binary_vheap = if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ImportedTermBuild { .. }
+        ) {
+            reachability.binary_vheap
+        } else {
+            imported_binary_vheap
+        };
         let replacement_young_binary_words = binary_vheap_base
             .young_binary_words
-            .checked_add(imported_binary_vheap.young_words)
+            .checked_add(additional_binary_vheap.young_words)
             .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
@@ -13431,6 +15337,10 @@ fn initialize_fragment_hamt_descriptor(
     ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "binary initialization keeps every checked destination offset and fault boundary explicit"
+)]
 fn initialize_fragment_binary(
     draft: &mut B5Draft,
     direct_index: usize,
@@ -13609,6 +15519,38 @@ fn map_fragment_build_rejection(rejection: B5BuildRejection) -> FragmentHeapCopy
     }
 }
 
+fn validate_term_build_identities(
+    source: &LiveB5Source<'_>,
+    nodes: &[TermBuildNode],
+) -> Result<(), RegionSetTermBuildRejection> {
+    for node in nodes {
+        let (domain, rejection) = match node {
+            TermBuildNode::Ref { identity } => (
+                identity.internal_domain(),
+                RegionSetTermBuildRejection::RefIdentity,
+            ),
+            TermBuildNode::Port { identity } => (
+                identity.internal_domain(),
+                RegionSetTermBuildRejection::PortIdentity,
+            ),
+            TermBuildNode::Pid { identity } => (
+                identity.internal_domain(),
+                RegionSetTermBuildRejection::PidIdentity,
+            ),
+            TermBuildNode::Resource { .. }
+            | TermBuildNode::Cons { .. }
+            | TermBuildNode::Tuple { .. }
+            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::BigInt { .. }
+            | TermBuildNode::Binary { .. } => continue,
+        };
+        if domain.is_some_and(|vm| !source.marker().belongs_to_vm(vm)) {
+            return Err(rejection);
+        }
+    }
+    Ok(())
+}
+
 fn map_term_build_build_rejection(rejection: B5BuildRejection) -> RegionSetTermBuildRejection {
     match rejection {
         B5BuildRejection::TermDomain(rejection) => {
@@ -13643,13 +15585,44 @@ fn map_term_build_relocation_rejection(
     }
 }
 
+fn map_term_build_fragment_rejection(
+    rejection: RegionSetTermBuildRejection,
+) -> FragmentHeapCopyRejection {
+    match rejection {
+        RegionSetTermBuildRejection::TermDomain(rejection) => {
+            FragmentHeapCopyRejection::TermDomain(rejection)
+        }
+        RegionSetTermBuildRejection::Capacity => FragmentHeapCopyRejection::Capacity,
+        RegionSetTermBuildRejection::Allocation => FragmentHeapCopyRejection::Allocation,
+        RegionSetTermBuildRejection::InvalidBuiltTerm
+        | RegionSetTermBuildRejection::ResultSelection
+        | RegionSetTermBuildRejection::UnreachableNode
+        | RegionSetTermBuildRejection::ExistingValue(_)
+        | RegionSetTermBuildRejection::AtomIdentity
+        | RegionSetTermBuildRejection::RefIdentity
+        | RegionSetTermBuildRejection::PortIdentity
+        | RegionSetTermBuildRejection::PidIdentity => FragmentHeapCopyRejection::InvalidReference,
+        RegionSetTermBuildRejection::Root { .. }
+        | RegionSetTermBuildRejection::OwnerStorageInvariant => {
+            FragmentHeapCopyRejection::Destination
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "value resolution keeps the sealed plan and exact relocation destination evidence explicit"
+)]
 fn resolve_term_build_value(
     plan: &PreparedTermBuild,
     existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
     value: usize,
     source: &LiveB5Source<'_>,
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
     location: RelocationWordLocation,
     work: &mut B5RelocationWork,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
@@ -13668,6 +15641,10 @@ fn resolve_term_build_value(
                 .rewrite_execution_word(word, location, destination_base, destination, work)
                 .map_err(map_term_build_relocation_rejection)
         }
+        PreparedTermBuildValue::ImportedRole(ordinal) => imported_module_literals
+            .get(ordinal)
+            .copied()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm),
         PreparedTermBuildValue::Inline(word) => Ok(word),
         PreparedTermBuildValue::Node(node) => {
             let placement = plan
@@ -13677,9 +15654,7 @@ fn resolve_term_build_value(
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match placement {
                 TermBuildNodePlacement::Direct { offset, kind } => {
-                    let index = source
-                        .descriptor
-                        .young_len
+                    let index = first_direct_index
                         .checked_add(offset)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                     let pointer = destination_direct_pointer(
@@ -13695,9 +15670,7 @@ fn resolve_term_build_value(
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
                 }
                 TermBuildNodePlacement::Cold { ordinal } => {
-                    let one_based = source
-                        .descriptor
-                        .cold_len
+                    let one_based = first_descriptor_index
                         .checked_add(ordinal)
                         .and_then(|index| index.checked_add(1))
                         .and_then(|index| u32::try_from(index).ok())
@@ -13706,9 +15679,7 @@ fn resolve_term_build_value(
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
                 }
                 TermBuildNodePlacement::Binary { offset, .. } => {
-                    let index = source
-                        .descriptor
-                        .young_len
+                    let index = first_direct_index
                         .checked_add(offset)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                     let pointer = destination_direct_pointer(
@@ -13743,9 +15714,543 @@ fn resolve_immediate_term_build_value(
             .get(ordinal)
             .copied()
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        PreparedTermBuildValue::ImportedRole(_) => {
+            Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+        }
         PreparedTermBuildValue::Inline(word) => Ok(word),
         PreparedTermBuildValue::Node(_) => Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one singleton descriptor keeps its destination and relocation evidence explicit"
+)]
+fn initialize_term_build_singleton_map(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    key: usize,
+    value: usize,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    descriptor_ordinal: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let destination_index = first_descriptor_index
+        .checked_add(descriptor_ordinal)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let one_based_slot = destination_index
+        .checked_add(1)
+        .and_then(|slot| u32::try_from(slot).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let mut children = Vec::new();
+    children
+        .try_reserve_exact(2)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&children, 2) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    for (index, child) in [key, value].into_iter().enumerate() {
+        children.push(resolve_term_build_value(
+            plan,
+            existing_roots,
+            imported_module_literals,
+            child,
+            source,
+            draft.base(),
+            destination,
+            first_direct_index,
+            first_descriptor_index,
+            RelocationWordLocation::DescriptorChild {
+                one_based_slot,
+                index,
+            },
+            work,
+        )?);
+    }
+    let children =
+        finish_exact_box(children, 2).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let record = ResidentDescriptorInput::FlatMap(
+        ResidentFlatMapDescriptor::new(1, FlatMapPhysicalOrder::CanonicalAtBuild, children)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+    );
+    let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
+        .map_err(map_term_build_build_rejection)?;
+    initialize_relocated_descriptor_slot(
+        draft,
+        destination_index,
+        DescriptorSlotGeneration::INITIAL,
+        destination_plan,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one fused draft keeps existing roots, imported roles, placement bases, and relocation evidence explicit"
+)]
+fn initialize_term_build_nodes(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    destination: &DirectLayout,
+    plan: &mut PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_module_literals: &[ExecutionWord],
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+    let node_count = plan.nodes.len();
+    let mut binary_payloads = Vec::new();
+    binary_payloads
+        .try_reserve_exact(node_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&binary_payloads, node_count) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    for node in &mut plan.nodes {
+        binary_payloads.push(match node {
+            TermBuildNode::Binary { payload, .. } => Some(
+                payload
+                    .take()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+            ),
+            TermBuildNode::Cons { .. }
+            | TermBuildNode::Tuple { .. }
+            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::Ref { .. }
+            | TermBuildNode::Port { .. }
+            | TermBuildNode::Resource { .. }
+            | TermBuildNode::Pid { .. }
+            | TermBuildNode::BigInt { .. } => None,
+        });
+    }
+    let mut resource_descriptors = Vec::new();
+    resource_descriptors
+        .try_reserve_exact(node_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_capacity(&resource_descriptors, node_count) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    for node in &mut plan.nodes {
+        resource_descriptors.push(match node {
+            TermBuildNode::Resource { descriptor } => Some(
+                descriptor
+                    .take()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+            ),
+            TermBuildNode::Ref { .. }
+            | TermBuildNode::Port { .. }
+            | TermBuildNode::Pid { .. }
+            | TermBuildNode::Cons { .. }
+            | TermBuildNode::Tuple { .. }
+            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::BigInt { .. }
+            | TermBuildNode::Binary { .. } => None,
+        });
+    }
+
+    for (node_index, node) in plan.nodes.iter().enumerate() {
+        let placement = *plan
+            .node_placements
+            .get(node_index)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        match node {
+            TermBuildNode::Ref { identity } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_descriptor_index
+                    .checked_add(ordinal)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_plan = write_resident_descriptor_record(
+                    draft,
+                    destination_index,
+                    ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                        identity: identity.clone(),
+                    }),
+                )
+                .map_err(map_term_build_build_rejection)?;
+                initialize_relocated_descriptor_slot(
+                    draft,
+                    destination_index,
+                    DescriptorSlotGeneration::INITIAL,
+                    destination_plan,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::Port { identity } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_descriptor_index
+                    .checked_add(ordinal)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_plan = write_resident_descriptor_record(
+                    draft,
+                    destination_index,
+                    ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                        identity: identity.clone(),
+                    }),
+                )
+                .map_err(map_term_build_build_rejection)?;
+                initialize_relocated_descriptor_slot(
+                    draft,
+                    destination_index,
+                    DescriptorSlotGeneration::INITIAL,
+                    destination_plan,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::Resource { .. } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_descriptor_index
+                    .checked_add(ordinal)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let descriptor = resource_descriptors
+                    .get_mut(node_index)
+                    .and_then(Option::take)
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let destination_plan = write_resident_descriptor_record(
+                    draft,
+                    destination_index,
+                    ResidentDescriptorInput::Resource(descriptor),
+                )
+                .map_err(map_term_build_build_rejection)?;
+                initialize_relocated_descriptor_slot(
+                    draft,
+                    destination_index,
+                    DescriptorSlotGeneration::INITIAL,
+                    destination_plan,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::Pid { identity } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_descriptor_index
+                    .checked_add(ordinal)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let destination_plan = write_resident_descriptor_record(
+                    draft,
+                    destination_index,
+                    ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                        identity: identity.clone(),
+                    }),
+                )
+                .map_err(map_term_build_build_rejection)?;
+                initialize_relocated_descriptor_slot(
+                    draft,
+                    destination_index,
+                    DescriptorSlotGeneration::INITIAL,
+                    destination_plan,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::Cons { head, tail } => {
+                let TermBuildNodePlacement::Direct {
+                    offset,
+                    kind: DirectKind::Cons,
+                } = placement
+                else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_direct_index
+                    .checked_add(offset)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                for (offset, value) in [*head, *tail].into_iter().enumerate() {
+                    let field_index = destination_index
+                        .checked_add(offset)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let word = resolve_term_build_value(
+                        plan,
+                        existing_roots,
+                        imported_module_literals,
+                        value,
+                        source,
+                        draft.base(),
+                        destination,
+                        first_direct_index,
+                        first_descriptor_index,
+                        RelocationWordLocation::Direct {
+                            space: DirectSpace::Young,
+                            index: field_index,
+                        },
+                        work,
+                    )?;
+                    write_relocated_direct_word(
+                        draft,
+                        DirectSpace::Young,
+                        field_index,
+                        ObjectStorageWord::execution(word),
+                        faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
+            }
+            TermBuildNode::Tuple { fields } => {
+                let TermBuildNodePlacement::Direct {
+                    offset,
+                    kind: DirectKind::Boxed,
+                } = placement
+                else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_direct_index
+                    .checked_add(offset)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let payload_words = u64::try_from(fields.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                let header = ObjectStorageWord::header(ObjectKind::Tuple, payload_words)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                write_relocated_direct_word(
+                    draft,
+                    DirectSpace::Young,
+                    destination_index,
+                    header,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+                for (offset, value) in fields.iter().copied().enumerate() {
+                    let field_index = destination_index
+                        .checked_add(offset)
+                        .and_then(|index| index.checked_add(1))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let word = resolve_term_build_value(
+                        plan,
+                        existing_roots,
+                        imported_module_literals,
+                        value,
+                        source,
+                        draft.base(),
+                        destination,
+                        first_direct_index,
+                        first_descriptor_index,
+                        RelocationWordLocation::Direct {
+                            space: DirectSpace::Young,
+                            index: field_index,
+                        },
+                        work,
+                    )?;
+                    write_relocated_direct_word(
+                        draft,
+                        DirectSpace::Young,
+                        field_index,
+                        ObjectStorageWord::execution(word),
+                        faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                }
+            }
+            TermBuildNode::BigInt { sign, limbs } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let destination_index = first_descriptor_index
+                    .checked_add(ordinal)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let mut copied_limbs = Vec::new();
+                copied_limbs
+                    .try_reserve_exact(limbs.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_capacity(&copied_limbs, limbs.len()) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                copied_limbs.extend_from_slice(limbs);
+                let record = ResidentDescriptorInput::BigInt(
+                    ResidentBigIntDescriptor::new(
+                        *sign,
+                        finish_exact_box(copied_limbs, limbs.len())
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                );
+                let destination_plan =
+                    write_resident_descriptor_record(draft, destination_index, record)
+                        .map_err(map_term_build_build_rejection)?;
+                initialize_relocated_descriptor_slot(
+                    draft,
+                    destination_index,
+                    DescriptorSlotGeneration::INITIAL,
+                    destination_plan,
+                    faults,
+                )
+                .map_err(map_term_build_relocation_rejection)?;
+            }
+            TermBuildNode::SingletonMap { key, value } => {
+                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_singleton_map(
+                    draft,
+                    source,
+                    destination,
+                    plan,
+                    existing_roots,
+                    imported_module_literals,
+                    *key,
+                    *value,
+                    first_direct_index,
+                    first_descriptor_index,
+                    ordinal,
+                    faults,
+                    work,
+                )?;
+            }
+            TermBuildNode::Binary {
+                kind,
+                bit_len,
+                payload,
+            } => {
+                if payload.is_some() {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                }
+                let TermBuildNodePlacement::Binary {
+                    offset,
+                    lease_ordinal,
+                } = placement
+                else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let payload = binary_payloads
+                    .get_mut(node_index)
+                    .and_then(Option::take)
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let destination_index = first_direct_index
+                    .checked_add(offset)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                if let Some(lease_ordinal) = lease_ordinal {
+                    let TermBuildBinaryPayload::Leased(descriptor) = payload else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let descriptor_index = first_descriptor_index
+                        .checked_add(lease_ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let destination_plan = write_resident_descriptor_record(
+                        draft,
+                        descriptor_index,
+                        ResidentDescriptorInput::BinaryLease(descriptor),
+                    )
+                    .map_err(map_term_build_build_rejection)?;
+                    initialize_relocated_descriptor_slot(
+                        draft,
+                        descriptor_index,
+                        DescriptorSlotGeneration::INITIAL,
+                        destination_plan,
+                        faults,
+                    )
+                    .map_err(map_term_build_relocation_rejection)?;
+                    let one_based_slot = descriptor_index
+                        .checked_add(1)
+                        .and_then(|slot| u32::try_from(slot).ok())
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let words = [
+                        ObjectStorageWord::header(*kind, 5)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                        ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+                        ObjectStorageWord::from_raw(*bit_len),
+                        ObjectStorageWord::from_raw(0),
+                        ObjectStorageWord::execution(reference),
+                        ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get()),
+                    ];
+                    for (word_offset, word) in words.into_iter().enumerate() {
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination_index
+                                .checked_add(word_offset)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                            word,
+                            faults,
+                        )
+                        .map_err(map_term_build_relocation_rejection)?;
+                    }
+                } else {
+                    let TermBuildBinaryPayload::Inline(payload) = payload else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    let data_words = payload.bytes.len().div_ceil(BEAM_WORD_BYTES);
+                    let header = ObjectStorageWord::header(
+                        *kind,
+                        u64::try_from(
+                            2_usize
+                                .checked_add(data_words)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    for (word_offset, word) in [
+                        header,
+                        ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                        ObjectStorageWord::from_raw(*bit_len),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination_index
+                                .checked_add(word_offset)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                            word,
+                            faults,
+                        )
+                        .map_err(map_term_build_relocation_rejection)?;
+                    }
+                    for (data_index, chunk) in payload.bytes.chunks(BEAM_WORD_BYTES).enumerate() {
+                        let mut packed = [0_u8; BEAM_WORD_BYTES];
+                        packed[..chunk.len()].copy_from_slice(chunk);
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination_index
+                                .checked_add(3)
+                                .and_then(|index| index.checked_add(data_index))
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                            ObjectStorageWord::from_raw(u64::from_be_bytes(packed)),
+                            faults,
+                        )
+                        .map_err(map_term_build_relocation_rejection)?;
+                    }
+                }
+            }
+        }
+    }
+    if binary_payloads.iter().any(Option::is_some) {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    resolve_term_build_value(
+        plan,
+        existing_roots,
+        imported_module_literals,
+        plan.root,
+        source,
+        draft.base(),
+        destination,
+        first_direct_index,
+        first_descriptor_index,
+        RelocationWordLocation::Root(existing_roots.len()),
+        work,
+    )
 }
 
 fn initialize_term_build_starts(
@@ -16928,6 +19433,13 @@ mod tests {
 
     impl<T: ?Sized> AmbiguousIfSync<()> for PhantomData<T> {}
     impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for PhantomData<T> {}
+
+    trait AmbiguousIfClone<Marker> {
+        fn proof() {}
+    }
+
+    impl<T: ?Sized> AmbiguousIfClone<()> for PhantomData<T> {}
+    impl<T: Clone> AmbiguousIfClone<u8> for PhantomData<T> {}
 
     struct TestNativeAllocation {
         bytes: Box<[u8]>,
@@ -23073,6 +25585,1164 @@ mod tests {
         owner.close();
     }
 
+    fn module_literal_enclosing_tuple_plan(role_count: usize) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(role_count, |builder, roots| {
+            let mut fields = Vec::with_capacity(role_count + 1);
+            for ordinal in 0..role_count {
+                fields.push(builder.existing(roots.get(ordinal).unwrap())?);
+            }
+            fields.push(builder.small(83)?);
+            let result = builder.tuple(&fields)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    }
+
+    fn module_literal_identity_enclosing_tuple_plan(
+        pid: Pid,
+        reference: Ref,
+        port: Port,
+        resource: ResourceRef,
+    ) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(1, |builder, roots| {
+            let literal = builder.existing(roots.get(0).unwrap())?;
+            let pid = builder.pid(pid)?;
+            let reference = builder.reference(reference)?;
+            let port = builder.port(port)?;
+            let resource = builder.resource(resource)?;
+            let result = builder.tuple(&[literal, pid, reference, port, resource])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    }
+
+    fn owned_term_exit_envelope_plan(role_count: usize, identity: Pid) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(role_count, |builder, roots| {
+            let tag = builder.atom(Atom::known("EXIT"))?;
+            let sender = builder.pid(identity)?;
+            let mut fields = Vec::with_capacity(role_count + 2);
+            fields.push(tag);
+            fields.push(sender);
+            for ordinal in 0..role_count {
+                fields.push(builder.existing(roots.get(ordinal).unwrap())?);
+            }
+            let result = builder.tuple(&fields)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    }
+
+    fn owned_term_trace_apply_plan(role_count: usize, identity: Pid) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(role_count, |builder, roots| {
+            let pid = builder.pid(identity)?;
+            let mega = builder.unsigned_integer((1_u64 << 60) - 1)?;
+            let seconds = builder.unsigned_integer(1_u64 << 60)?;
+            let microseconds = builder.unsigned_integer(u64::MAX)?;
+            let timestamp = builder.tuple(&[mega, seconds, microseconds])?;
+            let apply = builder.atom(Atom::known("apply"))?;
+            let module = builder.atom(Atom::known("erlang"))?;
+            let function = builder.atom(Atom::known("send"))?;
+            let arity = builder.signed_integer(i64::MAX)?;
+            let apply_token = builder.tuple(&[apply, module, function, arity])?;
+            let mut fields = Vec::with_capacity(role_count + 3);
+            fields.push(pid);
+            fields.push(timestamp);
+            fields.push(apply_token);
+            for ordinal in 0..role_count {
+                fields.push(builder.existing(roots.get(ordinal).unwrap())?);
+            }
+            let result = builder.tuple(&fields)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    }
+
+    fn owned_term_identity_down_plan(
+        role_count: usize,
+        monitor_ref: Ref,
+        object: Pid,
+        port: Port,
+        resource: ResourceRef,
+    ) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(role_count, |builder, roots| {
+            let down = builder.atom(Atom::known("DOWN"))?;
+            let process = builder.atom(Atom::known("process"))?;
+            let normal = builder.atom(Atom::known("normal"))?;
+            let monitor_ref = builder.reference(monitor_ref)?;
+            let object = builder.pid(object)?;
+            let port = builder.port(port)?;
+            let resource = builder.resource(resource)?;
+            let down = builder.tuple(&[down, monitor_ref, process, object, normal])?;
+            let mut fields = Vec::with_capacity(role_count + 4);
+            fields.extend([down, monitor_ref, port, resource]);
+            for ordinal in 0..role_count {
+                fields.push(builder.existing(roots.get(ordinal).unwrap())?);
+            }
+            let result = builder.tuple(&fields)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    }
+
+    fn assert_resident_pid(owner: &RegionSetOwner, root: ExecutionWord, expected: &Pid) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a built pid must be one resident descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::Pid(pid) = owner.project_descriptor(descriptor).unwrap() else {
+            panic!("a built pid must use the resident PID descriptor authority");
+        };
+        assert_eq!(&pid.identity, expected);
+    }
+
+    fn assert_resident_ref(owner: &RegionSetOwner, root: ExecutionWord, expected: &Ref) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a built reference must be one resident descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::Ref(reference) = owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("a built reference must use the resident Ref descriptor authority");
+        };
+        assert_eq!(&reference.identity, expected);
+    }
+
+    fn assert_resident_port(owner: &RegionSetOwner, root: ExecutionWord, expected: &Port) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a built port must be one resident descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::Port(port) = owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("a built port must use the resident Port descriptor authority");
+        };
+        assert_eq!(&port.identity, expected);
+    }
+
+    fn assert_resident_resource(
+        owner: &RegionSetOwner,
+        root: ExecutionWord,
+        expected: &ResourceRef,
+    ) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a built resource must be one resident descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::Resource(resource) =
+            owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("a built resource must use the resident Resource descriptor authority");
+        };
+        assert!(resource.resource.ptr_eq(expected));
+    }
+
+    fn assert_exact_integer(term: RegionSetTermRef<'_>, expected: impl Into<NumBigInt>) {
+        let observed = match term.as_number().unwrap().unwrap() {
+            RegionSetNumber::Small(value) => NumBigInt::from(value),
+            RegionSetNumber::BigInt(value) => value,
+            RegionSetNumber::Float(_) => panic!("an integer builder must not publish a float"),
+        };
+        assert_eq!(observed, expected.into());
+    }
+
+    #[test]
+    fn fused_module_literal_preparation_is_move_only_and_thread_bound() {
+        let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfClone<_>>::proof;
+        let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSend<_>>::proof;
+        let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSync<_>>::proof;
+    }
+
+    #[test]
+    fn fused_module_literal_build_supports_zero_and_one_role_with_root_relocation() {
+        let domain = Domain::new();
+        let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let zero = module_literal_enclosing_tuple_plan(0)
+            .prepare_same_vm_module_literal_term_build(
+                Vec::new(),
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+        let zero_commit = empty
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                zero,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 7,
+                    old_binary_words: 11,
+                },
+            )
+            .unwrap();
+        assert_eq!(zero_commit.rewritten_existing_roots.len(), 0);
+        assert_eq!(zero_commit.report.exported_roots, 0);
+        assert_eq!(zero_commit.report.replacement_young_binary_words, 7);
+        assert_eq!(zero_commit.report.replacement_old_binary_words, 11);
+        empty
+            .with_owner_term_ref(zero_commit.exported_root, |result| {
+                assert_eq!(result.tuple_arity().unwrap(), Some(1));
+                result
+                    .with_tuple_element(0, |tag| assert_eq!(tag.as_small(), Some(83)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        empty.close();
+
+        let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
+                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let literal = cohort.into_values().next().unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let one = module_literal_enclosing_tuple_plan(1)
+            .prepare_same_vm_module_literal_term_build(
+                vec![literal],
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+        let one_commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                one,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(one_commit.report.exported_roots, 1);
+        assert_eq!(one_commit.rewritten_existing_roots.len(), 1);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+        owner
+            .shallow_validate_root_word(&identity, one_commit.rewritten_existing_roots[0])
+            .unwrap();
+        owner
+            .with_owner_term_ref(one_commit.exported_root, |result| {
+                assert_eq!(result.tuple_arity().unwrap(), Some(2));
+                result
+                    .with_tuple_element(0, |imported| {
+                        assert_eq!(imported.tuple_arity().unwrap(), Some(1));
+                        imported
+                            .with_tuple_element(0, |value| {
+                                assert_eq!(value.as_small(), Some(29));
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn fused_module_literal_build_preserves_alias_and_distinct_image_loci() {
+        let domain = Domain::new();
+        let equal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&equal),
+                    ModuleLiteralInput::etf(&equal),
+                ],
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut values = cohort.into_values();
+        let first = values.next().unwrap();
+        let second = values.next().unwrap();
+        assert!(values.next().is_none());
+        let first_distinct = first.clone();
+
+        let alias = module_literal_enclosing_tuple_plan(2)
+            .prepare_same_vm_module_literal_term_build(
+                vec![first.clone(), first],
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+        let mut alias_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let alias_commit = alias_owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                alias,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut alias_left = ExecutionWord::nil();
+        let mut alias_right = ExecutionWord::nil();
+        assert!(
+            alias_owner
+                .project_owner_tuple_element_into(alias_commit.exported_root, 0, &mut alias_left,)
+                .unwrap()
+        );
+        assert!(
+            alias_owner
+                .project_owner_tuple_element_into(alias_commit.exported_root, 1, &mut alias_right,)
+                .unwrap()
+        );
+        assert_eq!(alias_left, alias_right);
+        alias_owner.close();
+
+        let distinct = module_literal_enclosing_tuple_plan(2)
+            .prepare_same_vm_module_literal_term_build(
+                vec![first_distinct, second],
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+        let mut distinct_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let distinct_commit = distinct_owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                distinct,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut distinct_left = ExecutionWord::nil();
+        let mut distinct_right = ExecutionWord::nil();
+        assert!(
+            distinct_owner
+                .project_owner_tuple_element_into(
+                    distinct_commit.exported_root,
+                    0,
+                    &mut distinct_left,
+                )
+                .unwrap()
+        );
+        assert!(
+            distinct_owner
+                .project_owner_tuple_element_into(
+                    distinct_commit.exported_root,
+                    1,
+                    &mut distinct_right,
+                )
+                .unwrap()
+        );
+        assert_ne!(distinct_left, distinct_right);
+        distinct_owner
+            .with_owner_term_ref_pair(distinct_left, distinct_right, |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+            })
+            .unwrap();
+        distinct_owner.close();
+    }
+
+    #[test]
+    fn fused_module_literal_build_rejects_foreign_vm_and_excess_roles() {
+        let source = Domain::new();
+        let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(47)]);
+        let cohort = source
+            .lease
+            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
+                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let foreign = cohort.into_values().next().unwrap();
+        let destination = Domain::new();
+        let rejection = match module_literal_enclosing_tuple_plan(1)
+            .prepare_same_vm_module_literal_term_build(
+                vec![foreign],
+                &destination.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            ) {
+            Ok(_) => panic!("a foreign module literal must not prepare"),
+            Err(rejection) => rejection,
+        };
+        assert!(matches!(
+            rejection,
+            ModuleLiteralTermBuildPreparationRejection::Literal(
+                ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
+            )
+        ));
+
+        let inline_cohort = destination
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(1)),
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(2)),
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(3)),
+                ],
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let rejection = match module_literal_enclosing_tuple_plan(3)
+            .prepare_same_vm_module_literal_term_build(
+                inline_cohort.into_values().collect(),
+                &destination.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            ) {
+            Ok(_) => panic!("three module-literal roles must not prepare"),
+            Err(rejection) => rejection,
+        };
+        assert!(matches!(
+            rejection,
+            ModuleLiteralTermBuildPreparationRejection::LiteralRoleArity {
+                maximum: 2,
+                observed: 3,
+            }
+        ));
+    }
+
+    #[test]
+    fn fused_module_literal_build_faults_preserve_owner_roots_and_source() {
+        for fault in [
+            OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+            OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+            OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(1),
+            OwnedTermImportBatchFaultPoint::AfterSourcePlan(1),
+            OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        ] {
+            let domain = Domain::new();
+            let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(53)]);
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
+                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            let selected = cohort.into_values().next().unwrap();
+            let survivor = selected.clone();
+            let expected_pid = domain.vm.mint_pid(101, 3).unwrap();
+            let expected_ref = domain.vm.mint_ref_words(&[103, 107]).unwrap();
+            let expected_port = domain.vm.mint_port((1_u64 << 60) - 1).unwrap();
+            let (expected_resource, close_calls, drops) = resource_fixture(None);
+            let resource_survivor = expected_resource.clone();
+            let prepared = module_literal_identity_enclosing_tuple_plan(
+                expected_pid.clone(),
+                expected_ref.clone(),
+                expected_port.clone(),
+                expected_resource,
+            )
+            .prepare_same_vm_module_literal_term_build(
+                vec![selected],
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+            let existing = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let before = owner_projection_state(&owner);
+            let failure = owner
+                .install_prepared_same_vm_module_literal_term_build_with_fault(
+                    &domain.lease,
+                    Box::new([existing]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: 13,
+                        old_binary_words: 17,
+                    },
+                    fault,
+                )
+                .unwrap_err();
+            assert!(!failure.retirement_incident);
+            assert_eq!(owner_projection_state(&owner), before);
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            owner
+                .shallow_validate_root_word(&identity, existing)
+                .unwrap();
+
+            let survivor = module_literal_identity_enclosing_tuple_plan(
+                expected_pid.clone(),
+                expected_ref.clone(),
+                expected_port.clone(),
+                resource_survivor.clone(),
+            )
+            .prepare_same_vm_module_literal_term_build(
+                vec![survivor],
+                &domain.lease,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let committed = owner
+                .install_prepared_same_vm_module_literal_term_build(
+                    &domain.lease,
+                    Box::new([existing]),
+                    survivor,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: 13,
+                        old_binary_words: 17,
+                    },
+                )
+                .unwrap();
+            assert_eq!(committed.report.replacement_young_binary_words, 13);
+            assert_eq!(committed.report.replacement_old_binary_words, 17);
+            let mut imported_pid = ExecutionWord::nil();
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(
+                        committed.exported_root,
+                        1,
+                        &mut imported_pid,
+                    )
+                    .unwrap()
+            );
+            assert_resident_pid(&owner, imported_pid, &expected_pid);
+            let mut imported_ref = ExecutionWord::nil();
+            let mut imported_port = ExecutionWord::nil();
+            let mut imported_resource = ExecutionWord::nil();
+            owner
+                .project_owner_tuple_element_into(committed.exported_root, 2, &mut imported_ref)
+                .unwrap();
+            owner
+                .project_owner_tuple_element_into(committed.exported_root, 3, &mut imported_port)
+                .unwrap();
+            owner
+                .project_owner_tuple_element_into(
+                    committed.exported_root,
+                    4,
+                    &mut imported_resource,
+                )
+                .unwrap();
+            assert_resident_ref(&owner, imported_ref, &expected_ref);
+            assert_resident_port(&owner, imported_port, &expected_port);
+            assert_resident_resource(&owner, imported_resource, &resource_survivor);
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            owner.close();
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(resource_survivor);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fused_owned_term_build_supports_zero_one_and_multi_compound_root_envelopes() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let sender = domain.vm.mint_pid(107, 5).unwrap();
+        let inline = owned_term_exit_envelope_plan(3, sender.clone())
+            .prepare_same_vm_owned_term_term_build(
+                vec![
+                    OwnedTerm::portable_atom(Atom::known("normal")),
+                    OwnedTerm::portable_small(17).unwrap(),
+                    OwnedTerm::portable_nil(),
+                ],
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut inline_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let inline_commit = inline_owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                inline,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 11,
+                    old_binary_words: 13,
+                },
+            )
+            .unwrap();
+        assert_eq!(inline_commit.report.exported_roots, 0);
+        assert_eq!(inline_commit.report.imported_young_binary_words, 0);
+        assert_eq!(inline_commit.report.replacement_young_binary_words, 11);
+        assert_eq!(inline_commit.report.replacement_old_binary_words, 13);
+        inline_owner
+            .with_owner_term_ref(inline_commit.exported_root, |envelope| {
+                assert_eq!(envelope.tuple_arity().unwrap(), Some(5));
+                envelope
+                    .with_tuple_element(2, |reason| {
+                        assert_eq!(reason.as_atom().unwrap().unwrap().as_str(), "normal");
+                    })
+                    .unwrap()
+                    .unwrap();
+                envelope
+                    .with_tuple_element(3, |small| assert_eq!(small.as_small(), Some(17)))
+                    .unwrap()
+                    .unwrap();
+                envelope
+                    .with_tuple_element(4, |nil| assert!(nil.is_nil()))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        inline_owner.close();
+
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let one = fragments
+            .sealed_tuple(&[41])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let one = owned_term_exit_envelope_plan(1, sender.clone())
+            .prepare_same_vm_owned_term_term_build(vec![one], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let mut one_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let one_commit = one_owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                one,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(one_commit.report.exported_roots, 1);
+        one_owner.close();
+
+        let first = fragments
+            .sealed_tuple(&[61])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let first_alias = first.clone();
+        let second = fragments
+            .sealed_tuple(&[67])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+        let prepared = owned_term_exit_envelope_plan(4, sender.clone())
+            .prepare_same_vm_owned_term_term_build(
+                vec![
+                    OwnedTerm::portable_atom(Atom::known("normal")),
+                    first,
+                    first_alias,
+                    second,
+                ],
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(commit.report.exported_roots, 3);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            lifecycle_before.retirements + 2,
+            "the final source owners retire after the enclosing result publishes"
+        );
+        let rewritten = commit.rewritten_existing_roots[0];
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, rewritten)
+            .unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+        let mut pid_root = ExecutionWord::nil();
+        let mut first_root = ExecutionWord::nil();
+        let mut alias_root = ExecutionWord::nil();
+        let mut second_root = ExecutionWord::nil();
+        for (index, output) in [
+            (1, &mut pid_root),
+            (3, &mut first_root),
+            (4, &mut alias_root),
+            (5, &mut second_root),
+        ] {
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(commit.exported_root, index, output)
+                    .unwrap()
+            );
+        }
+        assert_resident_pid(&owner, pid_root, &sender);
+        assert_eq!(first_root, alias_root);
+        owner
+            .with_owner_term_ref_pair(first_root, second_root, |first, second| {
+                assert!(!first.exact_equal(&second).unwrap());
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn fused_owned_identity_build_preserves_external_provenance_and_fault_rollback() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let node = NodeName::parse("owned-identities@identity.test").unwrap();
+        let node_atom = Atom::known(node.as_str());
+        let creation = 71;
+        let lease = ExternalNodeLease::acquire(node, creation);
+        let monitor_ref = Ref::external_with_lease(
+            erly_symbols::Ref::new(node_atom.clone(), creation, &[31, 37, 41]).unwrap(),
+            lease.clone(),
+        );
+        let port = Port::external_with_lease(
+            erly_symbols::Port::new(node_atom, u64::MAX, creation),
+            lease,
+        );
+        let pid = domain.vm.mint_pid(43, 5).unwrap();
+        let (resource, close_calls, drops) = resource_fixture(None);
+        let resource_survivor = resource.clone();
+        let owned = fragments
+            .sealed_tuple(&[47])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let alias = owned.clone();
+        let prepared = owned_term_identity_down_plan(
+            2,
+            monitor_ref.clone(),
+            pid.clone(),
+            port.clone(),
+            resource,
+        )
+        .prepare_same_vm_owned_term_term_build(vec![owned, alias], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 79,
+                    old_binary_words: 83,
+                },
+            )
+            .unwrap();
+        assert_eq!(commit.report.replacement_young_binary_words, 79);
+        assert_eq!(commit.report.replacement_old_binary_words, 83);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+        owner
+            .shallow_validate_root_word(&identity, commit.rewritten_existing_roots[0])
+            .unwrap();
+        let mut down = ExecutionWord::nil();
+        let mut alias_ref = ExecutionWord::nil();
+        let mut built_port = ExecutionWord::nil();
+        let mut built_resource = ExecutionWord::nil();
+        let mut imported = ExecutionWord::nil();
+        let mut imported_alias = ExecutionWord::nil();
+        for (index, output) in [
+            &mut down,
+            &mut alias_ref,
+            &mut built_port,
+            &mut built_resource,
+            &mut imported,
+            &mut imported_alias,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(commit.exported_root, index, output)
+                    .unwrap()
+            );
+        }
+        let mut down_ref = ExecutionWord::nil();
+        let mut down_pid = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(down, 1, &mut down_ref)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(down, 3, &mut down_pid)
+            .unwrap();
+        assert_eq!(down_ref, alias_ref);
+        assert_resident_ref(&owner, down_ref, &monitor_ref);
+        assert_resident_pid(&owner, down_pid, &pid);
+        assert_resident_port(&owner, built_port, &port);
+        assert_resident_resource(&owner, built_resource, &resource_survivor);
+        assert_eq!(imported, imported_alias);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        for fault in [
+            OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+            OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        ] {
+            let owned = fragments
+                .sealed_tuple(&[53])
+                .0
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            let survivor = owned.clone();
+            let prepared = owned_term_identity_down_plan(
+                1,
+                domain.vm.mint_ref_words(&[59]).unwrap(),
+                domain.vm.mint_pid(61, 7).unwrap(),
+                domain.vm.mint_port(67).unwrap(),
+                resource_survivor.clone(),
+            )
+            .prepare_same_vm_owned_term_term_build(vec![owned], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+            let before = owner_projection_state(&owner);
+            let failure = owner
+                .install_prepared_same_vm_owned_term_term_build_with_fault(
+                    &domain.lease,
+                    Box::new([root]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: 89,
+                        old_binary_words: 97,
+                    },
+                    fault,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::AllocationFailure
+                    | RegionSetFragmentInstallRejection::PreparationPanicked
+            ));
+            assert_eq!(owner_projection_state(&owner), before);
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            owner.shallow_validate_root_word(&identity, root).unwrap();
+            assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(survivor);
+        }
+        owner.close();
+        drop(resource_survivor);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fused_owned_term_build_rejects_atom_and_foreign_vm_before_publication() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let sender = domain.vm.mint_pid(109, 7).unwrap();
+        let atom_rejection = match owned_term_exit_envelope_plan(1, sender.clone())
+            .prepare_same_vm_owned_term_term_build(
+                vec![OwnedTerm::portable_atom(Atom::known("normal"))],
+                |_| Ok::<_, Infallible>(atom_registry::intern("kill")),
+            ) {
+            Ok(_) => panic!("a mismatched portable atom must not prepare"),
+            Err(rejection) => rejection,
+        };
+        assert!(matches!(
+            atom_rejection,
+            OwnedTermTermBuildPreparationRejection::OwnedTerm(
+                OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch
+            )
+        ));
+
+        let foreign = Domain::new();
+        let foreign_fragments = HamtFragmentDomain::new(&foreign.vm);
+        let owned = foreign_fragments
+            .sealed_tuple(&[71])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let prepared = owned_term_exit_envelope_plan(1, sender)
+            .prepare_same_vm_owned_term_term_build(vec![owned], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let before = owner_projection_state(&owner);
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([root]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::SourceVmMismatch
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn fused_owned_term_build_faults_preserve_owner_roots_and_sources() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 43,
+            old_binary_words: usize::MAX,
+        };
+        for fault in [
+            OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+            OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+            OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(2),
+            OwnedTermImportBatchFaultPoint::AfterSourcePlan(1),
+            OwnedTermImportBatchFaultPoint::AfterSourcePlan(2),
+            OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeFinalMatch),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        ] {
+            let first = fragments
+                .sealed_tuple(&[73])
+                .0
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            let second = fragments
+                .sealed_tuple(&[79])
+                .0
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            let survivors = (first.clone(), second.clone());
+            let prepared = owned_term_exit_envelope_plan(2, domain.vm.mint_pid(113, 11).unwrap())
+                .prepare_same_vm_owned_term_term_build(vec![first, second], |atom| {
+                    Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            let owner_before = owner_projection_state(&owner);
+            let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+            let failure = owner
+                .install_prepared_same_vm_owned_term_term_build_with_fault(
+                    &domain.lease,
+                    Box::new([root]),
+                    prepared,
+                    base,
+                    fault,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::AllocationFailure
+                    | RegionSetFragmentInstallRejection::PreparationPanicked
+            ));
+            assert_eq!(owner_projection_state(&owner), owner_before);
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            owner.shallow_validate_root_word(&identity, root).unwrap();
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                lifecycle_before.retirements
+            );
+            drop(survivors);
+        }
+        owner.close();
+    }
+
+    #[test]
+    fn fused_scalar_integer_trace_apply_build_is_exact_and_fault_atomic() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owned = fragments
+            .sealed_tuple(&[83])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let owned_alias = owned.clone();
+        let prepared = owned_term_trace_apply_plan(2, domain.vm.mint_pid(139, 23).unwrap())
+            .prepare_same_vm_owned_term_term_build(vec![owned, owned_alias], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 47,
+                    old_binary_words: 53,
+                },
+            )
+            .unwrap();
+        assert_eq!(commit.report.replacement_young_binary_words, 47);
+        assert_eq!(commit.report.replacement_old_binary_words, 53);
+        owner
+            .with_owner_term_ref(commit.exported_root, |result| {
+                assert_eq!(result.tuple_arity().unwrap(), Some(5));
+                result
+                    .with_tuple_element(1, |timestamp| {
+                        assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
+                        for (index, expected) in [
+                            NumBigInt::from((1_u64 << 60) - 1),
+                            NumBigInt::from(1_u64 << 60),
+                            NumBigInt::from(u64::MAX),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            timestamp
+                                .with_tuple_element(index, |value| {
+                                    assert_exact_integer(value, expected);
+                                })
+                                .unwrap()
+                                .unwrap();
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+                result
+                    .with_tuple_element(2, |apply_token| {
+                        assert_eq!(apply_token.tuple_arity().unwrap(), Some(4));
+                        apply_token
+                            .with_tuple_element(3, |arity| {
+                                assert_exact_integer(arity, i64::MAX);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                result
+                    .with_tuple_element(3, |reason| {
+                        assert_eq!(reason.tuple_arity().unwrap(), Some(1));
+                        result
+                            .with_tuple_element(4, |alias| {
+                                assert!(reason.exact_equal(&alias).unwrap());
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
+
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        for fault in [
+            OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+            OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        ] {
+            let owned = fragments
+                .sealed_tuple(&[89])
+                .0
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            let survivor = owned.clone();
+            let alias = owned.clone();
+            let prepared = owned_term_trace_apply_plan(2, domain.vm.mint_pid(149, 29).unwrap())
+                .prepare_same_vm_owned_term_term_build(vec![owned, alias], |atom| {
+                    Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            let owner_before = owner_projection_state(&owner);
+            let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+            let failure = owner
+                .install_prepared_same_vm_owned_term_term_build_with_fault(
+                    &domain.lease,
+                    Box::new([root]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: 59,
+                        old_binary_words: 61,
+                    },
+                    fault,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::AllocationFailure
+                    | RegionSetFragmentInstallRejection::PreparationPanicked
+            ));
+            assert_eq!(owner_projection_state(&owner), owner_before);
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            owner.shallow_validate_root_word(&identity, root).unwrap();
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                lifecycle_before.retirements
+            );
+            drop(survivor);
+        }
+        owner.close();
+    }
+
     #[test]
     fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         let domain = Domain::new();
@@ -27740,6 +31410,112 @@ mod tests {
     }
 
     #[test]
+    fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX, 1])),
+                    Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX, 1])),
+                    Some(big_int(ResidentBigIntSign::Negative, &[u64::MAX, 1])),
+                    Some(float(0.0)),
+                    Some(float(-0.0)),
+                    Some(float(1.5)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 6,
+            },
+        )
+        .unwrap();
+
+        owner
+            .with_owner_term_ref_pair(external_word(1), external_word(2), |source, case| {
+                arm_semantic_reserve_fault(0);
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(true)
+                );
+                assert!(
+                    clear_semantic_reserve_fault().0,
+                    "the scalar comparison must not enter semantic allocation"
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(external_word(1), external_word(3), |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(false)
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(external_word(4), external_word(4), |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(true)
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(external_word(4), external_word(5), |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(false),
+                    "OTP 29 exact equality distinguishes positive and negative zero"
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(external_word(6), external_word(6), |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(true)
+                );
+            })
+            .unwrap();
+
+        let atom = crate::atom_registry::intern("select_val_atom");
+        let other_atom = crate::atom_registry::intern("select_val_other_atom");
+        let atom_word = ExecutionWord::atom(atom.index()).unwrap();
+        let other_atom_word = ExecutionWord::atom(other_atom.index()).unwrap();
+        owner
+            .with_owner_term_ref_pair(atom_word, atom_word, |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(true)
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(atom_word, other_atom_word, |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(false)
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(ExecutionWord::nil(), atom_word, |source, case| {
+                assert_eq!(
+                    source.select_val_exact_scalar_equal(&case).unwrap(),
+                    Some(false)
+                );
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(atom_word, ExecutionWord::nil(), |source, case| {
+                assert_eq!(source.select_val_exact_scalar_equal(&case).unwrap(), None);
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
     fn live_semantic_source_rejects_test_only_retained_flat_map_order() {
         let domain = Domain::new();
         let build_owner = RegionSetOwner::build;
@@ -31160,6 +34936,649 @@ mod tests {
         owner.close();
     }
 
+    #[test]
+    fn direct_term_builder_preserves_local_and_external_pid_identity_with_root_relocation() {
+        let domain = Domain::new();
+        let local = domain.vm.mint_pid(41, 7).unwrap();
+        let node = NodeName::parse("builder-pid@identity.test").unwrap();
+        let creation = 61;
+        let external = Pid::external_with_lease(
+            erly_symbols::Pid::new(Atom::known(node.as_str()), 73, 79, creation),
+            ExternalNodeLease::acquire(node, creation),
+        );
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let before = owner_projection_state(&owner);
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            let local = builder.pid(local.clone())?;
+            let external = builder.pid(external.clone())?;
+            let result = builder.tuple(&[existing, local, external])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.constructed_objects, 3);
+        assert_eq!(commit.constructed_words, 4);
+        assert_eq!(
+            owner_projection_state(&owner).descriptor.cold_len,
+            before.descriptor.cold_len + 2
+        );
+        let rewritten = commit.rewritten_existing_roots.as_ref().unwrap()[0];
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, rewritten)
+            .unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+
+        let mut local_root = ExecutionWord::nil();
+        let mut external_root = ExecutionWord::nil();
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 1, &mut local_root)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 2, &mut external_root)
+                .unwrap()
+        );
+        assert_resident_pid(&owner, local_root, &local);
+        assert_resident_pid(&owner, external_root, &external);
+        owner.close();
+    }
+
+    #[test]
+    fn direct_identity_builders_preserve_otp_shapes_aliases_and_resource_identity() {
+        let domain = Domain::new();
+        assert!(domain.vm.mint_ref_words(&[]).is_err());
+        assert!(domain.vm.mint_ref_words(&[1, 2, 3, 4, 5, 6]).is_err());
+        assert!(domain.vm.mint_port(1_u64 << 60).is_err());
+        let local_ref = domain.vm.mint_ref_words(&[1]).unwrap();
+        let alias_ref = domain.vm.mint_pid_ref([17, 1 << 16, 0, 0x43, 0]).unwrap();
+        let external_node = NodeName::parse("builder-identities@identity.test").unwrap();
+        let external_atom = Atom::known(external_node.as_str());
+        let external_creation = 67;
+        let external_lease = ExternalNodeLease::acquire(external_node, external_creation);
+        let external_ref = Ref::external_with_lease(
+            erly_symbols::Ref::new(
+                external_atom.clone(),
+                external_creation,
+                &[7, 11, 13, 17, 19],
+            )
+            .unwrap(),
+            external_lease.clone(),
+        );
+        let local_port = domain.vm.mint_port((1_u64 << 60) - 1).unwrap();
+        let external_port = Port::external_with_lease(
+            erly_symbols::Port::new(external_atom, u64::MAX, external_creation),
+            external_lease,
+        );
+        let local_pid = domain.vm.mint_pid(41, 7).unwrap();
+        let (resource, close_calls, drops) = resource_fixture(None);
+        let resource_survivor = resource.clone();
+
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            let down = builder.atom(Atom::known("DOWN"))?;
+            let process = builder.atom(Atom::known("process"))?;
+            let reason = builder.atom(Atom::known("normal"))?;
+            let local_ref = builder.reference(local_ref.clone())?;
+            let alias_ref = builder.reference(alias_ref.clone())?;
+            let external_ref = builder.reference(external_ref.clone())?;
+            let local_port = builder.port(local_port.clone())?;
+            let external_port = builder.port(external_port.clone())?;
+            let pid = builder.pid(local_pid.clone())?;
+            let resource = builder.resource(resource)?;
+            let down = builder.tuple(&[down, local_ref, process, pid, reason])?;
+            let port_message = builder.tuple(&[local_port, external_port, resource])?;
+            let aliases = builder.tuple(&[alias_ref, alias_ref, external_ref])?;
+            let result = builder.tuple(&[existing, down, port_message, aliases])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 71,
+                    old_binary_words: 73,
+                },
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.replacement_young_binary_words, 71);
+        assert_eq!(commit.replacement_old_binary_words, 73);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+        owner
+            .shallow_validate_root_word(
+                &identity,
+                commit.rewritten_existing_roots.as_ref().unwrap()[0],
+            )
+            .unwrap();
+
+        let mut down = ExecutionWord::nil();
+        let mut port_message = ExecutionWord::nil();
+        let mut aliases = ExecutionWord::nil();
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 1, &mut down)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 2, &mut port_message)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 3, &mut aliases)
+                .unwrap()
+        );
+        let mut built_local_ref = ExecutionWord::nil();
+        let mut built_pid = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(down, 1, &mut built_local_ref)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(down, 3, &mut built_pid)
+            .unwrap();
+        assert_resident_ref(&owner, built_local_ref, &local_ref);
+        assert_resident_pid(&owner, built_pid, &local_pid);
+        let mut built_local_port = ExecutionWord::nil();
+        let mut built_external_port = ExecutionWord::nil();
+        let mut built_resource = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(port_message, 0, &mut built_local_port)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(port_message, 1, &mut built_external_port)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(port_message, 2, &mut built_resource)
+            .unwrap();
+        assert_resident_port(&owner, built_local_port, &local_port);
+        assert_resident_port(&owner, built_external_port, &external_port);
+        assert_resident_resource(&owner, built_resource, &resource_survivor);
+        let mut alias_left = ExecutionWord::nil();
+        let mut alias_right = ExecutionWord::nil();
+        let mut built_external_ref = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(aliases, 0, &mut alias_left)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(aliases, 1, &mut alias_right)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(aliases, 2, &mut built_external_ref)
+            .unwrap();
+        assert_eq!(alias_left, alias_right);
+        assert_resident_ref(&owner, alias_left, &alias_ref);
+        assert_resident_ref(&owner, built_external_ref, &external_ref);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let before_relocation = owner_projection_state(&owner);
+        let relocated = owner
+            .grow_stopped(
+                Box::new([
+                    commit.rewritten_existing_roots.as_ref().unwrap()[0],
+                    commit.exported_root,
+                ]),
+                B5Growth {
+                    young_capacity: before_relocation.descriptor.young_capacity + 1,
+                    old_capacity: before_relocation.descriptor.old_capacity + 1,
+                    cold_capacity: before_relocation.descriptor.cold_capacity + 1,
+                },
+            )
+            .ok()
+            .expect("a built identity graph relocates with its complete roots");
+        owner = relocated.owner;
+        let relocated_result = relocated.roots[1];
+        let mut relocated_message = ExecutionWord::nil();
+        let mut relocated_resource = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(relocated_result, 2, &mut relocated_message)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(relocated_message, 2, &mut relocated_resource)
+            .unwrap();
+        assert_resident_resource(&owner, relocated_resource, &resource_survivor);
+        owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(resource_survivor);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_foreign_ref_and_port_rejection_preserves_owner_and_roots() {
+        for family in [0, 1] {
+            let domain = Domain::new();
+            let foreign = Domain::new();
+            let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+            let root = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let before = owner_projection_state(&owner);
+            let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                let existing = builder.existing(roots.get(0).unwrap())?;
+                let identity = if family == 0 {
+                    builder.reference(foreign.vm.mint_ref_words(&[23]).unwrap())?
+                } else {
+                    builder.port(foreign.vm.mint_port(29).unwrap())?
+                };
+                let result = builder.tuple(&[existing, identity])?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                owner
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        Box::new([root]),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap_err(),
+                if family == 0 {
+                    RegionSetTermBuildRejection::RefIdentity
+                } else {
+                    RegionSetTermBuildRejection::PortIdentity
+                }
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+            let identity = owner.root_scan_identity(&domain.lease).unwrap();
+            owner.shallow_validate_root_word(&identity, root).unwrap();
+            owner.close();
+        }
+    }
+
+    #[test]
+    fn direct_foreign_pid_build_rejection_preserves_owner_and_roots() {
+        let domain = Domain::new();
+        let foreign = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let before = owner_projection_state(&owner);
+
+        let foreign_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            let pid = builder.pid(foreign.vm.mint_pid(43, 11).unwrap())?;
+            let result = builder.tuple(&[existing, pid])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            owner
+                .install_prepared_term_build(
+                    &domain.lease,
+                    Box::new([root]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    foreign_plan,
+                )
+                .unwrap_err(),
+            RegionSetTermBuildRejection::PidIdentity
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn direct_singleton_map_links_rewritten_aliases_and_rejects_faults_atomically() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let existing = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let module = builder.atom(Atom::known("module"))?;
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            let error_info = builder.singleton_map(module, existing)?;
+            let aliases = builder.tuple(&[error_info, error_info])?;
+            builder.select_result(aliases)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([existing]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.constructed_objects, 2);
+        assert_eq!(commit.constructed_words, 3);
+        let source = LiveB5Source::open(&owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 3);
+        drop(source);
+        owner
+            .with_owner_term_ref(commit.exported_root, |aliases| {
+                let equal = aliases
+                    .with_tuple_element(0, |left| {
+                        aliases
+                            .with_tuple_element(1, |right| left.exact_equal(&right).unwrap())
+                            .unwrap()
+                            .unwrap()
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(equal);
+                aliases
+                    .with_tuple_element(0, |map| {
+                        let DecodedExecutionWord::External(reference) = map.word.decode().unwrap()
+                        else {
+                            panic!("a singleton map is one resident descriptor");
+                        };
+                        let descriptor = owner
+                            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                            .unwrap();
+                        let ResidentDescriptorView::FlatMap(map) =
+                            owner.project_descriptor(descriptor).unwrap()
+                        else {
+                            panic!("the singleton map uses the flat-map authority");
+                        };
+                        assert_eq!(map.pair_count, 1);
+                        assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+                        assert_eq!(map.children.slots.len(), 2);
+                        let key = map.children.slots[0];
+                        assert_eq!(
+                            key.decode().unwrap(),
+                            DecodedExecutionWord::Atom(
+                                atom_registry::intern_atom(&Atom::known("module")).index()
+                            )
+                        );
+                        assert_eq!(
+                            map.children.slots[1],
+                            commit.rewritten_existing_roots.as_ref().unwrap()[0]
+                        );
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+
+        let before = owner_projection_state(&owner);
+        arm_exact_box_overcapacity_fault();
+        let rejection = match PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let key = builder.atom(Atom::known("module"))?;
+            let value = builder.atom(Atom::known("erl_erts_errors"))?;
+            let map = builder.singleton_map(key, value)?;
+            builder.select_result(map)
+        }) {
+            Ok(_) => panic!("the injected exact-plan allocation must reject"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(rejection, RegionSetTermBuildRejection::Allocation);
+        assert_eq!(owner_projection_state(&owner), before);
+        owner.close();
+    }
+
+    #[test]
+    fn transaction_local_pin_rewrites_nested_aliases_without_publishing_a_root() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let initial = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let head = builder.small(7)?;
+            let nil = builder.nil()?;
+            let list = builder.cons(head, nil)?;
+            let outer = builder.tuple(&[list])?;
+            builder.select_result(outer)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let outer = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+                initial,
+            )
+            .unwrap()
+            .exported_root;
+        let nested_pin = owner
+            .with_owner_term_ref(outer, |outer| {
+                outer
+                    .with_tuple_element(0, |nested| nested.pin().unwrap())
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        let stale_pin = owner
+            .with_owner_term_ref(outer, |outer| {
+                outer
+                    .with_tuple_element(0, |nested| nested.pin().unwrap())
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let combined = owner
+            .combine_complete_roots_and_pins(&identity, 1, [outer].into_iter(), vec![nested_pin])
+            .unwrap();
+        assert_eq!(combined.len(), 2);
+        let alias_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let nested = builder.existing(roots.get(0).unwrap())?;
+            let aliases = builder.tuple(&[nested, nested])?;
+            builder.select_result(aliases)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            1,
+            1,
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                combined,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+                alias_plan,
+            )
+            .unwrap();
+        assert_eq!(commit.replacement_young_binary_words, 41);
+        assert_eq!(commit.replacement_old_binary_words, 43);
+        assert_eq!(commit.rewritten_existing_roots.as_ref().unwrap().len(), 2);
+        owner
+            .with_owner_term_ref(commit.exported_root, |aliases| {
+                let equal = aliases
+                    .with_tuple_element(0, |left| {
+                        aliases
+                            .with_tuple_element(1, |right| left.exact_equal(&right).unwrap())
+                            .unwrap()
+                            .unwrap()
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert!(equal);
+                aliases
+                    .with_tuple_element(0, |list| {
+                        list.with_cons(|head, tail| {
+                            assert_eq!(head.as_small(), Some(7));
+                            assert!(tail.is_nil());
+                        })
+                        .unwrap()
+                        .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        let current_identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pins(
+                &current_identity,
+                1,
+                [commit.exported_root].into_iter(),
+                vec![stale_pin],
+            ),
+            Err(RegionSetPinnedTermBatchRejection::Pin {
+                rejection: RegionSetPinnedTermRejection::StaleRoot(_),
+                ..
+            })
+        ));
+        owner.close();
+    }
+
+    #[test]
+    fn transaction_local_pins_reject_foreign_and_faulted_scratch_without_mutation() {
+        let domain = Domain::new();
+        let foreign_domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let foreign = RegionSetOwner::build_empty(&foreign_domain.lease).unwrap();
+        let foreign_pin = foreign
+            .with_owner_term_ref(ExecutionWord::nil(), |value| value.pin().unwrap())
+            .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        assert!(matches!(
+            owner.combine_complete_roots_and_pins(
+                &identity,
+                0,
+                core::iter::empty(),
+                vec![foreign_pin],
+            ),
+            Err(RegionSetPinnedTermBatchRejection::Pin {
+                rejection: RegionSetPinnedTermRejection::ForeignDomain,
+                ..
+            })
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+
+        let local_pin = owner
+            .with_owner_term_ref(ExecutionWord::nil(), |value| value.pin().unwrap())
+            .unwrap();
+        arm_exact_box_overcapacity_fault();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pins(
+                &identity,
+                0,
+                core::iter::empty(),
+                vec![local_pin],
+            ),
+            Err(RegionSetPinnedTermBatchRejection::Allocation)
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        foreign.close();
+        owner.close();
+    }
+
+    #[test]
+    fn unused_transaction_pin_does_not_change_binary_vheap_accounting() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let existing = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let pin = owner
+            .with_owner_term_ref(existing, |value| value.pin().unwrap())
+            .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let combined = owner
+            .combine_complete_roots_and_pins(&identity, 1, [existing].into_iter(), vec![pin])
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, _roots| {
+            let result = builder.small(11)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            1,
+            1,
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                combined,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 101,
+                    old_binary_words: 103,
+                },
+                plan,
+            )
+            .unwrap();
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(commit.replacement_young_binary_words, 101);
+        assert_eq!(commit.replacement_old_binary_words, 103);
+        assert_eq!(
+            commit.exported_root.decode().unwrap(),
+            DecodedExecutionWord::Small(11)
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn transaction_pin_source_exposes_no_word_or_owner_projection() {
+        let source = include_str!("storage.rs");
+        let pin_clone = ["impl Clone for RegionSet", "PinnedTerm"].concat();
+        let pin = source
+            .split("pub struct RegionSetPinnedTerm")
+            .nth(1)
+            .and_then(|tail| tail.split("}\n").next())
+            .expect("the RegionSet pin declaration remains present");
+        assert!(!pin.contains("pub word"));
+        assert!(!pin.contains("pub owner"));
+        assert!(!source.contains(&pin_clone));
+    }
+
     fn built_binary_snapshot(owner: &RegionSetOwner, root: ExecutionWord) -> (Vec<u8>, bool) {
         let source = LiveB5Source::open(owner).unwrap();
         let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
@@ -31612,6 +36031,146 @@ mod tests {
             }
             _ => panic!("a built arbitrary-precision integer owns one bigint descriptor"),
         }
+        owner.close();
+    }
+
+    #[test]
+    fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() {
+        const I61_MIN: i64 = -(1_i64 << 60);
+        const I61_MAX: i64 = (1_i64 << 60) - 1;
+
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let stale = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            let signed = [
+                builder.signed_integer(I61_MIN)?,
+                builder.signed_integer(I61_MAX)?,
+                builder.signed_integer(I61_MIN - 1)?,
+                builder.signed_integer(I61_MAX + 1)?,
+                builder.signed_integer(i64::MIN)?,
+                builder.signed_integer(i64::MAX)?,
+            ];
+            let unsigned = [
+                builder.unsigned_integer(I61_MAX as u64)?,
+                builder.unsigned_integer((I61_MAX as u64) + 1)?,
+                builder.unsigned_integer(u64::MAX)?,
+            ];
+            let mut boundary_fields = Vec::from(signed);
+            boundary_fields.extend(unsigned);
+            let boundaries = builder.tuple(&boundary_fields)?;
+
+            let mega = builder.unsigned_integer(I61_MAX as u64)?;
+            let seconds = builder.unsigned_integer((I61_MAX as u64) + 1)?;
+            let microseconds = builder.unsigned_integer(u64::MAX)?;
+            let timestamp = builder.tuple(&[mega, seconds, microseconds])?;
+
+            let apply = builder.atom(Atom::known("apply"))?;
+            let module = builder.atom(Atom::known("erlang"))?;
+            let function = builder.atom(Atom::known("send"))?;
+            let arity = builder.unsigned_integer(u64::MAX)?;
+            let apply_token = builder.tuple(&[apply, module, function, arity])?;
+            let result = builder.tuple(&[existing, timestamp, apply_token, boundaries])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([stale]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.replacement_young_binary_words, 41);
+        assert_eq!(commit.replacement_old_binary_words, 43);
+        let rewritten = commit.rewritten_existing_roots.as_ref().unwrap()[0];
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, rewritten)
+            .unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+
+        owner
+            .with_owner_term_ref(commit.exported_root, |result| {
+                assert_eq!(result.tuple_arity().unwrap(), Some(4));
+                result
+                    .with_tuple_element(1, |timestamp| {
+                        assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
+                        for (index, expected) in [
+                            NumBigInt::from(I61_MAX as u64),
+                            NumBigInt::from((I61_MAX as u64) + 1),
+                            NumBigInt::from(u64::MAX),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            timestamp
+                                .with_tuple_element(index, |value| {
+                                    assert_exact_integer(value, expected);
+                                })
+                                .unwrap()
+                                .unwrap();
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+                result
+                    .with_tuple_element(2, |apply_token| {
+                        assert_eq!(apply_token.tuple_arity().unwrap(), Some(4));
+                        apply_token
+                            .with_tuple_element(0, |tag| {
+                                assert_eq!(tag.as_atom().unwrap().unwrap().as_str(), "apply");
+                            })
+                            .unwrap()
+                            .unwrap();
+                        apply_token
+                            .with_tuple_element(3, |arity| {
+                                assert_exact_integer(arity, u64::MAX);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                result
+                    .with_tuple_element(3, |boundaries| {
+                        let expected = [
+                            NumBigInt::from(I61_MIN),
+                            NumBigInt::from(I61_MAX),
+                            NumBigInt::from(I61_MIN - 1),
+                            NumBigInt::from(I61_MAX + 1),
+                            NumBigInt::from(i64::MIN),
+                            NumBigInt::from(i64::MAX),
+                            NumBigInt::from(I61_MAX as u64),
+                            NumBigInt::from((I61_MAX as u64) + 1),
+                            NumBigInt::from(u64::MAX),
+                        ];
+                        assert_eq!(boundaries.tuple_arity().unwrap(), Some(expected.len()));
+                        for (index, expected) in expected.into_iter().enumerate() {
+                            boundaries
+                                .with_tuple_element(index, |value| {
+                                    assert_exact_integer(value, expected);
+                                })
+                                .unwrap()
+                                .unwrap();
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
         owner.close();
     }
 
@@ -35656,7 +40215,7 @@ mod tests {
                 .unwrap();
             owner
                 .overwrite_descriptor_child_for_test(
-                    NonZeroU32::new(11).unwrap(),
+                    NonZeroU32::new(12).unwrap(),
                     0,
                     binary,
                 )
@@ -35673,14 +40232,17 @@ mod tests {
                 external_word(8),
                 external_word(9),
                 binary,
-                external_word(11),
                 external_word(12),
+                external_word(13),
             ]
             .into_boxed_slice();
-            let success = owner
-                .grow_stopped(roots, ALL_ADMITTED_GROWTH)
-                .ok()
-                .expect("normalized typed leaves relocate");
+            let success = match owner.grow_stopped(roots, ALL_ADMITTED_GROWTH) {
+                Ok(success) => success,
+                Err(failure) => panic!(
+                    "normalized typed leaves relocate: {:?}",
+                    failure.rejection
+                ),
+            };
 
             let big_int_reference = success
                 .owner

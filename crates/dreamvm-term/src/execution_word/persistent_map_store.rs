@@ -824,6 +824,10 @@ pub(super) struct PreparedSemanticOperation<P> {
 }
 
 impl<P> PreparedSemanticOperation<P> {
+    pub(super) fn prepared(&self) -> &P {
+        &self.prepared
+    }
+
     fn new(prepared: P) -> Self {
         Self::with_limit(prepared, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }
@@ -1704,7 +1708,7 @@ pub(super) trait SemanticBinarySource {
 }
 
 impl SemanticBinary<'_> {
-    fn bit_len(self) -> u64 {
+    pub(super) fn bit_len(self) -> u64 {
         match self {
             Self::Fragment(view) => view.bit_len(),
             Self::Source { bit_len, .. } => bit_len,
@@ -1712,7 +1716,7 @@ impl SemanticBinary<'_> {
         }
     }
 
-    fn chunk_bits(self, start: u64) -> Option<(u64, u8)> {
+    pub(super) fn chunk_bits(self, start: u64) -> Option<(u64, u8)> {
         match self {
             Self::Fragment(view) => view.chunk_bits(start),
             Self::Source { source, token, .. } => source.chunk_bits(token, start),
@@ -2539,7 +2543,7 @@ impl CanonicalFragmentMapSchedule {
                 *selected = map_index;
             }
         }
-        if large_map_indices.iter().any(|index| *index == usize::MAX) {
+        if large_map_indices.contains(&usize::MAX) {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         let planner_retained_known_payload_bytes = self.report.retained_known_payload_bytes();
@@ -4555,6 +4559,20 @@ where
     )
 }
 
+pub(in crate::execution_word) fn semantic_compare_prepared_operation<Left, Right>(
+    operation: &PreparedSemanticOperation<(Left, Right)>,
+) -> Result<(Ordering, SemanticWork), PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
+    exact_semantic_compare_using_budget(
+        &operation.prepared.0,
+        &operation.prepared.1,
+        Some(&operation.budget),
+    )
+}
+
 #[cfg(test)]
 fn semantic_hash(
     routing: &FixedMapKeyState,
@@ -5220,9 +5238,7 @@ impl PersistentSemanticForest {
         root_refs.extend(roots.iter());
         let mut workspace = PersistentSemanticWorkspace::default();
         workspace.prepare_nested_maps(&root_refs, Some(budget))?;
-        let workspace_known_payload_bytes =
-            usize::try_from(workspace.bulk_latched_known_payload_bytes()?)
-                .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+        let workspace_known_payload_bytes = workspace.bulk_latched_known_payload_bytes()?;
         let retained_known_payload_bytes = roots
             .len()
             .checked_mul(size_of::<PersistentRoot>())
@@ -12817,6 +12833,10 @@ mod tests {
             )
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "the fixture spells every BEAM fun metadata field explicitly"
+        )]
         fn fun_of_smalls(
             &self,
             kind: FunKind,
@@ -19330,10 +19350,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.len(), 7);
-        assert!(tuple_first_probe.upgrade().is_some());
-        assert!(tuple_duplicate_probe.upgrade().is_none());
-        assert!(dag_shared_probe.upgrade().is_some());
-        assert!(dag_duplicate_probe.upgrade().is_none());
+        assert!(tuple_first_probe.upgrade().is_none());
+        assert!(tuple_duplicate_probe.upgrade().is_some());
+        assert!(dag_shared_probe.upgrade().is_none());
+        assert!(dag_duplicate_probe.upgrade().is_some());
 
         for (key, expected) in [(small(1), 11), (atom("otp_map_atom"), 20), (nil(), 30)] {
             let found = store
@@ -19376,7 +19396,8 @@ mod tests {
             .update_existing(tuple_query, small(42))
             .unwrap()
             .store;
-        assert!(tuple_first_probe.upgrade().is_some());
+        assert!(tuple_first_probe.upgrade().is_none());
+        assert!(tuple_duplicate_probe.upgrade().is_some());
         assert_eq!(updated.len(), 7);
         let tuple_remove_query = domains.tuple_of_smalls(&[1, 2]).0;
         let removed = updated

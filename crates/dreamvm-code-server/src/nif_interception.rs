@@ -671,87 +671,38 @@ fn validate_function_coverage(
 
 /// Extract a comparable version string from a module's `vsn` attribute.
 ///
-/// The Attr chunk is a `[{Key, Value}]` proplist. A `-vsn("1.2.3")` directive
-/// stores the value as a charlist directly (`{vsn, "1.2.3"}`); an implicit
-/// vsn (no `-vsn`) stores an MD5 integer (`{vsn, [MD5]}`), which is not a
-/// comparable version, so this returns `None` and the drift check stays
-/// silent.
-pub fn vsn_from_attributes(attributes: Option<&dreamvm_term::Term>) -> Option<String> {
-    use dreamvm_term::ReprView;
+/// The Attr chunk is a `[{Key, Value}]` proplist held as one root in the
+/// module's portable term image. Reading that image directly keeps metadata
+/// observation independent of a VM, process heap, or activated generation.
+///
+/// A missing Attr chunk, a locus branded for another image, or a non-ETF
+/// image entry has no comparable version. Those malformed states stay silent
+/// instead of fabricating a drift verdict.
+pub(crate) fn vsn_from_module(module: &dreamvm_ir::DreamModule) -> Option<String> {
+    match module.literal_image.get(module.metadata.attributes?)? {
+        dreamvm_ir::PortableModuleTermRef::Etf(attributes) => vsn_from_attributes(attributes),
+        dreamvm_ir::PortableModuleTermRef::LocalFun(_) => None,
+    }
+}
 
-    // Walk the top-level proplist for the `vsn` key.
-    let mut cur = attributes?;
-    loop {
-        match cur.view() {
-            ReprView::Cons(head, tail) => {
-                if let ReprView::Tuple(pair) = head.view()
-                    && pair.len() == 2
-                    && let ReprView::Atom(a) = pair[0].view()
-                    && a.atom().as_str() == "vsn"
-                {
-                    return vsn_value_to_string(&pair[1]);
-                }
-                cur = tail;
+/// Read the first `vsn` value from an Attr proplist.
+fn vsn_from_attributes(attributes: &erly_etf::Term) -> Option<String> {
+    let erly_etf::Term::List { elements, tail } = attributes else {
+        return None;
+    };
+    if !matches!(**tail, erly_etf::Term::Nil) {
+        return None;
+    }
+    elements
+        .iter()
+        .find_map(|entry| match entry {
+            erly_etf::Term::Tuple(pair) if pair.len() == 2 => {
+                matches!(&pair[0], erly_etf::Term::Atom(key) if key.as_str() == "vsn")
+                    .then(|| &pair[1])
             }
-            _ => return None,
-        }
-    }
-}
-
-/// Extract a comparable version before the module's portable image is
-/// activated into a VM term domain.
-pub(crate) fn vsn_from_portable_attributes(attributes: Option<&erly_etf::Term>) -> Option<String> {
-    let erly_etf::Term::List { elements, tail } = attributes? else {
-        return None;
-    };
-    if !matches!(tail.as_ref(), erly_etf::Term::Nil) {
-        return None;
-    }
-    let value = elements.iter().find_map(|entry| {
-        let erly_etf::Term::Tuple(pair) = entry else {
-            return None;
-        };
-        if pair.len() != 2
-            || !matches!(&pair[0], erly_etf::Term::Atom(atom) if atom.as_str() == "vsn")
-        {
-            return None;
-        }
-        Some(&pair[1])
-    })?;
-    portable_vsn_value_to_string(value)
-}
-
-fn portable_vsn_value_to_string(value: &erly_etf::Term) -> Option<String> {
-    if let Some(version) = portable_version_text(value) {
-        return Some(version);
-    }
-    let erly_etf::Term::List { elements, tail } = value else {
-        return None;
-    };
-    if elements.len() == 1 && matches!(tail.as_ref(), erly_etf::Term::Nil) {
-        portable_version_text(&elements[0])
-    } else {
-        None
-    }
-}
-
-fn portable_version_text(term: &erly_etf::Term) -> Option<String> {
-    match term {
-        erly_etf::Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        erly_etf::Term::List { elements, tail } if matches!(tail.as_ref(), erly_etf::Term::Nil) => {
-            elements
-                .iter()
-                .map(|element| match element {
-                    erly_etf::Term::SmallInteger(value) => char::from_u32(u32::from(*value)),
-                    erly_etf::Term::Integer(value) => {
-                        u32::try_from(*value).ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                })
-                .collect()
-        }
-        _ => None,
-    }
+            _ => None,
+        })
+        .and_then(vsn_value_to_string)
 }
 
 /// Render a `vsn` attribute value as a version string.
@@ -760,55 +711,54 @@ fn portable_version_text(term: &erly_etf::Term) -> Option<String> {
 /// and wraps it in a one-element list otherwise, so both `{vsn, "1.2.3"}` and
 /// `{vsn, [<<"1.2.3">>]}` reach here. The binary form is what every Elixir
 /// module carries: `@vsn "1.2.3"` is an Elixir string, that is, a binary
-/// (verified on OTP 29.0.5 / Elixir 1.20.2 -- `-vsn("1.2.3")` yields
+/// (verified on OTP 29.0.5 / Elixir 1.20.3 -- `-vsn("1.2.3")` yields
 /// `[{vsn,"1.2.3"}]`, `-vsn(<<"4.5.6">>)` and `@vsn "7.8.9"` both yield
 /// `[{vsn,[<<"...">>]}]`). Decoding only the charlist form left every
 /// Elixir-compiled NIF module without a comparable version, silently skipping
 /// the drift check.
 ///
-/// Any other shape -- an MD5 integer (the implicit `vsn` of a module with no
-/// `-vsn` directive), a list-wrapped integer, a non-UTF-8 binary -- is not a
-/// comparable version and yields `None`.
-fn vsn_value_to_string(value: &dreamvm_term::Term) -> Option<String> {
-    use dreamvm_term::ReprView;
+/// Any other shape, including the implicit MD5 integer, a list-wrapped
+/// integer, or a non-UTF-8 binary, is not a comparable version.
+fn vsn_value_to_string(value: &erly_etf::Term) -> Option<String> {
     if let Some(version) = version_text(value) {
         return Some(version);
     }
-    if let ReprView::Cons(head, tail) = value.view()
-        && matches!(tail.view(), ReprView::Nil)
-    {
-        return version_text(head);
+    match value {
+        erly_etf::Term::List { elements, tail }
+            if elements.len() == 1 && matches!(**tail, erly_etf::Term::Nil) =>
+        {
+            version_text(&elements[0])
+        }
+        _ => None,
     }
-    None
 }
 
 /// Decode a version string held as either a charlist or a UTF-8 binary.
-fn version_text(term: &dreamvm_term::Term) -> Option<String> {
-    use dreamvm_term::ReprView;
-    if let ReprView::Binary(bytes) = term.view() {
+fn version_text(term: &erly_etf::Term) -> Option<String> {
+    if let erly_etf::Term::Binary(bytes) = term {
         return std::str::from_utf8(bytes).ok().map(str::to_owned);
     }
     charlist(term)
 }
 
-/// Decode a flat charlist term (`[Int]`) into a `String`, or `None`.
-fn charlist(term: &dreamvm_term::Term) -> Option<String> {
-    use dreamvm_term::ReprView;
-    let mut out = String::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(head, tail) => {
-                match head.view() {
-                    ReprView::Int(n) => out.push(char::from_u32(u32::try_from(n).ok()?)?),
-                    _ => return None,
-                }
-                cur = tail;
-            }
-            _ => return None,
+/// Decode a proper list of codepoints into a `String`, or `None`.
+fn charlist(term: &erly_etf::Term) -> Option<String> {
+    match term {
+        erly_etf::Term::Nil => Some(String::new()),
+        erly_etf::Term::List { elements, tail } if matches!(**tail, erly_etf::Term::Nil) => {
+            elements.iter().map(codepoint).collect()
         }
+        _ => None,
     }
+}
+
+fn codepoint(term: &erly_etf::Term) -> Option<char> {
+    let value = match term {
+        erly_etf::Term::SmallInteger(value) => u32::from(*value),
+        erly_etf::Term::Integer(value) => u32::try_from(*value).ok()?,
+        _ => return None,
+    };
+    char::from_u32(value)
 }
 
 /// Compare two dotted-numeric version strings (`"3.3.2"` vs `"3.3.10"`),
@@ -837,25 +787,26 @@ fn parse_dotted(v: &str) -> Option<Vec<u64>> {
 mod tests {
     use super::*;
 
-    fn charlist_term(text: &str) -> dreamvm_term::Term {
-        text.bytes()
-            .rev()
-            .fold(dreamvm_term::Term::nil(), |acc, b| {
-                dreamvm_term::Term::cons(dreamvm_term::Term::int(i64::from(b)), acc)
-            })
+    fn list(elements: Vec<erly_etf::Term>) -> erly_etf::Term {
+        erly_etf::Term::List {
+            elements,
+            tail: Box::new(erly_etf::Term::Nil),
+        }
     }
 
-    fn attributes_with_vsn(value: dreamvm_term::Term) -> dreamvm_term::Term {
-        let vsn =
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"vsn").expect("ascii atom"));
-        dreamvm_term::Term::cons(
-            dreamvm_term::Term::tuple(vec![vsn, value]),
-            dreamvm_term::Term::nil(),
-        )
+    fn charlist_term(text: &str) -> erly_etf::Term {
+        list(text.bytes().map(erly_etf::Term::SmallInteger).collect())
+    }
+
+    fn attributes_with_vsn(value: erly_etf::Term) -> erly_etf::Term {
+        list(vec![erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"vsn").expect("ascii atom")),
+            value,
+        ])])
     }
 
     /// The three shapes a `vsn` attribute actually arrives in, verified on
-    /// OTP 29.0.5 / Elixir 1.20.2: `-vsn("1.2.3")` is stored verbatim because
+    /// OTP 29.0.5 / Elixir 1.20.3: `-vsn("1.2.3")` is stored verbatim because
     /// it is already a list; `-vsn(<<"4.5.6">>)` and Elixir's `@vsn "7.8.9"`
     /// (an Elixir string is a binary) are wrapped in a one-element list.
     /// Decoding only the charlist form left every Elixir NIF module without a
@@ -863,14 +814,13 @@ mod tests {
     #[test]
     fn vsn_decodes_charlist_and_binary_attribute_values() {
         assert_eq!(
-            vsn_from_attributes(Some(&attributes_with_vsn(charlist_term("1.2.3")))),
+            vsn_from_attributes(&attributes_with_vsn(charlist_term("1.2.3"))),
             Some("1.2.3".to_owned())
         );
         assert_eq!(
-            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
-                dreamvm_term::Term::binary(b"4.5.6".to_vec()),
-                dreamvm_term::Term::nil(),
-            )))),
+            vsn_from_attributes(&attributes_with_vsn(list(vec![erly_etf::Term::Binary(
+                b"4.5.6".to_vec(),
+            )]))),
             Some("4.5.6".to_owned())
         );
     }
@@ -882,25 +832,29 @@ mod tests {
     /// than fabricating one.
     #[test]
     fn vsn_rejects_values_that_are_not_version_strings() {
-        let md5 = dreamvm_term::Term::bigint(
-            "274113822941274235462029125469797555956"
-                .parse::<num_bigint::BigInt>()
-                .expect("md5 literal"),
-        );
+        let md5 = erly_etf::Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![1],
+        });
         assert_eq!(
-            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
-                md5,
-                dreamvm_term::Term::nil(),
-            )))),
+            vsn_from_attributes(&attributes_with_vsn(list(vec![md5]))),
             None
         );
         assert_eq!(
-            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
-                dreamvm_term::Term::binary(vec![0xff, 0xfe]),
-                dreamvm_term::Term::nil(),
-            )))),
+            vsn_from_attributes(&attributes_with_vsn(list(vec![erly_etf::Term::Binary(
+                vec![0xff, 0xfe],
+            )]))),
             None
         );
+
+        let improper_attributes = erly_etf::Term::List {
+            elements: vec![erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"vsn").expect("ascii atom")),
+                charlist_term("1.2.3"),
+            ])],
+            tail: Box::new(erly_etf::Term::SmallInteger(1)),
+        };
+        assert_eq!(vsn_from_attributes(&improper_attributes), None);
     }
 
     /// Freeze DREAM's built-in `load_nif` behavior. Application registrations

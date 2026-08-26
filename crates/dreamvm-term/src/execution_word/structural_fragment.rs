@@ -397,6 +397,10 @@ impl FragmentStorageSealCandidate {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the fault probe preserves the exact unsealed candidate in its typed failure"
+    )]
     pub(super) fn seal_region_set_detach_with_fault(
         self,
         fault: RegionSetDetachStructuralFault,
@@ -4806,6 +4810,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the fixture closure exercises exact typed seal failures without boxing"
+    )]
     fn fun_carrier_enforces_local_width_creator_and_external_canonicality() {
         let proof = super::super::execution_word_proof();
         let module = registered_atom("fragment_fun_boundary_module");

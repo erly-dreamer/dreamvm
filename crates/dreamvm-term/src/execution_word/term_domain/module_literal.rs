@@ -369,6 +369,12 @@ impl ActivatedModuleLiteralValue {
     /// Qualification, exact backing grouping, repeated-root alias grouping,
     /// and Flat/HAMT lineage checks all finish before any Fragment source can
     /// enter destination transit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a batch preparation rejection when a value belongs to another
+    /// VM, a retained role or map lineage is invalid, counters overflow, or
+    /// exact grouping storage cannot be allocated.
     pub fn prepare_same_vm_process_module_literal_batch_import(
         values: Vec<Self>,
         lease: &SchedulerTermLease,

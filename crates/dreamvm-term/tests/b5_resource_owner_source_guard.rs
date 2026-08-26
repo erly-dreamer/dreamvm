@@ -1,4 +1,4 @@
-//! Source boundary for the inactive private B5 resource-owner precursor.
+//! Source boundary for the private selected B5 resource-owner paths.
 
 #![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 
@@ -17,7 +17,7 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
+fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
         .parent()
@@ -56,12 +56,56 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
         ),
         "Resource must select the exact resident descriptor"
     );
+    let term_builder_resource = production
+        .split("pub fn resource(")
+        .nth(1)
+        .and_then(|suffix| suffix.split("/// Stage one typed process identity").next())
+        .expect("the selected TermBuilder Resource constructor");
+    assert_eq!(
+        term_builder_resource
+            .matches("ContainedResourceDescriptor::new(resource)")
+            .count(),
+        1,
+        "TermBuilder must contain its exact ResourceRef before plan storage"
+    );
+    assert!(!term_builder_resource.contains("resource.clone()"));
+    assert!(!term_builder_resource.contains(".close("));
+
+    let relocation = production
+        .split("fn initialize_relocated_descriptors(")
+        .nth(1)
+        .and_then(|suffix| {
+            suffix
+                .split("fn initialize_relocated_descriptor_slot(")
+                .next()
+        })
+        .expect("the stopped relocation descriptor initializer");
+    let relocated_resource = relocation
+        .split("DescriptorRecordKind::ResidentResource => {")
+        .nth(1)
+        .and_then(|suffix| {
+            suffix
+                .split("DescriptorRecordKind::ResidentPid => {")
+                .next()
+        })
+        .expect("the stopped relocation Resource arm");
+    assert_eq!(
+        relocated_resource
+            .matches("ContainedResourceDescriptor::new(")
+            .count(),
+        1,
+        "stopped relocation must contain one clone of the exact resident ResourceRef"
+    );
+    assert!(relocated_resource.contains("source_descriptor.resource.clone()"));
+    assert!(relocated_resource.contains("without invoking close"));
+    assert!(!relocated_resource.contains(".close("));
+
     assert_eq!(
         production
             .matches("ContainedResourceDescriptor::new(")
             .count(),
-        1,
-        "stopped relocation has the sole production preparation constructor"
+        2,
+        "only TermBuilder admission and stopped relocation may construct contained Resource input"
     );
     assert_eq!(
         planner
@@ -70,6 +114,7 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
         1,
         "one joined Fragment Resource locus prepares the B5 descriptor"
     );
+    assert!(!planner.contains(".close("));
     let resource_write_arm = production
         .split("ResidentDescriptorInput::Resource(record) => {")
         .nth(1)
@@ -103,7 +148,7 @@ fn b5_resource_owner_stays_private_feature_only_and_unconsumed() {
     ] {
         assert!(
             !production.contains(forbidden),
-            "the inactive resource owner must not gain {forbidden} authority"
+            "the selected private resource owner must not gain {forbidden} authority"
         );
     }
     for symbol in ["ResidentResourceDescriptor", "ContainedResourceDescriptor"] {

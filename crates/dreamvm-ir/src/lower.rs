@@ -640,7 +640,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         .collect::<Result<_, IrError>>()?;
     let exports: Vec<(ModuleAtomIndex, u32)> = functions
         .iter()
-        .map(|f| (f.name.clone(), f.arity))
+        .map(|f| (f.name, f.arity))
         .filter(|key| exported.contains(key))
         .collect();
     let imports = module
@@ -2562,7 +2562,7 @@ fn lower_instruction_into(
             }
             out.push(Instruction::MakeFun3(Box::new(MakeFun3Args {
                 module: atom_table.intern_atom(&lambda.module)?,
-                function: last.function.clone(),
+                function: last.function,
                 arity: source_row.callable_arity,
                 fun_label: last.fun_label,
                 num_free: source_row.num_free,

@@ -1191,10 +1191,9 @@ impl ApplyFunExecution {
 
 /// The interpreter's outcome protocol for native BIF dispatch.
 ///
-/// This is the dispatch-entry return type: the per-arity shim the `#[bif]` macro
-/// emits (held in [`BifRegistration::func`], typed [`BifFn`]) returns it
-/// directly, and `BifTable::dispatch` forwards it to the interpreter and JIT
-/// dispatch sites. The synchronous raise path is the
+/// This is the legacy dispatch-entry return type: the per-arity shim the
+/// `#[bif]` macro emits returns it directly, and `BifTable::dispatch` forwards
+/// it to the interpreter and JIT dispatch sites. The synchronous raise path is the
 /// [`Except`](Self::Except) variant, so dispatch matches one exhaustive
 /// protocol rather than an outer `Result` around an inner enum.
 ///
@@ -1429,7 +1428,6 @@ pub struct YieldingBifStart {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifStart {
     /// Wrap one scalar/host-owned admission recipe.
-    #[must_use]
     pub fn new(seed: impl YieldingBifSeed) -> Self {
         Self {
             seed: Box::new(seed),
@@ -1462,6 +1460,11 @@ impl YieldingBifStart {
     }
 
     /// Consume the admission after the interpreter minted every root ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the recipe rejects the minted
+    /// root cohort.
     pub fn bind(
         self,
         roots: &[YieldingRootId],
@@ -1750,6 +1753,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Classify and, for a cons, advance one retained list cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root operation.
     pub fn pop_list_root(
         &mut self,
         source: YieldingRootId,
@@ -1759,6 +1767,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Return the arity of one retained tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root operation.
     pub fn tuple_arity(
         &mut self,
         tuple: YieldingRootId,
@@ -1768,6 +1781,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Retain one tuple element in a fresh resident root slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot retain the requested element.
     pub fn retain_tuple_element(
         &mut self,
         tuple: YieldingRootId,
@@ -1778,6 +1796,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Retain another root slot containing the same resident value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot retain the requested root.
     pub fn retain_root(
         &mut self,
         source: YieldingRootId,
@@ -1787,12 +1810,22 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Release one retained root slot without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root identity.
     pub fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.destination.release_root(root)
     }
 
     /// Compare two retained roots using one BEAM equality relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot compare the supplied roots.
     pub fn roots_equal(
         &mut self,
         left: YieldingRootId,
@@ -1804,6 +1837,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Hash one retained root using BEAM exact term semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination cannot hash the supplied root.
     pub fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.root_hash(root)
@@ -1811,6 +1849,11 @@ impl<'resume> YieldingResumeContext<'resume> {
 
     /// Advance one exact resident map snapshot and directly update the
     /// retained accumulator with the requested result role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the snapshot or accumulator identity.
     pub fn advance_map_snapshot(
         &mut self,
         snapshot: YieldingMapSnapshotId,
@@ -1822,6 +1865,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Prepare and install one graph into a retained root slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// graph build fails, or the destination rejects the atomic install.
     pub fn replace_root(
         &mut self,
         target: YieldingRootId,
@@ -1839,6 +1887,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Prepare and atomically publish one graph as the final BIF result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// graph build fails, or the destination rejects the atomic publication.
     pub fn return_term(
         &mut self,
         local_roots: &[YieldingRootId],
@@ -1858,6 +1911,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically publish one retained root as the final BIF result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic publication.
     pub fn return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
@@ -1867,6 +1925,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically raise the canonical `badarg` exception.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic exception publication.
     pub fn raise_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
@@ -2256,6 +2319,7 @@ impl NativeOutcome {
 /// synchronous-raise path into `NativeOutcome::Except`, so there is no outer
 /// `Result`. The macro shim performs that fold at the boundary (an inner-body
 /// `Err(exc)` becomes `NativeOutcome::Except(exc)`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 
 /// A size-proportional reduction-cost function for a BIF.
@@ -2264,8 +2328,7 @@ pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 /// a *dynamic* DSL expression (one that references `len(argN)`), e.g.
 /// `cost = "len(arg1) / 16"` for `erlang:length/1`. It receives the live
 /// argument slice and returns the unscaled reduction cost; the dispatch path
-/// scales it by the policy multiplier exactly as it does the static
-/// [`BifRegistration::cost_model`].
+/// scales it by the policy multiplier exactly as it does a static cost model.
 ///
 /// Static costs use [`BifCostModel::Constant`]. Registry-backed dispatch paths
 /// evaluate either model before argument decoding and apply the active
@@ -2418,8 +2481,8 @@ pub type RustDoubleFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::
 
 /// One user-registered Rust double: a name BEAM code addresses it by, plus the
 /// erased term-in/term-out callback. Collected via `inventory` exactly like
-/// [`BifRegistration`], so a double registered in any linked crate is reachable
-/// from `dreamvm_test:rust/2`. That verb is capability-gated on `doubles`, so
+/// the native registries, so a double registered in any linked crate is
+/// reachable from `dreamvm_test:rust/2`. That verb is capability-gated on `doubles`, so
 /// the doubles are callable only on a VM constructed with the capability --
 /// absent on a production VM.
 pub struct RustDoubleRegistration {
@@ -2493,6 +2556,23 @@ inventory::collect!(BifDeclaration);
 /// stub of the same loaded module. It remains absent from external MFA lookup,
 /// builtin enumeration, and public-surface tooling, matching OTP NIF helpers
 /// that are named in `-nifs` but not exported.
+#[cfg_attr(
+    feature = "term-heap-kernel-migration",
+    doc = r#"
+
+The selected feature does not expose the legacy stateless registration pole:
+
+```compile_fail
+use dreamvm_error::{BifFn, BifRegistration};
+
+fn legacy_registration_is_absent() {
+    let _manual = BifRegistration::manual;
+    let _inventory = dreamvm_error::inventory::iter::<BifRegistration>;
+    let _callback: Option<BifFn> = None;
+}
+```
+"#
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BifVisibility {
     /// Ordinary BIF, resolvable through public and local native dispatch.
@@ -2505,6 +2585,7 @@ pub enum BifVisibility {
 ///
 /// The runtime collects these records into its dispatch table at startup.
 /// Process-aware BIFs use their separate environment inventory.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy)]
 pub struct BifRegistration {
     /// The Erlang module name, e.g. `"erlang"`.
@@ -2540,6 +2621,7 @@ pub struct BifRegistration {
     pub origin: &'static str,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BifRegistration {
     /// Construct a complete descriptor for a hand-written registration.
     ///
@@ -2584,10 +2666,11 @@ impl BifRegistration {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 inventory::collect!(BifRegistration);
 
-/// Declaration-time provenance of a BIF's
-/// [`cost_model`](BifRegistration::cost_model), recorded by `#[bif]`.
+/// Declaration-time provenance of a BIF's executable cost model, recorded by
+/// `#[bif]`.
 ///
 /// The macro sets [`Explicit`](Self::Explicit) when the author wrote
 /// `cost = ...` at the site and [`Default`](Self::Default) when it fell back to
@@ -2610,7 +2693,7 @@ pub enum DeclaredBifCostProvenance {
 /// an otherwise identical MFA from crossing that boundary accidentally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BifCostPole {
-    /// Stateless [`BifRegistration`] dispatch.
+    /// Stateless BIF dispatch.
     Stateless,
     /// `#[bif(wants_process = true)]` dispatch.
     Process,
@@ -3178,5 +3261,60 @@ mod extra_reduction_tests {
         charge_extra_reductions(1);
 
         assert_eq!(take_extra_reductions(), u32::MAX);
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_stateless_registration_source_guard {
+    #[test]
+    fn legacy_stateless_types_constructor_and_inventory_are_cfg_excluded() {
+        let source = include_str!("lib.rs");
+        let production = source
+            .split_once(
+                "#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]\nmod selected_stateless_registration_source_guard",
+            )
+            .expect("selected source guard follows production definitions")
+            .0;
+        let gate = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+
+        for (declaration, gated_declaration) in [
+            (
+                "pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;",
+                format!(
+                    "{gate}\npub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;"
+                ),
+            ),
+            (
+                "pub struct BifRegistration",
+                format!("{gate}\n#[derive(Clone, Copy)]\npub struct BifRegistration"),
+            ),
+            (
+                "impl BifRegistration",
+                format!("{gate}\nimpl BifRegistration"),
+            ),
+            (
+                "inventory::collect!(BifRegistration);",
+                format!("{gate}\ninventory::collect!(BifRegistration);"),
+            ),
+        ] {
+            assert!(
+                production.contains(&gated_declaration),
+                "{declaration} must be immediately cfg-excluded from the selected feature",
+            );
+            assert_eq!(
+                production.matches(declaration).count(),
+                1,
+                "legacy declaration must have no selected duplicate",
+            );
+        }
+
+        let implementation = production
+            .split_once("impl BifRegistration")
+            .expect("legacy registration implementation")
+            .1
+            .split_once("inventory::collect!(BifRegistration);")
+            .expect("legacy inventory collection")
+            .0;
+        assert!(implementation.contains("pub const fn manual("));
     }
 }

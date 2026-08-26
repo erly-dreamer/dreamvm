@@ -2,12 +2,41 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::DreamModule;
+use dreamvm_ir::{BifResolver, DreamModule};
 use dreamvm_loader::LoadedModuleInfo;
-use dreamvm_term::{SchedulerTermLease, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner};
+use dreamvm_term::{
+    BifRef, SchedulerTermLease, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner,
+};
 use erly_symbols::{Atom, Mfa};
 
 use super::*;
+
+struct NoBifs;
+
+impl BifResolver for NoBifs {
+    fn resolve_bif(&self, _module: &Atom, _function: &Atom, _arity: u32) -> Option<BifRef> {
+        None
+    }
+}
+
+struct FixtureNifs;
+
+impl BifResolver for FixtureNifs {
+    fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.resolve_nif_intercept(module, function, arity)
+    }
+
+    fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        if module.as_str() != "dreamvm_rustler_timeslice_test" || arity != 1 {
+            return None;
+        }
+        match function.as_str() {
+            "rustler_consume_timeslice" => Some(BifRef::new(1)),
+            "rustler_fallible_consume_timeslice" => Some(BifRef::new(2)),
+            _ => None,
+        }
+    }
+}
 
 struct ActivationHarness {
     server: CodeServer,
@@ -16,7 +45,6 @@ struct ActivationHarness {
     _term_owner: TermDomainOwner,
     _runtime_owner: VmIdentityRuntimeOwner,
 }
-
 impl ActivationHarness {
     fn new() -> Self {
         let vm = VmIdentityDomain::new();
@@ -75,6 +103,162 @@ fn activate_and_commit(
         .server
         .commit_staged_module(token)
         .expect("staged candidate commits")
+}
+
+fn activate_portable_and_commit(
+    harness: &mut ActivationHarness,
+    module: Arc<DreamModule>,
+    info: LoadedModuleInfo,
+) -> Arc<ActivatedExecutionModule> {
+    let name = info.name.clone();
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("module activation reserves");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("module activates in its destination VM");
+    let token = harness
+        .server
+        .stage_activated(claim.into_prepared().expect("candidate is prepared"))
+        .expect("candidate stages");
+    harness
+        .server
+        .commit_staged_module(token)
+        .expect("candidate commits");
+    harness
+        .server
+        .acquire_current_for_dispatch(&name)
+        .expect("committed generation is current")
+}
+
+#[test]
+fn activated_nif_snapshot_is_ordered_empty_and_generation_bound() {
+    static NIF_FIXTURE: &[u8] =
+        include_bytes!("../../dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.beam");
+
+    let bifs = FixtureNifs;
+    let repr = dreamvm_loader::parse_beam(NIF_FIXTURE).expect("real NIF fixture parses");
+    let first_module = Arc::new(dreamvm_ir::lower(&repr, &bifs).expect("real NIF fixture lowers"));
+    let first_info = repr.loaded_info();
+    let name = first_info.name.clone();
+    let mut harness = ActivationHarness::new();
+    let first = activate_portable_and_commit(&mut harness, first_module, first_info);
+    let first_descriptors: Vec<_> = first
+        .nif_descriptors()
+        .iter()
+        .map(|descriptor| (descriptor.name().atom().as_str(), descriptor.arity()))
+        .collect();
+    assert_eq!(
+        first_descriptors,
+        [
+            ("rustler_consume_timeslice", 1),
+            ("rustler_fallible_consume_timeslice", 1),
+        ],
+    );
+
+    let empty_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+        .expect("ordinary real fixture parses");
+    let empty_module =
+        Arc::new(dreamvm_ir::lower(&empty_repr, &bifs).expect("ordinary real fixture lowers"));
+    let empty = activate_portable_and_commit(&mut harness, empty_module, empty_repr.loaded_info());
+    assert!(empty.nif_descriptors().is_empty());
+
+    let mut replacement = dreamvm_ir::lower(&repr, &bifs).expect("replacement lowers");
+    let second_nif = replacement
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(function_index, function)| {
+            let start = replacement.label_offsets.get(&function.entry).copied()?;
+            let end = replacement
+                .functions
+                .get(function_index + 1)
+                .and_then(|next| replacement.label_offsets.get(&next.entry).copied())
+                .unwrap_or(replacement.instructions.len());
+            (start..end)
+                .find(|index| {
+                    matches!(
+                        replacement.instructions[*index],
+                        dreamvm_ir::Instruction::NifStartBifIntercept { .. }
+                    )
+                })
+                .map(|index| (function.name, index))
+        })
+        .nth(1)
+        .expect("real fixture declares a second NIF");
+    replacement.instructions[second_nif.1] = dreamvm_ir::Instruction::OnLoad;
+    let replacement =
+        activate_portable_and_commit(&mut harness, Arc::new(replacement), repr.loaded_info());
+    assert_eq!(replacement.nif_descriptors().len(), 1);
+    assert_eq!(
+        replacement.nif_descriptors()[0].name().atom().as_str(),
+        "rustler_consume_timeslice",
+    );
+    assert_eq!(first.nif_descriptors().len(), 2);
+    let old = harness
+        .server
+        .entry(&name)
+        .and_then(|entry| entry.old_module())
+        .expect("the predecessor remains old");
+    assert!(core::ptr::eq(old, first.as_ref()));
+}
+
+/// A metadata locus from another portable image cannot be observed as a
+/// version. Activation and publication remain deterministic, and deleting
+/// then purging the generation releases the exact portable module owner.
+#[test]
+fn malformed_portable_metadata_is_silent_and_retires_its_owner() {
+    static FIXTURE: &[u8] = include_bytes!("../tests/fixtures/nif_interception_drift_zstd.beam");
+
+    let bifs = NoBifs;
+    let repr = dreamvm_loader::parse_beam(FIXTURE).expect("fixture parses");
+    let mut module = dreamvm_ir::lower(&repr, &bifs).expect("fixture lowers to portable IR");
+    assert_eq!(
+        crate::nif_interception::vsn_from_module(&module).as_deref(),
+        Some("0.0.1"),
+        "the exact Attr locus is observable before corruption",
+    );
+
+    let foreign = dreamvm_ir::lower(&repr, &bifs).expect("the second portable image lowers");
+    module.metadata.attributes = foreign.metadata.attributes;
+    assert_eq!(
+        crate::nif_interception::vsn_from_module(&module),
+        None,
+        "an image-qualified locus cannot resolve against another image",
+    );
+
+    let mut harness = ActivationHarness::new();
+    let info = repr.loaded_info();
+    let name = info.name.clone();
+    let module = Arc::new(module);
+    let owner = Arc::downgrade(&module);
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("the malformed portable candidate reserves");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("metadata is not part of executable literal selection");
+    let token = harness
+        .server
+        .stage_activated(
+            claim
+                .into_prepared()
+                .expect("the malformed candidate becomes allocation-complete"),
+        )
+        .expect("the exact activated candidate stages");
+    assert_eq!(
+        harness
+            .server
+            .commit_staged_module(token)
+            .expect("missing optional version metadata does not reject publication"),
+        LoadResult::Loaded,
+    );
+    assert!(harness.server.observed_nif_interceptions().contains("zstd"));
+    assert_eq!(harness.server.delete_current(&name), DeleteResult::Deleted);
+    harness.server.complete_old_callable_purge_for_test(&name);
+    assert!(owner.upgrade().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -262,6 +446,171 @@ async fn single_claim_is_invisible_exclusive_burned_and_terminally_wakeable() {
 }
 
 #[test]
+fn batch_reservation_preallocates_terminal_storage_and_rejects_foreign_vm_leases() {
+    let mut owner = ActivationHarness::new();
+    let foreign = ActivationHarness::new();
+    let names = [
+        atom("activation_capacity_first"),
+        atom("activation_capacity_second"),
+    ];
+    let batch = owner
+        .server
+        .reserve_module_activation_batch(
+            names
+                .iter()
+                .map(|name| portable_module(name.as_str(), "run"))
+                .map(|(module, info)| (module, info, None))
+                .collect(),
+        )
+        .expect("the complete batch reserves all terminal storage");
+    assert!(batch.claims.capacity() >= names.len());
+    assert!(batch.prepared.capacity() >= names.len());
+    assert!(batch.tokens.capacity() >= names.len());
+    let activated = batch
+        .prepare_all(&owner.lease)
+        .expect("the complete batch activates without growing its terminal containers");
+    assert!(activated.candidates.capacity() >= names.len());
+    assert!(activated.tokens.capacity() >= names.len());
+    let prepared = activated.into_prepared();
+    assert!(prepared.candidates.capacity() >= names.len());
+    assert!(prepared.tokens.capacity() >= names.len());
+    drop(prepared);
+    assert!(names.iter().all(|name| {
+        owner.server.module_activation_retry(name).is_none()
+            && owner.server.pending_module(name).is_none()
+    }));
+
+    let (module, info) = portable_module("activation_foreign_lease", "run");
+    let mut claim = owner
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("the owner VM reserves its candidate");
+    assert!(matches!(
+        claim.prepare_activation(&foreign.lease),
+        Err(ModuleActivationFailure::ForeignVmLease),
+    ));
+    owner
+        .server
+        .abort_module_activation(&mut claim)
+        .expect("foreign-lease rejection leaves the exact claim abortable");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_candidate_generation_is_burned_and_never_reused() {
+    let mut harness = ActivationHarness::new();
+    harness.server.candidate_generation =
+        CandidateGenerationCursor::starting_at(NonZeroU64::new(u64::MAX).unwrap());
+
+    let name = atom("activation_final_generation");
+    let (module, info) = portable_module(name.as_str(), "last");
+    let claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("the final candidate generation issues once");
+    assert_eq!(claim.generation, NonZeroU64::new(u64::MAX).unwrap());
+    let retry = harness
+        .server
+        .module_activation_retry(&name)
+        .expect("the final reservation remains observable");
+    drop(claim);
+    assert_eq!(retry.wait().await, ModuleActivationResolution::Aborted);
+    assert_eq!(
+        harness.server.candidate_generation,
+        CandidateGenerationCursor::Exhausted,
+    );
+
+    let (rejected, rejected_info) = portable_module(name.as_str(), "never_reused");
+    assert_eq!(
+        harness
+            .server
+            .reserve_module_activation(rejected, rejected_info, None)
+            .err(),
+        Some(StageModuleError::GenerationExhausted { module: name }),
+    );
+}
+
+#[test]
+fn one_portable_module_gets_distinct_vm_and_generation_owners() {
+    let mut first_vm = ActivationHarness::new();
+    let mut second_vm = ActivationHarness::new();
+    let (portable, info) = portable_module("activation_owner_identity", "run");
+    let name = info.name.clone();
+
+    let mut first_claim = first_vm
+        .server
+        .reserve_module_activation(Arc::clone(&portable), info.clone(), None)
+        .expect("the first generation reserves");
+    first_claim
+        .prepare_activation(&first_vm.lease)
+        .expect("the first generation activates");
+    let first_token = first_vm
+        .server
+        .stage_activated(first_claim.into_prepared().unwrap())
+        .expect("the first generation stages");
+    assert_eq!(
+        first_vm.server.commit_staged_module(first_token).unwrap(),
+        LoadResult::Loaded,
+    );
+    let first = first_vm
+        .server
+        .acquire_current_for_dispatch(&name)
+        .expect("the first generation is current");
+
+    let mut second_claim = first_vm
+        .server
+        .reserve_module_activation(Arc::clone(&portable), info.clone(), None)
+        .expect("the identical portable owner reserves a new generation");
+    second_claim
+        .prepare_activation(&first_vm.lease)
+        .expect("the second generation activates independently");
+    let second_token = first_vm
+        .server
+        .stage_activated(second_claim.into_prepared().unwrap())
+        .expect("the second generation stages");
+    assert_eq!(
+        first_vm.server.commit_staged_module(second_token).unwrap(),
+        LoadResult::Upgraded,
+    );
+    let second = first_vm
+        .server
+        .acquire_current_for_dispatch(&name)
+        .expect("the second generation is current");
+
+    let mut foreign_claim = second_vm
+        .server
+        .reserve_module_activation(Arc::clone(&portable), info, None)
+        .expect("another VM reserves the same portable owner");
+    foreign_claim
+        .prepare_activation(&second_vm.lease)
+        .expect("the other VM activates independently");
+    let foreign_token = second_vm
+        .server
+        .stage_activated(foreign_claim.into_prepared().unwrap())
+        .expect("the other VM generation stages");
+    assert_eq!(
+        second_vm
+            .server
+            .commit_staged_module(foreign_token)
+            .unwrap(),
+        LoadResult::Loaded,
+    );
+    let foreign = second_vm
+        .server
+        .acquire_current_for_dispatch(&name)
+        .expect("the other VM generation is current");
+
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(!Arc::ptr_eq(&second, &foreign));
+    assert!(std::ptr::eq(first.module(), portable.as_ref()));
+    assert!(std::ptr::eq(second.module(), portable.as_ref()));
+    assert!(std::ptr::eq(foreign.module(), portable.as_ref()));
+    assert!(first.belongs_to_vm(first_vm.server.vm_identity_domain()));
+    assert!(second.belongs_to_vm(first_vm.server.vm_identity_domain()));
+    assert!(!foreign.belongs_to_vm(first_vm.server.vm_identity_domain()));
+    assert!(foreign.belongs_to_vm(second_vm.server.vm_identity_domain()));
+}
+
+#[test]
 fn batch_abort_and_stage_failure_are_all_or_none_and_retryable() {
     let mut owner = ActivationHarness::new();
     let mut foreign = ActivationHarness::new();
@@ -313,7 +662,7 @@ fn batch_abort_and_stage_failure_are_all_or_none_and_retryable() {
         .iter()
         .map(|(module, _)| Arc::downgrade(module))
         .collect();
-    let mut prepared_batch = owner
+    let prepared_batch = owner
         .server
         .reserve_module_activation_batch(
             modules
@@ -326,12 +675,10 @@ fn batch_abort_and_stage_failure_are_all_or_none_and_retryable() {
         .iter()
         .map(|name| owner.server.module_activation_retry(name).unwrap())
         .collect();
-    prepared_batch
-        .prepare_all(&owner.lease)
-        .expect("the complete batch activates");
     let prepared_batch = prepared_batch
-        .into_prepared()
-        .expect("the complete batch is allocation-ready");
+        .prepare_all(&owner.lease)
+        .expect("the complete batch activates")
+        .into_prepared();
 
     let target = Mutex::new(foreign.server);
     let rejection = {

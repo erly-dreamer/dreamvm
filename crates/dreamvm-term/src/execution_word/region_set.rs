@@ -26,22 +26,26 @@ use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermS
 mod storage;
 
 pub use storage::{
-    BuiltTerm, OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
-    PreparedTermBuild, PreparedTermBuildPlan, RegionSetCollectionCommit, RegionSetCollectionKind,
+    BuiltTerm, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedBitstringBytesRejection, OwnedTermTermBuildPreparationRejection,
+    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, PreparedTermBuild,
+    PreparedTermBuildPlan, RegionSetCollectionCommit, RegionSetCollectionKind,
     RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
     RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
     RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
     RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
-    RegionSetFragmentInstallVHeapBase, RegionSetOwnedTermCohortInstallCommit, RegionSetOwner,
+    RegionSetFragmentInstallVHeapBase, RegionSetModuleLiteralTermBuildCommit, RegionSetNumber,
+    RegionSetOwnedTermCohortInstallCommit, RegionSetOwnedTermTermBuildCommit, RegionSetOwner,
     RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
-    RegionSetResidentListCell, RegionSetTermBuildCommit, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
-    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm,
+    RegionSetPinnedTermBatchRejection, RegionSetPinnedTermRejection, RegionSetResidentListCell,
+    RegionSetTermBuildCommit, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, TermBuildAtomResolver,
+    TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
+    TermBuildRootMapRejection, TermBuilder,
 };
 
 #[allow(
@@ -56,6 +60,7 @@ fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
     impl<T: ?Sized> AmbiguousIfClone<()> for T {}
     impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
     let _ = <RegionSetTermRef<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <RegionSetPinnedTerm as AmbiguousIfClone<_>>::check;
     let _ = <TermBuilder<'static> as AmbiguousIfClone<_>>::check;
     let _ = <OwnedBinaryBytes as AmbiguousIfClone<_>>::check;
     let _ = <OwnedBitstringBytes as AmbiguousIfClone<_>>::check;
@@ -69,6 +74,7 @@ fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
     impl<T: ?Sized> AmbiguousIfSend<()> for T {}
     impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
     let _ = <RegionSetTermRef<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <RegionSetPinnedTerm as AmbiguousIfSend<_>>::check;
     let _ = <TermBuilder<'static> as AmbiguousIfSend<_>>::check;
     let _ = <PreparedTermBuildPlan as AmbiguousIfSend<_>>::check;
     let _ = <TermBuildRootMap as AmbiguousIfSend<_>>::check;
@@ -80,6 +86,7 @@ fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
     impl<T: ?Sized> AmbiguousIfSync<()> for T {}
     impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
     let _ = <RegionSetTermRef<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <RegionSetPinnedTerm as AmbiguousIfSync<_>>::check;
     let _ = <TermBuilder<'static> as AmbiguousIfSync<_>>::check;
     let _ = <PreparedTermBuildPlan as AmbiguousIfSync<_>>::check;
     let _ = <TermBuildRootMap as AmbiguousIfSync<_>>::check;

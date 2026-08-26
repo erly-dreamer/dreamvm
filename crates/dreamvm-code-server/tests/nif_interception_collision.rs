@@ -10,86 +10,121 @@
 //! for introspection and (b) drives the version-drift path off the loaded
 //! module's real lowered `vsn` attribute.
 
+#![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::CodeServer;
-use dreamvm_code_server::nif_interception::{by_module, vsn_from_attributes};
+use dreamvm_code_server::nif_interception::by_module;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
-use erly_symbols::Atom;
+use dreamvm_term::{SchedulerTermLease, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner};
 
-/// Production-path atom lowerer over a real `AtomTable`.
+struct ActivationHarness {
+    server: CodeServer,
+    lease: SchedulerTermLease,
+    _term_owner: TermDomainOwner,
+    _runtime_owner: VmIdentityRuntimeOwner,
+}
 
-fn lower_bytes(
-    bytes: &[u8],
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-) -> (Arc<DreamModule>, LoadedModuleInfo) {
+impl ActivationHarness {
+    fn new() -> Self {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let (term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("one test VM claims one term domain");
+        let server = CodeServer::new(vm, Arc::new(AtomTable::default()));
+        Self {
+            server,
+            lease,
+            _term_owner: term_owner,
+            _runtime_owner: runtime_owner,
+        }
+    }
+}
+
+fn lower_bytes(bytes: &[u8], bif_table: &BifTable) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("fixture parses");
     let dm = lower(&repr, bif_table).expect("fixture lowers");
     let info = repr.loaded_info();
     (Arc::new(dm), info)
 }
 
-/// Committing an intercepted module records the collision for introspection
-/// and the loaded module's out-of-range `-vsn` is recognised as drift.
+fn activate_and_stage(
+    harness: &mut ActivationHarness,
+    module: Arc<DreamModule>,
+    info: LoadedModuleInfo,
+) -> dreamvm_code_server::StagedModuleToken {
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("module activation reserves");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("portable images activate in the destination VM");
+    harness
+        .server
+        .stage_activated(claim.into_prepared().expect("activation is complete"))
+        .expect("the exact activated candidate stages")
+}
+
+/// Committing an intercepted module records the collision for introspection.
 #[test]
 fn intercepted_module_load_records_collision_and_detects_drift() {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut harness = ActivationHarness::new();
 
     let bytes = include_bytes!("fixtures/nif_interception_drift_zstd.beam");
-    let (dm, repr) = lower_bytes(bytes, &atom_table, &bif_table);
+    let (dm, repr) = lower_bytes(bytes, &bif_table);
     assert_eq!(
         repr.name.as_str(),
         "zstd",
         "fixture module name must collide"
     );
 
-    // The `zstd` interception exists and the loaded module's vsn is outside it.
+    // The `zstd` interception exists and its validated range excludes the
+    // source fixture's declared version. Private unit evidence covers portable
+    // Attr extraction itself without publishing a compatibility parser.
     let entry = by_module("zstd").expect("zstd is an intercepted package");
-    let loaded_vsn =
-        vsn_from_attributes(dm.metadata.attributes.as_ref().map(|term| term.as_term()))
-            .expect("fixture carries a -vsn");
-    assert_eq!(
-        loaded_vsn, "0.0.1",
-        "extracted from the real lowered Attr chunk"
-    );
     assert!(
-        entry.verified_against.is_drift(&loaded_vsn),
+        entry.verified_against.is_drift("0.0.1"),
         "0.0.1 is outside zstd's verified_against ({})",
         entry.verified_against.provenance
     );
 
     // Staging and aborting must not claim that native interception is active.
     assert!(
-        cs.observed_nif_interceptions().is_empty(),
+        harness.server.observed_nif_interceptions().is_empty(),
         "clean before load"
     );
-    let token = cs
-        .stage_module(Arc::clone(&dm), repr.clone(), None)
-        .expect("intercepted candidate stages");
+    let mut claim = harness
+        .server
+        .reserve_module_activation(Arc::clone(&dm), repr.clone(), None)
+        .expect("intercepted candidate reserves");
     assert!(
-        cs.observed_nif_interceptions().is_empty(),
-        "a non-callable candidate is not an observed interception"
+        harness.server.observed_nif_interceptions().is_empty(),
+        "an invisible reservation is not an observed interception"
     );
-    cs.abort_staged_module(token)
-        .expect("intercepted candidate aborts");
+    harness
+        .server
+        .abort_module_activation(&mut claim)
+        .expect("intercepted reservation aborts");
+    drop(claim);
     assert!(
-        cs.observed_nif_interceptions().is_empty(),
+        harness.server.observed_nif_interceptions().is_empty(),
         "an aborted candidate is not an observed interception"
     );
 
-    let token = cs
-        .stage_module(dm, repr, None)
-        .expect("intercepted candidate can be staged again");
-    cs.commit_staged_module(token)
+    let token = activate_and_stage(&mut harness, dm, repr);
+    harness
+        .server
+        .commit_staged_module(token)
         .expect("intercepted candidate commits");
     assert!(
-        cs.observed_nif_interceptions().contains("zstd"),
+        harness.server.observed_nif_interceptions().contains("zstd"),
         "the interception must be recorded once the module commits"
     );
 }
@@ -98,20 +133,23 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
 /// registered set.
 #[test]
 fn non_intercepted_module_load_records_no_collision() {
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut cs = CodeServer::new();
+    let mut harness = ActivationHarness::new();
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let (dm, repr) = lower_bytes(bytes, &atom_table, &bif_table);
+    let (dm, repr) = lower_bytes(bytes, &bif_table);
     assert!(
         by_module(repr.name.as_str()).is_none(),
         "factorial is not intercepted"
     );
 
-    cs.load_module(dm, repr);
+    let token = activate_and_stage(&mut harness, dm, repr);
+    harness
+        .server
+        .commit_staged_module(token)
+        .expect("non-intercepted candidate commits");
     assert!(
-        cs.observed_nif_interceptions().is_empty(),
+        harness.server.observed_nif_interceptions().is_empty(),
         "a non-intercepted module must not be recorded"
     );
 }
