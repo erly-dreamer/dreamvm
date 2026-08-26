@@ -2749,8 +2749,8 @@ fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
             if !module_repr.locals.is_empty() {
                 println!("LocT: {} locals", module_repr.locals.len());
             }
-            if !module_repr.literals.is_empty() {
-                println!("LitT: {} literals", module_repr.literals.len());
+            if !module_repr.literal_image.is_empty() {
+                println!("LitT: {} literals", module_repr.literal_image.len());
             }
             if module_repr.line_table.is_some() {
                 println!("Line: present");
@@ -2795,6 +2795,42 @@ fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
     }
 }
 
+/// `AtomLowerer` adapter used in `inspect ir`.
+struct IrAtomLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
+
+impl<'a> dreamvm_ir::AtomLowerer for IrAtomLowerer<'a> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        // The lowerer only references atoms drawn from the loaded module's atom
+        // table, which `cmd_inspect_ir` pre-interns before lowering. Every call
+        // here is therefore an idempotent lookup of an already-present atom that
+        // cannot exceed the cap. The `AtomLowerer` trait is infallible by
+        // contract; this invariant keeps it total without a panic on bad input.
+        self.0
+            .intern(atom.as_str())
+            .expect("atom pre-interned by cmd_inspect_ir cannot exceed the cap")
+    }
+
+    // The IR-lowering pass (`dreamvm_ir::lower`) uses *only* this method.
+    // `cmd_inspect_ir` pre-interns the module's declared atoms, but a malformed
+    // `.beam` is a format boundary: an atom whose name exceeds OTP's
+    // 255-codepoint limit, or an atom table that overflows the cap, must degrade
+    // to a typed `IrError::AtomLowering` (which `cmd_inspect_ir` renders as a
+    // clean load error) rather than panic deep inside the default `lower_atom`.
+    // Mirrors `SchedAtomLowerer` (dreamvm-sched) and `TableLowerer` (dreamvm).
+    // See `docs/stewardship/resilience.md`.
+    fn try_lower_atom(
+        &self,
+        atom: &erly_symbols::Atom,
+    ) -> Result<dreamvm_term::AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
+}
+
 fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
     if !beam_file.exists() {
         eprintln!("error: file not found: {}", beam_file.display());
@@ -2817,24 +2853,51 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         }
     };
 
+    // Inspect helper -- one-shot diagnostic; atoms are scoped to this call and
+    // never shared with any scheduler. No need to thread the canonical table.
+    let atom_table = dreamvm_atom_table::AtomTable::default();
+
+    // Pre-intern every atom the module declares. A `.beam` may declare more
+    // distinct atoms than the table cap (the atom count is an unbounded u32 in
+    // the chunk); interning them up front surfaces that as a clean load error
+    // instead of a panic deep inside the infallible `AtomLowerer`. After this
+    // succeeds, every `lower_atom` call is an idempotent lookup that cannot
+    // exceed the cap.
+    for atom in &module_repr.atoms {
+        if let Err(e) = atom_table.intern(atom.as_str()) {
+            eprintln!(
+                "error: {}: {e} (the module declares more atoms than the table holds)",
+                beam_file.display()
+            );
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    }
+
     // Use the full merged BIF table so IR lowering recognises every native BIF,
     // not just the built-in `erlang:*` set. Mirrors the daemon-path BIF table.
     let bif_table = build_bif_table();
 
-    let dream_module = match dreamvm_ir::lower(&module_repr, &bif_table) {
-        Ok(m) => m,
+    let dream_module =
+        match dreamvm_ir::lower(&module_repr, &IrAtomLowerer(&atom_table), &bif_table) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: IR lowering failed: {e}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        };
+
+    let func_atom = match atom_table.intern(&function_name) {
+        Ok(idx) => idx,
         Err(e) => {
-            eprintln!("error: IR lowering failed: {e}");
-            return ExitCode::from(EXIT_INTERNAL);
+            eprintln!("error: {}: {e}", beam_file.display());
+            return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
 
-    let func_ir = dream_module.functions.iter().find(|f| {
-        dream_module
-            .atom(f.name)
-            .is_some_and(|name| name.as_str() == function_name)
-            && f.arity == arity
-    });
+    let func_ir = dream_module
+        .functions
+        .iter()
+        .find(|f| f.name == func_atom && f.arity == arity);
 
     let func_ir = match func_ir {
         Some(f) => f,
@@ -4425,6 +4488,39 @@ mod unit_tests {
             ok_a, ok_b,
             "atom `ok` minted in two parse_term_arg calls must have the same index \
              when both calls share the same AtomTable"
+        );
+    }
+
+    // -- IrAtomLowerer malformed-input handling (L6) --
+
+    /// `IrAtomLowerer::try_lower_atom` returns a typed `IrError::AtomLowering`
+    /// (not a panic) when the backing atom table is at its cap. The IR-lowering
+    /// pass calls only `try_lower_atom`, so `cmd_inspect_ir` degrades a
+    /// pathological `.beam` to a clean load error instead of crashing.
+    ///
+    /// resilience.md: the loader / user-bytecode path is a format boundary --
+    /// a typed error beats a panic.
+    #[test]
+    fn ir_atom_lowerer_try_lower_atom_caps_to_typed_error() {
+        use dreamvm_ir::{AtomLowerer, IrError};
+
+        // A cap of 1 holds exactly one atom; the second distinct atom overflows.
+        let table = AtomTable::new(1);
+        let lowerer = IrAtomLowerer(&table);
+
+        let first = erly_symbols::Atom::from_utf8(b"first").expect("valid atom");
+        assert!(
+            lowerer.try_lower_atom(&first).is_ok(),
+            "first atom must intern within the cap"
+        );
+
+        let second = erly_symbols::Atom::from_utf8(b"second").expect("valid atom");
+        let err = lowerer
+            .try_lower_atom(&second)
+            .expect_err("a distinct atom past the cap must error, not panic");
+        assert!(
+            matches!(err, IrError::AtomLowering { .. }),
+            "overflow must surface as IrError::AtomLowering, got {err:?}"
         );
     }
 }

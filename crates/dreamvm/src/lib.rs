@@ -370,6 +370,31 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     table
 }
 
+/// Adapter that makes [`dreamvm_atom_table::AtomTable`] implement
+/// [`dreamvm_ir::AtomLowerer`].
+///
+/// Runtime-owned atoms use the infallible entry point. Atoms read from a
+/// `.beam` file use `try_lower_atom`, which preserves admission failures as
+/// [`dreamvm_ir::IrError::AtomLowering`].
+struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
+
+impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0
+            .intern(atom.as_str())
+            .expect("atom table cap exceeded in IR lowering")
+    }
+
+    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
+        self.0
+            .intern(atom.as_str())
+            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
+                atom: atom.as_str().to_string(),
+                reason: e.to_string(),
+            })
+    }
+}
+
 /// Stores the lowered form of each loaded module.
 ///
 /// The lowered form is held behind an `Arc` because every consumer needs one:
@@ -787,7 +812,8 @@ impl Vm {
     ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::load_beam(path)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
+        let lowerer = TableLowerer(&self.seed.atom_table);
+        let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
         // Intern the module name to get the AtomIndex key. The name comes from
         // a loaded `.beam`; a cap/length failure here is a typed error, never
         // a VM panic (resilience.md `unwrap` discipline).
@@ -812,7 +838,8 @@ impl Vm {
     ///   unknown BIF, malformed operand).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
+        let lowerer = TableLowerer(&self.seed.atom_table);
+        let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
         let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
         self.seed
             .modules
