@@ -86,6 +86,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 pub mod ip_tracer;
 pub mod ops;
@@ -94,6 +95,7 @@ mod port_id;
 pub mod ram_file;
 mod table;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use ip_tracer::{IpTracerPort, OP_BINARY, OP_DROP, frame_binary, frame_drop};
 pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};

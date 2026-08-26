@@ -20,11 +20,14 @@ The crate covers these public Erlang operations:
 
 Port BIF calls need a mutable VM-owned table and, for I/O, the current Tokio
 runtime. The interpreter therefore routes them through its scheduler-aware port
-intercept. `BIF_REGISTRY` keeps the core MFAs visible to the aggregate resolver;
-its context-free function pointers are defensive stubs rather than the live
-dispatch path. Those registrations carry cold `RuntimeIntercept` cost-owner
-metadata; live port accounting does not read the metadata or borrow a charge
-from the fallback descriptor.
+intercept. In the default composition, `BIF_REGISTRY` keeps the core MFAs
+visible to the aggregate resolver; its context-free function pointers are
+defensive stubs rather than the live dispatch path. Those registrations carry
+cold `RuntimeIntercept` cost-owner metadata; live port accounting does not read
+the metadata or borrow a charge from the fallback descriptor. The selected
+term-kernel composition uses the lexical BIF inventory and does not expose the
+legacy `BifFn` registry. Its live calls still use the same scheduler-aware
+intercept.
 
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port
@@ -70,7 +73,10 @@ trapped future while the calling BEAM process is parked. Output queue
 watermarks implement OTP-style busy-port backpressure; `nosuspend` reports
 `false` instead of parking when a port is already busy. `force` returns
 `notsup` because DREAM's current drivers do not advertise the corresponding
-OTP capability.
+OTP capability. Under the selected term kernel, the future carries only a
+plain success or error value. The resumed process builds the corresponding
+`true` or `error` atom under its destination-scoped term authority. Worker
+death keeps the shared I/O trap's `{error, closed}` result.
 
 A command's busy state is decided by exactly ONE read of the port's busy flag,
 taken before the command's iodata is framed and carried to every consumer: the

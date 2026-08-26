@@ -199,6 +199,26 @@ pub struct PortWrite {
     pub suspended: bool,
 }
 
+/// Process-independent result of one child-input write.
+///
+/// The selected trap producer may cross a scheduler boundary, so it carries
+/// this host value instead of constructing a process-local [`Term`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PortWriteCompletion {
+    Success,
+    Error,
+}
+
+impl PortWriteCompletion {
+    fn into_term(self) -> Term {
+        let name = match self {
+            Self::Success => "true",
+            Self::Error => "error",
+        };
+        Term::atom(erly_symbols::Atom::known(name))
+    }
+}
+
 /// Descriptors used to communicate with a spawned port program.
 ///
 /// OTP uses standard input and output by default. The `nouse_stdio` option
@@ -1440,7 +1460,7 @@ impl Port {
                 None => {
                     // Stdin was already closed (port closed or prior write error).
                     // Return the error atom; the caller raises `badarg`.
-                    Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
+                    PortWriteCompletion::Error
                 }
                 Some(stdin) => match stdin.write_all(&framed).await {
                     Ok(()) => match stdin.flush().await {
@@ -1460,20 +1480,18 @@ impl Port {
                             // on the other end (the peer origin) blocks. For a
                             // spawned-child stdin pipe the flush is a no-op.
                             bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
-                            Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"))
+                            PortWriteCompletion::Success
                         }
                         Err(_) => {
                             *guard = None;
-                            Term::atom(
-                                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
-                            )
+                            PortWriteCompletion::Error
                         }
                     },
                     Err(_) => {
                         // Broken pipe: clear the handle so subsequent writes
                         // immediately fail rather than hanging on a closed pipe.
                         *guard = None;
-                        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
+                        PortWriteCompletion::Error
                     }
                 },
             };
@@ -1495,8 +1513,29 @@ impl Port {
             }
             result
         };
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let outcome = dreamvm_bif_inet::trap_io_build(fut, PortWriteCompletion::into_term)?;
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let outcome = dreamvm_bif_inet::trap_io(
+            fut,
+            PortWriteCompletion::into_term,
+            |completion, builder| {
+                let result = match completion {
+                    PortWriteCompletion::Success => {
+                        builder.atom(erly_symbols::Atom::known("true"))?
+                    }
+                    PortWriteCompletion::Error => {
+                        builder.atom(erly_symbols::Atom::known("error"))?
+                    }
+                };
+                builder.select_result(result)
+            },
+        )?;
+
         Ok(PortWrite {
-            outcome: dreamvm_bif_inet::trap_io(fut)?,
+            outcome,
             suspended: already_busy,
         })
     }
@@ -3294,16 +3333,40 @@ mod tests {
         port.busy.store(false, Ordering::Release);
         port.busy_notify.notify_waiters();
 
-        // The suspended sender wakes, enqueues its retried command, writes to
-        // the sink, and resolves `true`.
+        // The suspended sender wakes, enqueues its retried command, and writes
+        // to the sink.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let term = handle
             .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), fut).await })
             .expect("resumed sender must resolve, not time out")
             .expect("resumed write must not raise");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(
             term,
             Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
             "a resumed port_command must resolve to true"
+        );
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(matches!(
+            handle
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), fut).await
+                })
+                .expect("resumed sender must resolve, not time out"),
+            dreamvm_error::TrapCompletion::Resume(_)
+        ));
+    }
+
+    #[test]
+    fn port_write_completion_preserves_return_atoms() {
+        assert_eq!(
+            PortWriteCompletion::Success.into_term(),
+            Term::atom(erly_symbols::Atom::known("true"))
+        );
+        assert_eq!(
+            PortWriteCompletion::Error.into_term(),
+            Term::atom(erly_symbols::Atom::known("error"))
         );
     }
 }
