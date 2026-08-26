@@ -87,6 +87,8 @@ pub mod pole;
 /// explicit [`EnvOps`] or process context instead.
 #[doc(hidden)]
 pub mod scheduler_thread;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected;
 pub use env::{BifEnv, Env, Priority, RegisterError};
 pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};
@@ -94,6 +96,68 @@ pub use kernel::{KernelMask, Sig};
 pub use native_spawn::{
     NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawnReply, NativeSpawner,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected::{
+    BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
+    NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBrand,
+    NativeCallInstallRejection, NativeOutcome, NativePinned, RegionTermRefPairVisitor,
+    RegionTermRefVisitor, ResolvedBifCost, TermNumber, TermRef, TermScope, TermScopeBackend,
+    bif_cost_arg_len, resolve_bif_cost,
+};
+
+/// Emit one selected stateless BIF item when the execution-word boundary is active.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_selected_stateless_bif {
+    ($($item:tt)*) => { $($item)* };
+}
+
+/// Discard selected stateless BIF items outside the execution-word boundary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_selected_stateless_bif {
+    ($($item:tt)*) => {};
+}
+
+/// Discard legacy stateless BIF items under the execution-word boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_legacy_stateless_bif {
+    ($($item:tt)*) => {};
+}
+
+/// Emit one legacy stateless BIF item outside the execution-word boundary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_legacy_stateless_bif {
+    ($($item:tt)*) => { $($item)* };
+}
+
+#[cfg(test)]
+mod stateless_selector_tests {
+    crate::__dreamvm_selected_stateless_bif! {
+        const SELECTED_ACTIVE: bool = true;
+    }
+    crate::__dreamvm_legacy_stateless_bif! {
+        const LEGACY_ACTIVE: bool = true;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_feature_emits_only_the_selected_item() {
+        assert!(core::hint::black_box(SELECTED_ACTIVE));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn default_features_emit_only_the_legacy_item() {
+        assert!(core::hint::black_box(LEGACY_ACTIVE));
+    }
+}
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.
 ///

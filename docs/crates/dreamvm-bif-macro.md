@@ -98,6 +98,25 @@ decoding long enough to be encoded.
 Mutable borrowed arguments are rejected. Use an owned Rust value when the body
 needs to mutate decoded data.
 
+Under `term-heap-kernel-migration`, a converted stateless body instead uses
+the selected lexical signature:
+
+```text
+for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+    -> NativeOutcome<'call>
+```
+
+Such a declaration writes `arity = N` explicitly because its Rust parameters
+no longer repeat the BEAM arguments. The macro registers the selected shim and
+its dynamic cost callback through `dreamvm-bif-traits`. An unconverted
+stateless declaration emits only its legacy row, which the selected dependency
+feature discards. It receives no selected registration, shim, dynamic-cost
+callback, or adapter from `BifArgs` to an owning `Term` slice. Its legacy
+`&[Term]` dynamic-cost adapter is inside the same selector boundary. Process
+and environment registrations keep their distinct live-term cost adapters.
+The macro's source census fixes the existing body categories so a new
+unclassified signature cannot silently enter either pole.
+
 Use `Bytes` for an owned BEAM binary and `ByteList` for a proper list of byte
 integers. A direct `Vec<u8>` argument or return is rejected at macro expansion
 so the signature cannot silently choose the list shape when the author meant a
@@ -214,11 +233,19 @@ crate. Calling `_shim` directly skips the dispatch table's reduction accounting
 and panic isolation. `cargo xtask check-shim-callers` rejects direct shim calls
 outside registry declarations and tests.
 
-Inventory registration follows the function form:
+Inventory registration follows the active function form:
 
-- normal and dirty BIFs submit `BifRegistration`;
+- nonselected normal and dirty BIFs submit the legacy `BifRegistration`;
+- selected stateless BIFs submit the lexical
+  `dreamvm-bif-traits::BifRegistration`;
 - environment-aware BIFs submit `EnvBifRegistration`;
 - process-aware BIFs submit `ProcessBifRegistration`.
+
+The selected and legacy stateless rows are mutually exclusive at the
+`dreamvm-bif-traits` dependency feature boundary. Converted MFAs therefore
+have one executable callback authority. Selected dirty declarations emit a
+compile error and no selected registration; their owned asynchronous pole is
+a separate boundary.
 
 The runtime builds its dispatch tables from those inventories. Process-aware
 BIFs are not maintained in a separate hand-written registry.
@@ -275,10 +302,11 @@ terms. Addition, subtraction, and multiplication saturate at `u32::MAX`;
 division by zero returns zero.
 
 Every registration form carries a generated callback for dynamic costs. The
-process-context dispatch path evaluates environment and process BIF costs from
-the live BEAM arguments before decoding, then applies the active scheduler
-policy's multiplier. Flat costs use the same accounting path without a
-callback.
+selected stateless callback reads the exact lexical `BifArgs` cohort. The
+legacy, environment, and process callbacks read their live BEAM arguments
+before decoding. The process-context dispatch path then applies the active
+scheduler policy's multiplier. Flat costs use the same accounting path
+without a callback.
 
 ## Facade and component consumers
 

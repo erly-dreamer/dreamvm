@@ -1621,6 +1621,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "tokio",
  "trybuild",
 ]

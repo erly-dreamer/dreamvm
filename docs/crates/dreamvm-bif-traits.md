@@ -120,30 +120,65 @@ pub mod scheduler_thread {
 
 ### Selected term-boundary migration
 
-The signatures above document current production. V1a changes the shared BIF
-call vocabulary atomically with the private execution word. The conceptual
-stateless callback is higher ranked over a fresh call brand:
+With `term-heap-kernel-migration`, this crate owns the executable stateless
+BIF pole. Its callback is higher ranked over a fresh call brand:
 
 ```text
 for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
     -> NativeOutcome<'call>
 ```
 
-`BifArgs` borrows an execution-word slice plus `TermScope`; it does not build
-an array of wider `TermRef` values. A body projects individual arguments as
-non-`Send`, non-`Sync` `TermRef` handles and constructs through the explicit
-`TermBuilder` owned by `NativeCall`. Synchronous return and exception values
-are installed before the brand ends. `BifProcess` and `Env` operations that
-accept or return terms migrate to the same scoped handle and builder contract;
-they do not expose `ExecutionWord` or an owning `Term` slice.
+`BifArgs` retains one exact destination-owned argument cohort through a
+`TermScope`; it does not build an owning `Term` array or an array of wider
+`TermRef` values. `TermScopeBackend` is a hidden runtime implementation seam.
+It can lend owner-joined lower views only through higher-ranked visitors and
+cannot return a word, owner, slot, or storage projection. A body projects
+individual arguments as copyable, non-`Send`, non-`Sync` `TermRef` handles.
+The handle exposes canonical atom, owned numeric and binary-string
+observations, total order, small, nil, equality, hash, tuple, and cons
+operations, never an execution word or atom registry index.
 
-Async, dirty, and mailbox paths cross the call boundary only through
+`NativeCall` shares the same private brand as its `BifArgs`. A synchronous
+return or resident exception is staged through its hidden backend before the
+brand ends. `NativeOutcome<'call>` carries only the resulting installation
+proof for synchronous terminals and cannot carry a `TermRef`. A foreign call
+brand, invalid argument ordinal, duplicate terminal, or backend invariant
+failure is rejected before a proof is produced.
+
+A body may capture a nested `TermRef` as one move-only, call-branded
+`NativePinned` input. `NativeBuild::pinned` links that value into a sealed
+destination recipe. The hidden backend retains the resident pin only until
+the one synchronous terminal build commits or rejects. Pin ordinals are
+private, cannot cross brands or threads, and never widen the process root
+inventory. `ExceptionSpec` supplies named synchronous exception recipes;
+`case_clause` additionally consumes one lexical value before the call ends.
+
+The selected `BifRegistration` contains only the higher-ranked callback. It
+has no owning-term callback variant. Its dynamic `BifCostModel` receives the
+same `BifArgs` cohort, and `len(argN)` asks the hidden backend for a bounded
+semantic length without creating another argument array. Cold cost metadata,
+visibility, declaration identity, trap recipes, yielding recipes, and
+resident exception vocabulary remain in `dreamvm-error`.
+
+The selected stateless outcome has exactly four arms: installed `Return`,
+installed `Except`, owned `TrapFuture`, and process-admitted
+`YieldingBifStart`. Apply-fun calls and mailbox awaits remain process-pole
+operations. They are not stateless outcome aliases or raw-term escape routes.
+
+Process, environment, and dirty callbacks remain separate poles. A selected
+dirty stateless registration is rejected by macro expansion. Existing
+process and environment operations that accept or return terms retain their
+current contract until their complete producer and consumer boundary moves to
+the scoped handle and builder contract.
+
+Async and process-owned paths cross the call boundary only through
 `OwnedTerm`, `OwnedException`, or typed `Send + 'static` plain data and exact
 detached resources in a consuming resume recipe. A parked mailbox await owns
 its move-only recipe even though it contributes zero mutable process-word
 roots. `ExecutionWord`, `TermScope`, `TermRef`, `BifArgs`, and resident builders
 are not `Send`. Raw and old-owner conversions, ambient term construction, and
-raw-term trap or mailbox constructors are deleted from the migration build.
+raw-term trap or mailbox constructors are absent from this selected stateless
+boundary.
 `YieldingBifContinuation` remains process-owned with exact resident roots
 rather than being forced through the owned async path.
 

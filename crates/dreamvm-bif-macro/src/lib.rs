@@ -50,6 +50,19 @@
 //! not charge reductions or isolate panics themselves; the dispatch table owns
 //! that accounting around the full call.
 //!
+//! With `term-heap-kernel-migration` active on `dreamvm-bif-traits`, a converted
+//! stateless declaration registers a higher-ranked lexical callback:
+//!
+//! ```text
+//! for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+//!     -> NativeOutcome<'call>
+//! ```
+//!
+//! A converted body declares its BEAM `arity` explicitly. The selected shim
+//! and dynamic cost callback receive the exact `BifArgs` cohort, with no
+//! owning-term adapter. Environment and process forms retain their distinct
+//! inventories. Selected dirty declarations fail at compile time.
+//!
 //! # Main entry points
 //!
 //! - [`bif`]: the attribute that declares a single Rust function as a BIF.
@@ -401,6 +414,275 @@ mod facade_path_tests {
         assert!(output.contains(":: sdk :: __private :: bif_traits :: EnvBifRegistration"));
         assert!(output.contains(":: sdk :: __private :: bif_erlang :: BIF_REGISTRY"));
         assert!(output.contains(":: std :: time :: Duration"));
+    }
+}
+
+#[cfg(test)]
+mod selected_generation_tests {
+    use super::*;
+    use quote::ToTokens;
+
+    fn expand(attr: TokenStream2, item: ItemFn) -> String {
+        expand_bif(attr, item)
+            .expect("selected test declaration expands")
+            .to_string()
+    }
+
+    fn assert_cost_adapter_legacy_wrapped(output: &str, function: &str, expected: bool) {
+        let adapter = format!("fn {function}_cost_slice");
+        let adapter_offset = output.find(&adapter).expect("dynamic cost adapter");
+        let prefix = &output[..adapter_offset];
+        let legacy_wrapper = prefix.rfind("__dreamvm_legacy_stateless_bif");
+        let preceding_close = prefix.rfind('}');
+        assert_eq!(
+            legacy_wrapper
+                .is_some_and(|wrapper| preceding_close.is_none_or(|close| wrapper > close)),
+            expected,
+            "unexpected legacy-wrapper placement for {adapter}",
+        );
+    }
+
+    #[test]
+    fn unconverted_rows_emit_only_the_legacy_registration() {
+        let output = expand(
+            quote! { module = "erlang", arity = 1, cost = "len(arg1) + 1" },
+            syn::parse_quote! {
+                fn selected_probe(value: ::dreamvm_term::Term) -> ::dreamvm_term::Term {
+                    value
+                }
+            },
+        );
+
+        assert!(output.contains("__dreamvm_legacy_stateless_bif"));
+        assert!(output.contains(":: dreamvm_error :: BifRegistration"));
+        assert!(!output.contains(":: dreamvm_bif_traits :: BifRegistration"));
+        assert!(!output.contains(":: dreamvm_bif_traits :: bif_cost_arg_len"));
+        assert_cost_adapter_legacy_wrapped(&output, "selected_probe", true);
+    }
+
+    #[test]
+    fn process_and_env_dynamic_cost_adapters_remain_outside_the_stateless_gate() {
+        let process = expand(
+            quote! {
+                module = "erlang",
+                arity = 1,
+                cost = "len(arg1)",
+                wants_process = true
+            },
+            syn::parse_quote! {
+                fn process_probe(
+                    _caller: &::dreamvm_term::Pid,
+                    value: ::dreamvm_term::Term,
+                    _residents: &mut ::dreamvm_process::ResidentOps<'_>,
+                ) -> ::dreamvm_term::Term {
+                    value
+                }
+            },
+        );
+        assert_cost_adapter_legacy_wrapped(&process, "process_probe", false);
+        assert!(process.contains(":: dreamvm_process :: ProcessBifRegistration"));
+
+        let env = expand(
+            quote! {
+                module = "erlang",
+                arity = 1,
+                cost = "len(arg1)",
+                wants_env = true
+            },
+            syn::parse_quote! {
+                fn env_probe(
+                    _env: &mut dyn ::dreamvm_bif_traits::EnvOps,
+                    value: ::dreamvm_term::Term,
+                ) -> ::dreamvm_term::Term {
+                    value
+                }
+            },
+        );
+        assert_cost_adapter_legacy_wrapped(&env, "env_probe", false);
+        assert!(env.contains(":: dreamvm_bif_traits :: EnvBifRegistration"));
+    }
+
+    #[test]
+    fn canonical_selected_body_uses_declared_beam_arity() {
+        let output = expand(
+            quote! { module = "erlang", arity = 3 },
+            syn::parse_quote! {
+                fn selected_probe<'call>(
+                    call: &mut ::dreamvm_bif_traits::NativeCall<'call>,
+                    args: ::dreamvm_bif_traits::BifArgs<'call>,
+                ) -> ::dreamvm_bif_traits::NativeOutcome<'call> {
+                    call.return_argument(args, 0).expect("reserved return installs")
+                }
+            },
+        );
+
+        assert!(output.contains("args . len () , 3u32 as usize"));
+        assert!(!output.contains(":: dreamvm_error :: BifRegistration"));
+        assert!(output.contains(":: dreamvm_bif_traits :: BifRegistration"));
+        assert!(!output.contains("args : & [:: dreamvm_term :: Term]"));
+    }
+
+    #[test]
+    fn dirty_rows_fail_closed_at_the_selected_pole() {
+        let output = expand(
+            quote! { module = "erlang", arity = 1, schedule = "dirty_cpu" },
+            syn::parse_quote! {
+                fn dirty_probe(
+                    value: i64,
+                    token: ::dreamvm_resources::cancel::CancelToken,
+                ) -> i64 {
+                    let _ = token;
+                    value
+                }
+            },
+        );
+
+        assert!(output.contains("selected stateless dispatch rejects dirty BIF registrations"));
+        assert!(output.contains("__dreamvm_legacy_stateless_bif"));
+    }
+
+    #[test]
+    fn selected_signature_requires_explicit_beam_arity() {
+        let error = expand_bif(
+            quote! { module = "erlang" },
+            syn::parse_quote! {
+                fn selected_probe<'call>(
+                    _call: &mut ::dreamvm_bif_traits::NativeCall<'call>,
+                    _args: ::dreamvm_bif_traits::BifArgs<'call>,
+                ) -> ::dreamvm_bif_traits::NativeOutcome<'call> {
+                    unreachable!()
+                }
+            },
+        )
+        .expect_err("selected signature cannot imply BEAM arity");
+
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit BEAM `arity = N`")
+        );
+    }
+
+    #[test]
+    fn erlang_body_signature_census_is_exact() {
+        #[derive(Default, Debug, PartialEq, Eq)]
+        struct Census {
+            total: usize,
+            legacy_stateless: usize,
+            selected_stateless: usize,
+            process: usize,
+            env: usize,
+            dirty: usize,
+        }
+
+        fn visit(directory: &std::path::Path, census: &mut Census) {
+            let mut paths: Vec<_> = std::fs::read_dir(directory)
+                .expect("read bif-erlang source directory")
+                .map(|entry| entry.expect("read source entry").path())
+                .collect();
+            paths.sort();
+            for path in paths {
+                if path.is_dir() {
+                    visit(&path, census);
+                    continue;
+                }
+                if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("read bif-erlang source");
+                let file = syn::parse_file(&source)
+                    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+                for item in file.items {
+                    let syn::Item::Fn(function) = item else {
+                        continue;
+                    };
+                    let Some(attribute) = function.attrs.iter().find(|attribute| {
+                        attribute
+                            .path()
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "bif")
+                    }) else {
+                        continue;
+                    };
+                    census.total += 1;
+                    let metadata = attribute.meta.to_token_stream().to_string();
+                    let signature = function.sig.to_token_stream().to_string();
+                    if metadata.contains("wants_process") {
+                        census.process += 1;
+                    } else if metadata.contains("wants_env") {
+                        census.env += 1;
+                    } else if signature.contains("NativeCall") && signature.contains("BifArgs") {
+                        census.selected_stateless += 1;
+                    } else {
+                        census.legacy_stateless += 1;
+                    }
+                    if metadata.contains("dirty_cpu") || metadata.contains("dirty_io") {
+                        census.dirty += 1;
+                    }
+                }
+            }
+        }
+
+        let mut actual = Census::default();
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-bif-erlang/src");
+        visit(&source, &mut actual);
+        assert_eq!(
+            actual,
+            Census {
+                total: 618,
+                legacy_stateless: 477,
+                selected_stateless: 0,
+                process: 131,
+                env: 10,
+                dirty: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn selected_dispatch_source_has_no_legacy_operand_surface() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../dreamvm-bif-erlang/src/dispatch.rs"),
+        )
+        .expect("read selected dispatch source");
+        let start = source
+            .find("fn selected_entry")
+            .expect("selected dispatch entry lookup exists");
+        let end = source[start..]
+            .find("pub fn total_len")
+            .map(|offset| start + offset)
+            .expect("selected dispatch boundary has an end marker");
+        let selected = &source[start..end];
+        assert!(selected.contains("args: BifArgs<'_>"));
+        assert!(selected.contains("args: BifArgs<'call>"));
+        for forbidden in ["&[Term]", "ExecutionWord", "dreamvm_error::NativeOutcome"] {
+            assert!(
+                !selected.contains(forbidden),
+                "selected dispatch contains forbidden operand surface {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_composition_never_adapts_a_legacy_registry() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm/src/lib.rs"),
+        )
+        .expect("read composition source");
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.trim().starts_with("table.extend_entries("))
+        );
+        assert_eq!(source.matches("extend_legacy_bif_entries!(").count(), 13);
+        assert_eq!(
+            source.matches("extend_legacy_unix_bif_entries!(").count(),
+            1
+        );
+        assert_eq!(source.matches("register_legacy_fiber_bif!(").count(), 1);
     }
 }
 
@@ -908,6 +1190,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // (the historic diagnostic, unchanged). With `arity` omitted, the same
     // arithmetic runs backwards -- `arity = param_count - adjustment` -- so the
     // one number the reader would otherwise repeat is read off the signature.
+    let selected_native_signature = !args.wants_process
+        && !args.wants_env
+        && args.schedule == Schedule::Normal
+        && has_selected_native_signature(&user_fn);
     let param_count = user_fn.sig.inputs.len() as u32;
     let form_adjustment: u32 = if args.wants_process || rustler_dirty {
         2
@@ -919,7 +1205,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let arity: u32 = match args.arity {
         Some(declared) => {
             let expected_param_count = declared + form_adjustment;
-            if param_count != expected_param_count {
+            if !selected_native_signature && param_count != expected_param_count {
                 let msg = if args.wants_process {
                     format!(
                         "#[bif(arity = {declared}, wants_process = true)] but function has {param_count} parameter(s) \
@@ -948,6 +1234,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                 return Err(syn::Error::new_spanned(&user_fn.sig, msg));
             }
             declared
+        }
+        None if selected_native_signature => {
+            return Err(syn::Error::new_spanned(
+                &user_fn.sig,
+                "a selected NativeCall/BifArgs BIF signature requires an explicit BEAM `arity = N`",
+            ));
         }
         None => param_count.checked_sub(form_adjustment).ok_or_else(|| {
             // Too few parameters to carry the execution form's fixed context.
@@ -1038,7 +1330,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         Vec<Ident>,
         Option<Ident>,
         Option<Ident>,
-    ) = if args.wants_process {
+    ) = if selected_native_signature {
+        (None, Vec::new(), None, None)
+    } else if args.wants_process {
         let caller = all_param_names[0].clone();
         let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
         let table = all_param_names[1 + arity_usize].clone();
@@ -1076,7 +1370,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         })
         .collect();
 
-    let erlang_param_types: Vec<&Type> = if args.wants_process || args.wants_env || rustler_dirty {
+    let erlang_param_types: Vec<&Type> = if selected_native_signature {
+        Vec::new()
+    } else if args.wants_process || args.wants_env || rustler_dirty {
         all_param_types[1..1 + arity_usize].to_vec()
     } else if args.schedule.is_dirty() {
         all_param_types[..arity_usize].to_vec()
@@ -1111,7 +1407,20 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let dirty_companion_name = format_ident!("{}_rustler_dirty_companion", orig_name);
 
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
-    let cost_fn = build_cost_fn(&cost_fn_name, &erlang_param_names, &args.cost)?;
+    let inner_fn = if selected_native_signature {
+        quote! {
+            ::dreamvm_bif_traits::__dreamvm_selected_stateless_bif! {
+                #inner_fn
+            }
+        }
+    } else {
+        inner_fn
+    };
+    let cost_fn = if selected_native_signature {
+        quote! {}
+    } else {
+        build_cost_fn(&cost_fn_name, &erlang_param_names, &args.cost)?
+    };
 
     let is_result = is_result_return(&user_fn.sig.output);
     // `is_bif_return` is true when the inner function already returns
@@ -1211,7 +1520,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             bif_name_str,
         )
     } else if args.schedule.is_dirty() {
-        build_dirty_shim_fn(
+        let legacy = build_dirty_shim_fn(
             &shim_name,
             &inner_name,
             &erlang_param_names,
@@ -1228,26 +1537,72 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &dirty_companion_name,
             &module_str,
             bif_name_str,
-        )
+        );
+        quote! {
+            ::dreamvm_bif_traits::__dreamvm_legacy_stateless_bif! {
+                #legacy
+            }
+            ::dreamvm_bif_traits::__dreamvm_selected_stateless_bif! {
+                compile_error!("selected stateless dispatch rejects dirty BIF registrations");
+            }
+        }
     } else {
-        build_shim_fn(
-            &shim_name,
-            &inner_name,
-            args.wants_process,
-            caller_name.as_ref(),
-            &erlang_param_names,
-            &erlang_param_types,
-            table_name.as_ref(),
-            all_param_types.last().map(|v| &**v),
-            all_param_types.first().map(|v| &**v),
-            arity,
-            is_result,
-            is_native_outcome,
-            typed_return,
-            detailed_decode_diagnostics,
-            &module_str,
-            bif_name_str,
-        )
+        let selected = if selected_native_signature {
+            build_selected_shim_fn(&shim_name, &inner_name, arity)
+        } else {
+            quote! {}
+        };
+        if args.wants_process {
+            build_shim_fn(
+                &shim_name,
+                &inner_name,
+                true,
+                caller_name.as_ref(),
+                &erlang_param_names,
+                &erlang_param_types,
+                table_name.as_ref(),
+                all_param_types.last().map(|v| &**v),
+                all_param_types.first().map(|v| &**v),
+                arity,
+                is_result,
+                is_native_outcome,
+                typed_return,
+                detailed_decode_diagnostics,
+                &module_str,
+                bif_name_str,
+            )
+        } else {
+            let legacy = if selected_native_signature {
+                quote! {}
+            } else {
+                build_shim_fn(
+                    &shim_name,
+                    &inner_name,
+                    false,
+                    None,
+                    &erlang_param_names,
+                    &erlang_param_types,
+                    None,
+                    all_param_types.last().map(|v| &**v),
+                    all_param_types.first().map(|v| &**v),
+                    arity,
+                    is_result,
+                    is_native_outcome,
+                    typed_return,
+                    detailed_decode_diagnostics,
+                    &module_str,
+                    bif_name_str,
+                )
+            };
+            quote! {
+                ::dreamvm_bif_traits::__dreamvm_legacy_stateless_bif! {
+                    #legacy
+                }
+                ::dreamvm_bif_traits::__dreamvm_selected_stateless_bif! {
+                    #selected
+                }
+            }
+        }
     };
 
     // Inventory registration. Both arms emit an `inventory::submit!` so the
@@ -1267,10 +1622,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // `fn(&[Term]) -> u32` shape the registry stores.
     let cost_is_dynamic = args.cost.is_dynamic();
     let cost_slice_fn_name = format_ident!("{}_cost_slice", orig_name);
-    let cost_slice_fn = if cost_is_dynamic {
+    let cost_slice_fn = if cost_is_dynamic && !selected_native_signature {
         let cost_slice_args: Vec<TokenStream2> =
             (0..arity as usize).map(|i| quote! { &args[#i] }).collect();
-        quote! {
+        let adapter = quote! {
             /// Size-proportional cost adapter (generated by `#[bif]` for a
             /// dynamic `len(argN)` cost). Bridges the per-arg `_cost` fn to
             /// the `fn(&[Term]) -> u32` shape stored in BIF registrations.
@@ -1284,6 +1639,32 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     stringify!(#cost_slice_fn_name),
                 );
                 #cost_fn_name(#(#cost_slice_args),*)
+            }
+        };
+        if args.wants_env || args.wants_process {
+            adapter
+        } else {
+            quote! {
+                ::dreamvm_bif_traits::__dreamvm_legacy_stateless_bif! {
+                    #adapter
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+    let selected_cost_fn_name = format_ident!("{}_selected_cost", orig_name);
+    let selected_cost_fn = if cost_is_dynamic && selected_native_signature {
+        let body = args.cost.to_selected_token_stream(arity as usize)?;
+        quote! {
+            ::dreamvm_bif_traits::__dreamvm_selected_stateless_bif! {
+                /// Lexical dynamic-cost callback generated by `#[bif]`.
+                #[doc(hidden)]
+                #[inline]
+                fn #selected_cost_fn_name(args: ::dreamvm_bif_traits::BifArgs<'_>) -> u32 {
+                    debug_assert_eq!(args.len(), #arity_val as usize);
+                    #body
+                }
             }
         }
     } else {
@@ -1303,6 +1684,20 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     } else {
         quote! { ::dreamvm_error::BifCostModel::Constant(#static_cost_token) }
+    };
+    let selected_cost_model_token = if cost_is_dynamic {
+        let expression = args
+            .declared_cost
+            .as_ref()
+            .expect("dynamic costs retain their authored expression");
+        quote! {
+            ::dreamvm_bif_traits::BifCostModel::NativeCallback {
+                callback: #selected_cost_fn_name as ::dreamvm_bif_traits::BifCostFn,
+                expression: #expression,
+            }
+        }
+    } else {
+        quote! { ::dreamvm_bif_traits::BifCostModel::Constant(#static_cost_token) }
     };
 
     // Complete cold cost metadata shared by all three registration poles.
@@ -1420,34 +1815,60 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Visibility::Public => quote! { ::dreamvm_error::BifVisibility::Public },
             Visibility::PrivateNif => quote! { ::dreamvm_error::BifVisibility::PrivateNif },
         };
-        quote! {
-            ::inventory::submit! {
-                ::dreamvm_error::BifRegistration {
-                    module: #module_str,
-                    function: #bif_name_str,
-                    arity: #arity_val,
-                    cost_model: #cost_model_token,
-                    func: #shim_name,
-                    cost_metadata: #cost_metadata_token,
-                    capability: #capability_token,
-                    visibility: #visibility_token,
-                    native_impl: ::core::env!("CARGO_PKG_NAME"),
-                    origin: ::core::module_path!(),
+        let legacy_submit = quote! {
+            ::dreamvm_bif_traits::__dreamvm_legacy_stateless_bif! {
+                ::inventory::submit! {
+                    ::dreamvm_error::BifRegistration {
+                        module: #module_str,
+                        function: #bif_name_str,
+                        arity: #arity_val,
+                        cost_model: #cost_model_token,
+                        func: #shim_name,
+                        cost_metadata: #cost_metadata_token,
+                        capability: #capability_token,
+                        visibility: #visibility_token,
+                        native_impl: ::core::env!("CARGO_PKG_NAME"),
+                        origin: ::core::module_path!(),
+                    }
+                }
+            }
+        };
+        if args.schedule.is_dirty() || !selected_native_signature {
+            legacy_submit
+        } else {
+            quote! {
+                ::dreamvm_bif_traits::__dreamvm_selected_stateless_bif! {
+                    ::inventory::submit! {
+                        ::dreamvm_bif_traits::BifRegistration {
+                            module: #module_str,
+                            function: #bif_name_str,
+                            arity: #arity_val,
+                            cost_model: #selected_cost_model_token,
+                            func: #shim_name,
+                            cost_metadata: #cost_metadata_token,
+                            capability: #capability_token,
+                            visibility: #visibility_token,
+                            native_impl: ::core::env!("CARGO_PKG_NAME"),
+                            origin: ::core::module_path!(),
+                        }
+                    }
                 }
             }
         }
     };
     let dirty_companion_submit = if rustler_dirty {
         quote! {
-            ::inventory::submit! {
-                ::dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyRegistration {
-                    module: #module_str,
-                    function: #bif_name_str,
-                    arity: #arity_val,
-                    base_func: #shim_name,
-                    native_impl: ::core::env!("CARGO_PKG_NAME"),
-                    origin: ::core::module_path!(),
-                    func: #dirty_companion_name,
+            ::dreamvm_bif_traits::__dreamvm_legacy_stateless_bif! {
+                ::inventory::submit! {
+                    ::dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyRegistration {
+                        module: #module_str,
+                        function: #bif_name_str,
+                        arity: #arity_val,
+                        base_func: #shim_name,
+                        native_impl: ::core::env!("CARGO_PKG_NAME"),
+                        origin: ::core::module_path!(),
+                        func: #dirty_companion_name,
+                    }
                 }
             }
         }
@@ -1459,6 +1880,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         #inner_fn
         #cost_fn
         #cost_slice_fn
+        #selected_cost_fn
         #shim_fn
         #metadata
         #declaration_submit
@@ -1501,6 +1923,25 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 // not charge reductions or catch panics; the canonical dispatch table owns
 // accounting and panic isolation around the callback.
 // ---------------------------------------------------------------------------
+
+fn build_selected_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
+    quote! {
+        /// Selected lexical stateless-BIF shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'call>(
+            call: &mut ::dreamvm_bif_traits::NativeCall<'call>,
+            args: ::dreamvm_bif_traits::BifArgs<'call>,
+        ) -> ::dreamvm_bif_traits::NativeOutcome<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "selected BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            #inner_name(call, args)
+        }
+    }
+}
 
 /// Decode synchronous BIF arguments according to their declared Rust types.
 ///
@@ -2434,6 +2875,51 @@ fn is_vec_u8(path: &syn::TypePath) -> bool {
     element.qself.is_none()
         && element.path.segments.len() == 1
         && element.path.segments[0].ident == "u8"
+}
+
+/// Whether a body already uses the selected stateless native callback shape.
+///
+/// Proc macros see syntax rather than resolved types, so the final path
+/// segments are the exact available evidence. A selected body has one mutable
+/// `NativeCall` reference, one `BifArgs` value, and returns `NativeOutcome`
+/// directly. Its BEAM arity must be declared because the Rust signature no
+/// longer repeats one parameter per BEAM argument.
+fn has_selected_native_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "NativeCall") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "BifArgs") || inputs.next().is_some() {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "NativeOutcome")
+}
+
+fn type_path_ends_with(ty: &Type, expected: &str) -> bool {
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == expected),
+        Type::Group(group) => type_path_ends_with(&group.elem, expected),
+        Type::Paren(paren) => type_path_ends_with(&paren.elem, expected),
+        _ => false,
+    }
 }
 
 /// Whether a declared type is the raw VM `Term` escape hatch.

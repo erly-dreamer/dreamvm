@@ -83,6 +83,16 @@ impl CostExpr {
         self.lower(param_names)
     }
 
+    /// Lower against the selected lexical argument facade.
+    ///
+    /// The selected callback receives one `BifArgs` cohort rather than an
+    /// owning `Term` parameter per BEAM argument. Only the dynamic length leaf
+    /// changes representation; arithmetic and constant paths retain their
+    /// authored meaning.
+    pub(crate) fn to_selected_token_stream(&self, arity: usize) -> syn::Result<TokenStream2> {
+        self.lower_selected(arity)
+    }
+
     /// Return a constant token for a registration's `BifCostModel::Constant`.
     ///
     /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
@@ -190,6 +200,50 @@ impl CostExpr {
                 Ok(quote! {
                     (#l).checked_div(#r).unwrap_or(0u32)
                 })
+            }
+            CostExpr::Path(path) => Ok(quote! { #path }),
+        }
+    }
+
+    fn lower_selected(&self, arity: usize) -> syn::Result<TokenStream2> {
+        match self {
+            CostExpr::Literal(n) => {
+                let lit = Literal::u32_suffixed(*n);
+                Ok(quote! { #lit })
+            }
+            CostExpr::Len(idx) => {
+                if *idx == 0 || *idx > arity {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        format!(
+                            "cost DSL `len(arg{idx})` is out of range: the BIF has {arity} parameter(s) (1-indexed)",
+                        ),
+                    ));
+                }
+                let ordinal = Literal::usize_unsuffixed(*idx - 1);
+                Ok(quote! {
+                    ::dreamvm_bif_traits::bif_cost_arg_len(args, #ordinal)
+                })
+            }
+            CostExpr::Add(left, right) => {
+                let left = left.lower_selected(arity)?;
+                let right = right.lower_selected(arity)?;
+                Ok(quote! { (#left).saturating_add(#right) })
+            }
+            CostExpr::Sub(left, right) => {
+                let left = left.lower_selected(arity)?;
+                let right = right.lower_selected(arity)?;
+                Ok(quote! { (#left).saturating_sub(#right) })
+            }
+            CostExpr::Mul(left, right) => {
+                let left = left.lower_selected(arity)?;
+                let right = right.lower_selected(arity)?;
+                Ok(quote! { (#left).saturating_mul(#right) })
+            }
+            CostExpr::Div(left, right) => {
+                let left = left.lower_selected(arity)?;
+                let right = right.lower_selected(arity)?;
+                Ok(quote! { (#left).checked_div(#right).unwrap_or(0u32) })
             }
             CostExpr::Path(path) => Ok(quote! { #path }),
         }

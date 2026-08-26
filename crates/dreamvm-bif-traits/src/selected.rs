@@ -1,0 +1,1518 @@
+//! Selected lexical stateless-BIF call boundary.
+
+use core::{cmp::Ordering, marker::PhantomData};
+
+use dreamvm_error::{
+    BifCostMetadata, BifCostPole, BifVisibility, DeclaredBifCostProvenance, EmbeddedBifCostOverlay,
+    NativeAuthoringSurface, ReductionChargeOwner, ResolvedBifCostProvenance, TrapFuture,
+    YieldingBifStart,
+};
+use dreamvm_term::{
+    BuiltTerm, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetNumber,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, TermBuildRootCohort, TermBuilder,
+};
+use erly_symbols::Atom;
+use num_bigint::BigInt as NumBigInt;
+
+/// Why one lexical BIF argument could not be projected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BifArgAccessRejection {
+    /// The argument ordinal is outside the exact evaluated cohort.
+    OutOfRange {
+        /// Requested zero-based argument ordinal.
+        index: usize,
+        /// Exact argument count in the cohort.
+        len: usize,
+    },
+    /// The destination owner rejected the resident value.
+    Resident(RegionSetTermRefRejection),
+    /// The resident graph could not answer a semantic projection.
+    Projection(RegionSetTermProjectionRejection),
+    /// The private backend violated its visitor protocol.
+    BackendInvariant,
+}
+
+/// Higher-ranked visitor used by the private process-scope adapter.
+///
+/// The visitor receives an owner-joined lower view and cannot retain it. This
+/// is an implementation seam, not a BIF authoring API.
+#[doc(hidden)]
+pub trait RegionTermRefVisitor {
+    /// Visit one joined value.
+    fn visit<'view>(&mut self, value: RegionSetTermRef<'view>);
+}
+
+/// Higher-ranked pair visitor used by exact equality and pair projections.
+#[doc(hidden)]
+pub trait RegionTermRefPairVisitor {
+    /// Visit two values joined to the same destination owner.
+    fn visit<'view>(&mut self, left: RegionSetTermRef<'view>, right: RegionSetTermRef<'view>);
+}
+
+/// Erased implementation seam behind one lexical [`TermScope`].
+///
+/// Implementations retain the exact process owner and argument holder. They
+/// lend joined values only through higher-ranked visitors and never return an
+/// execution word, owner, slot, or storage projection.
+#[doc(hidden)]
+pub trait TermScopeBackend {
+    /// Exact number of values in the evaluated call cohort.
+    fn argument_count(&self) -> usize;
+
+    /// Lend one joined argument to `visitor`.
+    fn with_argument(
+        &self,
+        index: usize,
+        visitor: &mut dyn RegionTermRefVisitor,
+    ) -> Result<(), BifArgAccessRejection>;
+
+    /// Lend two joined arguments under one owner borrow.
+    fn with_argument_pair(
+        &self,
+        left: usize,
+        right: usize,
+        visitor: &mut dyn RegionTermRefPairVisitor,
+    ) -> Result<(), BifArgAccessRejection>;
+
+    /// Return the bounded structural length used by the dynamic cost DSL.
+    fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection>;
+}
+
+/// Invariant identity shared by one call's arguments and installation target.
+#[doc(hidden)]
+pub struct NativeCallBrand {
+    _private: u8,
+}
+
+impl NativeCallBrand {
+    /// Mint a fresh lexical brand value on the caller's stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { _private: 0 }
+    }
+}
+
+impl Default for NativeCallBrand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One lexical, representation-neutral term access scope.
+///
+/// The scope is copyable because it carries only a shared call-local facade.
+/// Its private brand and `Rc` marker keep projected handles inside one native
+/// call and off other threads.
+#[derive(Clone, Copy)]
+pub struct TermScope<'call> {
+    brand: &'call NativeCallBrand,
+    backend: &'call dyn TermScopeBackend,
+    _invariant: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'call> TermScope<'call> {
+    /// Join one private backend to a fresh call brand.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_backend(
+        brand: &'call NativeCallBrand,
+        backend: &'call dyn TermScopeBackend,
+    ) -> Self {
+        Self {
+            brand,
+            backend,
+            _invariant: PhantomData,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
+/// One copyable lexical BEAM term handle.
+///
+/// The joined lower view is borrowed rather than stored, so copying this
+/// facade never copies an owner or execution word. Structural children are
+/// lent through nested higher-ranked callbacks.
+#[derive(Clone, Copy)]
+pub struct TermRef<'view> {
+    brand: &'view NativeCallBrand,
+    joined: &'view RegionSetTermRef<'view>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+impl TermRef<'_> {
+    /// Project a signed small integer.
+    #[must_use]
+    pub fn as_small(self) -> Option<i64> {
+        self.joined.as_small()
+    }
+
+    /// Project canonical atom identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for an invalid resident atom.
+    pub fn as_atom(self) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        self.joined.as_atom()
+    }
+
+    /// Project one finite number into owned scalar vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage or an
+    /// allocation failure while copying a bignum.
+    pub fn as_number(self) -> Result<Option<TermNumber>, RegionSetTermProjectionRejection> {
+        self.joined.as_number().map(|number| {
+            number.map(|number| match number {
+                RegionSetNumber::Small(value) => TermNumber::Integer(NumBigInt::from(value)),
+                RegionSetNumber::BigInt(value) => TermNumber::Integer(value),
+                RegionSetNumber::Float(value) => TermNumber::Float(value),
+            })
+        })
+    }
+
+    /// Copy one whole-byte resident binary into owned bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or allocation
+    /// failure.
+    pub fn as_binary_bytes(self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.joined.as_binary_bytes()
+    }
+
+    /// Whether this value is the empty list.
+    #[must_use]
+    pub fn is_nil(self) -> bool {
+        self.joined.is_nil()
+    }
+
+    /// Compare two values with BEAM exact equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is invalid.
+    pub fn exact_equal(self, other: Self) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.joined.exact_equal(other.joined)
+    }
+
+    /// Compare two values with BEAM numeric-equivalence equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is invalid.
+    pub fn equivalent_equal(self, other: Self) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.joined.equivalent_equal(other.joined)
+    }
+
+    /// Compare two values under the BEAM total-term order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is invalid.
+    pub fn total_cmp(self, other: Self) -> Result<Ordering, RegionSetTermProjectionRejection> {
+        self.joined.total_cmp(other.joined)
+    }
+
+    /// Hash this value under the resident exact-equality law.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is invalid.
+    pub fn exact_hash(self) -> Result<u64, RegionSetTermProjectionRejection> {
+        self.joined.exact_hash()
+    }
+
+    /// Project one direct tuple's arity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is invalid.
+    pub fn tuple_arity(self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.joined.tuple_arity()
+    }
+
+    /// Lend one direct tuple element.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is invalid.
+    pub fn with_tuple_element<R>(
+        self,
+        index: usize,
+        read: impl for<'child> FnOnce(TermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_tuple_element(index, |child| {
+            read(TermRef {
+                brand: self.brand,
+                joined: &child,
+                _thread_bound: PhantomData,
+            })
+        })
+    }
+
+    /// Lend the head and tail of one direct cons cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is invalid.
+    pub fn with_cons<R>(
+        self,
+        read: impl for<'child> FnOnce(TermRef<'child>, TermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_cons(|head, tail| {
+            read(
+                TermRef {
+                    brand: self.brand,
+                    joined: &head,
+                    _thread_bound: PhantomData,
+                },
+                TermRef {
+                    brand: self.brand,
+                    joined: &tail,
+                    _thread_bound: PhantomData,
+                },
+            )
+        })
+    }
+}
+
+/// One finite BEAM number projected into owned scalar vocabulary.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TermNumber {
+    /// Arbitrary-precision integer, including resident small integers.
+    Integer(NumBigInt),
+    /// Finite floating-point value.
+    Float(f64),
+}
+
+/// One exact evaluated stateless-BIF argument cohort.
+///
+/// This facade retains no owning term array. It projects values lazily through
+/// the destination's complete-root holder and may be copied for cost
+/// evaluation without duplicating a root.
+#[derive(Clone, Copy)]
+pub struct BifArgs<'call> {
+    scope: TermScope<'call>,
+}
+
+impl<'call> BifArgs<'call> {
+    /// Construct the argument facade from the exact lexical scope.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_scope(scope: TermScope<'call>) -> Self {
+        Self { scope }
+    }
+
+    /// Exact argument count.
+    #[must_use]
+    pub fn len(self) -> usize {
+        self.scope.backend.argument_count()
+    }
+
+    /// Whether the cohort contains no arguments.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Lend one argument as a lexical term handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifArgAccessRejection`] when the ordinal, resident owner, or
+    /// private backend protocol is invalid.
+    pub fn with_term_ref<R>(
+        self,
+        index: usize,
+        read: impl for<'view> FnOnce(TermRef<'view>) -> R,
+    ) -> Result<R, BifArgAccessRejection> {
+        struct Bridge<'brand, F, R> {
+            brand: &'brand NativeCallBrand,
+            read: Option<F>,
+            result: Option<R>,
+            invalid: bool,
+        }
+        impl<F, R> RegionTermRefVisitor for Bridge<'_, F, R>
+        where
+            F: for<'view> FnOnce(TermRef<'view>) -> R,
+        {
+            fn visit<'view>(&mut self, joined: RegionSetTermRef<'view>) {
+                if let Some(read) = self.read.take() {
+                    self.result = Some(read(TermRef {
+                        brand: self.brand,
+                        joined: &joined,
+                        _thread_bound: PhantomData,
+                    }));
+                } else {
+                    self.invalid = true;
+                }
+            }
+        }
+
+        if index >= self.len() {
+            return Err(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.len(),
+            });
+        }
+        let mut bridge = Bridge {
+            brand: self.scope.brand,
+            read: Some(read),
+            result: None,
+            invalid: false,
+        };
+        self.scope.backend.with_argument(index, &mut bridge)?;
+        if bridge.invalid {
+            return Err(BifArgAccessRejection::BackendInvariant);
+        }
+        bridge.result.ok_or(BifArgAccessRejection::BackendInvariant)
+    }
+
+    /// Lend two arguments through one exact owner borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifArgAccessRejection`] when either ordinal, resident owner,
+    /// or private backend protocol is invalid.
+    pub fn with_term_ref_pair<R>(
+        self,
+        left: usize,
+        right: usize,
+        read: impl for<'view> FnOnce(TermRef<'view>, TermRef<'view>) -> R,
+    ) -> Result<R, BifArgAccessRejection> {
+        struct Bridge<'brand, F, R> {
+            brand: &'brand NativeCallBrand,
+            read: Option<F>,
+            result: Option<R>,
+            invalid: bool,
+        }
+        impl<F, R> RegionTermRefPairVisitor for Bridge<'_, F, R>
+        where
+            F: for<'view> FnOnce(TermRef<'view>, TermRef<'view>) -> R,
+        {
+            fn visit<'view>(
+                &mut self,
+                left: RegionSetTermRef<'view>,
+                right: RegionSetTermRef<'view>,
+            ) {
+                if let Some(read) = self.read.take() {
+                    self.result = Some(read(
+                        TermRef {
+                            brand: self.brand,
+                            joined: &left,
+                            _thread_bound: PhantomData,
+                        },
+                        TermRef {
+                            brand: self.brand,
+                            joined: &right,
+                            _thread_bound: PhantomData,
+                        },
+                    ));
+                } else {
+                    self.invalid = true;
+                }
+            }
+        }
+
+        let len = self.len();
+        if left >= len {
+            return Err(BifArgAccessRejection::OutOfRange { index: left, len });
+        }
+        if right >= len {
+            return Err(BifArgAccessRejection::OutOfRange { index: right, len });
+        }
+        let mut bridge = Bridge {
+            brand: self.scope.brand,
+            read: Some(read),
+            result: None,
+            invalid: false,
+        };
+        self.scope
+            .backend
+            .with_argument_pair(left, right, &mut bridge)?;
+        if bridge.invalid {
+            return Err(BifArgAccessRejection::BackendInvariant);
+        }
+        bridge.result.ok_or(BifArgAccessRejection::BackendInvariant)
+    }
+
+    /// Return the bounded structural length used by the dynamic cost DSL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifArgAccessRejection`] when the ordinal or resident graph is
+    /// invalid.
+    pub fn structural_len(self, index: usize) -> Result<u32, BifArgAccessRejection> {
+        if index >= self.len() {
+            return Err(BifArgAccessRejection::OutOfRange {
+                index,
+                len: self.len(),
+            });
+        }
+        self.scope.backend.argument_structural_len(index)
+    }
+}
+
+/// Why a pre-reserved native terminal rejected installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeCallInstallRejection {
+    /// The value belongs to another lexical call.
+    ForeignCall,
+    /// The argument ordinal is outside the evaluated cohort.
+    ArgumentOutOfRange,
+    /// A terminal was already installed for this call.
+    TerminalAlreadyInstalled,
+    /// The implementation seam rejected a supposedly pre-reserved terminal.
+    BackendInvariant,
+    /// A destination-scoped semantic term recipe rejected before installation.
+    Build(RegionSetTermBuildRejection),
+}
+
+/// Named exception terminal available to stateless selected BIFs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExceptionSpec {
+    /// `badarg` with the current call arguments.
+    Badarg,
+    /// `badarith` with the current call arguments.
+    Badarith,
+    /// Function-clause failure with the current call arguments.
+    FunctionClause,
+    /// System resource limit with the current call arguments.
+    SystemLimit,
+    /// A Rust panic isolated at the stateless dispatch boundary.
+    RustPanic,
+    /// Case-clause failure carrying one lexical resident value.
+    CaseClause,
+}
+
+/// One opaque value staged inside a destination-scoped native build.
+#[derive(Clone, Copy)]
+pub struct NativeBuilt<'build> {
+    inner: BuiltTerm<'build>,
+}
+
+/// Move-only call-branded reference to one backend-owned resident pin.
+///
+/// The ordinal has no public projection. It is meaningful only to the exact
+/// [`NativeCall`] that captured it and one terminal build from that call.
+pub struct NativePinned<'call> {
+    brand: &'call NativeCallBrand,
+    ordinal: usize,
+    _invariant: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// Destination-scoped semantic term builder for one synchronous return.
+pub struct NativeBuild<'borrow, 'build> {
+    inner: &'borrow mut TermBuilder<'build>,
+    roots: TermBuildRootCohort<'build>,
+    argument_count: usize,
+}
+
+impl<'build> NativeBuild<'_, 'build> {
+    /// Link one admitted argument root into the result graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for an invalid local argument ordinal or
+    /// allocation failure.
+    pub fn argument(
+        &mut self,
+        local_ordinal: usize,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let root = self
+            .roots
+            .get(local_ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        self.inner.existing(root).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Link one transaction-local resident pin into the result graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for an invalid local pin ordinal or
+    /// allocation failure.
+    pub fn pinned(
+        &mut self,
+        local_ordinal: usize,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let root = self
+            .argument_count
+            .checked_add(local_ordinal)
+            .and_then(|ordinal| self.roots.get(ordinal))
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        self.inner.existing(root).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one signed small integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for an out-of-range small or allocation
+    /// failure.
+    pub fn small(
+        &mut self,
+        value: i64,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.small(value).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one canonical arbitrary-precision integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for invalid geometry or allocation failure.
+    pub fn bigint(
+        &mut self,
+        value: NumBigInt,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.bigint(value).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one canonical atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn atom(
+        &mut self,
+        value: Atom,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.atom(value).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage canonical nil.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn nil(&mut self) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.nil().map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one whole-byte binary from owned host bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for a system-limit, storage, or allocation
+    /// failure.
+    pub fn binary(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .binary(OwnedBinaryBytes::from_vec(bytes))
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one cons cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for foreign operands or allocation failure.
+    pub fn cons(
+        &mut self,
+        head: NativeBuilt<'build>,
+        tail: NativeBuilt<'build>,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .cons(head.inner, tail.inner)
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for foreign fields, invalid geometry, or
+    /// allocation failure.
+    pub fn tuple(
+        &mut self,
+        fields: &[NativeBuilt<'build>],
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let mut inner = Vec::new();
+        inner
+            .try_reserve_exact(fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        inner.extend(fields.iter().map(|field| field.inner));
+        self.inner.tuple(&inner).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Select the sole result of this return transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for a foreign value or duplicate selection.
+    pub fn select(
+        &mut self,
+        value: NativeBuilt<'build>,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.inner.select_result(value.inner)
+    }
+}
+
+/// Erased implementation seam for unpublished return and exception terminals.
+///
+/// Implementations stage into owner-minted private holders. Publication occurs
+/// only after panic isolation and outcome validation complete.
+#[doc(hidden)]
+pub trait NativeCallBackend {
+    /// Capture one lexical value into backend-owned transaction-local storage.
+    fn pin_term(&mut self, value: TermRef<'_>) -> Option<usize>;
+    /// Stage one argument value as the synchronous return.
+    fn install_return_argument(&mut self, index: usize) -> bool;
+    /// Stage one lexical value as the synchronous return.
+    fn install_return_term(&mut self, value: TermRef<'_>) -> bool;
+    /// Stage one destination-scoped semantic build plan.
+    fn install_return_build(
+        &mut self,
+        arguments: &[usize],
+        pins: &[usize],
+        plan: PreparedTermBuildPlan,
+    ) -> bool;
+    /// Stage one named exception, optionally carrying a lexical value.
+    fn install_exception(&mut self, exception: ExceptionSpec, value: Option<TermRef<'_>>) -> bool;
+}
+
+/// One call-scoped stateless native construction and terminal authority.
+pub struct NativeCall<'call> {
+    brand: &'call NativeCallBrand,
+    backend: &'call mut dyn NativeCallBackend,
+    terminal_installed: bool,
+    _invariant: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'call> NativeCall<'call> {
+    /// Join one private terminal backend to the same brand as [`BifArgs`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_backend(
+        brand: &'call NativeCallBrand,
+        backend: &'call mut dyn NativeCallBackend,
+    ) -> Self {
+        Self {
+            brand,
+            backend,
+            terminal_installed: false,
+            _invariant: PhantomData,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    fn begin_terminal(&mut self) -> Result<(), NativeCallInstallRejection> {
+        if self.terminal_installed {
+            return Err(NativeCallInstallRejection::TerminalAlreadyInstalled);
+        }
+        Ok(())
+    }
+
+    /// Capture one lexical value for this call's later terminal build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, an already
+    /// installed terminal, or private backend invariant failure.
+    pub fn pin(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativePinned<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let ordinal = self
+            .backend
+            .pin_term(value)
+            .ok_or(NativeCallInstallRejection::BackendInvariant)?;
+        Ok(NativePinned {
+            brand: self.brand,
+            ordinal,
+            _invariant: PhantomData,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    /// Install one argument as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign cohort, invalid
+    /// ordinal, duplicate terminal, or private backend invariant failure.
+    pub fn return_argument(
+        &mut self,
+        args: BifArgs<'call>,
+        index: usize,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if index >= args.len() {
+            return Err(NativeCallInstallRejection::ArgumentOutOfRange);
+        }
+        if !self.backend.install_return_argument(index) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install one projected value as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, or private backend invariant failure.
+    pub fn return_term(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self.backend.install_return_term(value) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Build and install one synchronous result against selected arguments.
+    ///
+    /// `arguments` names the top-level argument roots available to the build,
+    /// in local builder order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign cohort, invalid
+    /// argument ordinal, rejected semantic recipe, duplicate terminal, or
+    /// private backend invariant failure.
+    pub fn return_built(
+        &mut self,
+        args: BifArgs<'call>,
+        arguments: &[usize],
+        build: impl for<'build> FnOnce(
+            &mut NativeBuild<'_, 'build>,
+        ) -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built_with_pins(args, arguments, &[], build)
+    }
+
+    /// Build and install one result over top-level arguments and resident pins.
+    ///
+    /// Builder argument roots precede pinned roots. Neither cohort escapes the
+    /// single atomic installation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for foreign inputs, invalid
+    /// ordinals, rejected semantic recipe, duplicate terminal, or private
+    /// backend invariant failure.
+    pub fn return_built_with_pins(
+        &mut self,
+        args: BifArgs<'call>,
+        arguments: &[usize],
+        pins: &[NativePinned<'call>],
+        build: impl for<'build> FnOnce(
+            &mut NativeBuild<'_, 'build>,
+        ) -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if arguments.iter().any(|index| *index >= args.len()) {
+            return Err(NativeCallInstallRejection::ArgumentOutOfRange);
+        }
+        if pins.iter().any(|pin| !core::ptr::eq(self.brand, pin.brand)) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let local_root_count = arguments
+            .len()
+            .checked_add(pins.len())
+            .ok_or(NativeCallInstallRejection::BackendInvariant)?;
+        let plan = PreparedTermBuildPlan::build(local_root_count, |builder, roots| {
+            build(&mut NativeBuild {
+                inner: builder,
+                roots,
+                argument_count: arguments.len(),
+            })
+        })
+        .map_err(NativeCallInstallRejection::Build)?;
+        let mut pin_ordinals = Vec::new();
+        pin_ordinals
+            .try_reserve_exact(pins.len())
+            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        pin_ordinals.extend(pins.iter().map(|pin| pin.ordinal));
+        if !self
+            .backend
+            .install_return_build(arguments, &pin_ordinals, plan)
+        {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install one resident exception as the synchronous terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a duplicate terminal or
+    /// private backend invariant failure.
+    pub fn raise(
+        &mut self,
+        exception: ExceptionSpec,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if exception == ExceptionSpec::CaseClause {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        if !self.backend.install_exception(exception, None) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install a `case_clause` terminal carrying one lexical value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, or private backend invariant failure.
+    pub fn raise_case_clause(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self
+            .backend
+            .install_exception(ExceptionSpec::CaseClause, Some(value))
+        {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Whether this call has staged exactly one synchronous terminal.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn terminal_installed(&self) -> bool {
+        self.terminal_installed
+    }
+}
+
+/// Proof that the synchronous return was staged before the call brand ended.
+#[derive(Debug)]
+pub struct InstalledReturn<'call> {
+    _brand: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
+}
+
+/// Proof that the synchronous exception was staged before the call brand ended.
+#[derive(Debug)]
+pub struct InstalledException<'call> {
+    _brand: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
+}
+
+/// Selected native outcome protocol.
+///
+/// Synchronous arms contain only installation proofs. Every value-bearing
+/// terminal is already staged in an owner-minted private holder.
+pub enum NativeOutcome<'call> {
+    /// One synchronous return is staged.
+    Return(InstalledReturn<'call>),
+    /// One synchronous resident exception is staged.
+    Except(InstalledException<'call>),
+    /// Owned asynchronous completion recipe.
+    TrapFuture(TrapFuture),
+    /// Process-owned yielding admission recipe.
+    YieldingBifStart(YieldingBifStart),
+}
+
+impl core::fmt::Debug for NativeOutcome<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Return(value) => formatter.debug_tuple("Return").field(value).finish(),
+            Self::Except(value) => formatter.debug_tuple("Except").field(value).finish(),
+            Self::TrapFuture(_) => formatter.write_str("TrapFuture(<future>)"),
+            Self::YieldingBifStart(_) => formatter.write_str("YieldingBifStart(<start>)"),
+        }
+    }
+}
+
+/// Higher-ranked selected stateless BIF callback.
+pub type BifFn = for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>) -> NativeOutcome<'call>;
+
+/// Higher-ranked dynamic reduction-cost callback.
+pub type BifCostFn = for<'call> fn(BifArgs<'call>) -> u32;
+
+/// Executable reduction-cost model for the selected stateless pole.
+#[derive(Clone, Copy)]
+pub enum BifCostModel {
+    /// Flat reduction charge.
+    Constant(u32),
+    /// Argument-dependent lexical callback.
+    NativeCallback {
+        /// Callback evaluated against the exact argument cohort.
+        callback: BifCostFn,
+        /// Authored dynamic DSL expression.
+        expression: &'static str,
+    },
+}
+
+impl BifCostModel {
+    /// Evaluate this model without constructing a second argument array.
+    #[must_use]
+    pub fn evaluate(self, args: BifArgs<'_>) -> u32 {
+        match self {
+            Self::Constant(cost) => cost,
+            Self::NativeCallback { callback, .. } => callback(args),
+        }
+    }
+
+    /// Return a constant model's value.
+    #[must_use]
+    pub const fn constant(self) -> Option<u32> {
+        match self {
+            Self::Constant(cost) => Some(cost),
+            Self::NativeCallback { .. } => None,
+        }
+    }
+
+    /// Return the authored dynamic expression.
+    #[must_use]
+    pub const fn expression(self) -> Option<&'static str> {
+        match self {
+            Self::Constant(_) => None,
+            Self::NativeCallback { expression, .. } => Some(expression),
+        }
+    }
+}
+
+impl core::fmt::Debug for BifCostModel {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Constant(cost) => formatter.debug_tuple("Constant").field(cost).finish(),
+            Self::NativeCallback { expression, .. } => formatter
+                .debug_struct("NativeCallback")
+                .field("expression", expression)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Bounded dynamic-cost length with the DSL's non-zero fallback.
+#[doc(hidden)]
+#[must_use]
+pub fn bif_cost_arg_len(args: BifArgs<'_>, index: usize) -> u32 {
+    args.structural_len(index).unwrap_or(1).max(1)
+}
+
+/// Executable model and its construction-time provenance.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedBifCost {
+    /// Model stored in the stateless table slot.
+    pub model: BifCostModel,
+    /// Why this model won.
+    pub provenance: ResolvedBifCostProvenance,
+}
+
+/// Resolve one selected stateless cost from cold metadata and an embedded row.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn resolve_bif_cost(
+    overlay: EmbeddedBifCostOverlay,
+    module: &'static str,
+    function: &'static str,
+    arity: u32,
+    native_impl: &'static str,
+    origin: &'static str,
+    source_model: BifCostModel,
+    metadata: BifCostMetadata,
+) -> ResolvedBifCost {
+    if metadata.declared_provenance == DeclaredBifCostProvenance::Explicit {
+        return ResolvedBifCost {
+            model: source_model,
+            provenance: ResolvedBifCostProvenance::SourceExplicit,
+        };
+    }
+    let eligible = metadata.authoring_surface == NativeAuthoringSurface::DreamBif
+        && metadata.schedule == dreamvm_error::BifSchedule::Normal
+        && metadata.charge_owner == ReductionChargeOwner::DispatchDescriptor;
+    if eligible
+        && let Some(row) = overlay.entries().iter().find(|row| {
+            row.pole == BifCostPole::Stateless
+                && row.module == module
+                && row.function == function
+                && row.arity == arity
+                && row.native_impl == native_impl
+                && row.origin == origin
+        })
+    {
+        return ResolvedBifCost {
+            model: BifCostModel::Constant(row.cost),
+            provenance: ResolvedBifCostProvenance::EmbeddedOverlay,
+        };
+    }
+    ResolvedBifCost {
+        model: source_model,
+        provenance: ResolvedBifCostProvenance::SourceDefault,
+    }
+}
+
+/// Selected stateless BIF registration.
+///
+/// Process, environment, and dirty callbacks use separate inventories and do
+/// not carry a legacy owning-term function-pointer variant here.
+#[derive(Clone, Copy)]
+pub struct BifRegistration {
+    /// BEAM module.
+    pub module: &'static str,
+    /// BEAM function.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u32,
+    /// Executable selected cost model.
+    pub cost_model: BifCostModel,
+    /// Higher-ranked selected body.
+    pub func: BifFn,
+    /// Cold cost metadata.
+    pub cost_metadata: BifCostMetadata,
+    /// Optional construction-time capability.
+    pub capability: Option<&'static str>,
+    /// BEAM lookup visibility.
+    pub visibility: BifVisibility,
+    /// Declaring Cargo package.
+    pub native_impl: &'static str,
+    /// Declaring Rust module path.
+    pub origin: &'static str,
+}
+
+inventory::collect!(BifRegistration);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyArgs;
+
+    struct OneArg;
+
+    struct ResidentArgs {
+        owner: dreamvm_term::RegionSetOwner,
+        lease: dreamvm_term::SchedulerTermLease,
+        word: dreamvm_term::ExecutionWord,
+    }
+
+    struct RecordingCall {
+        returned: bool,
+        built: bool,
+        exception: Option<ExceptionSpec>,
+    }
+
+    impl TermScopeBackend for EmptyArgs {
+        fn argument_count(&self) -> usize {
+            0
+        }
+
+        fn with_argument(
+            &self,
+            index: usize,
+            _visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+        }
+
+        fn with_argument_pair(
+            &self,
+            left: usize,
+            _right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange {
+                index: left,
+                len: 0,
+            })
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            Err(BifArgAccessRejection::OutOfRange { index, len: 0 })
+        }
+    }
+
+    impl TermScopeBackend for OneArg {
+        fn argument_count(&self) -> usize {
+            1
+        }
+
+        fn with_argument(
+            &self,
+            _index: usize,
+            _visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+
+        fn with_argument_pair(
+            &self,
+            _left: usize,
+            _right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            if index == 0 {
+                Ok(5)
+            } else {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+            }
+        }
+    }
+
+    impl TermScopeBackend for ResidentArgs {
+        fn argument_count(&self) -> usize {
+            1
+        }
+
+        fn with_argument(
+            &self,
+            index: usize,
+            visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            if index != 0 {
+                return Err(BifArgAccessRejection::OutOfRange { index, len: 1 });
+            }
+            self.owner
+                .with_term_ref(&self.lease, self.word, |value| visitor.visit(value))
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn with_argument_pair(
+            &self,
+            left: usize,
+            right: usize,
+            visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            if left != 0 || right != 0 {
+                return Err(BifArgAccessRejection::OutOfRange {
+                    index: left.max(right),
+                    len: 1,
+                });
+            }
+            self.owner
+                .with_term_ref(&self.lease, self.word, |left| {
+                    self.owner
+                        .with_term_ref(&self.lease, self.word, |right| visitor.visit(left, right))
+                        .expect("the same admitted root remains valid")
+                })
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            if index == 0 {
+                Ok(1)
+            } else {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+            }
+        }
+    }
+
+    impl NativeCallBackend for RecordingCall {
+        fn pin_term(&mut self, _value: TermRef<'_>) -> Option<usize> {
+            Some(0)
+        }
+
+        fn install_return_argument(&mut self, index: usize) -> bool {
+            self.returned = index == 0;
+            self.returned
+        }
+
+        fn install_return_term(&mut self, _value: TermRef<'_>) -> bool {
+            false
+        }
+
+        fn install_return_build(
+            &mut self,
+            arguments: &[usize],
+            pins: &[usize],
+            _plan: PreparedTermBuildPlan,
+        ) -> bool {
+            self.built =
+                (arguments == [0] && pins.is_empty()) || (arguments.is_empty() && pins == [0]);
+            self.built
+        }
+
+        fn install_exception(
+            &mut self,
+            exception: ExceptionSpec,
+            value: Option<TermRef<'_>>,
+        ) -> bool {
+            self.exception = Some(exception);
+            value.is_none()
+        }
+    }
+
+    fn echo_argument<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => panic!("reserved echo return rejected: {rejection:?}"),
+        }
+    }
+
+    const _: BifFn = echo_argument;
+
+    #[test]
+    fn empty_argument_cohort_has_no_owning_term_array() {
+        let brand = NativeCallBrand::new();
+        let backend = EmptyArgs;
+        let scope = TermScope::from_backend(&brand, &backend);
+        let args = BifArgs::from_scope(scope);
+
+        assert!(args.is_empty());
+        assert_eq!(bif_cost_arg_len(args, 0), 1);
+    }
+
+    #[test]
+    fn explicit_selected_cost_wins_over_overlay() {
+        let metadata = BifCostMetadata::declared(
+            DeclaredBifCostProvenance::Explicit,
+            ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_error::BifSchedule::Normal,
+            NativeAuthoringSurface::DreamBif,
+            dreamvm_error::DeclaredBifCostKind::Literal,
+            Some("7"),
+        );
+        let resolved = resolve_bif_cost(
+            EmbeddedBifCostOverlay::EMPTY,
+            "erlang",
+            "abs",
+            1,
+            "dreamvm-bif-erlang",
+            "dreamvm_bif_erlang::arith",
+            BifCostModel::Constant(7),
+            metadata,
+        );
+
+        assert_eq!(resolved.model.constant(), Some(7));
+        assert_eq!(
+            resolved.provenance,
+            ResolvedBifCostProvenance::SourceExplicit
+        );
+    }
+
+    #[test]
+    fn lexical_facades_are_thread_bound() {
+        trait AmbiguousIfSend<Marker> {
+            fn check() {}
+        }
+        struct InvalidSend;
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+
+        let _ = <TermScope<'static> as AmbiguousIfSend<_>>::check;
+        let _ = <TermRef<'static> as AmbiguousIfSend<_>>::check;
+        let _ = <BifArgs<'static> as AmbiguousIfSend<_>>::check;
+        let _ = <NativeCall<'static> as AmbiguousIfSend<_>>::check;
+        let _ = <NativePinned<'static> as AmbiguousIfSend<_>>::check;
+
+        trait AmbiguousIfClone<Marker> {
+            fn check() {}
+        }
+        struct InvalidClone;
+        impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+        impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+        let _ = <NativePinned<'static> as AmbiguousIfClone<_>>::check;
+    }
+
+    #[test]
+    fn native_call_accepts_only_its_exact_cohort_and_one_terminal() {
+        let argument_brand = NativeCallBrand::new();
+        let foreign_brand = NativeCallBrand::new();
+        let arguments = OneArg;
+        let args = BifArgs::from_scope(TermScope::from_backend(&argument_brand, &arguments));
+        let mut recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut recording);
+
+        assert!(matches!(
+            foreign_call.return_argument(args, 0),
+            Err(NativeCallInstallRejection::ForeignCall)
+        ));
+
+        let mut recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        let mut call = NativeCall::from_backend(&argument_brand, &mut recording);
+        assert!(matches!(
+            call.return_argument(args, 0),
+            Ok(NativeOutcome::Return(_))
+        ));
+        assert!(matches!(
+            call.return_argument(args, 0),
+            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+        ));
+    }
+
+    #[test]
+    fn native_build_seals_before_backend_installation() {
+        let brand = NativeCallBrand::new();
+        let arguments = OneArg;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut recording);
+
+        let outcome = call
+            .return_built(args, &[0], |builder| {
+                let head = builder.argument(0)?;
+                let tail = builder.nil()?;
+                let result = builder.cons(head, tail)?;
+                builder.select(result)
+            })
+            .expect("a selected argument root forms a valid list recipe");
+
+        assert!(matches!(outcome, NativeOutcome::Return(_)));
+        assert!(recording.built);
+    }
+
+    #[test]
+    fn native_pin_is_brand_bound_and_builds_nested_aliases() {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let resident = ResidentArgs {
+            owner: dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap(),
+            lease,
+            word: dreamvm_term::execution_word_proof().nil(),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let mut recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        {
+            let mut call = NativeCall::from_backend(&brand, &mut recording);
+            let pin = args
+                .with_term_ref(0, |value| call.pin(value))
+                .unwrap()
+                .unwrap();
+            let outcome = call
+                .return_built_with_pins(args, &[], &[pin], |builder| {
+                    let value = builder.pinned(0)?;
+                    let aliases = builder.tuple(&[value, value])?;
+                    builder.select(aliases)
+                })
+                .unwrap();
+            assert!(matches!(outcome, NativeOutcome::Return(_)));
+        }
+
+        let foreign_brand = NativeCallBrand::new();
+        let mut foreign_recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        {
+            let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut foreign_recording);
+            let rejection = args
+                .with_term_ref(0, |value| foreign_call.pin(value))
+                .unwrap();
+            assert!(matches!(
+                rejection,
+                Err(NativeCallInstallRejection::ForeignCall)
+            ));
+        }
+        assert!(recording.built);
+        drop(resident);
+    }
+
+    #[test]
+    fn named_exception_installs_without_resident_exception_materialization() {
+        let brand = NativeCallBrand::new();
+        let mut recording = RecordingCall {
+            returned: false,
+            built: false,
+            exception: None,
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut recording);
+
+        let outcome = call
+            .raise(ExceptionSpec::FunctionClause)
+            .expect("a named exception is a complete terminal recipe");
+
+        assert!(matches!(outcome, NativeOutcome::Except(_)));
+        assert_eq!(recording.exception, Some(ExceptionSpec::FunctionClause));
+    }
+
+    #[test]
+    fn selected_source_has_no_owning_term_callback_surface() {
+        let source = include_str!("selected.rs");
+        let off_heap = ["OffHeap", "Term"].concat();
+        let owning_slice = ["&[", "Term", "]"].concat();
+        let term_path = ["dreamvm_term::", "Term"].concat();
+        let pin_clone = ["impl Clone for Native", "Pinned"].concat();
+
+        assert!(!source.contains(&off_heap));
+        assert!(!source.contains(&owning_slice));
+        assert!(!source.contains(&term_path));
+        let pin = source
+            .split("pub struct NativePinned")
+            .nth(1)
+            .and_then(|tail| tail.split("}\n").next())
+            .expect("the selected pin declaration remains present");
+        assert!(!pin.contains("pub ordinal"));
+        assert!(!pin.contains("pub brand"));
+        assert!(!source.contains(&pin_clone));
+
+        let outcome = source
+            .split("pub enum NativeOutcome")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}").next())
+            .expect("selected outcome declaration remains present");
+        for required in ["Return(", "Except(", "TrapFuture(", "YieldingBifStart("] {
+            assert!(outcome.contains(required));
+        }
+        for forbidden in ["ApplyFun", "Mailbox", "ExecutionWord", "TermRef"] {
+            assert!(
+                !outcome.contains(forbidden),
+                "selected outcome contains forbidden family {forbidden}"
+            );
+        }
+    }
+}
