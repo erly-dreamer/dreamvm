@@ -1115,7 +1115,7 @@ pub enum ResidentInboxPublicationCreditRejection {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
-struct InboxPublicationGate {
+struct InboxPublicationBrand {
     issued_epoch: AtomicU64,
     active_epoch: AtomicU64,
 }
@@ -1123,14 +1123,14 @@ struct InboxPublicationGate {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct InboxPublicationIdentity {
-    gate: Arc<InboxPublicationGate>,
+    brand: Arc<InboxPublicationBrand>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl InboxPublicationIdentity {
     fn new() -> Self {
         Self {
-            gate: Arc::new(InboxPublicationGate {
+            brand: Arc::new(InboxPublicationBrand {
                 issued_epoch: AtomicU64::new(0),
                 active_epoch: AtomicU64::new(0),
             }),
@@ -1140,11 +1140,11 @@ impl InboxPublicationIdentity {
     fn reserve(
         &self,
     ) -> Result<InboxPublicationReservation, ResidentInboxPublicationReservationRejection> {
-        if self.gate.active_epoch.load(Ordering::Acquire) != 0 {
+        if self.brand.active_epoch.load(Ordering::Acquire) != 0 {
             return Err(ResidentInboxPublicationReservationRejection::Busy);
         }
         let prior = self
-            .gate
+            .brand
             .issued_epoch
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 epoch.checked_add(1)
@@ -1153,7 +1153,7 @@ impl InboxPublicationIdentity {
         let epoch =
             NonZeroU64::new(prior + 1).expect("the checked inbox publication epoch is never zero");
         if self
-            .gate
+            .brand
             .active_epoch
             .compare_exchange(0, epoch.get(), Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -1161,9 +1161,9 @@ impl InboxPublicationIdentity {
             return Err(ResidentInboxPublicationReservationRejection::Busy);
         }
         Ok(InboxPublicationReservation {
-            identity: Arc::clone(&self.gate),
+            brand: Arc::clone(&self.brand),
             epoch,
-            snapshot: None,
+            rollback: None,
             cancel_on_drop: true,
         })
     }
@@ -1187,29 +1187,121 @@ struct InboxPublicationSnapshot {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InboxPublicationFinalState {
+    entries_len: usize,
+    entries_capacity: usize,
+    priority_messages_len: usize,
+    priority_messages_capacity: usize,
+    high_prio_len: usize,
+    high_prio_capacity: usize,
+    save_ptr: usize,
+    priority_save_ptr: usize,
+    message_counts: u64,
+    signal_count: usize,
+    signal_floor: usize,
+    removals: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InboxPublicationSnapshot {
+    fn after_message(
+        self,
+        priority: bool,
+        message_counts: u64,
+    ) -> Option<InboxPublicationFinalState> {
+        Some(InboxPublicationFinalState {
+            entries_len: if priority {
+                self.entries_len
+            } else {
+                self.entries_len.checked_add(1)?
+            },
+            entries_capacity: self.entries_capacity,
+            priority_messages_len: if priority {
+                self.priority_messages_len.checked_add(1)?
+            } else {
+                self.priority_messages_len
+            },
+            priority_messages_capacity: self.priority_messages_capacity,
+            high_prio_len: self.high_prio_len,
+            high_prio_capacity: self.high_prio_capacity,
+            save_ptr: self.save_ptr,
+            priority_save_ptr: self.priority_save_ptr,
+            message_counts,
+            signal_count: self.signal_count,
+            signal_floor: self.signal_floor,
+            removals: self.removals,
+        })
+    }
+
+    fn after_signal(
+        self,
+        lane: ResidentSignalPublicationLane,
+        signal_count: usize,
+    ) -> Option<InboxPublicationFinalState> {
+        Some(InboxPublicationFinalState {
+            entries_len: match lane {
+                ResidentSignalPublicationLane::Normal => self.entries_len.checked_add(1)?,
+                ResidentSignalPublicationLane::HighPriority => self.entries_len,
+            },
+            entries_capacity: self.entries_capacity,
+            priority_messages_len: self.priority_messages_len,
+            priority_messages_capacity: self.priority_messages_capacity,
+            high_prio_len: match lane {
+                ResidentSignalPublicationLane::Normal => self.high_prio_len,
+                ResidentSignalPublicationLane::HighPriority => self.high_prio_len.checked_add(1)?,
+            },
+            high_prio_capacity: self.high_prio_capacity,
+            save_ptr: self.save_ptr,
+            priority_save_ptr: self.priority_save_ptr,
+            message_counts: self.message_counts,
+            signal_count,
+            signal_floor: self.signal_floor,
+            removals: self.removals,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+struct InboxPublicationRollback {
+    snapshot: InboxPublicationSnapshot,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct InboxPublicationReservation {
-    identity: Arc<InboxPublicationGate>,
+    brand: Arc<InboxPublicationBrand>,
     epoch: NonZeroU64,
-    snapshot: Option<InboxPublicationSnapshot>,
+    rollback: Option<InboxPublicationRollback>,
     cancel_on_drop: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl InboxPublicationReservation {
     fn seal(mut self, snapshot: InboxPublicationSnapshot) -> Self {
-        self.snapshot = Some(snapshot);
+        self.rollback = Some(InboxPublicationRollback { snapshot });
         self
     }
 
-    fn validate(&self, inbox: &Inbox) -> Result<(), ResidentInboxPublicationCreditRejection> {
-        if !Arc::ptr_eq(&self.identity, &inbox.publication_identity.gate) {
+    fn validate(
+        &self,
+        inbox: &Inbox,
+        final_state: InboxPublicationFinalState,
+        expected_final_state: Option<InboxPublicationFinalState>,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        if !Arc::ptr_eq(&self.brand, &inbox.publication_identity.brand) {
             return Err(ResidentInboxPublicationCreditRejection::ForeignInbox);
         }
-        if self.identity.active_epoch.load(Ordering::Acquire) != self.epoch.get() {
+        if self.brand.active_epoch.load(Ordering::Acquire) != self.epoch.get() {
             return Err(ResidentInboxPublicationCreditRejection::StaleEpoch);
         }
-        if self.snapshot != Some(inbox.publication_snapshot()) {
+        let Some(rollback) = self.rollback else {
+            return Err(ResidentInboxPublicationCreditRejection::StructureChanged);
+        };
+        if rollback.snapshot != inbox.publication_snapshot()
+            || expected_final_state != Some(final_state)
+        {
             return Err(ResidentInboxPublicationCreditRejection::StructureChanged);
         }
         Ok(())
@@ -1220,7 +1312,7 @@ impl InboxPublicationReservation {
     }
 
     fn finish(self) {
-        self.identity.active_epoch.store(0, Ordering::Release);
+        self.brand.active_epoch.store(0, Ordering::Release);
     }
 }
 
@@ -1228,7 +1320,7 @@ impl InboxPublicationReservation {
 impl Drop for InboxPublicationReservation {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            let _ = self.identity.active_epoch.compare_exchange(
+            let _ = self.brand.active_epoch.compare_exchange(
                 self.epoch.get(),
                 0,
                 Ordering::AcqRel,
@@ -1274,6 +1366,7 @@ struct ResidentSignalPublicationCredit {
     reservation: InboxPublicationReservation,
     lane: ResidentSignalPublicationLane,
     after_signal_count: usize,
+    final_state: InboxPublicationFinalState,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1345,6 +1438,7 @@ pub struct PreparedResidentInboxPublication {
 struct ResidentInboxPublicationCredit {
     reservation: InboxPublicationReservation,
     after_counts: u64,
+    final_state: InboxPublicationFinalState,
 }
 
 /// Credit-validated resident message awaiting its exact scheduler heap install.
@@ -1391,6 +1485,31 @@ pub struct SchedulerResidentInboxPostcommitPublication {
     kind: SchedulerResidentInboxPostcommitKind,
     retirement_incident: bool,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Exact inbox authority for one allocation-complete postcommit publication.
+///
+/// The reservation and prevalidation phases retain no inbox borrow, so the
+/// scheduler may construct its complete root inventory and commit the heap
+/// install. Only then does it bind the opaque postcommit carrier back to the
+/// exact process inbox. Consuming this session performs the no-error queue
+/// publication while the mutable inbox authority remains unforgeable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared postcommit inbox publication must publish before the scheduler terminal returns"]
+pub struct PreparedSchedulerResidentInboxPostcommitPublication<'inbox> {
+    inbox: &'inbox mut Inbox,
+    publication: SchedulerResidentInboxPostcommitPublication,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
+    /// Publish the installed message or signal without allocation or failure.
+    #[doc(hidden)]
+    pub fn publish(self) -> bool {
+        let Self { inbox, publication } = self;
+        inbox.publish_scheduler_resident_inbox_postcommit(publication)
+    }
 }
 
 /// Precommit failure from the sole scheduler-owned resident inbox installer.
@@ -3174,7 +3293,11 @@ impl Inbox {
         if let Err(error) = destination.try_reserve(1) {
             return Err(ResidentInboxPublicationPreparationError::Allocation { error, message });
         }
-        let reservation = reservation.seal(self.publication_snapshot());
+        let snapshot = self.publication_snapshot();
+        let Some(final_state) = snapshot.after_message(message.priority, after.0) else {
+            return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
+        };
+        let reservation = reservation.seal(snapshot);
         let ResidentStagedMessage {
             cohort,
             token,
@@ -3194,6 +3317,7 @@ impl Inbox {
             credit: ResidentInboxPublicationCredit {
                 reservation,
                 after_counts: after.0,
+                final_state,
             },
             cohort,
             payload: placeholder,
@@ -3246,7 +3370,11 @@ impl Inbox {
             }
             ResidentSignalPublicationLane::Normal
         };
-        let reservation = reservation.seal(self.publication_snapshot());
+        let snapshot = self.publication_snapshot();
+        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+            return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
+        };
+        let reservation = reservation.seal(snapshot);
         recipe.retain_scalar_contract();
         let (roots, target) = recipe.into_prepared_signal();
         Ok(PreparedResidentSignalPublication {
@@ -3254,6 +3382,7 @@ impl Inbox {
                 reservation,
                 lane,
                 after_signal_count,
+                final_state,
             },
             roots,
             target,
@@ -3268,7 +3397,19 @@ impl Inbox {
         &self,
         publication: PreparedResidentInboxPublication,
     ) -> Result<PrevalidatedResidentInboxPublication, ResidentInboxPublicationCreditRejection> {
-        publication.credit.reservation.validate(self)?;
+        publication.credit.reservation.validate(
+            self,
+            publication.credit.final_state,
+            publication
+                .credit
+                .reservation
+                .rollback
+                .and_then(|rollback| {
+                    rollback
+                        .snapshot
+                        .after_message(publication.priority, publication.credit.after_counts)
+                }),
+        )?;
         let PreparedResidentInboxPublication {
             credit,
             cohort,
@@ -3295,7 +3436,20 @@ impl Inbox {
         publication: PreparedResidentSignalPublication,
     ) -> Result<PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection>
     {
-        publication.credit.reservation.validate(self)?;
+        publication.credit.reservation.validate(
+            self,
+            publication.credit.final_state,
+            publication
+                .credit
+                .reservation
+                .rollback
+                .and_then(|rollback| {
+                    rollback.snapshot.after_signal(
+                        publication.credit.lane,
+                        publication.credit.after_signal_count,
+                    )
+                }),
+        )?;
         let PreparedResidentSignalPublication {
             credit,
             roots,
@@ -3310,10 +3464,22 @@ impl Inbox {
         })
     }
 
-    /// Consume the owner-qualified postcommit token into exact queue state.
+    /// Bind one installed carrier to the exact inbox that owns its reservation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub(crate) fn publish_scheduler_resident_inbox_postcommit(
+    pub(crate) fn prepare_scheduler_resident_inbox_postcommit(
+        &mut self,
+        publication: SchedulerResidentInboxPostcommitPublication,
+    ) -> PreparedSchedulerResidentInboxPostcommitPublication<'_> {
+        PreparedSchedulerResidentInboxPostcommitPublication {
+            inbox: self,
+            publication,
+        }
+    }
+
+    /// Consume the owner-qualified postcommit token into exact queue state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_scheduler_resident_inbox_postcommit(
         &mut self,
         publication: SchedulerResidentInboxPostcommitPublication,
     ) -> bool {
@@ -3322,7 +3488,7 @@ impl Inbox {
             retirement_incident,
             _thread_bound: _,
         } = publication;
-        match kind {
+        let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
                 credit,
                 entry,
@@ -3333,8 +3499,9 @@ impl Inbox {
                 } else {
                     self.entries.push_back(entry);
                 }
-                self.message_counts.0 = credit.after_counts;
+                let final_state = credit.final_state;
                 credit.reservation.finish();
+                final_state
             }
             SchedulerResidentInboxPostcommitKind::Signal { credit, signal } => {
                 match credit.lane {
@@ -3345,10 +3512,17 @@ impl Inbox {
                         self.high_prio.push_back(*signal);
                     }
                 }
-                self.signal_count = credit.after_signal_count;
+                let final_state = credit.final_state;
                 credit.reservation.finish();
+                final_state
             }
-        }
+        };
+        self.save_ptr = final_state.save_ptr;
+        self.priority_save_ptr = final_state.priority_save_ptr;
+        self.message_counts.0 = final_state.message_counts;
+        self.signal_count = final_state.signal_count;
+        self.signal_floor = final_state.signal_floor;
+        self.removals = final_state.removals;
         retirement_incident
     }
 
@@ -6281,18 +6455,23 @@ mod migration_tests {
         destination
             .try_reserve(1)
             .expect("reserve the exact message lane");
-        let mut reservation = reservation.seal(inbox.publication_snapshot());
+        let snapshot = inbox.publication_snapshot();
+        let mut reservation = reservation.seal(snapshot);
         reservation.arm_postcommit();
         let after_counts = inbox
             .message_counts
             .checked_add(1, 1)
             .expect("fixture count")
             .0;
+        let final_state = snapshot
+            .after_message(priority, after_counts)
+            .expect("fixture final state");
         SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
                 credit: ResidentInboxPublicationCredit {
                     reservation,
                     after_counts,
+                    final_state,
                 },
                 entry: InboxEntry::Message {
                     term: dreamvm_term::execution_word_proof()
@@ -6325,7 +6504,11 @@ mod migration_tests {
         let mut inbox = Inbox::new();
         for (value, priority) in [(10, false), (1, true), (2, true), (20, false)] {
             let publication = message_postcommit(&mut inbox, value, priority);
-            assert!(!inbox.publish_scheduler_resident_inbox_postcommit(publication));
+            assert!(
+                !inbox
+                    .prepare_scheduler_resident_inbox_postcommit(publication)
+                    .publish()
+            );
         }
 
         let mut visited = Vec::new();
@@ -6347,12 +6530,16 @@ mod migration_tests {
     fn selected_priority_arrival_does_not_rewind_the_ordinary_save_cursor() {
         let mut inbox = Inbox::new();
         let ordinary = message_postcommit(&mut inbox, 10, false);
-        inbox.publish_scheduler_resident_inbox_postcommit(ordinary);
+        inbox
+            .prepare_scheduler_resident_inbox_postcommit(ordinary)
+            .publish();
         inbox.save_ptr = inbox.entries.len();
         inbox.priority_save_ptr = inbox.priority_messages.len();
 
         let priority = message_postcommit(&mut inbox, 1, true);
-        inbox.publish_scheduler_resident_inbox_postcommit(priority);
+        inbox
+            .prepare_scheduler_resident_inbox_postcommit(priority)
+            .publish();
         assert_eq!(inbox.save_ptr, 1);
         assert_eq!(inbox.priority_save_ptr, 0);
         assert!(inbox.has_unscanned_message());
@@ -6387,7 +6574,7 @@ mod migration_tests {
         assert_eq!(
             first
                 .publication_identity
-                .gate
+                .brand
                 .active_epoch
                 .load(Ordering::Acquire),
             0,
@@ -6399,7 +6586,7 @@ mod migration_tests {
             .expect("the original inbox reserves a fresh epoch");
         first
             .publication_identity
-            .gate
+            .brand
             .active_epoch
             .store(0, Ordering::Release);
         assert_eq!(
@@ -6422,6 +6609,35 @@ mod migration_tests {
     }
 
     #[test]
+    fn resident_publication_credit_rejects_an_inexact_final_state() {
+        let mut inbox = Inbox::new();
+        let mut prepared = inbox
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("reserve one scalar signal");
+        prepared.credit.final_state.signal_count = prepared
+            .credit
+            .final_state
+            .signal_count
+            .checked_add(1)
+            .expect("fixture signal count");
+        assert_eq!(
+            inbox
+                .prevalidate_resident_signal_publication(prepared)
+                .expect_err("the final state must be the exact reserved transition"),
+            ResidentInboxPublicationCreditRejection::StructureChanged
+        );
+        assert_eq!(
+            inbox
+                .publication_identity
+                .brand
+                .active_epoch
+                .load(Ordering::Acquire),
+            0,
+            "rejected final state drops and cancels its reservation"
+        );
+    }
+
+    #[test]
     fn candidate_drop_cancels_only_its_matching_nonwrapping_epoch() {
         let mut inbox = Inbox::new();
         let first = inbox
@@ -6432,7 +6648,7 @@ mod migration_tests {
         assert_eq!(
             inbox
                 .publication_identity
-                .gate
+                .brand
                 .active_epoch
                 .load(Ordering::Acquire),
             0
@@ -6455,16 +6671,16 @@ mod migration_tests {
             "cancelled epochs are never reused"
         );
         let stale = InboxPublicationReservation {
-            identity: Arc::clone(&inbox.publication_identity.gate),
+            brand: Arc::clone(&inbox.publication_identity.brand),
             epoch: first_epoch,
-            snapshot: None,
+            rollback: None,
             cancel_on_drop: true,
         };
         drop(stale);
         assert_eq!(
             inbox
                 .publication_identity
-                .gate
+                .brand
                 .active_epoch
                 .load(Ordering::Acquire),
             second_epoch.get(),
@@ -6474,7 +6690,7 @@ mod migration_tests {
 
         inbox
             .publication_identity
-            .gate
+            .brand
             .issued_epoch
             .store(u64::MAX, Ordering::Release);
         assert_eq!(
@@ -6511,13 +6727,17 @@ mod migration_tests {
         let mut inbox = Inbox::new();
         let mut committed = scalar_postcommit(&mut inbox);
         committed.retirement_incident = true;
-        assert!(inbox.publish_scheduler_resident_inbox_postcommit(committed));
+        assert!(
+            inbox
+                .prepare_scheduler_resident_inbox_postcommit(committed)
+                .publish()
+        );
         assert_eq!(inbox.signal_count, 1);
         assert_eq!(inbox.entries.len(), 1);
         assert_eq!(
             inbox
                 .publication_identity
-                .gate
+                .brand
                 .active_epoch
                 .load(Ordering::Acquire),
             0,

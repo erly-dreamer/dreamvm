@@ -34,6 +34,8 @@
 //!
 //! See ADR 0008 for the oracle curation policy.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

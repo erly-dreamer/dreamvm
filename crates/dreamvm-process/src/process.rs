@@ -61,11 +61,11 @@ use crate::inbox::Inbox;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PrevalidatedResidentInboxPublication, PrevalidatedResidentSignalPublication,
-    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationPreparationError,
-    ResidentSeqTraceToken, ResidentSignalPublicationPreparationError,
-    ResidentSignalPublicationRecipe, ResidentStagedMessage,
-    SchedulerResidentInboxPostcommitPublication,
+    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
+    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
+    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
@@ -5029,15 +5029,15 @@ impl Process {
             .prevalidate_resident_signal_publication(publication)
     }
 
-    /// Publish the sole scheduler-owned postcommit inbox token infallibly.
+    /// Bind the sole scheduler-owned postcommit token to this exact inbox.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn publish_scheduler_resident_inbox_postcommit(
+    pub fn prepare_scheduler_resident_inbox_postcommit(
         &mut self,
         publication: SchedulerResidentInboxPostcommitPublication,
-    ) -> bool {
+    ) -> PreparedSchedulerResidentInboxPostcommitPublication<'_> {
         self.inbox
-            .publish_scheduler_resident_inbox_postcommit(publication)
+            .prepare_scheduler_resident_inbox_postcommit(publication)
     }
 
     /// Seal cross-scheduler ingress and take every entry admitted first.

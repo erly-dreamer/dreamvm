@@ -651,8 +651,21 @@ the boxed signal before any source roots are consumed. Zero-root signals can
 complete inside the process layer. A root-bearing candidate remains opaque
 until the upper scheduler supplies the exact `ProcessTermScope` and complete
 root inventory, installs every role, and returns an installed publication. The
-final inbox publish is allocation-free and infallible. There is no
-process-layer raw slot constructor or panic fallback.
+reservation carries an `Arc`-backed `InboxPublicationBrand`, one checked
+nonwrapping epoch, and no inbox borrow, queue address, or payload. It can
+therefore cross complete `RootInventory` construction without lending mutable
+queue authority.
+
+Prevalidation compares the brand, active epoch, complete queue snapshot, and
+the exact final queue state computed during reservation. Its rollback holder
+retains the locked snapshot until commitment; dropping a precommit candidate
+cancels only its matching active epoch. No queue entry needs restoration
+because reservation changes capacity but publishes no structure. After the
+heap install commits, the opaque carrier binds to a
+`PreparedSchedulerResidentInboxPostcommitPublication<'inbox>`. That session
+retains the exact mutable inbox authority through its consuming `publish` and
+has no fallible or allocating operation. There is no process-layer raw slot
+constructor, arbitrary-inbox publish method, or panic fallback.
 
 Cold process holders use ownership according to their lifecycle. I/O and
 introspection reply cells hold one move-only `DetachedTerm`. Fiber multicall

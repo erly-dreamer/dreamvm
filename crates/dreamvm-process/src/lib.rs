@@ -192,12 +192,12 @@ pub use inbox::{PrepareExitError, PreparedExitSignals};
 #[doc(hidden)]
 pub use inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PrevalidatedResidentInboxPublication, PrevalidatedResidentSignalPublication,
-    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
-    ResidentInboxPublicationPreparationError, ResidentInboxPublicationReservationRejection,
-    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
-    ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
-    SchedulerResidentInboxPostcommitPublication,
+    PreparedSchedulerResidentInboxPostcommitPublication, PrevalidatedResidentInboxPublication,
+    PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection,
+    ResidentInboxPublicationInstallFailure, ResidentInboxPublicationPreparationError,
+    ResidentInboxPublicationReservationRejection, ResidentSignalPublicationPreparationError,
+    ResidentSignalPublicationRecipe, ResidentSignalRecipeRejection, ResidentStagedMessage,
+    ResidentStagedSignal, SchedulerResidentInboxPostcommitPublication,
 };
 #[doc(hidden)]
 pub use inbox_directory::InboxDirectory;

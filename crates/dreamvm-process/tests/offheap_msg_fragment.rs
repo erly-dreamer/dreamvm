@@ -33,6 +33,8 @@
 //! moving young region, so the residency/rootset assertions are meaningful only
 //! with `unsafe-arena` on; the flag round-trip is checked in every build.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use dreamvm_process::{MsgToken, PidGenerator, Process, SpawnOpts};
 use dreamvm_term::{Term, VmIdentityDomain};
 

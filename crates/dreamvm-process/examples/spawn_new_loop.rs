@@ -5,9 +5,12 @@
 //! `cargo build --release --example spawn_new_loop -p dreamvm-process`
 //! then `perf record -F 999 -g -- <bin>`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{Process, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::VmIdentityDomain;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn main() {
     let batch: u32 = 4096;
     let iters = 2000;
@@ -27,3 +30,6 @@ fn main() {
     }
     std::hint::black_box(sink);
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn main() {}

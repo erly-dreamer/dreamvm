@@ -126,10 +126,13 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     assert!(!inbox.contains("InstalledResidentSignalPublication"));
     for required in [
         "struct InboxPublicationIdentity",
+        "struct InboxPublicationBrand",
         "issued_epoch: AtomicU64",
         "active_epoch: AtomicU64",
         "epoch.checked_add(1)",
         "struct InboxPublicationSnapshot",
+        "struct InboxPublicationFinalState",
+        "struct InboxPublicationRollback",
         "entries_capacity: usize",
         "priority_messages_capacity: usize",
         "high_prio_capacity: usize",
@@ -155,10 +158,7 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
             "the fixed signal target lost an exact arity: {required}"
         );
     }
-    let publication = function_body(
-        &inbox,
-        "pub(crate) fn publish_scheduler_resident_inbox_postcommit(",
-    );
+    let publication = function_body(&inbox, "fn publish_scheduler_resident_inbox_postcommit(");
     for forbidden in [
         ".expect(",
         "assert!(",
@@ -174,7 +174,7 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     }
     assert!(publication.contains("self.priority_messages.push_back(entry)"));
     assert!(publication.contains("self.entries.push_back(entry)"));
-    assert!(inbox.contains("self.identity.active_epoch.store(0, Ordering::Release)"));
+    assert!(inbox.contains("self.brand.active_epoch.store(0, Ordering::Release)"));
     assert!(residents.contains("pub fn prepare_exact_current_resident_message("));
     assert!(residents.contains("pub fn prepare_exact_current_resident_signal("));
     assert!(!residents.contains("publish_exact_current_resident_message"));
@@ -191,17 +191,25 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
         .find("install_for_scheduler_terminal(")
         .expect("the terminal performs the purpose-specific heap install");
     let publish = terminal
-        .find("publish_scheduler_resident_inbox_postcommit(postcommit)")
-        .expect("the same terminal consumes the postcommit token");
+        .find("prepare_scheduler_resident_inbox_postcommit(postcommit)")
+        .expect("the same terminal binds the postcommit token to its exact inbox");
+    let finish = terminal[publish..]
+        .find(".publish()")
+        .map(|offset| publish + offset)
+        .expect("the borrow-bound terminal publishes without another owner lookup");
     let success = terminal
         .rfind("Ok(retirement_incident)")
         .expect("only the postpublication incident escapes");
     assert!(
-        prevalidate < inventory && inventory < install && install < publish && publish < success
+        prevalidate < inventory
+            && inventory < install
+            && install < publish
+            && publish < finish
+            && finish < success
     );
     assert_eq!(
         scheduler
-            .matches("publish_scheduler_resident_inbox_postcommit(postcommit)")
+            .matches("prepare_scheduler_resident_inbox_postcommit(postcommit)")
             .count(),
         1,
         "one private scheduler terminal owns postcommit publication"
@@ -220,7 +228,7 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     );
     assert_eq!(
         process
-            .matches("pub fn publish_scheduler_resident_inbox_postcommit(")
+            .matches("pub fn prepare_scheduler_resident_inbox_postcommit(")
             .count(),
         1,
         "the process owner exposes only the purpose-specific terminal"

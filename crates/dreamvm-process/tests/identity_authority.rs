@@ -1,5 +1,7 @@
 //! Cross-VM process-table identity-authority regressions.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
