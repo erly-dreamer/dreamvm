@@ -49,13 +49,21 @@ use std::sync::OnceLock;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{
+    InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{ReprView, Term};
 use tokio::net::TcpListener;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::atoms::atom_inet_async;
 use crate::atoms::{
     atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_einval,
-    atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout, atom_inet_async,
-    atom_no_runtime, atom_ok, atom_timeout,
+    atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout, atom_no_runtime,
+    atom_ok, atom_timeout,
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
@@ -1845,8 +1853,12 @@ pub fn bif_prim_inet_async_accept_2(
     // Snapshot the listener_term (resource handle) for inclusion in the
     // {inet_async, ListenSocket, Integer, ...} message.  `listener_term` is
     // `Repr::Resource(rref)` -- already validated above.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let listener_term_snap = OffHeapTerm::detach(&listener_term);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let ref_term_snap = OffHeapTerm::detach(&ref_term);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let listener_resource = rref.clone();
 
     // Capture owner for the accepted socket (same convention as accept/1).
     let owner = caller_pid.clone();
@@ -1883,37 +1895,59 @@ pub fn bif_prim_inet_async_accept_2(
             }
         };
 
-        // Build the Result element: {ok, AcceptedSocket} | {error, Reason}.
-        let result_elem = match accept_result {
+        // Retain only the accepted resource or canonical reason off-thread.
+        let completion = match accept_result {
             Ok(stream) => {
                 if soft_opts.priority_explicit
                     && socket_set_priority(&stream, soft_opts.priority).is_err()
                 {
-                    error_tuple(Term::atom(crate::atoms::atom_einval()))
+                    Err(crate::atoms::atom_einval())
                 } else {
                     let state = SocketState::new(stream, owner, io_accounting);
                     state.set_soft_opts(soft_opts);
                     let (_key, accepted_rref) =
                         register_socket_on(&registry, Resource::new_unregistered(state));
-                    ok_tuple(Term::resource(accepted_rref))
+                    Ok(accepted_rref)
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(atom_timeout()),
+            Err(e) => Err(io_error_atom(&e)),
         };
 
-        // {inet_async, ListenSocket, Ref, Result}
-        let msg = Term::tuple(vec![
-            Term::atom(atom_inet_async()),
-            listener_term_snap.as_term().clone(),
-            ref_term_snap.as_term().clone(),
-            result_elem,
-        ]);
-
         if let Some(to) = caller_pid {
-            inbox.push(to, OffHeapTerm::detach(&msg));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let result = match completion {
+                    Ok(socket) => ok_tuple(Term::resource(socket)),
+                    Err(reason) => error_tuple(Term::atom(reason)),
+                };
+                let msg = Term::tuple(vec![
+                    Term::atom(atom_inet_async()),
+                    listener_term_snap.as_term().clone(),
+                    ref_term_snap.as_term().clone(),
+                    result,
+                ]);
+                inbox.push(to, OffHeapTerm::detach(&msg));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let result = match completion {
+                    Ok(socket) => InetAsyncResult::Accepted(socket),
+                    Err(reason) => InetAsyncResult::Error(reason),
+                };
+                inbox.push(
+                    to,
+                    OwnedMessageEnvelope::from_recipe(
+                        OwnedMessageBuildRecipe::InetAsync {
+                            listener: listener_resource,
+                            reference: i64::from(async_ref),
+                            result,
+                        },
+                        StagedToken::Preserve,
+                        false,
+                    ),
+                );
+            }
         }
     });
 

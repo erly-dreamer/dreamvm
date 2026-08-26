@@ -76,6 +76,11 @@ use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
 use dreamvm_resources::socket_delivery;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{
+    OwnedMessageBuildRecipe, OwnedMessageEnvelope, SocketRegistryAction, SocketSelectEvent,
+    StagedToken,
+};
 use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -556,6 +561,13 @@ fn socket_async_msg(sref: &Term, tag: &str, info: Term) -> Term {
     Term::tuple(vec![atom("$socket"), socket_handle(sref), atom(tag), info])
 }
 
+fn socket_ref_identity(sref: &Term) -> Option<dreamvm_term::Ref> {
+    match sref.view() {
+        ReprView::Ref(reference) => Some(reference.clone()),
+        _ => None,
+    }
+}
+
 /// Notify OTP's per-VM `socket_registry` process of a live-handle transition.
 ///
 /// The pinned native implementation sends exactly
@@ -564,8 +576,28 @@ fn socket_async_msg(sref: &Term, tag: &str, info: Term) -> Term {
 /// against its own process table before mailbox delivery.
 fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &Term) {
     let registry = Atom::from_utf8(b"socket_registry").expect("valid registry atom");
-    let message = Term::tuple(vec![atom("$socket"), atom(tag), socket_handle(sref)]);
-    inbox.push_registered(registry, OffHeapTerm::detach(&message));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let message = Term::tuple(vec![atom("$socket"), atom(tag), socket_handle(sref)]);
+        inbox.push_registered(registry, OffHeapTerm::detach(&message));
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let action = match tag {
+            "add" => SocketRegistryAction::Add,
+            "del" => SocketRegistryAction::Delete,
+            _ => panic!("socket registry transition must be add or del"),
+        };
+        let socket = socket_ref_identity(sref).expect("registered socket handle must be a ref");
+        inbox.push_registered(
+            registry,
+            OwnedMessageEnvelope::from_recipe(
+                OwnedMessageBuildRecipe::SocketRegistry { action, socket },
+                StagedToken::Preserve,
+                false,
+            ),
+        );
+    }
 }
 
 /// The async-mode select handle carried by a wait-bearing op, if this call is
@@ -929,9 +961,9 @@ enum SelectRegistrationState {
     /// readiness watcher may run, but notification is withheld until promotion.
     Waiting,
     /// Readiness arrived while the operation was waiting for promotion.
-    WaitingReady(OffHeapTerm),
+    WaitingReady(SelectQueuedMessage),
     Armed,
-    NotificationQueued(OffHeapTerm),
+    NotificationQueued(SelectQueuedMessage),
     Cancelled,
 }
 
@@ -941,11 +973,31 @@ enum SelectRegistrationState {
 /// select notification; the caller's retry does the I/O. Keeping the task and
 /// its ingress state here lets `socket:cancel/2` stop both sides of the race.
 struct SelectRegistration {
-    handle: OffHeapTerm,
+    handle: dreamvm_term::Ref,
     owner: Pid,
     inbox: Arc<NativeMessageInbox>,
     state: Mutex<SelectRegistrationState>,
     abort: Mutex<Option<AbortHandle>>,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type SelectQueuedMessage = OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+type SelectQueuedMessage = OwnedMessageEnvelope;
+
+enum SelectNotification {
+    Select,
+    Abort(Atom),
+}
+
+fn select_abort_reason(error: &io::Error) -> SelectNotification {
+    SelectNotification::Abort(
+        Atom::from_utf8(io_reason(error).as_bytes()).expect("I/O reason is a valid atom"),
+    )
+}
+
+fn select_closed() -> SelectNotification {
+    SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom"))
 }
 
 /// OTP permits one active requestor for each socket operation class. Further
@@ -1526,7 +1578,16 @@ fn cancel_select_registration(registration: &SelectRegistration) -> CancelSelect
             SelectRegistrationState::Armed => CancelSelectResult::Ok,
             SelectRegistrationState::NotificationQueued(queued) => {
                 registration.inbox.remove_where(|message| {
-                    message.to == registration.owner && message.msg == queued
+                    message.to == registration.owner && {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            message.msg == queued
+                        }
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            message.message.same_publication(&queued)
+                        }
+                    }
                 });
                 CancelSelectResult::SelectSent
             }
@@ -1566,8 +1627,12 @@ fn install_select_abort(registration: &SelectRegistration, abort: AbortHandle) {
 }
 
 fn new_select_registration(handle: &Term, owner: Pid, active: bool) -> Arc<SelectRegistration> {
+    let handle = match handle.view() {
+        ReprView::Ref(reference) => reference.clone(),
+        _ => panic!("select registration handle must be a reference"),
+    };
     Arc::new(SelectRegistration {
-        handle: OffHeapTerm::detach(handle),
+        handle,
         owner,
         inbox: native_message_inbox::current_or_fallback(),
         state: Mutex::new(if active {
@@ -1579,8 +1644,58 @@ fn new_select_registration(handle: &Term, owner: Pid, active: bool) -> Arc<Selec
     })
 }
 
-fn queue_select_notification(registration: &SelectRegistration, message: Term) {
-    let detached = OffHeapTerm::detach(&message);
+fn select_notification_message(
+    registration: &SelectRegistration,
+    socket: dreamvm_term::Ref,
+    notification: SelectNotification,
+) -> SelectQueuedMessage {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let socket = Term::reference(socket);
+        let handle = Term::reference(registration.handle.clone());
+        let (tag, info) = match notification {
+            SelectNotification::Select => ("select", handle),
+            SelectNotification::Abort(reason) => {
+                ("abort", Term::tuple(vec![handle, Term::atom(reason)]))
+            }
+        };
+        OffHeapTerm::detach(&socket_async_msg(&socket, tag, info))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let event = match notification {
+            SelectNotification::Select => SocketSelectEvent::Select {
+                handle: registration.handle.clone(),
+            },
+            SelectNotification::Abort(reason) => SocketSelectEvent::Abort {
+                handle: registration.handle.clone(),
+                reason,
+            },
+        };
+        OwnedMessageEnvelope::from_recipe(
+            OwnedMessageBuildRecipe::SocketSelect { socket, event },
+            StagedToken::Preserve,
+            false,
+        )
+    }
+}
+
+fn publish_select_notification(
+    registration: &SelectRegistration,
+    socket: dreamvm_term::Ref,
+    notification: SelectNotification,
+) {
+    let message = select_notification_message(registration, socket, notification);
+    registration.inbox.push(registration.owner.clone(), message);
+    socket_delivery::waker().wake();
+}
+
+fn queue_select_notification(
+    registration: &SelectRegistration,
+    socket: dreamvm_term::Ref,
+    notification: SelectNotification,
+) {
+    let detached = select_notification_message(registration, socket, notification);
     let mut state = registration
         .state
         .lock()
@@ -1803,15 +1918,11 @@ fn stop_queue_on_controller_exit(
     for (key, registration) in registrations {
         let result = cancel_select_registration(&registration);
         if Some(key) != current && result != CancelSelectResult::NotFound {
-            let message = socket_async_msg(
-                socket_ref,
-                "abort",
-                Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
+            publish_select_notification(
+                &registration,
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom")),
             );
-            registration
-                .inbox
-                .push(registration.owner.clone(), OffHeapTerm::detach(&message));
-            socket_delivery::waker().wake();
         }
     }
 }
@@ -1857,15 +1968,11 @@ fn stop_all_select(
     for registration in registrations {
         let result = cancel_select_registration(&registration);
         if notify_abort && result != CancelSelectResult::NotFound {
-            let message = socket_async_msg(
-                socket_ref,
-                "abort",
-                Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
+            publish_select_notification(
+                &registration,
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom")),
             );
-            registration
-                .inbox
-                .push(registration.owner.clone(), OffHeapTerm::detach(&message));
-            socket_delivery::waker().wake();
         }
     }
 }
@@ -1889,7 +1996,7 @@ fn insert_select_registration(
 
 fn arm_queued_accept_ready(
     socket_ref: &Term,
-    handle: &Term,
+    _handle: &Term,
     registration: Arc<SelectRegistration>,
     listener: Arc<ModernListener>,
 ) {
@@ -1905,11 +2012,8 @@ fn arm_queued_accept_ready(
         Err(error) => {
             queue_select_notification(
                 &registration,
-                socket_async_msg(
-                    socket_ref,
-                    "abort",
-                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
-                ),
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                select_abort_reason(&error),
             );
             return;
         }
@@ -1919,35 +2023,21 @@ fn arm_queued_accept_ready(
         Err(error) => {
             queue_select_notification(
                 &registration,
-                socket_async_msg(
-                    socket_ref,
-                    "abort",
-                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
-                ),
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                select_abort_reason(&error),
             );
             return;
         }
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match readiness.readable().await {
-            Ok(_guard) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match readiness.readable().await {
+            Ok(_guard) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -1972,11 +2062,8 @@ fn arm_connect_ready(
             reset_cancelled_connect(slot);
             queue_select_notification(
                 &registration,
-                socket_async_msg(
-                    socket_ref,
-                    "abort",
-                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
-                ),
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                select_abort_reason(&error),
             );
             return;
         }
@@ -1987,39 +2074,25 @@ fn arm_connect_ready(
             reset_cancelled_connect(slot);
             queue_select_notification(
                 &registration,
-                socket_async_msg(
-                    socket_ref,
-                    "abort",
-                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
-                ),
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                select_abort_reason(&error),
             );
             return;
         }
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let slot_task = Arc::clone(slot);
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match readiness.writable().await {
-            Ok(_guard) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
+        let notification = match readiness.writable().await {
+            Ok(_guard) => SelectNotification::Select,
             Err(error) => {
                 reset_cancelled_connect(&slot_task);
-                socket_async_msg(
-                    socket_ref.as_term(),
-                    "abort",
-                    Term::tuple(vec![
-                        registration_task.handle.as_term().clone(),
-                        atom(io_reason(&error)),
-                    ]),
-                )
+                select_abort_reason(&error)
             }
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2032,29 +2105,18 @@ fn arm_queued_recv_ready(
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
         let readiness = {
             let read = rd.lock().await;
             read.readable().await
         };
-        let message = match readiness {
-            Ok(()) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match readiness {
+            Ok(()) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2074,25 +2136,16 @@ fn arm_queued_send_ready(
             Some(Err(error)) => {
                 queue_select_notification(
                     &registration,
-                    socket_async_msg(
-                        socket_ref,
-                        "abort",
-                        Term::tuple(vec![
-                            registration.handle.as_term().clone(),
-                            atom(io_reason(&error)),
-                        ]),
-                    ),
+                    socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                    select_abort_reason(&error),
                 );
                 return;
             }
             None => {
                 queue_select_notification(
                     &registration,
-                    socket_async_msg(
-                        socket_ref,
-                        "abort",
-                        Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
-                    ),
+                    socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                    select_closed(),
                 );
                 return;
             }
@@ -2103,37 +2156,20 @@ fn arm_queued_send_ready(
         Err(error) => {
             queue_select_notification(
                 &registration,
-                socket_async_msg(
-                    socket_ref,
-                    "abort",
-                    Term::tuple(vec![
-                        registration.handle.as_term().clone(),
-                        atom(io_reason(&error)),
-                    ]),
-                ),
+                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                select_abort_reason(&error),
             );
             return;
         }
     };
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match readiness.writable().await {
-            Ok(_guard) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match readiness.writable().await {
+            Ok(_guard) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2207,25 +2243,14 @@ fn arm_datagram_recv_ready(
         return;
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match udp.readable().await {
-            Ok(()) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match udp.readable().await {
+            Ok(()) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2244,25 +2269,14 @@ fn arm_sendto_ready(
         return;
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match udp.writable().await {
-            Ok(()) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match udp.writable().await {
+            Ok(()) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2282,25 +2296,14 @@ fn arm_recvfrom_ready(
         return;
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match udp.readable().await {
-            Ok(()) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match udp.readable().await {
+            Ok(()) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -2324,25 +2327,14 @@ fn arm_recvmsg_ready(
         return;
     };
 
-    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let message = match udp.readable().await {
-            Ok(()) => socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            ),
-            Err(error) => socket_async_msg(
-                socket_ref.as_term(),
-                "abort",
-                Term::tuple(vec![
-                    registration_task.handle.as_term().clone(),
-                    atom(io_reason(&error)),
-                ]),
-            ),
+        let notification = match udp.readable().await {
+            Ok(()) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
         };
-        queue_select_notification(&registration_task, message);
+        queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
 }
@@ -10142,6 +10134,7 @@ mod tests {
         let owner2 = test_pid(&registry, 71);
         let (handle1, _) = mint_ref();
         let (handle2, _) = mint_ref();
+        let (socket, _) = mint_ref();
         let queue = Mutex::new(OperationQueue::default());
         let pending = Mutex::new(HashMap::new());
 
@@ -10153,7 +10146,11 @@ mod tests {
             QueueAdmission::Waiting(registration) => registration,
             _ => panic!("second requestor must join the FIFO"),
         };
-        queue_select_notification(&second, atom("second-ready"));
+        queue_select_notification(
+            &second,
+            socket_ref_identity(&socket).expect("test socket is a ref"),
+            SelectNotification::Select,
+        );
         assert!(
             inbox.drain().is_empty(),
             "queued readiness escaped before head promotion"
@@ -10163,7 +10160,19 @@ mod tests {
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner2);
-        assert_eq!(messages[0].msg.as_term(), &atom("second-ready"));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert_eq!(
+            messages[0].msg.as_term(),
+            &socket_async_msg(&socket, "select", handle2)
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let state = second.state.lock().expect("select state");
+            let SelectRegistrationState::NotificationQueued(queued) = &*state else {
+                panic!("promoted readiness must remain cancellation-addressable");
+            };
+            assert!(messages[0].message.same_publication(queued));
+        }
 
         retire_owner_operation(&queue, &pending, &owner2);
         assert!(pending.lock().expect("pending queue").is_empty());

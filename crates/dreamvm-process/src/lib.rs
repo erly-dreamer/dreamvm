@@ -186,6 +186,12 @@ pub use inbox::TakeMatching;
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::{
+    InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection,
+    InboxMessageTokenPurpose, InboxSeqTraceTokenMetadata,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use inbox::{PrepareExitError, PreparedExitSignals};
 #[cfg(feature = "term-heap-kernel-migration")]

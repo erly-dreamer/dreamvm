@@ -1648,8 +1648,14 @@ infallible publication tail. A resident inbox entry then owns one
 and flags beside a zero-root scalar form or one exact one-root or two-root
 cohort. A two-root cohort keeps the reason or payload before its trace label.
 Its publication recipe reserves the boxed signal, queue slot, and counters
-before installation. These types are prerequisites, not a claim that every
-scheduler ingress and signal publisher has switched to the selected path.
+before installation. The native pid and registered-name inbox drain now
+consumes selected owned message envelopes through this boundary. It resolves
+registered names before withdrawing the exact destination, reserves FIFO
+publication state, retains the complete running or taskless root inventory
+while importing an owner or building a closed native recipe, and wakes through
+the existing resident disposition. Default drains retain the legacy
+detached-term ABI. Other ingress and signal publishers remain separate cutover
+work.
 
 ## Garbage collection and limits
 

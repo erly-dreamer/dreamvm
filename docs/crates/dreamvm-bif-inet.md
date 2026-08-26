@@ -169,8 +169,14 @@ Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
 `OffHeapTerm`, or a process-local exception. TCP, UDP, SCTP, hostname, and
 registry-order waits now cross that boundary as typed host DTOs and build their
-exact result under the resumed destination. The remaining native-inbox
-notification producers need owned message envelopes. `prim_net:getaddrinfo/2`
+exact result under the resumed destination. Modern socket registry transitions
+and select or abort notifications carry typed reference and atom recipes
+through the native inbox. Cancellation uses the recipe publication identity,
+preserving the exact queued notification and FIFO promotion order. Classic
+`prim_inet:async_accept/2` carries only listener and accepted resource
+identities, a reference scalar, or an error atom. The scheduler builds every
+final tuple under the destination's complete resident publication transaction.
+`prim_net:getaddrinfo/2`
 now keeps only copied `addrinfo` host data in its blocking future and builds the
 complete result under the resumed destination. Its address-info maps use the
 exact `addr`, `family`, `protocol`, and `socktype` fields from pinned OTP 29

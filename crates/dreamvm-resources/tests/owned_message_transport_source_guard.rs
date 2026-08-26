@@ -38,7 +38,7 @@ fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'sourc
 fn selected_carriers_retain_owned_payloads_and_typed_identity_only() {
     let cross = resource_source("cross_sched.rs");
     let envelope = declaration_body(&cross, "pub struct OwnedMessageEnvelope");
-    assert!(envelope.contains("payload: OwnedTerm"));
+    assert!(envelope.contains("payload: OwnedMessagePayload"));
     assert!(envelope.contains("token: StagedToken"));
     assert!(envelope.contains("priority: bool"));
     for forbidden in [
@@ -51,6 +51,17 @@ fn selected_carriers_retain_owned_payloads_and_typed_identity_only() {
         assert!(
             !envelope.contains(forbidden),
             "owned message envelope retains forbidden storage: {forbidden}"
+        );
+    }
+
+    let recipe = declaration_body(&cross, "pub enum OwnedMessageBuildRecipe");
+    for required in ["SocketRegistry", "SocketSelect", "InetAsync"] {
+        assert!(recipe.contains(required));
+    }
+    for forbidden in ["OffHeapTerm", "ExecutionWord", "Term,"] {
+        assert!(
+            !recipe.contains(forbidden),
+            "native message recipe retains forbidden storage: {forbidden}"
         );
     }
 

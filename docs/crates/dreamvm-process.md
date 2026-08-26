@@ -616,6 +616,14 @@ message. A live sequential-trace token stores its label as a second
 states. There is no selected off-heap message arm, separate live-label flag, or
 parallel token queue.
 
+Scheduler-built native messages use the same branded publication epoch. The
+inbox reserves the exact queue capacity, payload and optional label root count,
+packed counters, and final FIFO state before the scheduler enters the heap.
+Cancellation validates and releases the current epoch. Successful installation
+consumes the reservation into an allocation-free publication terminal, so a
+recipe-built message cannot become resident before its exact queue position is
+owned.
+
 Cross-owner preparation does not stage those words independently.
 `ResidentStagedMessage` couples one source-detached mailbox cohort, its exact
 preserve, reset, or live token state, and priority. Only the purpose-named

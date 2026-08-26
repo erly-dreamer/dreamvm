@@ -5,7 +5,10 @@
 use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
 use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
-use dreamvm_resources::{OwnedMessageEnvelope, OwnedSeqTraceToken, StagedToken};
+use dreamvm_resources::{
+    OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
+    SocketRegistryAction, StagedToken,
+};
 use dreamvm_term::{OwnedTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, Ref as ErlRef};
 
@@ -69,6 +72,9 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
 
     drop(drained);
     let (payload, token, priority) = retained.into_parts();
+    let OwnedMessagePayload::Owned(payload) = payload else {
+        panic!("ordinary send retains an owned graph")
+    };
     assert_eq!(payload.as_portable_atom().map(Atom::as_str), Some("first"));
     assert!(priority);
     let StagedToken::Install(token) = token else {
@@ -81,6 +87,39 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
     assert_eq!((send, recv, print), (true, false, true));
     assert_eq!((timestamp, monotonic, strict), (false, true, false));
     assert_eq!(sender, Some(source));
+}
+
+#[test]
+fn native_recipe_clones_keep_exact_cancellation_identity_and_fifo() {
+    let first = OwnedMessageEnvelope::from_recipe(
+        OwnedMessageBuildRecipe::SocketRegistry {
+            action: SocketRegistryAction::Add,
+            socket: reference(20),
+        },
+        StagedToken::Preserve,
+        false,
+    );
+    let queued = first.clone();
+    let distinct = OwnedMessageEnvelope::from_recipe(
+        OwnedMessageBuildRecipe::SocketRegistry {
+            action: SocketRegistryAction::Add,
+            socket: reference(20),
+        },
+        StagedToken::Preserve,
+        false,
+    );
+    assert!(first.same_publication(&queued));
+    assert!(!first.same_publication(&distinct));
+
+    let inbox = NativeMessageInbox::new();
+    let owner = pid(8);
+    inbox.push(owner.clone(), first);
+    inbox.push(owner, distinct);
+    assert_eq!(
+        inbox.remove_where(|entry| entry.message.same_publication(&queued)),
+        1
+    );
+    assert_eq!(inbox.drain().len(), 1);
 }
 
 #[test]

@@ -159,3 +159,41 @@ fn receive_any_ends_the_resident_borrow_before_park_mutation() {
     assert!(!context.contains("dreamvm_rust_process::take_native_message("));
     assert!(!context.contains("ResidentOps::bind"));
 }
+
+#[test]
+fn selected_native_drain_uses_the_resident_publication_transaction() {
+    let root = workspace_root();
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let start = drain
+        .find("// `prim_inet:async_accept/2` completions.")
+        .expect("native message drain start");
+    let end = drain[start..]
+        .find("// Port deliveries.")
+        .map(|offset| start + offset)
+        .expect("native message drain end");
+    let native = &drain[start..end];
+    assert_eq!(
+        native.matches("publish_selected_message_envelope").count(),
+        2
+    );
+    assert!(native.contains("completion.message"));
+    assert!(native.contains("message.message"));
+    assert!(!native.contains(".message.into_term()"));
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let publication = rust_item(&kernel, "pub(crate) fn publish_selected_message_envelope(");
+    for required in [
+        "reserve_message_insertion",
+        "RunningRootInventory::new",
+        "install_selected_built_mailbox_message",
+        "publish_reserved_messages",
+        "cancel_message_insertion",
+    ] {
+        assert!(
+            publication.contains(required),
+            "missing publication law: {required}"
+        );
+    }
+    assert!(!publication.contains("deliver_to_mailbox"));
+    assert!(!publication.contains("InboxEntry"));
+}

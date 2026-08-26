@@ -45,6 +45,8 @@ use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ExecutionWord, OwnedTerm, SchedulerTermLease};
@@ -4136,6 +4138,7 @@ pub(crate) enum ResidentMailboxPublicationFailure {
     RootInventory,
     ImportPreparation,
     HeapInstall,
+    UnsupportedToken,
 }
 
 /// Owner-side result of one selected mailbox publication.
@@ -4144,6 +4147,12 @@ pub(crate) enum ResidentMailboxPublicationFailure {
 pub(crate) struct ResidentMailboxPublicationOutcome {
     pub(crate) target: DreamPid,
     pub(crate) retirement_incident: bool,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedMailboxPayload {
+    Owned(OwnedTerm),
+    Build(PreparedTermBuildPlan),
 }
 
 /// Import one immutable message owner under an already reserved destination.
@@ -4194,6 +4203,57 @@ fn install_selected_owned_mailbox_message<'roots>(
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     drop(retained_zero_roots);
     Ok(commit.retirement_incident)
+}
+
+/// Build one native message recipe under the destination's complete roots.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_selected_built_mailbox_message<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    inventory: RunningRootInventory<'roots>,
+    atom_table: &AtomTable,
+    plan: PreparedTermBuildPlan,
+    output: &mut [ExecutionWord],
+) -> Result<bool, ResidentMailboxPublicationFailure> {
+    use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+    let root_map =
+        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+            .map_err(|_| ResidentMailboxPublicationFailure::RootInventory)?;
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_term_build(
+        term_lease,
+        plan,
+        root_map,
+        |atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let inventory = inventory.admit(admission)?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(ResidentMailboxPublicationFailure::RootInventory);
+        }
+        Err(PreparationFailure::Plan(_)) => {
+            return Err(ResidentMailboxPublicationFailure::ImportPreparation);
+        }
+        Err(
+            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+        ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
+    };
+    let retained_zero_roots = retained_zero_roots
+        .expect("a prepared native-message build admitted its destination inventory");
+    let commit = prepared
+        .build()
+        .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    built.publish_into(&mut output[0]);
+    drop(retained_zero_roots);
+    Ok(retirement_incident)
 }
 
 /// Result of selecting one off-slot resident terminal before external cleanup.
@@ -7139,14 +7199,30 @@ impl ProcessKernel {
     /// import failure cancels the still-current reservation before restoring
     /// the resident's exact prior membership.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn publish_selected_owned_message(
+    pub(crate) fn publish_selected_message_envelope(
         &mut self,
         target: &DreamPid,
-        message: OwnedTerm,
-        token: dreamvm_process::InboxMessageTokenPurpose,
-        priority: bool,
+        message: OwnedMessageEnvelope,
         wake_target: bool,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        let (payload, staged_token, priority) = message.into_parts();
+        let payload = match payload {
+            OwnedMessagePayload::Owned(message) => SelectedMailboxPayload::Owned(message),
+            OwnedMessagePayload::Recipe(recipe) => SelectedMailboxPayload::Build(
+                recipe
+                    .as_ref()
+                    .clone()
+                    .prepare_plan()
+                    .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
+            ),
+        };
+        let token = match staged_token {
+            StagedToken::Preserve => dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            StagedToken::Reset => dreamvm_process::InboxMessageTokenPurpose::Reset,
+            StagedToken::Install(_) => {
+                return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
+            }
+        };
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(target)
@@ -7202,14 +7278,29 @@ impl ProcessKernel {
                             authorities,
                         );
                         let inventory = RunningRootInventory::new(scope, plan);
-                        let retirement_incident = match install_selected_owned_mailbox_message(
-                            &mut heap_scope,
-                            term_lease,
-                            inventory,
-                            &atom_table,
-                            message,
-                            &mut output,
-                        ) {
+                        let installed = match payload {
+                            SelectedMailboxPayload::Owned(message) => {
+                                install_selected_owned_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    message,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::Build(plan) => {
+                                install_selected_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                        };
+                        let retirement_incident = match installed {
                             Ok(retirement_incident) => retirement_incident,
                             Err(error) => {
                                 resident
@@ -7264,14 +7355,29 @@ impl ProcessKernel {
                         };
                         let scope = RootScope::split_taskless(process, authorities, native_owner);
                         let inventory = RunningRootInventory::new(scope, plan);
-                        let retirement_incident = match install_selected_owned_mailbox_message(
-                            &mut heap_scope,
-                            term_lease,
-                            inventory,
-                            &atom_table,
-                            message,
-                            &mut output,
-                        ) {
+                        let installed = match payload {
+                            SelectedMailboxPayload::Owned(message) => {
+                                install_selected_owned_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    message,
+                                    &mut output,
+                                )
+                            }
+                            SelectedMailboxPayload::Build(plan) => {
+                                install_selected_built_mailbox_message(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    inventory,
+                                    &atom_table,
+                                    plan,
+                                    &mut output,
+                                )
+                            }
+                        };
+                        let retirement_incident = match installed {
                             Ok(retirement_incident) => retirement_incident,
                             Err(error) => {
                                 process

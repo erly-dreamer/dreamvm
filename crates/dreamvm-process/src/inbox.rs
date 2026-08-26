@@ -194,6 +194,78 @@ pub struct ResidentSeqTraceMetadata {
     sender: Option<dreamvm_term::Pid>,
 }
 
+/// Scalar portion of a sequence-trace token awaiting mailbox publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct InboxSeqTraceTokenMetadata {
+    serial_prev: i64,
+    serial_curr: i64,
+    send: bool,
+    recv: bool,
+    print: bool,
+    timestamp: bool,
+    monotonic_timestamp: bool,
+    strict_monotonic_timestamp: bool,
+    sender: Option<dreamvm_term::Pid>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InboxSeqTraceTokenMetadata {
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new(
+        serial_prev: i64,
+        serial_curr: i64,
+        send: bool,
+        recv: bool,
+        print: bool,
+        timestamp: bool,
+        monotonic_timestamp: bool,
+        strict_monotonic_timestamp: bool,
+        sender: Option<dreamvm_term::Pid>,
+    ) -> Self {
+        Self {
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        }
+    }
+
+    fn into_resident(self, label: ExecutionWord) -> ResidentSeqTraceToken {
+        ResidentSeqTraceToken {
+            label,
+            metadata: ResidentSeqTraceMetadata {
+                serial_prev: self.serial_prev,
+                serial_curr: self.serial_curr,
+                send: self.send,
+                recv: self.recv,
+                print: self.print,
+                timestamp: self.timestamp,
+                monotonic_timestamp: self.monotonic_timestamp,
+                strict_monotonic_timestamp: self.strict_monotonic_timestamp,
+                sender: self.sender,
+            },
+        }
+    }
+}
+
+/// Exact sequence-token purpose for a scheduler-owned mailbox insertion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum InboxMessageTokenPurpose {
+    Preserve,
+    Reset,
+    Install(InboxSeqTraceTokenMetadata),
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceMetadata {
     pub(crate) fn snapshot(token: &ResidentSeqTraceToken) -> Self {
@@ -1100,6 +1172,17 @@ pub enum ResidentInboxPublicationReservationRejection {
     EpochExhausted,
 }
 
+/// Why a scheduler-built message could not reserve its exact mailbox shape.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum InboxMessageInsertionReservationRejection {
+    RootArity,
+    CounterOverflow,
+    Reservation(ResidentInboxPublicationReservationRejection),
+    Allocation(std::collections::TryReserveError),
+}
+
 /// Precommit rejection of an exact resident inbox publication credit.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1439,6 +1522,18 @@ struct ResidentInboxPublicationCredit {
     reservation: InboxPublicationReservation,
     after_counts: u64,
     final_state: InboxPublicationFinalState,
+}
+
+/// Allocation-complete slot for one scheduler-built mailbox message.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a reserved mailbox insertion must publish or cancel"]
+pub struct InboxMessageInsertionReservation {
+    credit: ResidentInboxPublicationCredit,
+    token: InboxMessageTokenPurpose,
+    priority: bool,
+    root_count: usize,
 }
 
 /// Credit-validated resident message awaiting its exact scheduler heap install.
@@ -3265,6 +3360,124 @@ impl Inbox {
     ///
     /// Returns an allocation rejection or a typed packed-counter overflow
     /// before the candidate or any detached source is consumed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_message_insertion(
+        &mut self,
+        token: InboxMessageTokenPurpose,
+        priority: bool,
+        root_count: usize,
+    ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
+        let expected_roots = 1 + usize::from(matches!(token, InboxMessageTokenPurpose::Install(_)));
+        if root_count != expected_roots {
+            return Err(InboxMessageInsertionReservationRejection::RootArity);
+        }
+        let Some(after) = self.message_counts.checked_add(1, root_count) else {
+            return Err(InboxMessageInsertionReservationRejection::CounterOverflow);
+        };
+        let reservation = self
+            .publication_identity
+            .reserve()
+            .map_err(InboxMessageInsertionReservationRejection::Reservation)?;
+        let destination = if priority {
+            &mut self.priority_messages
+        } else {
+            &mut self.entries
+        };
+        destination
+            .try_reserve(1)
+            .map_err(InboxMessageInsertionReservationRejection::Allocation)?;
+        let snapshot = self.publication_snapshot();
+        let final_state = snapshot
+            .after_message(priority, after.0)
+            .ok_or(InboxMessageInsertionReservationRejection::CounterOverflow)?;
+        Ok(InboxMessageInsertionReservation {
+            credit: ResidentInboxPublicationCredit {
+                reservation: reservation.seal(snapshot),
+                after_counts: after.0,
+                final_state,
+            },
+            token,
+            priority,
+            root_count,
+        })
+    }
+
+    /// Cancel one still-current scheduler-built mailbox reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_message_insertion(
+        &mut self,
+        reservation: InboxMessageInsertionReservation,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        reservation.credit.reservation.validate(
+            self,
+            reservation.credit.final_state,
+            reservation
+                .credit
+                .reservation
+                .rollback
+                .and_then(|rollback| {
+                    rollback
+                        .snapshot
+                        .after_message(reservation.priority, reservation.credit.after_counts)
+                }),
+        )?;
+        drop(reservation);
+        Ok(())
+    }
+
+    /// Publish already installed scheduler message roots without allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_reserved_messages(
+        &mut self,
+        reservation: InboxMessageInsertionReservation,
+        roots: Box<[ExecutionWord]>,
+        _unused: Option<()>,
+    ) {
+        assert_eq!(roots.len(), reservation.root_count);
+        reservation
+            .credit
+            .reservation
+            .validate(
+                self,
+                reservation.credit.final_state,
+                reservation
+                    .credit
+                    .reservation
+                    .rollback
+                    .and_then(|rollback| {
+                        rollback
+                            .snapshot
+                            .after_message(reservation.priority, reservation.credit.after_counts)
+                    }),
+            )
+            .expect("an exclusive destination retains its mailbox reservation");
+        let term = roots[0];
+        let token = match reservation.token {
+            InboxMessageTokenPurpose::Preserve => ResidentInboxMsgToken::Undefined,
+            InboxMessageTokenPurpose::Reset => ResidentInboxMsgToken::Nil,
+            InboxMessageTokenPurpose::Install(metadata) => {
+                ResidentInboxMsgToken::Token(metadata.into_resident(roots[1]))
+            }
+        };
+        let entry = InboxEntry::Message { term, token };
+        if reservation.priority {
+            self.priority_messages.push_back(entry);
+        } else {
+            self.entries.push_back(entry);
+        }
+        let final_state = reservation.credit.final_state;
+        reservation.credit.reservation.finish();
+        self.save_ptr = final_state.save_ptr;
+        self.priority_save_ptr = final_state.priority_save_ptr;
+        self.message_counts.0 = final_state.message_counts;
+        self.signal_count = final_state.signal_count;
+        self.signal_floor = final_state.signal_floor;
+        self.removals = final_state.removals;
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub(crate) fn prepare_resident_message_publication(

@@ -162,7 +162,10 @@ pub use cross_sched::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use cross_sched::{OwnedMessageEnvelope, OwnedSeqTraceToken};
+pub use cross_sched::{
+    InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
+    OwnedSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
+};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,

@@ -6434,7 +6434,12 @@ impl Scheduler {
             if self.kernel.with_resident(&owner, |_| ()).is_none() {
                 continue; // owner exited before completion; drop silently
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.deliver_to_mailbox(&owner, completion.msg.into_term());
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.kernel
+                .publish_selected_message_envelope(&owner, completion.message, true)
+                .expect("a selected native message publishes under its destination owner");
         }
 
         // Emulator-service messages addressed to a local registered name.
@@ -6462,7 +6467,12 @@ impl Scheduler {
                 continue;
             };
             if self.kernel.with_resident(&owner, |_| ()).is_some() {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.deliver_to_mailbox(&owner, message.msg.into_term());
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.kernel
+                    .publish_selected_message_envelope(&owner, message.message, true)
+                    .expect("a selected registered message publishes under its destination owner");
             }
         }
 

@@ -565,10 +565,15 @@ that procedural contract.
 
 Under `term-heap-kernel-migration`, the `Exit` and `MonitorDown` variants of
 `CrossSchedSignal` carry immutable `OwnedTerm` reasons. Selected message
-transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload, a typed
-preserve/reset/install sequence-token action, and the scalar EEP-76 priority
-intent. An install token retains its label as a separate `OwnedTerm` plus only
-scalar metadata and typed sender identity. `CrossSchedSignal::Send`, inbound
+transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload or one closed
+native build recipe, a typed preserve/reset/install sequence-token action, and
+the scalar EEP-76 priority intent. Native recipes cover socket-registry
+lifecycle, socket select or abort, and classic inet async accept messages. They
+retain only `Ref`, `ResourceRef`, atom, and scalar DTOs. Recipe clones share one
+publication identity so cancellation removes exactly the queued notification,
+not a value-equal sibling. An install token retains its label as a separate
+`OwnedTerm` plus only scalar metadata and typed sender identity.
+`CrossSchedSignal::Send`, inbound
 distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered
 messages retain that envelope through their lower queues. Their default-build
 fields remain `OffHeapTerm` and preserve the existing ABI.
@@ -577,9 +582,10 @@ The selected envelopes survive source heap retirement, queue cloning, FIFO
 delivery, cancellation, selective native draining, and drop without a legacy
 term conversion or a process root. They never contain an execution word,
 fragment coordinate, or process-heap pointer. Recipient import is deliberately
-absent from this crate: the scheduler consumes the owners through one prepared
-destination heap cohort, then uses the process inbox's already-reserved,
-allocation-free publication terminal. Other introspection, system-task, reply,
+absent from this crate: the scheduler consumes an owner or materializes a
+recipe through one prepared destination transaction, then uses the process
+inbox's already-reserved, allocation-free publication terminal. Other
+introspection, system-task, reply,
 and native protocol carriers keep their existing shapes until their complete
 producer and consumer boundaries change. The channel and single ordered
 `InboxProducer` spine are unchanged.

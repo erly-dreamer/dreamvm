@@ -104,3 +104,24 @@ fn selected_monitor_queue_owns_identity_and_reason() {
     assert!(envelope.contains("pub reason: OwnedTerm"));
     assert!(!envelope.contains("OffHeapTerm"));
 }
+
+#[test]
+fn selected_native_publications_use_closed_owned_recipes() {
+    let socket = include_str!("../src/socket_nif.rs");
+    for required in [
+        "OwnedMessageBuildRecipe::SocketRegistry",
+        "OwnedMessageBuildRecipe::SocketSelect",
+        "same_publication(&queued)",
+        "socket_ref_identity(socket_ref)",
+    ] {
+        assert!(
+            socket.contains(required),
+            "missing socket publication law: {required}"
+        );
+    }
+
+    let tcp = include_str!("../src/tcp.rs");
+    assert!(tcp.contains("OwnedMessageBuildRecipe::InetAsync"));
+    assert!(tcp.contains("InetAsyncResult::Accepted"));
+    assert!(tcp.contains("InetAsyncResult::Error"));
+}

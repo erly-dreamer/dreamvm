@@ -131,3 +131,25 @@ fn postcommit_publication_is_borrow_bound_and_infallible() {
     assert!(process.contains("pub fn prepare_scheduler_resident_inbox_postcommit("));
     assert!(!process.contains("pub fn publish_scheduler_resident_inbox_postcommit("));
 }
+
+#[test]
+fn scheduler_built_message_reserves_exact_shape_before_install() {
+    let inbox = process_source("inbox.rs");
+    let reservation = declaration_body(&inbox, "pub struct InboxMessageInsertionReservation");
+    assert!(reservation.contains("credit: ResidentInboxPublicationCredit"));
+    assert!(reservation.contains("token: InboxMessageTokenPurpose"));
+    assert!(reservation.contains("root_count: usize"));
+    for forbidden in ["Term", "OffHeapTerm", "ExecutionWord", "Vec<"] {
+        assert!(!reservation.contains(forbidden));
+    }
+
+    let reserve = declaration_body(&inbox, "pub fn reserve_message_insertion(");
+    assert!(reserve.contains("publication_identity"));
+    assert!(reserve.contains("try_reserve(1)"));
+    assert!(reserve.contains("after_message(priority, after.0)"));
+
+    let publish = declaration_body(&inbox, "pub fn publish_reserved_messages(");
+    assert!(publish.contains("reservation.credit.reservation.finish()"));
+    assert!(publish.contains("push_back(entry)"));
+    assert!(!publish.contains("try_reserve"));
+}

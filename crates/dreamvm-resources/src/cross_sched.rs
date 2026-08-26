@@ -25,9 +25,11 @@
 //! `std::sync::Mutex` and `Arc` only under the normal build, loom's
 //! model-checked equivalents under `cfg(loom)`. No Tokio, no `.await`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection, ResourceRef};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
 
 #[cfg(not(loom))]
 use std::sync::{
@@ -214,12 +216,146 @@ impl OwnedSeqTraceToken {
     }
 }
 
+/// A socket-registry lifecycle transition built in the destination owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SocketRegistryAction {
+    Add,
+    Delete,
+}
+
+/// One modern socket readiness notification built in the destination owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub enum SocketSelectEvent {
+    Select { handle: Ref },
+    Abort { handle: Ref, reason: Atom },
+}
+
+/// The result leg of a classic `{inet_async, ...}` accept completion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub enum InetAsyncResult {
+    Accepted(ResourceRef),
+    Error(Atom),
+}
+
+/// Closed native-message build recipes crossing into a resident mailbox.
+///
+/// Every variant carries only canonical identities and host-side metadata.
+/// No execution word, detached `Term`, heap coordinate, or owner projection
+/// can leave the producer. The scheduler consumes the recipe only after it
+/// has entered the destination process's complete publication transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub enum OwnedMessageBuildRecipe {
+    SocketRegistry {
+        action: SocketRegistryAction,
+        socket: Ref,
+    },
+    SocketSelect {
+        socket: Ref,
+        event: SocketSelectEvent,
+    },
+    InetAsync {
+        listener: ResourceRef,
+        reference: i64,
+        result: InetAsyncResult,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedMessageBuildRecipe {
+    fn atom(name: &[u8]) -> Atom {
+        Atom::from_utf8(name).expect("native message recipe atom is valid UTF-8")
+    }
+
+    /// Materialize this host DTO as one destination-scoped semantic plan.
+    #[doc(hidden)]
+    pub fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let result = match self {
+                Self::SocketRegistry { action, socket } => {
+                    let marker = builder.atom(Self::atom(b"$socket"))?;
+                    let action = builder.atom(Self::atom(match action {
+                        SocketRegistryAction::Add => b"add",
+                        SocketRegistryAction::Delete => b"del",
+                    }))?;
+                    let socket = builder.reference(socket)?;
+                    let handle = builder.tuple(&[marker, socket])?;
+                    builder.tuple(&[marker, action, handle])?
+                }
+                Self::SocketSelect { socket, event } => {
+                    let marker = builder.atom(Self::atom(b"$socket"))?;
+                    let socket = builder.reference(socket)?;
+                    let socket = builder.tuple(&[marker, socket])?;
+                    let (tag, info) = match event {
+                        SocketSelectEvent::Select { handle } => {
+                            let tag = builder.atom(Self::atom(b"select"))?;
+                            let handle = builder.reference(handle)?;
+                            (tag, handle)
+                        }
+                        SocketSelectEvent::Abort { handle, reason } => {
+                            let tag = builder.atom(Self::atom(b"abort"))?;
+                            let handle = builder.reference(handle)?;
+                            let reason = builder.atom(reason)?;
+                            let info = builder.tuple(&[handle, reason])?;
+                            (tag, info)
+                        }
+                    };
+                    builder.tuple(&[marker, socket, tag, info])?
+                }
+                Self::InetAsync {
+                    listener,
+                    reference,
+                    result,
+                } => {
+                    let tag = builder.atom(Self::atom(b"inet_async"))?;
+                    let listener = builder.resource(listener)?;
+                    let reference = builder.small(reference)?;
+                    let (status, value) = match result {
+                        InetAsyncResult::Accepted(socket) => {
+                            let status = builder.atom(Self::atom(b"ok"))?;
+                            let socket = builder.resource(socket)?;
+                            (status, socket)
+                        }
+                        InetAsyncResult::Error(reason) => {
+                            let status = builder.atom(Self::atom(b"error"))?;
+                            let reason = builder.atom(reason)?;
+                            (status, reason)
+                        }
+                    };
+                    let result = builder.tuple(&[status, value])?;
+                    builder.tuple(&[tag, listener, reference, result])?
+                }
+            };
+            builder.select_result(result)
+        })
+    }
+}
+
+/// Selected message graph or recipe retained between runtime owners.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub enum OwnedMessagePayload {
+    Owned(OwnedTerm),
+    Recipe(Arc<OwnedMessageBuildRecipe>),
+}
+
 /// Selected message graph and metadata retained between runtime owners.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct OwnedMessageEnvelope {
-    payload: OwnedTerm,
+    payload: OwnedMessagePayload,
     token: StagedToken,
     priority: bool,
 }
@@ -230,7 +366,21 @@ impl OwnedMessageEnvelope {
     #[doc(hidden)]
     pub fn new(payload: OwnedTerm, token: StagedToken, priority: bool) -> Self {
         Self {
-            payload,
+            payload: OwnedMessagePayload::Owned(payload),
+            token,
+            priority,
+        }
+    }
+
+    /// Retain one native build recipe until destination publication.
+    #[doc(hidden)]
+    pub fn from_recipe(
+        recipe: OwnedMessageBuildRecipe,
+        token: StagedToken,
+        priority: bool,
+    ) -> Self {
+        Self {
+            payload: OwnedMessagePayload::Recipe(Arc::new(recipe)),
             token,
             priority,
         }
@@ -239,7 +389,24 @@ impl OwnedMessageEnvelope {
     /// Borrow the immutable payload owner without projecting its storage.
     #[doc(hidden)]
     pub const fn payload(&self) -> &OwnedTerm {
-        &self.payload
+        match &self.payload {
+            OwnedMessagePayload::Owned(payload) => payload,
+            OwnedMessagePayload::Recipe(_) => {
+                panic!("recipe-backed message has no prebuilt payload")
+            }
+        }
+    }
+
+    /// Return whether two clones name the same queued recipe publication.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn same_publication(&self, other: &Self) -> bool {
+        match (&self.payload, &other.payload) {
+            (OwnedMessagePayload::Recipe(left), OwnedMessagePayload::Recipe(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            _ => false,
+        }
     }
 
     /// Borrow the typed token classification.
@@ -258,7 +425,7 @@ impl OwnedMessageEnvelope {
 
     /// Consume the carrier at the destination import boundary.
     #[doc(hidden)]
-    pub fn into_parts(self) -> (OwnedTerm, StagedToken, bool) {
+    pub fn into_parts(self) -> (OwnedMessagePayload, StagedToken, bool) {
         (self.payload, self.token, self.priority)
     }
 
@@ -270,7 +437,14 @@ impl OwnedMessageEnvelope {
             token,
             priority,
         } = self;
-        let _: &OwnedTerm = payload;
+        match payload {
+            OwnedMessagePayload::Owned(payload) => {
+                let _: &OwnedTerm = payload;
+            }
+            OwnedMessagePayload::Recipe(recipe) => {
+                let _: &Arc<OwnedMessageBuildRecipe> = recipe;
+            }
+        }
         let _: &StagedToken = token;
         let _: &bool = priority;
         if let StagedToken::Install(token) = token {
