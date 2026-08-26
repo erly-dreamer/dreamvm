@@ -298,7 +298,7 @@ impl OnOwnerDown for PrimFileOwnerHook {
 pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
     let modes = parse_modes(modes)?;
     let owner = ResourceOwner::current().ok();
-    Ok(blocking_open(path, modes, owner, None))
+    Ok(open_result_term(blocking_open(path, modes, owner, None)))
 }
 
 /// Open a file on the dirty-I/O pool when called from a scheduler slot.
@@ -308,7 +308,26 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
 pub(crate) fn open_trapped(path: PathBuf, modes: &Term) -> Result<NativeOutcome, Exception> {
     let modes = parse_modes(modes)?;
     let owner = ResourceOwner::current().ok();
-    crate::trap::trap_io_cancellable(move |token| blocking_open(&path, modes, owner, Some(&token)))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_open(&path, modes, owner, Some(&token)),
+            open_result_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_open(&path, modes, owner, Some(&token)),
+            selected_open_result,
+        )
+    }
+}
+
+enum OpenResult {
+    Open(ResourceRef),
+    Posix(PosixError),
+    Closed,
 }
 
 fn blocking_open(
@@ -316,7 +335,7 @@ fn blocking_open(
     modes: Modes,
     owner: Option<ResourceOwner>,
     cancel: Option<&CancelToken>,
-) -> Term {
+) -> OpenResult {
     // This is the mode selected by `prim_file:build_fd_data/5`, before the
     // native translator makes `append` and `exclusive` imply host write
     // access. A lone `write` selects the map without `r_buffer`; `read` or
@@ -368,14 +387,14 @@ fn blocking_open(
     }
 
     if cancel.is_some_and(CancelToken::is_cancelled) {
-        return error_closed_term();
+        return OpenResult::Closed;
     }
     let file_result = opts.open(path);
 
     match file_result {
         Ok(file) => {
             if cancel.is_some_and(CancelToken::is_cancelled) {
-                return error_closed_term();
+                return OpenResult::Closed;
             }
             // OTP rejects opening a directory without write intent: on Linux
             // `open(dir, O_RDONLY)` succeeds and returns a dirfd, but
@@ -397,15 +416,38 @@ fn blocking_open(
                 && !append
                 && file.metadata().is_ok_and(|m| m.is_dir())
             {
-                return error_posix_term(PosixError::Eisdir);
+                return OpenResult::Posix(PosixError::Eisdir);
             }
             let Some(handle) = PrimFileHandle::new(file, sequential_readable, owner) else {
-                return error_posix_term(PosixError::Einval);
+                return OpenResult::Posix(PosixError::Einval);
             };
-            let resource = Term::resource(handle.into_resource_ref());
-            ok_file_descriptor(resource)
+            OpenResult::Open(handle.into_resource_ref())
         }
-        Err(e) => error_posix_term(io_error_to_posix(&e)),
+        Err(error) => OpenResult::Posix(io_error_to_posix(&error)),
+    }
+}
+
+fn open_result_term(result: OpenResult) -> Term {
+    match result {
+        OpenResult::Open(resource) => ok_file_descriptor(Term::resource(resource)),
+        OpenResult::Posix(posix) => error_posix_term(posix),
+        OpenResult::Closed => error_closed_term(),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_open_result(result: OpenResult) -> crate::trap::FileReply {
+    match result {
+        OpenResult::Open(resource) => {
+            let descriptor = crate::trap::FileReply::tuple([
+                crate::trap::FileReply::atom("file_descriptor"),
+                crate::trap::FileReply::atom("prim_file"),
+                crate::trap::FileReply::resource(resource),
+            ]);
+            crate::trap::FileReply::ok_value(descriptor)
+        }
+        OpenResult::Posix(posix) => crate::reply::selected_error_posix(posix),
+        OpenResult::Closed => crate::reply::selected_error_named_reason("closed"),
     }
 }
 
@@ -459,7 +501,7 @@ pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
     let Some(bytes) = flatten_iolist(data) else {
         return Ok(error_badarg_term());
     };
-    Ok(blocking_write(handle, &bytes, None))
+    Ok(write_result_term(blocking_write(handle, &bytes, None)))
 }
 
 /// Write an open handle on the dirty-I/O pool when called from a scheduler
@@ -473,12 +515,33 @@ pub(crate) fn write_trapped(fd_term: &Term, data: &Term) -> Result<NativeOutcome
     let Some(bytes) = flatten_iolist(data) else {
         return Ok(NativeOutcome::Return(error_badarg_term()));
     };
-    crate::trap::trap_io_cancellable(move |token| {
-        blocking_write(handle.as_ref(), &bytes, Some(&token))
-    })
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_write(handle.as_ref(), &bytes, Some(&token)),
+            write_result_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_write(handle.as_ref(), &bytes, Some(&token)),
+            selected_write_result,
+        )
+    }
 }
 
-fn blocking_write(handle: &PrimFileHandle, bytes: &[u8], cancel: Option<&CancelToken>) -> Term {
+enum WriteResult {
+    Ok,
+    Posix(PosixError),
+    Closed,
+}
+
+fn blocking_write(
+    handle: &PrimFileHandle,
+    bytes: &[u8],
+    cancel: Option<&CancelToken>,
+) -> WriteResult {
     let mut guard = handle
         .file_ref()
         .lock()
@@ -491,27 +554,48 @@ fn blocking_write(handle: &PrimFileHandle, bytes: &[u8], cancel: Option<&CancelT
         // Reference: `erts/emulator/nifs/common/prim_file_nif.c:339-354`,
         // wrapper passes the tuple through unchanged for `write/2`
         // (`erts/preloaded/src/prim_file.erl:247-262`).
-        None => error_posix_term(PosixError::Einval),
+        None => WriteResult::Posix(PosixError::Einval),
         Some(file) => write_all_cancellable(file, bytes, cancel),
     }
 }
 
-fn write_all_cancellable(file: &mut File, mut bytes: &[u8], cancel: Option<&CancelToken>) -> Term {
+fn write_all_cancellable(
+    file: &mut File,
+    mut bytes: &[u8],
+    cancel: Option<&CancelToken>,
+) -> WriteResult {
     while !bytes.is_empty() {
         if cancel.is_some_and(CancelToken::is_cancelled) {
-            return error_closed_term();
+            return WriteResult::Closed;
         }
         match file.write(bytes) {
             Ok(0) => {
                 let error = std::io::Error::from(ErrorKind::WriteZero);
-                return error_posix_term(io_error_to_posix(&error));
+                return WriteResult::Posix(io_error_to_posix(&error));
             }
             Ok(written) => bytes = &bytes[written..],
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return error_posix_term(io_error_to_posix(&error)),
+            Err(error) => return WriteResult::Posix(io_error_to_posix(&error)),
         }
     }
-    atom_ok()
+    WriteResult::Ok
+}
+
+fn write_result_term(result: WriteResult) -> Term {
+    match result {
+        WriteResult::Ok => atom_ok(),
+        WriteResult::Posix(posix) => error_posix_term(posix),
+        WriteResult::Closed => error_closed_term(),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_write_result(result: WriteResult) -> crate::trap::FileReply {
+    match result {
+        WriteResult::Ok => crate::trap::FileReply::ok(),
+        WriteResult::Posix(posix) => crate::reply::selected_error_posix(posix),
+        WriteResult::Closed => crate::reply::selected_error_named_reason("closed"),
+    }
 }
 
 // ---------------------------------------------------------------------------

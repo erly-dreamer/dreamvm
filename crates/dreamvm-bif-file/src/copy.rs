@@ -78,10 +78,10 @@ pub fn copy_paths(
         return Ok(NativeOutcome::Return(error_term(atom_badarg())));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| {
+    let operation = move |_token: dreamvm_resources::cancel::CancelToken| {
         let src = match File::open(&src_path) {
             Ok(file) => file,
-            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+            Err(error) => return Err(io_error_to_posix(&error)),
         };
         // `File::open` permits directories on Unix, while OTP's
         // `prim_file:open(Name, [read,binary])` rejects one before opening the
@@ -89,10 +89,10 @@ pub fn copy_paths(
         // side effects.
         match src.metadata() {
             Ok(metadata) if metadata.is_dir() => {
-                return error_term(posix_atom(PosixError::Eisdir));
+                return Err(PosixError::Eisdir);
             }
             Ok(_) => {}
-            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+            Err(error) => return Err(io_error_to_posix(&error)),
         }
         let dst = match OpenOptions::new()
             .write(true)
@@ -101,13 +101,24 @@ pub fn copy_paths(
             .open(&dst_path)
         {
             Ok(file) => file,
-            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+            Err(error) => return Err(io_error_to_posix(&error)),
         };
-        match transfer_blocking(&src, &dst, limit) {
+        transfer_blocking(&src, &dst, limit)
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(operation, |result| match result {
             Ok(copied) => crate::reply::ok_u64(copied),
             Err(posix) => error_term(posix_atom(posix)),
-        }
-    })
+        })
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(operation, |result| match result {
+            Ok(copied) => crate::reply::selected_ok_u64(copied),
+            Err(posix) => crate::reply::selected_error_posix(posix),
+        })
+    }
 }
 
 /// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
@@ -180,10 +191,26 @@ pub(crate) fn copy(
 /// no-runtime fallback and owns cancellation, accounting, completion wakeup,
 /// and the `{error, closed}` dead-worker arm.
 fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
-    crate::trap::trap_io_cancellable(move |_token| match transfer_blocking(&src, &dst, limit) {
-        Ok(copied) => crate::reply::ok_u64(copied),
-        Err(posix) => error_term(posix_atom(posix)),
-    })
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| transfer_blocking(&src, &dst, limit),
+            |result| match result {
+                Ok(copied) => crate::reply::ok_u64(copied),
+                Err(posix) => error_term(posix_atom(posix)),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| transfer_blocking(&src, &dst, limit),
+            |result| match result {
+                Ok(copied) => crate::reply::selected_ok_u64(copied),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 /// Blocking copy executed on the selected offload worker.
@@ -381,7 +408,7 @@ fn error_term(reason: Atom) -> Term {
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll};

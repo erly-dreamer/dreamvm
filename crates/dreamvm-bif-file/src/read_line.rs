@@ -91,7 +91,27 @@ pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
         }
     };
 
-    crate::trap::trap_io_cancellable(move |token| blocking_read_line(file, &token))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_line(file, &token),
+            read_line_result_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_line(file, &token),
+            selected_read_line_result,
+        )
+    }
+}
+
+enum ReadLineResult {
+    Eof,
+    Bytes(Vec<u8>),
+    Error(Atom),
+    Closed,
 }
 
 /// Blocking read-line loop: reads one byte at a time until `\n` or EOF.
@@ -109,7 +129,7 @@ pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
 fn blocking_read_line(
     file: std::fs::File,
     cancel: &dreamvm_resources::cancel::CancelToken,
-) -> Term {
+) -> ReadLineResult {
     use rustix::io::{Errno, read as rustix_read};
     use std::os::unix::io::AsFd;
 
@@ -118,15 +138,15 @@ fn blocking_read_line(
 
     loop {
         if cancel.is_cancelled() {
-            return error_term(Atom::from_utf8(b"closed").expect("static atom"));
+            return ReadLineResult::Closed;
         }
         match rustix_read(file.as_fd(), &mut byte[..]) {
             Ok(0) => {
                 // EOF.
                 return if buf.is_empty() {
-                    atom_eof()
+                    ReadLineResult::Eof
                 } else {
-                    ok_binary(buf)
+                    ReadLineResult::Bytes(buf)
                 };
             }
             Ok(_) => {
@@ -140,17 +160,34 @@ fn blocking_read_line(
                         buf.pop();
                     }
                     buf.push(b'\n');
-                    return ok_binary(buf);
+                    return ReadLineResult::Bytes(buf);
                 }
                 buf.push(b);
             }
             Err(Errno::INTR) => continue, // retry EINTR
             Err(e) => {
-                let s = errno_to_str(e);
-                let reason = Atom::from_utf8(s.as_bytes()).expect("posix atom");
-                return error_term(reason);
+                return ReadLineResult::Error(crate::errno::errno_to_atom(e));
             }
         }
+    }
+}
+
+fn read_line_result_term(result: ReadLineResult) -> Term {
+    match result {
+        ReadLineResult::Eof => atom_eof(),
+        ReadLineResult::Bytes(bytes) => ok_binary(bytes),
+        ReadLineResult::Error(reason) => error_term(reason),
+        ReadLineResult::Closed => error_term(Atom::from_utf8(b"closed").expect("static atom")),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_read_line_result(result: ReadLineResult) -> crate::trap::FileReply {
+    match result {
+        ReadLineResult::Eof => crate::trap::FileReply::atom("eof"),
+        ReadLineResult::Bytes(bytes) => crate::reply::selected_ok_binary(bytes),
+        ReadLineResult::Error(reason) => crate::trap::FileReply::error(reason),
+        ReadLineResult::Closed => crate::reply::selected_error_named_reason("closed"),
     }
 }
 
@@ -248,11 +285,7 @@ fn error_term(reason: Atom) -> Term {
     ])
 }
 
-fn errno_to_str(e: rustix::io::Errno) -> String {
-    crate::errno::errno_to_atom(e).as_str().to_owned()
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod read_line_tests {
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};

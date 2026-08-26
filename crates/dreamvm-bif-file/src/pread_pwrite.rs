@@ -75,7 +75,20 @@ pub(crate) fn pread3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_pread_once(&file, offset, size))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pread_once(&file, offset, size),
+            build_pread_once_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pread_once(&file, offset, size),
+            build_selected_pread_once,
+        )
+    }
 }
 
 /// Single positioned read: `pread(2)` at `offset`, up to `size` bytes.
@@ -83,25 +96,42 @@ pub(crate) fn pread3(
 /// Returns `eof` when zero bytes are read (at or past EOF),
 /// `{ok, Binary}` for a partial or full read, `{error, Reason}` on I/O error.
 /// Retries on `EINTR`.
-fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Term {
+fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Result<PreadItem, Atom> {
     use rustix::io::{Errno, pread};
     use std::os::unix::io::AsFd;
 
     if size == 0 {
-        return ok_binary(vec![]);
+        return Ok(PreadItem::Bin(vec![]));
     }
 
     let mut buf = vec![0u8; size];
     loop {
         match pread(file.as_fd(), &mut buf[..], offset) {
-            Ok(0) => return atom_eof(),
+            Ok(0) => return Ok(PreadItem::Eof),
             Ok(n) => {
                 buf.truncate(n);
-                return ok_binary(buf);
+                return Ok(PreadItem::Bin(buf));
             }
             Err(Errno::INTR) => continue,
-            Err(e) => return error_term(errno_to_atom(e)),
+            Err(error) => return Err(errno_to_atom(error)),
         }
+    }
+}
+
+fn build_pread_once_term(result: Result<PreadItem, Atom>) -> Term {
+    match result {
+        Ok(PreadItem::Eof) => atom_eof(),
+        Ok(PreadItem::Bin(bytes)) => ok_binary(bytes),
+        Err(reason) => error_term(reason),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_pread_once(result: Result<PreadItem, Atom>) -> crate::trap::FileReply {
+    match result {
+        Ok(PreadItem::Eof) => crate::trap::FileReply::atom("eof"),
+        Ok(PreadItem::Bin(bytes)) => crate::reply::selected_ok_binary(bytes),
+        Err(reason) => crate::trap::FileReply::error(reason),
     }
 }
 
@@ -132,10 +162,20 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutco
     // resume via `build_pread_list_term` -- in-slot, on the resuming process's
     // young `Region`, so the cons spine is GC-reclaimable instead of the
     // off-slot immortal `Box`-RAII form a worker-thread build would strand.
-    crate::trap::trap_io_cancellable_build(
-        move |_token| blocking_pread_list_data(&file, &pairs),
-        build_pread_list_term,
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pread_list_data(&file, &pairs),
+            build_pread_list_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pread_list_data(&file, &pairs),
+            build_selected_pread_list,
+        )
+    }
 }
 
 /// One positioned-read result for `pread/2`: `eof` or the bytes read.
@@ -237,6 +277,20 @@ fn build_pread_list_term(data: Result<Vec<PreadItem>, Atom>) -> Term {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_pread_list(data: Result<Vec<PreadItem>, Atom>) -> crate::trap::FileReply {
+    match data {
+        Ok(items) => {
+            let items = items.into_iter().map(|item| match item {
+                PreadItem::Eof => crate::trap::FileReply::atom("eof"),
+                PreadItem::Bin(bytes) => crate::trap::FileReply::binary(bytes),
+            });
+            crate::trap::FileReply::ok_value(crate::trap::FileReply::list(items))
+        }
+        Err(reason) => crate::trap::FileReply::error(reason),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // prim_file:pwrite/3
 // ---------------------------------------------------------------------------
@@ -267,7 +321,20 @@ pub(crate) fn pwrite3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_pwrite_loop(&file, offset, &data))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pwrite_loop(&file, offset, &data),
+            build_pwrite_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pwrite_loop(&file, offset, &data),
+            build_selected_pwrite,
+        )
+    }
 }
 
 /// Blocking pwrite loop: retries short writes until all bytes are written.
@@ -276,7 +343,7 @@ pub(crate) fn pwrite3(
 /// `{continue, BytesWritten, Remainder}` on short writes; `pwrite_plain` loops.
 /// DREAM consolidates the loop here so the blocking task captures the whole
 /// operation in one spawn.
-fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Term {
+fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Result<(), Atom> {
     use rustix::io::pwrite;
     use std::os::unix::io::AsFd;
 
@@ -286,16 +353,31 @@ fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Term {
             Ok(0) => {
                 // Zero-byte pwrite on a non-empty slice should not happen on
                 // regular files; treat as ENOSPC to match OTP's error path.
-                return error_term(Atom::from_utf8(b"enospc").expect("posix atom"));
+                return Err(Atom::from_utf8(b"enospc").expect("posix atom"));
             }
             Ok(n) => {
                 written += n;
                 offset += n as u64;
             }
-            Err(e) => return error_term(errno_to_atom(e)),
+            Err(error) => return Err(errno_to_atom(error)),
         }
     }
-    atom_ok()
+    Ok(())
+}
+
+fn build_pwrite_term(result: Result<(), Atom>) -> Term {
+    match result {
+        Ok(()) => atom_ok(),
+        Err(reason) => error_term(reason),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_pwrite(result: Result<(), Atom>) -> crate::trap::FileReply {
+    match result {
+        Ok(()) => crate::trap::FileReply::ok(),
+        Err(reason) => crate::trap::FileReply::error(reason),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +401,20 @@ pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<NativeOut
         return Ok(NativeOutcome::Return(closed_pwrite2_einval_term()));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_pwrite_list(&file, &pairs))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pwrite_list(&file, &pairs),
+            build_pwrite_list_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_pwrite_list(&file, &pairs),
+            build_selected_pwrite_list,
+        )
+    }
 }
 
 /// Parse `[{Offset, IOData}]`, flattening IOData eagerly.
@@ -352,7 +447,7 @@ fn parse_loc_bytes(term: &Term) -> Option<Vec<(u64, Vec<u8>)>> {
 
 /// Execute the pwrite list: each pair in order; first error aborts with
 /// `{error, {SuccessCount, Reason}}`. OTP `pwrite_list/3`.
-fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
+fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Result<(), (usize, Atom)> {
     use rustix::io::pwrite;
     use std::os::unix::io::AsFd;
 
@@ -375,14 +470,37 @@ fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
             }
         };
         if let Err(reason) = result {
-            // `{error, {SuccessCount, Reason}}` -- OTP `pwrite_list/3:412`.
-            let count_term = Term::from(successes as i64);
-            let inner = Term::tuple(vec![count_term, Term::atom(reason)]);
-            let atom_error = Atom::from_utf8(b"error").expect("static atom");
-            return Term::tuple(vec![Term::atom(atom_error), inner]);
+            return Err((successes, reason));
         }
     }
-    atom_ok()
+    Ok(())
+}
+
+fn build_pwrite_list_term(result: Result<(), (usize, Atom)>) -> Term {
+    match result {
+        Ok(()) => atom_ok(),
+        Err((successes, reason)) => {
+            let inner = Term::tuple(vec![Term::from(successes as i64), Term::atom(reason)]);
+            Term::tuple(vec![
+                Term::atom(Atom::from_utf8(b"error").expect("static atom")),
+                inner,
+            ])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_pwrite_list(result: Result<(), (usize, Atom)>) -> crate::trap::FileReply {
+    match result {
+        Ok(()) => crate::trap::FileReply::ok(),
+        Err((successes, reason)) => {
+            let detail = crate::trap::FileReply::tuple([
+                crate::trap::FileReply::integer(successes),
+                crate::trap::FileReply::Atom(reason),
+            ]);
+            crate::trap::FileReply::tuple([crate::trap::FileReply::atom("error"), detail])
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -432,9 +550,30 @@ pub(crate) fn ipread_s32bu_p32bu3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| {
-        blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size)
-    })
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size),
+            build_ipread_term,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size),
+            build_selected_ipread,
+        )
+    }
+}
+
+enum IpReadResult {
+    Eof,
+    Data {
+        size: u64,
+        pointer: u64,
+        data: Option<Vec<u8>>,
+    },
+    Error(Atom),
 }
 
 /// Execute the ipread: read the 8-byte index block, then the payload.
@@ -444,7 +583,11 @@ pub(crate) fn ipread_s32bu_p32bu3(
 ///   bytes[4..8] -> payload_offset (big-endian u32)
 ///
 /// Returns `{ok, {Size, Pointer, Data}}` | `eof` | `{error, Reason}`.
-fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_size: u64) -> Term {
+fn blocking_ipread_s32bu_p32bu(
+    file: &File,
+    pointer_offset: u64,
+    max_payload_size: u64,
+) -> IpReadResult {
     use rustix::io::{Errno, pread};
     use std::os::unix::io::AsFd;
 
@@ -460,19 +603,19 @@ fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_siz
             Ok(0) => break,
             Ok(n) => bytes_read += n,
             Err(Errno::INTR) => continue,
-            Err(e) => return error_term(errno_to_atom(e)),
+            Err(error) => return IpReadResult::Error(errno_to_atom(error)),
         }
     }
     if bytes_read < 8 {
         // Short read: at or near EOF of the index block.  OTP returns `eof`.
-        return atom_eof();
+        return IpReadResult::Eof;
     }
 
     let payload_size = u32::from_be_bytes(index_block[0..4].try_into().expect("4 bytes")) as u64;
     let payload_offset = u32::from_be_bytes(index_block[4..8].try_into().expect("4 bytes")) as u64;
 
     if payload_size > max_payload_size {
-        return atom_eof();
+        return IpReadResult::Eof;
     }
 
     // Step 2: read `payload_size` bytes at `payload_offset`.
@@ -481,7 +624,11 @@ fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_siz
         // OTP NIF: `enif_alloc_binary(0, ...)` then `efile_preadv` returns 0 bytes,
         // so it returns `{ok, {0, payload_offset, eof}}`.
         // `dets_utils:ipread` maps `{ok, {0, 0, eof}}` -> `[]` (empty slot).
-        return ok_ipread_tuple_eof(payload_size, payload_offset);
+        return IpReadResult::Data {
+            size: payload_size,
+            pointer: payload_offset,
+            data: None,
+        };
     }
 
     let mut payload = vec![0u8; payload_size as usize];
@@ -495,17 +642,66 @@ fn blocking_ipread_s32bu_p32bu(file: &File, pointer_offset: u64, max_payload_siz
             Ok(0) => break, // eof mid-payload
             Ok(n) => written += n,
             Err(Errno::INTR) => continue,
-            Err(e) => return error_term(errno_to_atom(e)),
+            Err(error) => return IpReadResult::Error(errno_to_atom(error)),
         }
     }
 
     if written == 0 {
         // Payload offset is at or past EOF: return `{ok, {Size, Offset, eof}}`.
-        return ok_ipread_tuple_eof(payload_size, payload_offset);
+        return IpReadResult::Data {
+            size: payload_size,
+            pointer: payload_offset,
+            data: None,
+        };
     }
 
     payload.truncate(written);
-    ok_ipread_tuple(payload_size, payload_offset, payload)
+    IpReadResult::Data {
+        size: payload_size,
+        pointer: payload_offset,
+        data: Some(payload),
+    }
+}
+
+fn build_ipread_term(result: IpReadResult) -> Term {
+    match result {
+        IpReadResult::Eof => atom_eof(),
+        IpReadResult::Data {
+            size,
+            pointer,
+            data: Some(data),
+        } => ok_ipread_tuple(size, pointer, data),
+        IpReadResult::Data {
+            size,
+            pointer,
+            data: None,
+        } => ok_ipread_tuple_eof(size, pointer),
+        IpReadResult::Error(reason) => error_term(reason),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_ipread(result: IpReadResult) -> crate::trap::FileReply {
+    match result {
+        IpReadResult::Eof => crate::trap::FileReply::atom("eof"),
+        IpReadResult::Data {
+            size,
+            pointer,
+            data,
+        } => {
+            let data = data.map_or_else(
+                || crate::trap::FileReply::atom("eof"),
+                crate::trap::FileReply::binary,
+            );
+            let detail = crate::trap::FileReply::tuple([
+                crate::trap::FileReply::integer(size),
+                crate::trap::FileReply::integer(pointer),
+                data,
+            ]);
+            crate::trap::FileReply::ok_value(detail)
+        }
+        IpReadResult::Error(reason) => crate::trap::FileReply::error(reason),
+    }
 }
 
 /// Build `{ok, {Size, Pointer, Data}}`.

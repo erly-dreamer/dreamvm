@@ -102,14 +102,28 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<NativeOutcome, Except
     let Ok(path) = extract_path(&filename) else {
         return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_read_file(&path, &token),
-        |result| match result {
-            BlockingIo::Ok(bytes) => ok_binary(bytes),
-            BlockingIo::Posix(posix) => error_posix(posix),
-            BlockingIo::Closed => error_named_reason("closed"),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(bytes) => ok_binary(bytes),
+                BlockingIo::Posix(posix) => error_posix(posix),
+                BlockingIo::Closed => error_named_reason("closed"),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(bytes) => crate::reply::selected_ok_binary(bytes),
+                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
+                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,14 +195,28 @@ fn read_file_info_with_time_opt(
         TimeOpt::Badarg => (FileTimeFormat::Posix, true),
     };
 
-    crate::trap::trap_io_cancellable_build(
-        move |_token| fs_ops::read_file_info(&path, fmt),
-        move |result| match result {
-            Ok(_) if badarg_on_success => error_named_reason("badarg"),
-            Ok(info) => ok_file_info(info),
-            Err(posix) => error_posix(posix),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_file_info(&path, fmt),
+            move |result| match result {
+                Ok(_) if badarg_on_success => error_named_reason("badarg"),
+                Ok(info) => ok_file_info(info),
+                Err(posix) => error_posix(posix),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_file_info(&path, fmt),
+            move |result| match result {
+                Ok(_) if badarg_on_success => crate::reply::selected_error_named_reason("badarg"),
+                Ok(info) => crate::reply::selected_ok_file_info(info),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 /// Render metadata for a path owned by an immutable virtual archive.
@@ -361,24 +389,50 @@ pub fn bif_prim_file_list_dir_1(
         }));
     }
 
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_list_dir(&path, &token),
-        move |result| match result {
-            BlockingIo::Ok(names) => {
-                ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
-                    let event = filename_warning_event(&caller, &group_leader, raw_name);
-                    let logger = atom_term("logger");
-                    let _ = dreamvm_resources::native_trap::stage_resume_send(
-                        caller.clone(),
-                        logger,
-                        event,
-                    );
-                })
-            }
-            BlockingIo::Posix(posix) => error_posix(posix),
-            BlockingIo::Closed => error_named_reason("closed"),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            move |result| match result {
+                BlockingIo::Ok(names) => {
+                    ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
+                        let event = filename_warning_event(&caller, &group_leader, raw_name);
+                        let logger = atom_term("logger");
+                        let _ = dreamvm_resources::native_trap::stage_resume_send(
+                            caller.clone(),
+                            logger,
+                            event,
+                        );
+                    })
+                }
+                BlockingIo::Posix(posix) => error_posix(posix),
+                BlockingIo::Closed => error_named_reason("closed"),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            move |result| match result {
+                BlockingIo::Ok(names) => crate::reply::selected_ok_dir_names_with_warning(
+                    names,
+                    list_dir_invalid_name(),
+                    |raw_name| {
+                        let event = filename_warning_event(&caller, &group_leader, raw_name);
+                        let logger = atom_term("logger");
+                        let _ = dreamvm_resources::native_trap::stage_resume_send(
+                            caller.clone(),
+                            logger,
+                            event,
+                        );
+                    },
+                ),
+                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
+                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
+            },
+        )
+    }
 }
 
 fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<Term, Exception> {
@@ -464,14 +518,30 @@ pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<NativeOutcome, Exce
     let Ok(path) = extract_path(&dirname) else {
         return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_list_dir(&path, &token),
-        |result| match result {
-            BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::KeepAsBinary),
-            BlockingIo::Posix(posix) => error_posix(posix),
-            BlockingIo::Closed => error_named_reason("closed"),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::KeepAsBinary),
+                BlockingIo::Posix(posix) => error_posix(posix),
+                BlockingIo::Closed => error_named_reason("closed"),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(names) => {
+                    crate::reply::selected_ok_dir_names(names, InvalidName::KeepAsBinary)
+                }
+                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
+                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,13 +555,26 @@ pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<NativeOutcome, Exce
 /// behaviour to the OTP NIF, which calls `getcwd(3)` directly.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "get_cwd", arity = 0, cost = 1)]
 pub fn bif_prim_file_get_cwd_0() -> Result<NativeOutcome, Exception> {
-    crate::trap::trap_io_cancellable_build(
-        move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
-        |result| match result {
-            Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
-            Err(posix) => error_posix(posix),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
+            |result| match result {
+                Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
+                Err(posix) => error_posix(posix),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
+            |result| match result {
+                Ok(path) => crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes()),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 // prim_file:get_device_cwd_nif/1
@@ -558,13 +641,26 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<NativeOutcome, 
     let Ok(path) = extract_path(&filename) else {
         return Ok(NativeOutcome::Return(error_atom()));
     };
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_read_file(&path, &token),
-        |result| match result {
-            BlockingIo::Ok(bytes) => ok_binary(bytes),
-            BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(bytes) => ok_binary(bytes),
+                BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(bytes) => crate::reply::selected_ok_binary(bytes),
+                BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -747,15 +843,30 @@ fn trap_whole_file_write(
     append: bool,
     exclusive: bool,
 ) -> Result<NativeOutcome, Exception> {
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_whole_file_write(&path, data, append, exclusive, &token),
-        |result| match result {
-            WholeFileWrite::Ok => ok_atom(),
-            WholeFileWrite::Posix(posix) => error_posix(posix),
-            WholeFileWrite::Badarg => error_named_reason("badarg"),
-            WholeFileWrite::Closed => error_named_reason("closed"),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_whole_file_write(&path, data, append, exclusive, &token),
+            |result| match result {
+                WholeFileWrite::Ok => ok_atom(),
+                WholeFileWrite::Posix(posix) => error_posix(posix),
+                WholeFileWrite::Badarg => error_named_reason("badarg"),
+                WholeFileWrite::Closed => error_named_reason("closed"),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_whole_file_write(&path, data, append, exclusive, &token),
+            |result| match result {
+                WholeFileWrite::Ok => crate::reply::selected_ok_atom(),
+                WholeFileWrite::Posix(posix) => crate::reply::selected_error_posix(posix),
+                WholeFileWrite::Badarg => crate::reply::selected_error_named_reason("badarg"),
+                WholeFileWrite::Closed => crate::reply::selected_error_named_reason("closed"),
+            },
+        )
+    }
 }
 
 fn blocking_whole_file_write(
@@ -1110,13 +1221,26 @@ fn trap_posix_unit<F>(operation: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce() -> Result<(), PosixError> + Send + 'static,
 {
-    crate::trap::trap_io_cancellable_build(
-        move |_token| operation(),
-        |result| match result {
-            Ok(()) => ok_atom(),
-            Err(posix) => error_posix(posix),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| operation(),
+            |result| match result {
+                Ok(()) => ok_atom(),
+                Err(posix) => error_posix(posix),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| operation(),
+            |result| match result {
+                Ok(()) => crate::reply::selected_ok_atom(),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,23 +1374,40 @@ fn read_link_trapped(
     path: std::path::PathBuf,
     accept_raw_names: bool,
 ) -> Result<NativeOutcome, Exception> {
-    crate::trap::trap_io_cancellable_build(
-        move |_token| fs_ops::read_link(&path),
-        move |result| match result {
-            Ok(bytes) if accept_raw_names => {
-                // AcceptRawNames=true: if bytes are valid UTF-8 return charlist,
-                // otherwise return the raw bytes as a binary (OTP: `{ok, RawName}`
-                // where RawName is a binary for non-decodable paths).
-                if std::str::from_utf8(&bytes).is_ok() {
-                    ok_charlist(&bytes)
-                } else {
-                    ok_binary(bytes)
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_link(&path),
+            move |result| match result {
+                Ok(bytes) if accept_raw_names => {
+                    if std::str::from_utf8(&bytes).is_ok() {
+                        ok_charlist(&bytes)
+                    } else {
+                        ok_binary(bytes)
+                    }
                 }
-            }
-            Ok(bytes) => ok_charlist(&bytes),
-            Err(posix) => error_posix(posix),
-        },
-    )
+                Ok(bytes) => ok_charlist(&bytes),
+                Err(posix) => error_posix(posix),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_link(&path),
+            move |result| match result {
+                Ok(bytes) if accept_raw_names => {
+                    if std::str::from_utf8(&bytes).is_ok() {
+                        crate::reply::selected_ok_charlist(&bytes)
+                    } else {
+                        crate::reply::selected_ok_binary(bytes)
+                    }
+                }
+                Ok(bytes) => crate::reply::selected_ok_charlist(&bytes),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,14 +1457,28 @@ fn read_link_info_with_time_opt(
         TimeOpt::Badarg => (FileTimeFormat::Posix, true),
     };
 
-    crate::trap::trap_io_cancellable_build(
-        move |_token| fs_ops::read_link_info(&path, fmt),
-        move |result| match result {
-            Ok(_) if badarg_on_success => error_named_reason("badarg"),
-            Ok(info) => ok_file_info(info),
-            Err(posix) => error_posix(posix),
-        },
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_link_info(&path, fmt),
+            move |result| match result {
+                Ok(_) if badarg_on_success => error_named_reason("badarg"),
+                Ok(info) => ok_file_info(info),
+                Err(posix) => error_posix(posix),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_link_info(&path, fmt),
+            move |result| match result {
+                Ok(_) if badarg_on_success => crate::reply::selected_error_named_reason("badarg"),
+                Ok(info) => crate::reply::selected_ok_file_info(info),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

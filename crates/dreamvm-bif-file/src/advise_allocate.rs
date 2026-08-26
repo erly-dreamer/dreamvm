@@ -124,7 +124,18 @@ pub(crate) fn advise(
 
     let offset = offset as u64;
     let length = length as u64;
-    crate::trap::trap_io_cancellable(move |_token| blocking_fadvise(&file, offset, length, advice))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable(move |_token| {
+            io_result_term(blocking_fadvise(&file, offset, length, advice))
+        })
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable(move |_token| {
+            selected_io_result(blocking_fadvise(&file, offset, length, advice))
+        })
+    }
 }
 
 /// Blocking `posix_fadvise(2)` via `rustix::fs::fadvise`.
@@ -134,13 +145,15 @@ pub(crate) fn advise(
 /// passes `length` straight to `posix_fadvise`, and `posix_fadvise(fd, off, 0,
 /// advice)` advises from `off` to EOF). So `NonZeroU64::new(length)` is the
 /// the matching translation: `0 -> None`, positive `-> Some`.
-fn blocking_fadvise(file: &File, offset: u64, length: u64, advice: rustix::fs::Advice) -> Term {
+fn blocking_fadvise(
+    file: &File,
+    offset: u64,
+    length: u64,
+    advice: rustix::fs::Advice,
+) -> Result<(), rustix::io::Errno> {
     use std::os::unix::io::AsFd;
     let len = std::num::NonZeroU64::new(length);
-    match rustix::fs::fadvise(file.as_fd(), offset, len, advice) {
-        Ok(()) => atom_ok(),
-        Err(e) => error_term(errno_to_atom(e)),
-    }
+    rustix::fs::fadvise(file.as_fd(), offset, len, advice)
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +188,18 @@ pub(crate) fn allocate(
 
     let offset = offset as u64;
     let length = length as u64;
-    crate::trap::trap_io_cancellable(move |_token| blocking_fallocate(&file, offset, length))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable(move |_token| {
+            io_result_term(blocking_fallocate(&file, offset, length))
+        })
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable(move |_token| {
+            selected_io_result(blocking_fallocate(&file, offset, length))
+        })
+    }
 }
 
 /// Blocking `fallocate(fd, 0, Offset, Length)` via `rustix::fs::fallocate`.
@@ -184,12 +208,24 @@ pub(crate) fn allocate(
 /// `FallocateFlags` set is mode 0 (plain preallocation, no `KEEP_SIZE` /
 /// `PUNCH_HOLE`). This grows the file to `Offset + Length` if needed, exactly
 /// as OTP's `file:allocate/3` does.
-fn blocking_fallocate(file: &File, offset: u64, length: u64) -> Term {
+fn blocking_fallocate(file: &File, offset: u64, length: u64) -> Result<(), rustix::io::Errno> {
     use rustix::fs::FallocateFlags;
     use std::os::unix::io::AsFd;
-    match rustix::fs::fallocate(file.as_fd(), FallocateFlags::empty(), offset, length) {
+    rustix::fs::fallocate(file.as_fd(), FallocateFlags::empty(), offset, length)
+}
+
+fn io_result_term(result: Result<(), rustix::io::Errno>) -> Term {
+    match result {
         Ok(()) => atom_ok(),
-        Err(e) => error_term(errno_to_atom(e)),
+        Err(error) => error_term(errno_to_atom(error)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_io_result(result: Result<(), rustix::io::Errno>) -> crate::trap::FileReply {
+    match result {
+        Ok(()) => crate::trap::FileReply::ok(),
+        Err(error) => crate::trap::FileReply::error(errno_to_atom(error)),
     }
 }
 

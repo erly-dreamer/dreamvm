@@ -136,23 +136,34 @@ pub fn sendfile_path(filename: &Term, socket: &Term) -> Result<NativeOutcome, Ex
         return Ok(NativeOutcome::Return(error_term(atom_badarg())));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| {
+    let operation = move |_token: dreamvm_resources::cancel::CancelToken| {
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+            Err(error) => return Err(io_error_to_posix(&error)),
         };
         match file.metadata() {
             Ok(metadata) if metadata.is_dir() => {
-                return error_term(posix_atom(PosixError::Eisdir));
+                return Err(PosixError::Eisdir);
             }
             Ok(_) => {}
-            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+            Err(error) => return Err(io_error_to_posix(&error)),
         }
-        match transfer_blocking(&file, &socket_fd, 0, 0) {
+        transfer_blocking(&file, &socket_fd, 0, 0)
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(operation, |result| match result {
             Ok(sent) => crate::reply::ok_u64(sent),
             Err(posix) => error_term(posix_atom(posix)),
-        }
-    })
+        })
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(operation, |result| match result {
+            Ok(sent) => crate::reply::selected_ok_u64(sent),
+            Err(posix) => crate::reply::selected_error_posix(posix),
+        })
+    }
 }
 
 /// Send from a raw file descriptor over a DREAM classic TCP socket.
@@ -296,12 +307,26 @@ fn trap_io_sendfile(
     offset: u64,
     byte_count: u64,
 ) -> Result<NativeOutcome, Exception> {
-    crate::trap::trap_io_cancellable(move |_token| {
-        match transfer_blocking(&file, &socket_fd, offset, byte_count) {
-            Ok(sent) => crate::reply::ok_u64(sent),
-            Err(posix) => error_term(posix_atom(posix)),
-        }
-    })
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| transfer_blocking(&file, &socket_fd, offset, byte_count),
+            |result| match result {
+                Ok(sent) => crate::reply::ok_u64(sent),
+                Err(posix) => error_term(posix_atom(posix)),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| transfer_blocking(&file, &socket_fd, offset, byte_count),
+            |result| match result {
+                Ok(sent) => crate::reply::selected_ok_u64(sent),
+                Err(posix) => crate::reply::selected_error_posix(posix),
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

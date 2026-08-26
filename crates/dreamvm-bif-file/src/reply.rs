@@ -17,6 +17,8 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::FileReply;
 use dreamvm_term::Term;
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
@@ -96,6 +98,26 @@ pub(crate) fn ok_charlist(bytes: &[u8]) -> Term {
 /// `ok`: success for verbs returning the bare atom (`set_cwd`).
 pub(crate) fn ok_atom() -> Term {
     term_atom(atom_ok())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_binary(bytes: Vec<u8>) -> FileReply {
+    FileReply::ok_value(FileReply::binary(bytes))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_u64(value: u64) -> FileReply {
+    FileReply::ok_value(FileReply::integer(value))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_charlist(bytes: &[u8]) -> FileReply {
+    FileReply::ok_value(FileReply::charlist(bytes))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_atom() -> FileReply {
+    FileReply::ok()
 }
 
 /// How `list_dir` vs `list_dir_all` treat a directory entry whose bytes do not
@@ -188,6 +210,59 @@ pub(crate) fn ok_dir_names_with_warning(
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> FileReply {
+    selected_ok_dir_names_with_warning(names, invalid, |_| {})
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_dir_names_with_warning(
+    names: Vec<Vec<u8>>,
+    invalid: InvalidName,
+    mut warn: impl FnMut(&[u8]),
+) -> FileReply {
+    let encoding = crate::encoding::resolve_native_name_encoding();
+    let mut items = Vec::with_capacity(names.len());
+    for name in names {
+        match selected_decode_native_name(&name, encoding) {
+            Some(charlist) => items.push(charlist),
+            None => match invalid {
+                InvalidName::Skip => {}
+                InvalidName::Warning => warn(&name),
+                InvalidName::KeepAsBinary => items.push(FileReply::binary(name)),
+                InvalidName::Error => {
+                    let reason = FileReply::tuple([
+                        FileReply::atom("no_translation"),
+                        FileReply::binary(name),
+                    ]);
+                    return FileReply::tuple([FileReply::atom("error"), reason]);
+                }
+            },
+        }
+    }
+    FileReply::ok_value(FileReply::list(items))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_decode_native_name(
+    bytes: &[u8],
+    encoding: crate::encoding::NativeNameEncoding,
+) -> Option<FileReply> {
+    use crate::encoding::NativeNameEncoding;
+    let values: Vec<FileReply> = match encoding {
+        NativeNameEncoding::Latin1 => bytes
+            .iter()
+            .map(|byte| FileReply::integer(i64::from(*byte)))
+            .collect(),
+        NativeNameEncoding::Utf8 => std::str::from_utf8(bytes)
+            .ok()?
+            .chars()
+            .map(|value| FileReply::integer(i64::from(value as u32)))
+            .collect(),
+    };
+    Some(FileReply::list(values))
+}
+
 /// `{error, {no_translation, RawName}}`: the `+fnue` `list_dir` failure for a
 /// filename that cannot be decoded in the active encoding. `RawName` is the raw
 /// filesystem bytes as a `binary()`, matching the `{error, _}` catch-all arm of
@@ -240,6 +315,11 @@ fn int_charlist(codepoints: impl DoubleEndedIterator<Item = i64>) -> Term {
 /// function only wraps the record into the `{ok, Tuple}` envelope.
 pub(crate) fn ok_file_info(info: FileInfo) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), file_info_to_record(info)])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ok_file_info(info: FileInfo) -> FileReply {
+    FileReply::ok_value(selected_file_info_record(info))
 }
 
 /// The subset of `#file_info{}` an immutable virtual archive can supply.
@@ -299,6 +379,11 @@ pub(crate) fn error_posix(err: PosixError) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_posix(err)])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_error_posix(err: PosixError) -> FileReply {
+    FileReply::error_named(err.to_atom_str())
+}
+
 /// `{error, ReasonAtom}` for a named failure reason (e.g. `{error, badarg}`).
 ///
 /// Used when C BEAM returns a typed error tuple rather than throwing. For
@@ -308,9 +393,19 @@ pub(crate) fn error_named_reason(reason: &str) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_named_atom(reason)])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_error_named_reason(reason: &str) -> FileReply {
+    FileReply::error_named(reason)
+}
+
 /// `error`: the bare atom `erl_prim_loader:read_file/1` returns on failure.
 pub(crate) fn error_atom() -> Term {
     term_atom(atom_error())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_error_atom() -> FileReply {
+    FileReply::atom("error")
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +469,71 @@ fn file_info_to_record(info: FileInfo) -> Term {
         optional_term(info.uid, Term::from),
         optional_term(info.gid, Term::from),
     ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_file_info_record(info: FileInfo) -> FileReply {
+    let undefined = || FileReply::atom("undefined");
+    let file_type = info.file_type.map_or_else(undefined, |value| {
+        FileReply::atom(match value {
+            FileType::Device => "device",
+            FileType::Directory => "directory",
+            FileType::Other => "other",
+            FileType::Regular => "regular",
+            FileType::Symlink => "symlink",
+            FileType::Unknown(value) => return FileReply::atom(&value),
+        })
+    });
+    let access = info.access.map_or_else(undefined, |value| {
+        FileReply::atom(match value {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::ReadWrite => "read_write",
+            Access::None => "none",
+        })
+    });
+    FileReply::tuple([
+        FileReply::atom("file_info"),
+        info.size.map_or_else(undefined, FileReply::integer),
+        file_type,
+        access,
+        info.atime.map_or_else(undefined, selected_file_time),
+        info.mtime.map_or_else(undefined, selected_file_time),
+        info.ctime.map_or_else(undefined, selected_file_time),
+        info.mode.map_or_else(undefined, FileReply::integer),
+        info.links.map_or_else(undefined, FileReply::integer),
+        info.major_device.map_or_else(undefined, FileReply::integer),
+        info.minor_device.map_or_else(undefined, FileReply::integer),
+        info.inode.map_or_else(undefined, FileReply::integer),
+        info.uid.map_or_else(undefined, FileReply::integer),
+        info.gid.map_or_else(undefined, FileReply::integer),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_file_time(time: FileTime) -> FileReply {
+    match time {
+        FileTime::Posix { seconds } => FileReply::integer(seconds),
+        FileTime::Calendar {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        } => FileReply::tuple([
+            FileReply::tuple([
+                FileReply::integer(year),
+                FileReply::integer(month),
+                FileReply::integer(day),
+            ]),
+            FileReply::tuple([
+                FileReply::integer(hour),
+                FileReply::integer(minute),
+                FileReply::integer(second),
+            ]),
+        ]),
+    }
 }
 
 /// Preserve OTP's `undefined` marker when erly reports an absent metadata
