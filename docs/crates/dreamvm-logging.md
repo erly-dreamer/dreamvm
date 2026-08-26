@@ -181,6 +181,13 @@ but cannot perturb one another's captured order.
 - `dreamvm-bif-traits` and `dreamvm-bif-macro` expose the internal bridge and
   legacy `error_logger` BIFs.
 
+Under `term-heap-kernel-migration`, this crate forwards the selected boundary
+through every direct runtime dependency and removes its default owning-term
+dispatch registry. The BIF declarations remain the lexical inventory
+authority. Logging bodies still using the legacy authoring signature do not
+receive a selected adapter; migrating those bodies is a separate behavioral
+packet. The backend, handler, crashdump, and boot-preamble APIs are unchanged.
+
 ## Testing
 
 - Unit tests cover severity ordering, filtering, event rendering, ring

@@ -80,6 +80,7 @@ pub mod backend;
 pub mod bifs;
 pub mod boot_preamble;
 pub mod crashdump;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod dispatch;
 pub mod event;
 pub mod handler;
@@ -89,6 +90,7 @@ pub mod native_panic;
 pub mod ring;
 pub mod rolling;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 
 pub use backend::{Backend, configure, recent_events, set_format_depth, set_primary_level};
