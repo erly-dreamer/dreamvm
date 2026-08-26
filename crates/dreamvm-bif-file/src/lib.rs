@@ -3,10 +3,13 @@
 //!
 //! ## Quick start
 //!
-//! The BIF registry is a static slice the canonical BIF-table builder merges
-//! during VM startup:
+//! The default BIF registry is a static slice the canonical BIF-table builder
+//! merges during VM startup. The selected term-boundary composition publishes
+//! canonical macro inventory instead:
 //!
 //! ```no_run
+//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
+//! # {
 //! use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 //!
 //! // Merged into the VM-local BIF table at boot; reached from Erlang as
@@ -14,6 +17,7 @@
 //! for entry in BIF_REGISTRY {
 //!     let _ = (entry.module, entry.function, entry.arity);
 //! }
+//! # }
 //! ```
 //!
 //! ## Background: the OTP file stack
@@ -39,8 +43,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BIF_REGISTRY`] / [`BifEntry`]: the static `prim_file`, `erl_prim_loader`,
-//!   and `file` BIF registrations the daemon merges into its BIF table.
+//! - `BIF_REGISTRY` / `BifEntry`: the default `prim_file`, `erl_prim_loader`,
+//!   and `file` BIF registrations the daemon merges into its BIF table. The
+//!   selected composition uses canonical macro inventory instead.
 //! - [`set_native_name_encoding`] / [`set_filename_warning_mode`]: install the
 //!   boot-resolved `+fn{l,u,a}{w,i,e}` filename policy a VM reports through
 //!   `file:native_name_encoding/0`.
@@ -90,6 +95,7 @@
 
 mod advise_allocate;
 mod copy;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 mod encoding;
 mod errno;
@@ -108,8 +114,10 @@ mod trap;
 
 pub use copy::copy_paths;
 #[cfg(unix)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use dispatch::PRIVATE_NIF_REGISTRY;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,

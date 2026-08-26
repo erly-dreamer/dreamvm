@@ -9,15 +9,19 @@
 //!
 //! ## Quick start
 //!
-//! The dispatch tables are pure data structures built from static registries:
+//! The default dispatch tables are pure data structures built from static
+//! registries:
 //!
 //! ```
+//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
+//! # {
 //! use dreamvm_bif_lists::BifTable;
 //!
 //! let table = BifTable::new();
 //! // `lists:reverse/2` is a native BIF; `lists:map/2` lives in `lists.beam`.
 //! assert!(table.lookup("lists", "reverse", 2).is_some());
 //! assert!(table.lookup("lists", "map", 2).is_none());
+//! # }
 //! ```
 //!
 //! ## Background: the `lists` module
@@ -31,10 +35,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BifTable`] / [`BIF_REGISTRY`]: the pure list BIFs (`reverse/1,2`,
-//!   `member/2`, `keyfind/3`, `sort/1`, `seq/2,3`, and the rest). The
-//!   interpreter resolves a `(module, function, arity)` triple to a [`BifFn`]
-//!   and dispatches it.
+//! - `BifTable` / `BIF_REGISTRY`: the default pure-list registry. The selected
+//!   stateless composition resolves those MFAs through canonical macro
+//!   inventory instead.
 //! - [`HoBifTable`] / [`HO_BIF_REGISTRY`]: the higher-order BIFs (`sort/2`,
 //!   `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`, `zipwith/3`,
 //!   `zipwith3/4`) that call a BEAM closure and return a resumable
@@ -76,9 +79,9 @@ mod search;
 mod sequence;
 mod sort;
 
-pub use dispatch::{
-    BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{HO_BIF_REGISTRY, HoBifEntry, HoBifTable};
 pub use higher_order::{
     resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
     resume_lists_zipwith3, start_resumable_sort,

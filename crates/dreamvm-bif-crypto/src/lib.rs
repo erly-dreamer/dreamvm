@@ -10,6 +10,8 @@
 //! NIFs.
 //!
 //! ```no_run
+//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
+//! # {
 //! use dreamvm_bif_crypto::BifTable;
 //!
 //! // Built once when a VM starts; the interpreter resolves every `crypto:*`
@@ -17,6 +19,7 @@
 //! let table = BifTable::new();
 //! let hash = table.lookup("crypto", "hash", 2).expect("hash/2 registered");
 //! assert!(table.entry(hash).is_some());
+//! # }
 //! ```
 //!
 //! ## Background: the crypto BIFs and the backend split
@@ -36,10 +39,11 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BIF_REGISTRY`]: the static table of every `crypto:*` and
-//!   `public_key:*` entry this crate supplies.
-//! - [`BifTable`]: the runtime dispatch table, built from the registry once
-//!   per VM and queried by module, function, and arity.
+//! - `BIF_REGISTRY`: the default static table of every `crypto:*` and
+//!   `public_key:*` entry this crate supplies. The selected stateless
+//!   composition uses canonical macro inventory instead.
+//! - `BifTable`: the default runtime dispatch table, built from the registry
+//!   once per VM and queried by module, function, and arity.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
 //!   `public_key:pkix_ocsp_validate/5`, used by the TLS stack.
 //! - [`decode_otp_certificate`] and [`decode_otp_certificate_deep`]: helpers
@@ -49,8 +53,8 @@
 //!
 //! `dreamvm-bif-erlang` holds the `erlang:*` BIF family and follows the same
 //! registry and dispatch shape. The VM runtime (`dreamvm-node`) and the
-//! embedding facade (`dreamvm-native`) consume this crate's [`BifTable`] at
-//! startup; the TLS stack (`dreamvm-bif-ssl`) consumes the [`ocsp`] validator.
+//! embedding facade (`dreamvm-native`) consume the active stateless inventory
+//! at startup; the TLS stack (`dreamvm-bif-ssl`) consumes the [`ocsp`] validator.
 //!
 //! ## Runtime stance and features
 //!
@@ -87,6 +91,7 @@
 mod backend;
 mod cacerts;
 mod cipher;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 mod exor;
 mod extensions;
@@ -108,6 +113,7 @@ mod supports;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod trap_resume;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
 

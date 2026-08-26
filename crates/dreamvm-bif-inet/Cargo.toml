@@ -9,6 +9,15 @@ description = "Native Erlang TCP, inet, and socket operations for DREAM"
 [features]
 default = []
 test-observability = []
+# Select the execution-word term boundary across the complete native provider
+# stack used by this crate.
+term-heap-kernel-migration = [
+    "dreamvm-bif-traits/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-gc/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

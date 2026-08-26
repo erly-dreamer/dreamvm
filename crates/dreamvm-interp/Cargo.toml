@@ -16,11 +16,14 @@ unsafe-arena = [
 # sees the selected family boundary and safe ProcessHeap through one additive
 # build feature; it does not branch per opcode or process.
 term-heap-kernel-migration = [
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-bif-file/term-heap-kernel-migration",
     "dreamvm-bif-crypto/term-heap-kernel-migration",
+    "dreamvm-bif-inet/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",
     "dreamvm-bif-maps/term-heap-kernel-migration",
     "dreamvm-bif-password/term-heap-kernel-migration",
+    "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",

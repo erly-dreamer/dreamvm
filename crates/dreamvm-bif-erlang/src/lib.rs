@@ -159,6 +159,8 @@ mod zlib_mod;
 
 #[doc(hidden)]
 pub use counters::counters_add_checked;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use dispatch::StatelessDispatchFault;
 pub use dispatch::{
     AppendOpDirectResult, BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry,
     BifEntryView, BifFn, BifTable, dispatch_append_op_direct,

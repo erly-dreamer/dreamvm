@@ -11,9 +11,10 @@
 //!
 //! Application code never calls these functions directly. It calls
 //! `gen_tcp:listen/2`, `socket:open/3`, or `inet:getaddr/2` from Erlang, and
-//! the interpreter dispatches to the native body registered in
-//! [`BIF_REGISTRY`]. The VM bootstrap installs a per-VM registry set on each
-//! scheduler thread:
+//! the interpreter dispatches to the registered native body. The default
+//! composition exposes `BIF_REGISTRY`; the selected term-boundary composition
+//! publishes canonical macro inventory. The VM bootstrap installs a per-VM
+//! registry set on each scheduler thread:
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -52,8 +53,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BIF_REGISTRY`]: the static list of intercepted MFAs, indexed into a
-//!   [`BifTable`] at VM startup.
+//! - `BIF_REGISTRY`: the default static list of intercepted MFAs, indexed into
+//!   a `BifTable` at VM startup. The selected composition uses canonical macro
+//!   inventory instead.
 //! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
 //! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
 //! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.
@@ -84,6 +86,7 @@
 
 mod address;
 mod atoms;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 // Native `inet:getifaddrs/0` host-interface enumeration. Carries its own
 // module-scoped `#[allow(unsafe_code)]` for the `getifaddrs(3)` FFI walk (ADR
@@ -128,6 +131,7 @@ mod tcp;
 mod trap;
 pub(crate) mod udp;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 #[cfg(feature = "test-observability")]
 pub use list_observability::{
