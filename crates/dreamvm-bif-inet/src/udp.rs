@@ -2010,7 +2010,7 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
         udp_socket_close(&inner);
         registry.remove(key);
         crate::tcp::mark_closed(&rref);
-        crate::tcp::notify_socket_down(key, &crate::tcp::socket_monitor_reason("normal"));
+        crate::tcp::notify_socket_down_atom(key, "normal");
     }
 
     Ok(Term::atom(atom_ok()))
@@ -2069,7 +2069,7 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
     udp_socket_close(&inner);
     registry.remove(key);
     crate::tcp::mark_closed(&rref);
-    crate::tcp::notify_socket_down(key, &crate::tcp::socket_monitor_reason("normal"));
+    crate::tcp::notify_socket_down_atom(key, "normal");
 
     Some(Term::atom(atom_ok()))
 }
@@ -2087,13 +2087,26 @@ pub fn close_owned_udp_for_owner(
     owner: &dreamvm_term::Pid,
     handle: &tokio::runtime::Handle,
 ) -> usize {
-    close_owned_udp_for_owner_with_reason(
-        registry,
-        &crate::monitor::current_or_standalone_monitor_registry(),
-        owner,
-        handle,
-        &crate::tcp::socket_monitor_reason("normal"),
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        close_owned_udp_for_owner_with_reason(
+            registry,
+            &crate::monitor::current_or_standalone_monitor_registry(),
+            owner,
+            handle,
+            &crate::tcp::socket_monitor_reason("normal"),
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        close_owned_udp_for_owner_with_owned_reason(
+            registry,
+            &crate::monitor::current_or_standalone_monitor_registry(),
+            owner,
+            handle,
+            &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+        )
+    }
 }
 
 /// Close an exiting process's UDP resources and propagate its actual exit
@@ -2103,12 +2116,39 @@ pub fn close_owned_udp_for_owner(
 ///
 /// Panics if `registry`'s socket mutex is poisoned, which only happens if
 /// a prior holder of that lock panicked while it was held.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn close_owned_udp_for_owner_with_reason(
     registry: &UdpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
     owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
     reason: &Term,
+) -> usize {
+    close_owned_udp_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
+}
+
+/// Close an exiting process's selected UDP resources and retain its immutable
+/// exit reason for every socket monitor.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket mutex is poisoned.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn close_owned_udp_for_owner_with_owned_reason(
+    registry: &UdpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
+    _handle: &tokio::runtime::Handle,
+    reason: &dreamvm_term::OwnedTerm,
+) -> usize {
+    close_owned_udp_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
+}
+
+fn close_owned_udp_for_owner_with_retained_reason(
+    registry: &UdpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
+    reason: &crate::tcp::RetainedSocketMonitorReason,
 ) -> usize {
     let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = registry
         .sockets
@@ -2140,7 +2180,7 @@ pub fn close_owned_udp_for_owner_with_reason(
         udp_socket_close(inner);
         registry.remove(*key);
         crate::tcp::mark_closed(rref);
-        monitor_registry.socket_down(*key, reason);
+        crate::tcp::notify_retained_socket_down(monitor_registry, *key, reason);
     }
 
     victims.len()
@@ -5395,6 +5435,63 @@ mod tests {
             lookup_udp(&rref).is_none(),
             "socket must be removed from table after owner-EOL sweep"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_udp_owner_close_queues_compound_monitor_reason() {
+        let rt = rt();
+        let _g = rt.enter();
+        let monitor_registry = crate::monitor::current_or_standalone_monitor_registry();
+        let owner = monitor_registry
+            .identity_domain()
+            .mint_pid(65_001, 0)
+            .expect("local owner");
+        let observer = monitor_registry
+            .identity_domain()
+            .mint_pid(65_002, 0)
+            .expect("local observer");
+        let socket = rref_of(&bif_udp_open_1_inner(int(0)).expect("open selected UDP"));
+        bif_udp_controlling_process_2_inner(socket.clone(), Term::pid(owner.clone()))
+            .expect("install selected owner");
+        let ReprView::Resource(resource) = socket.view() else {
+            panic!("UDP socket is a resource")
+        };
+        let key = resource.as_ptr() as usize;
+        let mref = Term::reference(
+            monitor_registry
+                .identity_domain()
+                .mint_ref([65_003, 0, 0])
+                .expect("local monitor reference"),
+        );
+        assert!(monitor_registry.register(
+            key,
+            &socket,
+            &mref,
+            observer.clone(),
+            Arc::new(dreamvm_resources::NativeMessageInbox::new()),
+            socket_delivery::waker(),
+        ));
+        let (reason, domain) = crate::owned_reason_test_support::compound_reason();
+        let registry = current_or_standalone_udp_registry();
+
+        assert_eq!(
+            close_owned_udp_for_owner_with_owned_reason(
+                &registry,
+                &monitor_registry,
+                &owner,
+                rt.handle(),
+                &reason,
+            ),
+            1
+        );
+        drop(reason);
+        let mut downs = monitor_registry.take_owned_downs();
+        assert_eq!(downs.len(), 1);
+        let down = downs.pop().unwrap();
+        assert_eq!(down.watcher, observer);
+        assert_eq!(down.socket.as_ptr(), resource.as_ptr());
+        crate::owned_reason_test_support::assert_compound_reason(&domain, down.reason);
     }
 
     #[test]

@@ -7,9 +7,15 @@
 
 use std::future::Future;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelToken;
-use dreamvm_term::{OffHeapTerm, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, TermBuilder};
 
 type TrapResult = Result<Term, Exception>;
 
@@ -43,6 +49,7 @@ fn blocking_worker_dead() -> TrapResult {
 /// dedicated driver thread cannot be spawned, returns
 /// [`Exception::system_limit`]. The future's own result cannot fail: this
 /// adapter only detaches and re-attaches the completed [`Term`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_io<F>(future: F) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = Term> + Send + 'static,
@@ -51,6 +58,89 @@ where
         async move { OffHeapTerm::detach(&future.await) },
         |term| Ok(term.into_term()),
         closed_dead,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct InetResumeRecipe<T, B> {
+    data: T,
+    build: B,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<T, B> ResumeRecipe for InetResumeRecipe<T, B>
+where
+    T: Send + 'static,
+    B: Send
+        + 'static
+        + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { data, build } = *self;
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build(data, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum InetDeadRecipe {
+    Closed,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for InetDeadRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match *self {
+            Self::Closed => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
+                let result = builder.tuple(&[error, closed])?;
+                builder.select_result(result)
+            }),
+            Self::SystemLimit => context.raise_term(Class::Error, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                builder.select_result(reason)
+            }),
+        }
+    }
+}
+
+/// Drive selected I/O with plain host data and a destination-scoped builder.
+///
+/// `future` may retain only `Send + 'static` host data. `off_slot` preserves
+/// the synchronous native-call path, while `build` runs only after the exact
+/// destination process is reinstalled.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn trap_io<F, T, OffSlot, Build>(
+    future: F,
+    off_slot: OffSlot,
+    build: Build,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    OffSlot: FnOnce(T) -> TrapResult,
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    dreamvm_resources::native_trap::trap_future_resume_with(
+        future,
+        off_slot,
+        closed_dead,
+        move |data| Box::new(InetResumeRecipe { data, build }),
+        || Box::new(InetDeadRecipe::Closed),
     )
 }
 
@@ -63,6 +153,7 @@ where
 /// dedicated driver thread cannot be spawned, returns
 /// [`Exception::system_limit`]. `build` itself cannot fail: it returns a
 /// bare [`Term`], not a `Result`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_io_build<F, T, B>(future: F, build: B) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = T> + Send + 'static,
@@ -76,6 +167,24 @@ where
     )
 }
 
+/// Drive selected I/O and build its result only under the destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn trap_io_build<F, T, OffSlot, Build>(
+    future: F,
+    off_slot: OffSlot,
+    build: Build,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    OffSlot: FnOnce(T) -> TrapResult,
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    trap_io(future, off_slot, build)
+}
+
 /// Drive blocking host work while deferring BEAM term construction until
 /// resume.
 ///
@@ -83,6 +192,7 @@ where
 /// a trap. Off-slot native calls run synchronously. `op` receives a
 /// cancellation token for operations that can check between bounded units of
 /// work.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_blocking_build<OP, T, B>(op: OP, build: B) -> Result<NativeOutcome, Exception>
 where
     OP: FnOnce(CancelToken) -> T + Send + 'static,
@@ -93,5 +203,28 @@ where
         op,
         move |data| Ok(build(data)),
         blocking_worker_dead,
+    )
+}
+
+/// Drive selected blocking work with a destination-scoped result builder.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn trap_blocking_build<OP, T, OffSlot, Build>(
+    op: OP,
+    off_slot: OffSlot,
+    build: Build,
+) -> Result<NativeOutcome, Exception>
+where
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    T: Send + 'static,
+    OffSlot: FnOnce(T) -> TrapResult,
+    Build: Send
+        + 'static
+        + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
+{
+    dreamvm_resources::native_trap::trap_blocking_resume_with(
+        op,
+        off_slot,
+        move |data| Box::new(InetResumeRecipe { data, build }),
+        || Box::new(InetDeadRecipe::SystemLimit),
     )
 }

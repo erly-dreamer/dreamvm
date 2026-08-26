@@ -1424,6 +1424,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-gc",
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",

@@ -12,13 +12,26 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryWaker;
-use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedTerm, Ref, ResourceRef};
+use dreamvm_term::{Pid, ReprView, Term, VmIdentityDomain};
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type MonitorRef = OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+type MonitorRef = Ref;
 
 /// One process's monitor of one classic inet socket.
 struct SocketMonitor {
     socket_key: usize,
     watcher: Pid,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     socket: OffHeapTerm,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    socket: ResourceRef,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     inbox: Arc<NativeMessageInbox>,
     waker: SocketDeliveryWaker,
     cancelable: bool,
@@ -26,8 +39,28 @@ struct SocketMonitor {
 
 #[derive(Default)]
 struct MonitorState {
-    by_ref: HashMap<OffHeapTerm, SocketMonitor>,
-    by_socket: HashMap<usize, Vec<OffHeapTerm>>,
+    by_ref: HashMap<MonitorRef, SocketMonitor>,
+    by_socket: HashMap<usize, Vec<MonitorRef>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_downs: Vec<InetMonitorDown>,
+}
+
+/// One selected classic-socket monitor DOWN awaiting destination import.
+///
+/// Identity fields remain typed, and the immutable reason outlives the socket
+/// owner without retaining a process word or legacy detached term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct InetMonitorDown {
+    /// Monitoring process that receives the DOWN.
+    pub watcher: Pid,
+    /// Monitor reference.
+    pub mref: Ref,
+    /// Classic socket resource used as the DOWN object.
+    pub socket: ResourceRef,
+    /// Immutable reason detached by the exiting process terminal.
+    pub reason: OwnedTerm,
 }
 
 /// Active classic-socket monitors owned by one VM.
@@ -85,15 +118,32 @@ impl InetMonitorRegistry {
         {
             return false;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mref = OffHeapTerm::detach(mref);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mref = match mref.view() {
+            ReprView::Ref(reference) => (*reference).clone(),
+            _ => return false,
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let socket = match socket.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => return false,
+        };
         let monitor = SocketMonitor {
             socket_key,
             watcher,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             socket: OffHeapTerm::detach(socket),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            socket,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             inbox,
             waker,
             cancelable: true,
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(inbox);
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         state
             .by_socket
@@ -121,6 +171,11 @@ impl InetMonitorRegistry {
         {
             return false;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mref = match mref.view() {
+            ReprView::Ref(reference) => reference,
+            _ => return false,
+        };
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         let socket_key = {
             let Some(monitor) = state.by_ref.get_mut(mref) else {
@@ -137,30 +192,63 @@ impl InetMonitorRegistry {
         };
         state.by_ref.remove(mref);
         if let Some(refs) = state.by_socket.get_mut(&socket_key) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             refs.retain(|stored| stored.as_term() != mref);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            refs.retain(|stored| stored != mref);
         }
         state.by_socket.retain(|_, refs| !refs.is_empty());
         true
     }
 
     /// Deliver `DOWN` to every active monitor of `socket_key` and retire them.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn socket_down(&self, socket_key: usize, reason: &Term) {
-        let monitors = {
-            let mut state = self.state.lock().expect("inet monitor registry poisoned");
-            let refs = state.by_socket.remove(&socket_key).unwrap_or_default();
-            refs.into_iter()
-                .filter_map(|mref| {
-                    state
-                        .by_ref
-                        .remove(mref.as_term())
-                        .map(|monitor| (mref, monitor))
-                })
-                .collect::<Vec<_>>()
-        };
+        let monitors = self.remove_socket_monitors(socket_key);
 
         for (mref, monitor) in monitors {
             deliver_down(mref.as_term(), monitor, reason);
         }
+    }
+
+    /// Queue typed selected DOWN envelopes for one terminating socket.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn socket_down_owned(&self, socket_key: usize, reason: &OwnedTerm) {
+        let monitors = self.remove_socket_monitors(socket_key);
+        if monitors.is_empty() {
+            return;
+        }
+        let mut wakes = Vec::with_capacity(monitors.len());
+        let mut state = self.state.lock().expect("inet monitor registry poisoned");
+        for (mref, monitor) in monitors {
+            wakes.push(monitor.waker.clone());
+            state.pending_downs.push(InetMonitorDown {
+                watcher: monitor.watcher,
+                mref,
+                socket: monitor.socket,
+                reason: reason.clone(),
+            });
+        }
+        drop(state);
+        for wake in wakes {
+            wake.wake();
+        }
+    }
+
+    fn remove_socket_monitors(&self, socket_key: usize) -> Vec<(MonitorRef, SocketMonitor)> {
+        let mut state = self.state.lock().expect("inet monitor registry poisoned");
+        let refs = state.by_socket.remove(&socket_key).unwrap_or_default();
+        refs.into_iter()
+            .filter_map(|mref| state.by_ref.remove(&mref).map(|monitor| (mref, monitor)))
+            .collect()
+    }
+
+    /// Drain selected socket DOWN envelopes in monitor-registration order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_owned_downs(&self) -> Vec<InetMonitorDown> {
+        let mut state = self.state.lock().expect("inet monitor registry poisoned");
+        std::mem::take(&mut state.pending_downs)
     }
 
     /// Forget monitors owned by a process that is itself exiting.
@@ -185,7 +273,7 @@ impl InetMonitorRegistry {
             .map(|(mref, monitor)| (mref.clone(), monitor.socket_key))
             .collect::<Vec<_>>();
         for (mref, socket_key) in dead_refs {
-            state.by_ref.remove(mref.as_term());
+            state.by_ref.remove(&mref);
             if let Some(refs) = state.by_socket.get_mut(&socket_key) {
                 refs.retain(|stored| stored != &mref);
             }
@@ -194,7 +282,7 @@ impl InetMonitorRegistry {
     }
 
     /// Number of active records, used by isolation and lifecycle tests.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     fn len(&self) -> usize {
         self.state
             .lock()
@@ -224,6 +312,7 @@ impl Default for InetMonitorRegistry {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn deliver_down(mref: &Term, monitor: SocketMonitor, reason: &Term) {
     let atom = |name: &str| Term::atom(name.parse().expect("static atom is valid"));
     let msg = Term::tuple(vec![
@@ -237,6 +326,40 @@ fn deliver_down(mref: &Term, monitor: SocketMonitor, reason: &Term) {
         .inbox
         .push(monitor.watcher, OffHeapTerm::detach(&msg));
     monitor.waker.wake();
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_source_tests {
+    #[test]
+    fn selected_down_envelope_and_queue_have_no_legacy_carrier() {
+        let source = include_str!("monitor.rs");
+        let envelope = source
+            .split_once("pub struct InetMonitorDown")
+            .expect("selected monitor envelope")
+            .1
+            .split_once("pub struct InetMonitorRegistry")
+            .expect("registry after envelope")
+            .0;
+        assert!(envelope.contains("pub mref: Ref"));
+        assert!(envelope.contains("pub socket: ResourceRef"));
+        assert!(envelope.contains("pub reason: OwnedTerm"));
+        assert!(!envelope.contains("pub reason: Term"));
+        assert!(!envelope.contains("OffHeapTerm"));
+        assert!(!envelope.contains("NativeMessageInbox"));
+
+        let queue = source
+            .split_once("pub(crate) fn socket_down_owned")
+            .expect("selected monitor queue")
+            .1
+            .split_once("fn remove_socket_monitors")
+            .expect("monitor removal helper")
+            .0;
+        assert!(queue.contains("reason: reason.clone()"));
+        assert!(queue.contains("state.pending_downs.push"));
+        assert!(!queue.contains("OffHeapTerm"));
+        assert!(!queue.contains("detach"));
+        assert!(!queue.contains("inbox.push"));
+    }
 }
 
 thread_local! {
@@ -266,7 +389,7 @@ pub(crate) fn current_or_standalone_monitor_registry() -> Arc<InetMonitorRegistr
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;

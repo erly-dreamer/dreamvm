@@ -8,8 +8,12 @@ through `prim_socket`, and the modern `net` API through `prim_net`.
 
 The crate sits at layer 6. It translates BEAM terms into host networking
 operations and translates results, readiness notifications, and active-mode
-messages back into BEAM terms. [`BIF_REGISTRY`](../../crates/dreamvm-bif-inet/src/dispatch.rs)
-is the authoritative list of intercepted MFAs.
+messages back into BEAM terms. In the default composition,
+[`BIF_REGISTRY`](../../crates/dreamvm-bif-inet/src/dispatch.rs) is the
+authoritative list of intercepted MFAs. In the selected term-boundary
+composition, converted bodies publish canonical `BifRegistration` inventory
+rows and the legacy shim registry is absent. The feature selects the same
+boundary in BIF traits, errors, GC, resources, and terms.
 
 ## Responsibilities
 
@@ -152,6 +156,25 @@ lifecycle states, controlling-process ownership and linkage, and live
 per-socket wire counters for listeners, TCP connections, and UDP sockets. Its
 `monitors` field matches OTP's outgoing-monitor meaning (`[]` for classic inet
 sockets); `inet:monitor/1` watchers are the separate `monitored_by` relation.
+In the selected term-kernel composition, owner exit closes TCP and UDP
+resources with an immutable `OwnedTerm` reason. The inet monitor registry
+retains typed `Ref` and `ResourceRef` identities and queues FIFO typed DOWN
+envelopes without constructing a `Term` or using `OffHeapTerm`. The scheduler
+is the remaining destination boundary: it drains those envelopes and imports
+each reason into the watcher's process region when it constructs the final
+BEAM tuple. The default feature composition continues to deliver through the
+legacy native-message inbox ABI.
+
+Selected async and blocking trap adapters retain only plain host data and a
+destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
+`OffHeapTerm`, or a process-local exception. The remaining classic and modern
+socket bodies still use the legacy `Term` construction surface, including the
+native-inbox notification producers. Converting those bodies requires the
+interpreter to supply the selected `BifArgs` and `NativeCall` backend so each
+source process can detach an `OwnedTerm` and each resumed destination can build
+through `TermBuilder`. The selected build keeps those call sites as an explicit
+compile frontier instead of reintroducing an `OffHeapTerm` bridge.
+
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.
 A `gen_tcp` listener does not carry `SO_REUSEADDR` unless the caller passes

@@ -97,6 +97,8 @@ mod http_parser;
 #[cfg(feature = "test-observability")]
 mod list_observability;
 mod monitor;
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod owned_reason_test_support;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
 // `net:getaddrinfo/gethostname/getifaddrs/if_*/getservby*` work natively over
@@ -138,6 +140,9 @@ pub use list_observability::{
     SocketListConstructionCounts, reset_socket_list_construction_counts,
     take_socket_list_construction_counts,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use monitor::InetMonitorDown;
 pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
 };
@@ -158,8 +163,12 @@ pub use socket_nif::{
 pub use socket_nif::make_sendfile_file_handle;
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
+pub use tcp::close_owned_sockets_for_owner;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use tcp::close_owned_sockets_for_owner_with_owned_reason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use tcp::close_owned_sockets_for_owner_with_reason;
 pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
-pub use tcp::{close_owned_sockets_for_owner, close_owned_sockets_for_owner_with_reason};
 // Per-VM UDP registry installed by the scheduler.
 pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
 // Hidden test support for exercising scheduler pinning against the real
@@ -177,6 +186,9 @@ pub use tcp::extract_socket_fd;
 pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use udp::close_owned_udp_for_owner_with_owned_reason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use udp::close_owned_udp_for_owner_with_reason;
 // UDP flush-predicate for gen_udp:controlling_process/2's mailbox sweep leg.
 // The interpreter drives the sweep; this predicate identifies which queued

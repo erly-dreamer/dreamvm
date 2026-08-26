@@ -44,6 +44,7 @@ libc = "0.2"
 nix = { version = "0.31", features = ["feature", "net", "uio"] }
 
 [dev-dependencies]
+dreamvm-gc = { path = "../dreamvm-gc" }
 tokio = { workspace = true }
 num-bigint = { workspace = true }
 

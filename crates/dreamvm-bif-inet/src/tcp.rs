@@ -2836,7 +2836,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
-        notify_socket_down(key, &socket_monitor_reason("normal"));
+        notify_socket_down_atom(key, "normal");
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -2863,7 +2863,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
-        notify_socket_down(key, &socket_monitor_reason("normal"));
+        notify_socket_down_atom(key, "normal");
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -2963,7 +2963,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
-        notify_socket_down(key, &socket_monitor_reason("normal"));
+        notify_socket_down_atom(key, "normal");
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -2984,7 +2984,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
-        notify_socket_down(key, &socket_monitor_reason("normal"));
+        notify_socket_down_atom(key, "normal");
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -3040,14 +3040,32 @@ pub fn close_owned_sockets_for_owner(
     owner: &dreamvm_term::Pid,
     handle: &tokio::runtime::Handle,
 ) -> usize {
-    close_owned_sockets_for_owner_with_reason(
-        registry,
-        &crate::monitor::current_or_standalone_monitor_registry(),
-        owner,
-        handle,
-        &socket_monitor_reason("normal"),
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        close_owned_sockets_for_owner_with_reason(
+            registry,
+            &crate::monitor::current_or_standalone_monitor_registry(),
+            owner,
+            handle,
+            &socket_monitor_reason("normal"),
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        close_owned_sockets_for_owner_with_owned_reason(
+            registry,
+            &crate::monitor::current_or_standalone_monitor_registry(),
+            owner,
+            handle,
+            &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+        )
+    }
 }
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) type RetainedSocketMonitorReason = Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 
 /// Close an exiting process's TCP resources and propagate its actual exit
 /// reason to socket monitors.
@@ -3056,12 +3074,39 @@ pub fn close_owned_sockets_for_owner(
 ///
 /// Panics if `registry`'s socket or listener mutex is poisoned, which only
 /// happens if a prior holder of that lock panicked while it was held.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn close_owned_sockets_for_owner_with_reason(
     registry: &TcpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
     owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
     reason: &Term,
+) -> usize {
+    close_owned_sockets_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
+}
+
+/// Close an exiting process's selected TCP resources and retain its immutable
+/// exit reason for every socket monitor.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket or listener mutex is poisoned.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn close_owned_sockets_for_owner_with_owned_reason(
+    registry: &TcpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
+    _handle: &tokio::runtime::Handle,
+    reason: &dreamvm_term::OwnedTerm,
+) -> usize {
+    close_owned_sockets_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)
+}
+
+fn close_owned_sockets_for_owner_with_retained_reason(
+    registry: &TcpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
+    reason: &RetainedSocketMonitorReason,
 ) -> usize {
     let mut closed = 0usize;
 
@@ -3099,7 +3144,7 @@ pub fn close_owned_sockets_for_owner_with_reason(
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
-        monitor_registry.socket_down(key, reason);
+        notify_retained_socket_down(monitor_registry, key, reason);
         closed += 1;
     }
 
@@ -3140,7 +3185,7 @@ pub fn close_owned_sockets_for_owner_with_reason(
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
-        monitor_registry.socket_down(key, reason);
+        notify_retained_socket_down(monitor_registry, key, reason);
         closed += 1;
     }
 
@@ -5544,7 +5589,7 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
         // drains the new record or this check observes the closed handle and
         // drains it with `noproc`; the record cannot be silently stranded.
         if registered && !is_live_socket_resource(&rref) {
-            notify_socket_down(key, &socket_monitor_reason("noproc"));
+            notify_socket_down_atom(key, "noproc");
         }
     }
 
@@ -5729,10 +5774,36 @@ fn is_live_socket_resource(rref: &dreamvm_term::ResourceRef) -> bool {
         || crate::udp::is_live_udp_socket(rref)
 }
 
-pub(crate) fn notify_socket_down(socket_key: usize, reason: &Term) {
-    crate::monitor::current_or_standalone_monitor_registry().socket_down(socket_key, reason);
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) fn notify_retained_socket_down(
+    registry: &crate::monitor::InetMonitorRegistry,
+    socket_key: usize,
+    reason: &RetainedSocketMonitorReason,
+) {
+    registry.socket_down(socket_key, reason);
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn notify_retained_socket_down(
+    registry: &crate::monitor::InetMonitorRegistry,
+    socket_key: usize,
+    reason: &RetainedSocketMonitorReason,
+) {
+    registry.socket_down_owned(socket_key, reason);
+}
+
+pub(crate) fn notify_socket_down_atom(socket_key: usize, reason: &'static str) {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    crate::monitor::current_or_standalone_monitor_registry()
+        .socket_down(socket_key, &socket_monitor_reason(reason));
+    #[cfg(feature = "term-heap-kernel-migration")]
+    crate::monitor::current_or_standalone_monitor_registry().socket_down_owned(
+        socket_key,
+        &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
+    );
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn socket_monitor_reason(name: &str) -> Term {
     Term::atom(name.parse().expect("socket monitor reason atom is valid"))
 }
@@ -9095,6 +9166,62 @@ mod tests {
             port_is_rebindable(port),
             "listen fd must be closed -- the port must be immediately re-bindable"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_tcp_owner_close_queues_compound_monitor_reason() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+        let monitor_registry = crate::monitor::current_or_standalone_monitor_registry();
+        let owner = monitor_registry
+            .identity_domain()
+            .mint_pid(64_001, 0)
+            .expect("local owner");
+        let observer = monitor_registry
+            .identity_domain()
+            .mint_pid(64_002, 0)
+            .expect("local observer");
+        let (listener, _port) = register_listener_owned(owner.clone());
+        let ReprView::Resource(resource) = listener.view() else {
+            panic!("listener is a resource")
+        };
+        let key = resource.as_ptr() as usize;
+        let mref = Term::reference(
+            monitor_registry
+                .identity_domain()
+                .mint_ref([64_003, 0, 0])
+                .expect("local monitor reference"),
+        );
+        assert!(monitor_registry.register(
+            key,
+            &listener,
+            &mref,
+            observer.clone(),
+            Arc::new(dreamvm_resources::NativeMessageInbox::new()),
+            socket_delivery::waker(),
+        ));
+        let (reason, domain) = crate::owned_reason_test_support::compound_reason();
+        let registry = current_or_standalone_tcp_registry();
+
+        assert_eq!(
+            close_owned_sockets_for_owner_with_owned_reason(
+                &registry,
+                &monitor_registry,
+                &owner,
+                rt.handle(),
+                &reason,
+            ),
+            1
+        );
+        drop(reason);
+        let mut downs = monitor_registry.take_owned_downs();
+        assert_eq!(downs.len(), 1);
+        let down = downs.pop().unwrap();
+        assert_eq!(down.watcher, observer);
+        assert_eq!(down.socket.as_ptr(), resource.as_ptr());
+        crate::owned_reason_test_support::assert_compound_reason(&domain, down.reason);
     }
 
     #[test]
