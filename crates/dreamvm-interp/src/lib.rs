@@ -120,10 +120,10 @@ use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, ExtFunc, FReg,
-    Instruction, Label, ModuleAtomIndex, Operand, Register,
+    Instruction, Label, ModuleAtomIndex, ModuleValue, Operand, Register,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_ir::{ModuleTermIndex, ModuleValue};
+use dreamvm_ir::ModuleTermIndex;
 use dreamvm_mailbox::SweepAction;
 #[cfg(feature = "test-observability")]
 use dreamvm_native_code::{
@@ -136,7 +136,7 @@ use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Si
 #[cfg(test)]
 use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::ExecutionWord;
+use dreamvm_term::{ActivatedModuleLiteralValue, ExecutionWord};
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
@@ -2455,6 +2455,24 @@ pub enum InterpError {
     #[error("operand materialization failed: {0}")]
     OperandMaterializationFailed(#[source] OperandMaterializationFailure),
 
+    /// A `select_val` table requires one scheduler-owned resident batch.
+    ///
+    /// No branch or instruction effect has committed. The scheduler installs
+    /// the exact activated case cohort, selects the target under the process
+    /// term scope, and retries this instruction at the same IP.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("select_val requires resident materialization")]
+    SelectValMaterializationRequested {
+        /// Move-only exact-owner request consumed by the scheduler.
+        request: SelectValMaterializationRequest,
+    },
+
+    /// The private `select_val` request, holder, or comparison was rejected.
+    #[doc(hidden)]
+    #[error("select_val materialization failed: {0}")]
+    SelectValMaterializationFailed(#[source] SelectValMaterializationFailure),
+
     /// Internal owner-resident mailbox construction yielded after one bounded
     /// slice. [`Dispatcher::run`] charges the work, preserves the current
     /// module, and translates this to [`Self::Yielded`] before returning to the
@@ -2700,6 +2718,12 @@ pub enum InterpError {
 impl From<OperandMaterializationFailure> for InterpError {
     fn from(failure: OperandMaterializationFailure) -> Self {
         Self::OperandMaterializationFailed(failure)
+    }
+}
+
+impl From<SelectValMaterializationFailure> for InterpError {
+    fn from(failure: SelectValMaterializationFailure) -> Self {
+        Self::SelectValMaterializationFailed(failure)
     }
 }
 
@@ -3326,7 +3350,9 @@ pub enum InterpreterExecutionRootRole {
     /// Original X0 retained while a module activation reservation resolves.
     ModuleActivationRetry,
     /// One value awaiting or completing module-operand materialization.
-    ResidentOperand,
+    ResidentOperand,    /// Stable source and ordered cases for one retried `select_val`.
+    ResidentSelectVal,
+
 }
 
 /// Failure to preserve the exact one-shot operand materialization contract.
@@ -3358,6 +3384,52 @@ pub enum OperandMaterializationFailure {
     /// The prepared module-literal transaction could not commit.
     #[error("operand module-literal install failed")]
     HeapInstall,
+}
+
+/// Failure to preserve one exact resident `select_val` transaction.
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum SelectValMaterializationFailure {
+    /// The selected resident term authority is not part of this composition.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[error("resident select_val authority is unavailable")]
+    ResidentAuthorityUnavailable,
+    /// The request no longer names the cohort that reserved it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("stale select_val materialization request")]
+    StaleRequest,
+    /// The process consumed every nonwrapping request generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val materialization generation exhausted")]
+    GenerationExhausted,
+    /// A portable operand does not belong to the retained execution owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val locus does not belong to its activated execution owner")]
+    ForeignLocus,
+    /// The complete unpublished source and case holder could not be reserved.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val holder allocation failed")]
+    HolderAllocation,
+    /// An owner-qualified activated literal could not be selected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val activated literal is unavailable")]
+    ActivatedLiteralUnavailable,
+    /// The complete scheduler root inventory could not be admitted.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val root inventory admission failed")]
+    RootInventory,
+    /// The prepared module-literal transaction could not commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val module-literal install failed")]
+    HeapInstall,
+    /// The source or a validator-admitted case could not be projected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val scalar projection failed")]
+    Projection,
+    /// A case escaped the loader's admitted scalar families.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[error("select_val case is outside the admitted scalar families")]
+    InvalidCaseFamily,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3468,6 +3540,97 @@ impl ResidentOperandResultPartition<'_> {
             .publish_into(&mut self.holder.values[0]);
         assert!(values.next().is_none());
         self.holder.ready = true;
+    }
+}
+
+/// Typed pre-side-effect request for one complete `select_val` cohort.
+///
+/// The activated values are ordered as an optional literal source followed by
+/// every case in bytecode order. Qualification occurs through the exact
+/// execution generation before this move-only request reaches the scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a select_val request must publish or terminate the resident"]
+pub struct SelectValMaterializationRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    literal_source: bool,
+    case_count: usize,
+    activated: Option<Vec<ActivatedModuleLiteralValue>>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectValMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectValMaterializationRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("module", &self.owner.module().module_name())
+            .field("case_count", &self.case_count)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectValMaterializationRequest {
+    /// Move the exact ordered activated cohort into lower batch preparation.
+    #[must_use]
+    pub fn take_activated_values(&mut self) -> Vec<ActivatedModuleLiteralValue> {
+        self.activated
+            .take()
+            .expect("a select_val request releases its activated cohort once")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentSelectValCohort {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    fail: Label,
+    labels: Box<[Label]>,
+    values: Box<[ProcessWord]>,
+    literal_source: bool,
+    target: Option<Label>,
+}
+
+/// Allocation-free postcommit coordinate for one resident SelectVal cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared select_val target must publish after commit"]
+pub struct PreparedResidentSelectValTarget {
+    generation: core::num::NonZeroU64,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// One-shot publication partition for the private SelectVal cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed select_val cohort must publish before comparison"]
+pub struct ResidentSelectValResultPartition<'slot> {
+    holder: &'slot mut ResidentSelectValCohort,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSelectValResultPartition<'_> {
+    /// Publish the activated source and cases into their reserved root slots.
+    pub fn publish(self, results: dreamvm_gc::ProcessBuiltTermCohort) {
+        let first_result = usize::from(!self.holder.literal_source);
+        assert_eq!(
+            results.len(),
+            self.holder.values.len() - first_result,
+            "one select_val result exists for each activated role"
+        );
+        for (result, slot) in results
+            .into_values()
+            .zip(&mut self.holder.values[first_result..])
+        {
+            result.publish_into(slot);
+        }
     }
 }
 
@@ -3694,7 +3857,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 }
 
 impl InterpreterExecutionRootRole {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4709,6 +4872,14 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Next nonwrapping identity for an operand materialization request.
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_operand_generation: Option<core::num::NonZeroU64>,
+
+    /// Allocation-complete source and case holder for one retried SelectVal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_select_val: Option<ResidentSelectValCohort>,
+
+    /// Next nonwrapping identity for a SelectVal materialization request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_select_val_generation: Option<core::num::NonZeroU64>,
 
     /// Where the completed value of [`Self::yielding_bif`] must land.
     ///
@@ -10499,6 +10670,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 resident_operand: _resident_operand,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_operand_generation: _next_resident_operand_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                resident_select_val: _resident_select_val,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_select_val_generation: _next_resident_select_val_generation,
             yielding_bif_dst: _yielding_bif_dst,
             yielding_bif_fail: _yielding_bif_fail,
             resume_via_sentinel_return: _resume_via_sentinel_return,
@@ -10710,6 +10885,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_operand: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_operand_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_select_val: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_select_val_generation: Some(core::num::NonZeroU64::MIN),
             yielding_bif_dst: Register::X(0),
             yielding_bif_fail: Label::NO_FAIL,
             resume_via_sentinel_return: false,
@@ -11348,6 +11527,161 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_select_val(
+        &mut self,
+        source: &Operand,
+        fail: Label,
+        cases: &[(ModuleValue, Label)],
+        owner: ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+    ) -> Result<Label, InterpError> {
+        if cases.is_empty() {
+            return Ok(fail);
+        }
+
+        let literal_source = matches!(source, Operand::Literal(_));
+        if let Some(holder) = self.resident_select_val.as_ref() {
+            let labels_match = holder.labels.len() == cases.len()
+                && holder
+                    .labels
+                    .iter()
+                    .copied()
+                    .eq(cases.iter().map(|(_, label)| *label));
+            if holder.resume_ip == resume_ip
+                && holder.fail == fail
+                && holder.literal_source == literal_source
+                && holder.values.len() == cases.len() + 1
+                && holder.owner.same_dispatch_owner(&owner)
+                && labels_match
+                && let Some(target) = holder.target
+            {
+                let generation = holder.generation;
+                let retired = self
+                    .resident_select_val
+                    .take()
+                    .expect("a ready select_val cohort remains installed");
+                assert_eq!(retired.generation, generation);
+                return Ok(target);
+            }
+            return Err(SelectValMaterializationFailure::StaleRequest.into());
+        }
+
+        let source_word = match source {
+            Operand::Literal(_) => self.nil_word,
+            Operand::Register(reg @ Register::X(index)) => {
+                let index = usize::from(*index);
+                if index >= X_REG_COUNT {
+                    return Err(InterpError::RegisterOutOfBounds { reg: *reg });
+                }
+                self.x_regs.get(index).copied().unwrap_or(self.nil_word)
+            }
+            Operand::Register(reg @ Register::Y(index)) => {
+                let index = usize::from(*index);
+                if index >= self.y_top {
+                    return Err(InterpError::RegisterOutOfBounds { reg: *reg });
+                }
+                self.y_stack[self.y_top - 1 - index]
+            }
+        };
+
+        let activated_count = cases
+            .len()
+            .checked_add(usize::from(literal_source))
+            .ok_or(SelectValMaterializationFailure::HolderAllocation)?;
+        let mut activated = Vec::new();
+        activated
+            .try_reserve_exact(activated_count)
+            .map_err(|_| SelectValMaterializationFailure::HolderAllocation)?;
+        let qualify = |value: &ModuleValue| {
+            owner
+                .activated_module()
+                .operand(value)
+                .map_err(|rejection| match rejection {
+                    dreamvm_code_server::ActivatedModuleOperandRejection::ForeignLocus => {
+                        SelectValMaterializationFailure::ForeignLocus
+                    }
+                    dreamvm_code_server::ActivatedModuleOperandRejection::InlineRepresentation => {
+                        SelectValMaterializationFailure::ActivatedLiteralUnavailable
+                    }
+                })
+        };
+        if let Operand::Literal(value) = source {
+            activated.push(qualify(value.as_ref())?);
+        }
+        for (value, _) in cases {
+            activated.push(qualify(value)?);
+        }
+
+        let value_count = cases
+            .len()
+            .checked_add(1)
+            .ok_or(SelectValMaterializationFailure::HolderAllocation)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(value_count)
+            .map_err(|_| SelectValMaterializationFailure::HolderAllocation)?;
+        values.resize(value_count, self.nil_word);
+        values[0] = source_word;
+
+        let mut labels = Vec::new();
+        labels
+            .try_reserve_exact(cases.len())
+            .map_err(|_| SelectValMaterializationFailure::HolderAllocation)?;
+        labels.extend(cases.iter().map(|(_, label)| *label));
+
+        let generation = self
+            .next_resident_select_val_generation
+            .ok_or(SelectValMaterializationFailure::GenerationExhausted)?;
+        self.resident_select_val = Some(ResidentSelectValCohort {
+            generation,
+            resume_ip,
+            owner: owner.shared(),
+            fail,
+            labels: labels.into_boxed_slice(),
+            values: values.into_boxed_slice(),
+            literal_source,
+            target: None,
+        });
+        self.next_resident_select_val_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Err(InterpError::SelectValMaterializationRequested {
+            request: SelectValMaterializationRequest {
+                generation,
+                resume_ip,
+                owner,
+                literal_source,
+                case_count: cases.len(),
+                activated: Some(activated),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_select_val_request(
+        &self,
+        request: &SelectValMaterializationRequest,
+    ) -> Result<(), SelectValMaterializationFailure> {
+        let holder = self
+            .resident_select_val
+            .as_ref()
+            .ok_or(SelectValMaterializationFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.literal_source != request.literal_source
+            || holder.labels.len() != request.case_count
+            || request.case_count.checked_add(1) != Some(holder.values.len())
+            || holder.target.is_some()
+        {
+            return Err(SelectValMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
     /// Validate one request and retain its allocation-free destination.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -11399,6 +11733,117 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    /// Validate one SelectVal request before entering the complete root scope.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_select_val_target(
+        &self,
+        request: &SelectValMaterializationRequest,
+    ) -> Result<PreparedResidentSelectValTarget, SelectValMaterializationFailure> {
+        self.validate_resident_select_val_request(request)?;
+        Ok(PreparedResidentSelectValTarget {
+            generation: request.generation,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished SelectVal request after precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_select_val(
+        &mut self,
+        request: SelectValMaterializationRequest,
+    ) -> Result<(), SelectValMaterializationFailure> {
+        self.validate_resident_select_val_request(&request)?;
+        let retired = self
+            .resident_select_val
+            .take()
+            .ok_or(SelectValMaterializationFailure::StaleRequest)?;
+        if retired.generation != request.generation {
+            self.resident_select_val = Some(retired);
+            return Err(SelectValMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Mint the sole postcommit publication partition for this SelectVal batch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_select_val_result_partition(
+        &mut self,
+        target: &PreparedResidentSelectValTarget,
+    ) -> ResidentSelectValResultPartition<'_> {
+        let holder = self
+            .resident_select_val
+            .as_mut()
+            .expect("a prepared select_val target retains its resident holder");
+        assert_eq!(holder.generation, target.generation);
+        assert!(holder.target.is_none());
+        ResidentSelectValResultPartition {
+            holder,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Select the exact target through owner-joined lexical resident views.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_resident_select_val(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        target: PreparedResidentSelectValTarget,
+    ) -> Result<(), SelectValMaterializationFailure> {
+        let holder = self
+            .resident_select_val
+            .as_mut()
+            .ok_or(SelectValMaterializationFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.target.is_some()
+            || holder.values.len() != holder.labels.len() + 1
+        {
+            return Err(SelectValMaterializationFailure::StaleRequest);
+        }
+
+        let source = holder.values[0];
+        let indexed = if holder.labels.len() >= DreamModule::SELECT_VAL_INDEX_MIN_CASES {
+            let small = scope
+                .with_term_ref(source, |value| value.as_small())
+                .map_err(|_| SelectValMaterializationFailure::Projection)?;
+            small.and_then(|value| {
+                holder
+                    .owner
+                    .module()
+                    .select_val_index_lookup(holder.resume_ip, value)
+            })
+        } else {
+            None
+        };
+
+        let target = match indexed {
+            Some(Some(target)) => target,
+            Some(None) => holder.fail,
+            None => {
+                let mut target = holder.fail;
+                for (case, label) in holder.values[1..].iter().zip(holder.labels.iter()) {
+                    let equal = scope
+                        .with_term_ref_pair(source, *case, |source, case| {
+                            source.select_val_exact_scalar_equal(&case)
+                        })
+                        .map_err(|_| SelectValMaterializationFailure::Projection)?
+                        .map_err(|_| SelectValMaterializationFailure::Projection)?
+                        .ok_or(SelectValMaterializationFailure::InvalidCaseFamily)?;
+                    if equal {
+                        target = *label;
+                        break;
+                    }
+                }
+                target
+            }
+        };
+        holder.target = Some(target);
+        Ok(())
     }
 
     /// Mint the sole unpublished X0 partition after a complete trap-resume
@@ -12046,6 +12491,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::ResidentOperand, slot);
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_select_val.as_mut() {
+                    for slot in &mut holder.values {
+                        visit(InterpreterExecutionRootRole::ResidentSelectVal, slot);
+                    }
+                }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
             | InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
@@ -12069,6 +12520,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_operand.is_none(),
                     "hibernate root scope excludes operand materialization"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_select_val.is_none(),
+                    "hibernate root scope excludes select_val materialization"
                 );
             }
         }
@@ -12182,6 +12638,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .map_or(0, ResidentYieldingBif::root_count);
                     counts[InterpreterExecutionRootRole::ResidentOperand as usize] = self
                         .resident_operand
+                        .as_ref()
+                        .map_or(0, |holder| holder.values.len());
+                    counts[InterpreterExecutionRootRole::ResidentSelectVal as usize] = self
+                        .resident_select_val
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
                 }
@@ -17032,6 +17492,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // execution of it. Restore the pre-instruction budget so
                     // the same-IP ready-holder consumer bears the sole opcode
                     // charge when the scheduler immediately re-enters us.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::SelectValMaterializationRequested { .. },
+                )) => {
+                    // The source and cases have only been qualified. Restore
+                    // the pre-instruction budget so the ready-target replay
+                    // bears the sole SelectVal reduction and branch effect.
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
                     return Err(e);
@@ -31426,88 +31897,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// select_val {src, fail, cases}
     /// Opcode helper for [`Instruction::SelectVal`].
-    #[allow(clippy::ptr_arg)]
     fn op_select_val(
         &mut self,
         src: &Operand,
         fail: &Label,
-        cases: &Vec<(OffHeapTerm, Label)>,
-        module: &DreamModule,
+        cases: &[(ModuleValue, Label)],
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        // Read-only scrutinee: borrow it, never clone. `select_val` only
-        // compares the value against each case literal and picks a branch
-        // (no store), so cloning a boxed scrutinee (a tagged tuple / atom-keyed
-        // term reached through a register) is pure waste -- same lever as the
-        // guard family.
-        let v = peek_operand(src, self.process)?;
-        #[cfg(feature = "unsafe-arena")]
-        if leak_poison_enabled() {
-            let self_id = ((self.process.pid.id() as u64) << 32) | self.process.pid.serial() as u64;
-            let func = self
-                .cur_module
-                .function_at_ip(self.process.ip)
-                .map(|f| {
-                    format!(
-                        "{}:{}/{}",
-                        self.cur_module.name.atom().as_str(),
-                        f.name.atom().as_str(),
-                        f.arity
-                    )
-                })
-                .unwrap_or_default();
-            if let Some((owner, freed, addr)) = v.first_foreign_cons(self_id) {
-                eprintln!(
-                    "C9 LEAK: op_select_val in {func} pid {:?} (src={src:?}) holds cons \
-                     {addr:#x} owner=id<<32|serial={owner:#x} freed={freed}",
-                    self.process.pid
-                );
-            } else if v.contains_poison() {
-                eprintln!(
-                    "C9 LEAK: op_select_val in {func} pid {:?} POISONED (src={src:?}) -- \
-                     foreign region already freed",
-                    self.process.pid
-                );
-            }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let target = self.process.prepare_select_val(
+                src,
+                *fail,
+                cases,
+                module.shared(),
+                self.process.ip,
+            )?;
+            self.process.ip = resolve_label(&self.cur_module, target)?;
+            Ok(DispatchStep::Continue)
         }
-        let target = if cases.len() < DreamModule::SELECT_VAL_INDEX_MIN_CASES {
-            Self::select_val_linear_target(cases, v, *fail)
-        } else {
-            self.select_val_large_target(module, self.process.ip, v, *fail, cases)
-        };
-        self.process.ip = resolve_label(&self.cur_module, target)?;
-        Ok(DispatchStep::Continue)
-    }
-
-    #[inline(never)]
-    fn select_val_large_target(
-        &self,
-        module: &DreamModule,
-        ip: usize,
-        value: &Term,
-        fail: Label,
-        cases: &[(OffHeapTerm, Label)],
-    ) -> Label {
-        match value.as_int() {
-            Some(index_value) => match module.select_val_index_lookup(ip, index_value) {
-                Some(Some(label)) => label,
-                Some(None) => fail,
-                None => Self::select_val_linear_target(cases, value, fail),
-            },
-            None => Self::select_val_linear_target(cases, value, fail),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = (src, fail, cases, module);
+            Err(SelectValMaterializationFailure::ResidentAuthorityUnavailable.into())
         }
-    }
-
-    #[inline(always)]
-    fn select_val_linear_target(
-        cases: &[(OffHeapTerm, Label)],
-        value: &Term,
-        fail: Label,
-    ) -> Label {
-        cases
-            .iter()
-            .find(|(case_val, _)| case_val == value)
-            .map(|(_, label)| *label)
-            .unwrap_or(fail)
     }
 
     /// put_list {head, tail, dst} -- build [head | tail]

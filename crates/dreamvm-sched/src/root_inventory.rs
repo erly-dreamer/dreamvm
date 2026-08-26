@@ -124,6 +124,7 @@ define_root_categories! {
     ModuleActivationRetry => (MutableSlots, "module_activation_retry"),
     YieldingBif => (MutableSlots, "yielding_bif"),
     ResidentOperand => (MutableSlots, "resident_operand"),
+    ResidentSelectVal => (MutableSlots, "resident_select_val"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
@@ -1145,6 +1146,10 @@ impl RootCountPlan {
                 InterpreterExecutionRootRole::ResidentOperand,
                 RootCategory::ResidentOperand,
             ),
+            (
+                InterpreterExecutionRootRole::ResidentSelectVal,
+                RootCategory::ResidentSelectVal,
+            ),
         ] {
             self.counts.record_n(category, counts.get(role));
         }
@@ -2126,6 +2131,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 RootCategory::ModuleActivationRetry
             }
             InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
+            InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
         };
         if !matches!(
             role,

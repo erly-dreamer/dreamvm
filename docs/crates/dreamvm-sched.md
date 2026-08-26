@@ -1651,6 +1651,18 @@ inbox, timer wheel, and startup cleanup mint sealed authorities only after an
 exhaustive owner-shape classification, so a new field cannot bypass the
 inventory through a bare nested borrow.
 
+Selected `select_val` uses a separate purpose-shaped running transaction. The
+interpreter retains the exact activated execution generation, snapshots the
+source into a private rooted cohort, and qualifies every portable case before
+returning a move-only request. The scheduler admits that complete cohort with
+all other running roots, batch-installs its activated roles, and performs the
+ordered exact-scalar comparison under the sole `ProcessTermScope`. The dense
+module index receives an `i64` only after lexical small-integer projection;
+otherwise comparison remains linear and first-match preserving. Success marks
+one scalar target ready and immediately re-enters the withdrawn slot at the
+same IP. No portable case becomes a `Term` or `OffHeapTerm`, and no execution
+generation can change between qualification and selection.
+
 The ProcessState bundle carries resident-independent process, outbound
 distribution, and timer authorities. Store collection joins that bundle with
 the exact leased Process and, for BEAM execution, the same Task. It emits the

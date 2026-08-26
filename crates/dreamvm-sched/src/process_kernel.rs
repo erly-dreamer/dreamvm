@@ -5215,6 +5215,104 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Install and compare one exact resident `select_val` cohort.
+    ///
+    /// Qualification has already retained the activated execution generation.
+    /// This terminal batch-installs the optional literal source and every case
+    /// under the complete running inventory. It then performs the scalar
+    /// comparison under the sole process term scope and marks only the scalar
+    /// branch target ready for same-IP replay.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_select_val_materialization(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut request: dreamvm_interp::SelectValMaterializationRequest,
+    ) -> Result<(), dreamvm_interp::SelectValMaterializationFailure> {
+        use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+        use dreamvm_interp::SelectValMaterializationFailure;
+
+        let transaction = (|| {
+            let prepared_target = task.interp.prepare_resident_select_val_target(&request)?;
+            let literals = request.take_activated_values();
+
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                            term_lease,
+                            literals,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(SelectValMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Literal(_)) => {
+                                return Err(
+                                    SelectValMaterializationFailure::ActivatedLiteralUnavailable,
+                                );
+                            }
+                            Err(
+                                PreparationFailure::TermDomain(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => return Err(SelectValMaterializationFailure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a select_val transaction admitted its root inventory");
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| SelectValMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, SelectValMaterializationFailure>(built)
+                    },
+                )
+                .map_err(|_| SelectValMaterializationFailure::RootInventory)??;
+            Ok::<_, SelectValMaterializationFailure>((prepared_target, built))
+        })();
+
+        match transaction {
+            Ok((prepared_target, built)) => {
+                task.interp
+                    .resident_select_val_result_partition(&prepared_target)
+                    .publish(built);
+                match task
+                    .interp
+                    .complete_resident_select_val(heap_scope, prepared_target)
+                {
+                    Ok(()) => {
+                        drop(request);
+                        Ok(())
+                    }
+                    Err(failure) => match task.interp.abort_resident_select_val(request) {
+                        Ok(()) => Err(failure),
+                        Err(abort_failure) => Err(abort_failure),
+                    },
+                }
+            }
+            Err(failure) => match task.interp.abort_resident_select_val(request) {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
+        }
+    }
+
     /// Atomically construct and publish one selected yielding value.
     ///
     /// The interpreter first reserves an unpublished destination and maps the

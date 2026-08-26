@@ -2822,6 +2822,32 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::SelectValMaterializationRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_select_val_materialization(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            Ok(()) => continue,
+                            Err(failure) => {
+                                break (
+                                    Err(InterpError::SelectValMaterializationFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.loaded_modules_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
                     other => {
                         break (
                             other,
@@ -2962,6 +2988,7 @@ impl Scheduler {
                     result,
                     Err(InterpError::Yielded { .. })
                         | Err(InterpError::OperandMaterializationFailed(_))
+                        | Err(InterpError::SelectValMaterializationFailed(_))
                 );
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let stays_runnable = matches!(result, Err(InterpError::Yielded { .. }));
@@ -4523,6 +4550,9 @@ impl Scheduler {
                     // VM failure without disguising it as reduction fairness;
                     // the unchanged Running status lets the withdrawn lease
                     // restore the process for a clean caller-directed retry.
+                    RunResult::Exception(erl_pid, error)
+                }
+                Err(error @ InterpError::SelectValMaterializationFailed(_)) => {
                     RunResult::Exception(erl_pid, error)
                 }
                 Err(InterpError::Trapped { resume_ip, future }) => {

@@ -711,6 +711,18 @@ stay open. This selected provider is no longer Term-only; the default
 configuration retains its separate legacy `Term` root visitor until the full
 runtime switch.
 
+`select_val` never projects a portable case into a legacy owning term. The
+interpreter qualifies the optional literal source and every case through the
+exact `ActivatedExecutionModule`, snapshots a register or unwritten-X source
+into one private root cohort, and yields before branching. The scheduler batch
+installs the activated roles under the complete running root inventory and
+compares owner-joined `RegionSetTermRef` values in bytecode order. A dense
+integer index is consulted only after the lexical source projects to a small
+`i64`; an ineligible source or absent index retains the ordered linear path and
+therefore the first duplicate case. The scheduler publishes only the scalar
+target and immediately retries the same instruction, which performs the sole
+branch and reduction effect.
+
 ## Exceptions and stack traces
 
 In the default configuration, BEAM exceptions remain `Term` values until they

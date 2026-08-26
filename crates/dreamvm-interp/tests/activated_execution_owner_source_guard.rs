@@ -81,8 +81,15 @@ fn dispatch_and_metadata_paths_keep_the_exact_activation_owner() {
 
     let select = lexical_section(&source, "fn op_select_val(", "fn op_is_tuple(");
     assert!(select.contains("module: &ExecutionModuleDispatchBorrow"));
-    assert!(select.contains("module.atom(module.name)"));
-    assert!(select.contains("module.atom(f.name)"));
+    assert!(select.contains("module.shared()"));
+
+    let prepare_select = lexical_section(
+        &source,
+        "fn prepare_select_val(",
+        "fn validate_resident_select_val_request(",
+    );
+    assert!(prepare_select.contains(".activated_module()"));
+    assert!(prepare_select.contains(".operand(value)"));
 
     let backtrace = lexical_section(&source, "fn build_backtrace_text(", "fn prepend_file_line(");
     assert!(backtrace.contains("cur_module: &ExecutionModuleDispatchBorrow"));
