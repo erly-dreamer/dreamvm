@@ -74,6 +74,7 @@ unsafe-arena = [
 term-heap-kernel-migration = [
     "beam",
     "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-fiber/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",

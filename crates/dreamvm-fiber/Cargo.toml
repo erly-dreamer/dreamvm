@@ -6,6 +6,17 @@ publish.workspace = true
 license.workspace = true
 description = "Stackful Rust process fibers integrated with DREAM's scheduler"
 
+[features]
+default = []
+# Compile the scheduler-selected destination-scoped trap completion. The
+# coroutine body keeps its existing host-facing result ABI while the future
+# publishes only one consuming recipe across the process boundary.
+term-heap-kernel-migration = [
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+
 [dependencies]
 # The stackful coroutine primitive (pin vendored from the verified spike).
 corosensei = "0.3.4"

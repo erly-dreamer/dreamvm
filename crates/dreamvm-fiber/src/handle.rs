@@ -1480,15 +1480,34 @@ mod tests {
     use futures_util::task::noop_waker_ref;
 
     use super::*;
-    use crate::future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome};
+    use crate::future::{
+        DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberFutureOutput, FiberOutcome,
+    };
 
     /// Install `resume`, poll the future once, and return `(poll, desire)` --
     /// mirrors the scheduler's `poll_fiber_trap` around a single poll.
-    fn poll_once(fut: &mut FiberFuture, resume: Resume) -> (Poll<FiberOutcome>, Option<Desire>) {
+    fn poll_once(
+        fut: &mut FiberFuture,
+        resume: Resume,
+    ) -> (Poll<FiberFutureOutput>, Option<Desire>) {
         channel::install(resume);
         let mut cx = Context::from_waker(noop_waker_ref());
         let polled = Pin::new(fut).poll(&mut cx);
         (polled, channel::take_down())
+    }
+
+    fn ready_completion(polled: &Poll<FiberFutureOutput>) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            matches!(polled, Poll::Ready(Ok(_)))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            matches!(
+                polled,
+                Poll::Ready(dreamvm_error::TrapCompletion::Resume(_))
+            )
+        }
     }
 
     fn build(label: &str, on_init_ack: Option<Box<dyn FnOnce() + Send>>) -> FiberBuild {
@@ -1541,7 +1560,7 @@ mod tests {
         .expect("stack alloc");
 
         let (poll, desire) = poll_once(&mut fut, Resume::Start);
-        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&poll));
         assert!(
             desire.is_none(),
             "invalid eval must not reach the scheduler"
@@ -1567,7 +1586,7 @@ mod tests {
         .expect("stack alloc");
 
         let (poll, desire) = poll_once(&mut fut, Resume::Start);
-        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&poll));
         assert!(
             desire.is_none(),
             "arity mismatch must not reach the scheduler"
@@ -1614,7 +1633,7 @@ mod tests {
         assert!(matches!(d2, Some(Desire::SleepMs(1))));
         // Timer fires; the body borrows `held` AFTER the resume and completes.
         let (p3, _) = poll_once(&mut fut, Resume::TimerFired);
-        assert!(matches!(p3, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p3));
     }
 
     #[test]
@@ -1644,7 +1663,7 @@ mod tests {
 
         // Deliver a bare `7`: it classifies as Info and the body completes.
         let (p2, d2) = poll_once(&mut fut, Resume::Message(Term::int(7)));
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
         assert!(d2.is_none());
     }
 
@@ -1665,7 +1684,7 @@ mod tests {
             })
         ));
         let (p2, _) = poll_once(&mut empty, Resume::TimedOut);
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
 
         // A queued message: try_recv yields Some.
         let mut ready = FiberFuture::from_body(build("try_ready", None), |fib| -> FiberOutcome {
@@ -1678,7 +1697,7 @@ mod tests {
         let (r1, _) = poll_once(&mut ready, Resume::Start);
         assert!(matches!(r1, Poll::Pending));
         let (r2, _) = poll_once(&mut ready, Resume::Message(Term::int(9)));
-        assert!(matches!(r2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&r2));
     }
 
     #[test]
@@ -1699,7 +1718,7 @@ mod tests {
             })
         ));
         let (p2, _) = poll_once(&mut fut, Resume::TimedOut);
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
     }
 
     #[test]
@@ -1731,7 +1750,7 @@ mod tests {
         // The scheduler delivers the BARE reply (the {ok, _} A5 wrap already
         // stripped): here a plain `42`.
         let (p2, _) = poll_once(&mut fut, Resume::Message(Term::int(42)));
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
     }
 
     #[test]
@@ -1761,7 +1780,7 @@ mod tests {
         }
 
         let (p2, _) = poll_once(&mut fut, Resume::EffectDone);
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
     }
 
     #[test]
@@ -1790,7 +1809,7 @@ mod tests {
         // The low-level test poll deliberately has no VM scope. A scoped
         // capability must return a typed error before recording a send.
         let (poll, desire) = poll_once(&mut future, Resume::Start);
-        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&poll));
         assert!(desire.is_none());
     }
 
@@ -1817,7 +1836,7 @@ mod tests {
             "a sleep must NOT ack init (init is not done while sleeping)"
         );
         let (p2, _) = poll_once(&mut fut, Resume::TimerFired);
-        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&p2));
     }
 
     #[test]
@@ -1832,6 +1851,6 @@ mod tests {
         assert!(matches!(poll, Poll::Pending));
         assert!(matches!(desire, Some(Desire::SleepMs(1))));
         let (poll, _) = poll_once(&mut future, Resume::TimerFired);
-        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(ready_completion(&poll));
     }
 }

@@ -53,6 +53,15 @@ Store. On the next poll, the scheduler supplies the result and the method
 continues. The coroutine never holds a borrowed `Process` or scheduler
 reference across a suspension.
 
+Under the selected term-kernel composition, the coroutine's host-facing body
+result remains local to its final poll. `FiberFuture` publishes only a
+consuming `TrapCompletion` recipe: normal completion carries no term, atom exit
+reasons retain canonical identity in `OwnedException`, and bounded Rust panic
+bytes are built as `{rust_panic, Binary}` at the exact destination. The recipe
+cannot retain a `Term`, `OffHeapTerm`, execution word, or resident borrow.
+Cancellation drops the still-owned future or recipe, and a successful recipe
+uses exactly one destination terminal.
+
 Mailbox waits use two paths:
 
 - `recv`, `try_recv`, and `recv_timeout` consume the first mailbox message.
@@ -185,6 +194,13 @@ becomes `{rust_panic, Message}`. Dropping a suspended fiber forces the coroutine
 to unwind so Rust destructors run. An unflushed remote call is removed from the
 distribution monitor and request queues. Once sent, normal process-exit cleanup
 demonitors the remote target.
+
+The selected internal composition additionally treats an exception shape that
+has not yet crossed the typed fiber-body seam as a bounded `rust_panic`
+terminal. This is a loud migration fault, not a compatibility fallback. The
+public default ABI continues to preserve arbitrary `ExitReason` values; the
+remaining selected host/process body conversion must supply typed owned
+reasons before that composition can become the default.
 
 The spawn handshake acknowledges initialization at the first receive operation
 or body completion. A panic or error before that point is returned to the
