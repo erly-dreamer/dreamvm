@@ -31487,9 +31487,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: Label,
         cases: &[(OffHeapTerm, Label)],
     ) -> Label {
-        match module.select_val_index_lookup(ip, value) {
-            Some(Some(label)) => label,
-            Some(None) => fail,
+        match value.as_int() {
+            Some(index_value) => match module.select_val_index_lookup(ip, index_value) {
+                Some(Some(label)) => label,
+                Some(None) => fail,
+                None => Self::select_val_linear_target(cases, value, fail),
+            },
             None => Self::select_val_linear_target(cases, value, fail),
         }
     }
@@ -33499,7 +33502,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // "Y = Fail" which stores the handler address in the stack slot).
         let y_top = self.process.y_top;
         if y_idx < y_top {
-            self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                // The scalar catch stack is the selected handler authority.
+                // Keep the corresponding Y root owner-valid without creating
+                // an interpreter-side term constructor.
+                self.process.y_stack[y_top - 1 - y_idx] = self.process.nil_word;
+            }
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -33609,7 +33622,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .push(self.cur_module.owner().catch_owner());
         let y_top = self.process.y_top;
         if y_idx < y_top {
-            self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.process.y_stack[y_top - 1 - y_idx] = self.process.nil_word;
+            }
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
