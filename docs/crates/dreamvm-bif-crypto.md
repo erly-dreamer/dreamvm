@@ -264,14 +264,39 @@ retains VM heap terms. The `otp` field is the deep
 stores independently. Readers take an `Arc` snapshot before decoding, keeping
 certificate work outside the cache lock.
 
+The certificate DER walker first produces a private, certificate-domain host
+result. That result names the exact OTP certificate records, algorithm
+parameter choices, distinguished-name string choices, public-key forms, and
+extension forms this crate implements. It is not a generic BEAM term tree.
+Existing synchronous PKI entry points render the result explicitly to their
+legacy `Term` surface, while selected parked work carries the same host result
+to a destination-scoped builder. Both renderers preserve the pinned OTP record
+shape; neither reparses a detached VM term.
+
+Cache replacement and clearing reserve from a nonwrapping transaction counter.
+Exhausting that counter returns `error:system_limit`; a load or lazy
+`cacerts_get/0` never reports success after its cache transaction was rejected.
+Reservation order does not arbitrate cache contents. Matching OTP's
+`persistent_term` calls, only a successful store or clear changes the cache,
+and concurrent successful mutations linearize in their actual publication
+order. A later failed or cancelled reservation cannot suppress an earlier
+successful store. Each operation captures one exact VM-owned cache handle, or
+one standalone fallback handle when no VM settings scope is installed, so
+worker completion cannot switch cache authority between lookup and
+publication.
+
 Filesystem traversal, PEM scanning, and deep certificate decoding run on a
 blocking worker while the caller is parked. Runtime-backed VMs use Tokio's
 configured blocking-worker population; runtimes without Tokio use DREAM's
 queue-bounded fallback. The operation captures the selected VM's cache before
-handoff. Workers return detached records and raw DER bytes only; the resumed
-process copies records into its own arena and publishes a successful load to
-that captured cache. Dropping a pending trap cooperatively cancels the scan,
-and abandoned work cannot publish a cache replacement.
+handoff. Workers return typed certificate results and raw DER bytes only. The
+selected completion recipe builds the complete `#cert{}` list after it rejoins
+the exact destination process, then uses its move-only cache intent only after
+the destination commits. Destination rejection, load failure, and cancellation
+perform no cache mutation. A successful clear and successful load take effect
+in the order their cache mutations occur, as do two successful loads. Dropping
+a pending trap cooperatively cancels the scan, and abandoned work cannot
+publish a cache replacement.
 
 `cacerts_load/1` accepts one OTP `filename_all()` path, as a charlist or native
 filename binary. A file may use any basename. A directory is non-recursive and
@@ -319,6 +344,17 @@ keeps direct, including ML-KEM and ML-DSA, retain ordinary-scheduler semantics;
 their directness and baseline reduction charges are pinned by scheduler-class
 tests so a future change is deliberate rather than an inference from perceived
 algorithm cost.
+
+Under the selected term-heap boundary, parked RSA generation and PBKDF2 own
+only typed byte results, while CA-store work owns typed X.509 results and DER
+snapshots. A single-use completion recipe constructs each result after the
+scheduler rejoins the exact destination process. CA loads reserve their cache
+transaction before worker admission and publish only after the result commits.
+The transaction reservation does not outrank another operation's successful
+cache mutation. Low-level failures retain OTP's bare `error` reason, and
+cancellation or worker death retains the existing `rust_panic` exception. The
+synchronous off-scheduler fallback keeps the default return and exception
+behavior.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental

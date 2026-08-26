@@ -7,45 +7,44 @@ use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Default)]
 struct CaCertsCacheState {
-    generation: u64,
+    reservations: u64,
     ders: Option<Arc<[Vec<u8>]>>,
 }
 
-/// The cache cannot issue another publication generation without wrapping.
+/// The cache cannot reserve another store transaction without wrapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CaCertsGenerationExhausted;
+pub struct CaCertsTransactionExhausted;
 
-/// One exact cache read or a move-only authority to fill the observed miss.
+/// One exact cache read or a move-only authority to store a successful fill.
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum CaCertsLookup {
     /// The cache already held one immutable DER snapshot.
     Cached(Arc<[Vec<u8>]>),
-    /// The cache was empty and this exact generation may fill it.
+    /// The cache was empty and this operation may store a successful fill.
     LazyFill(CaCertsLazyFillIntent),
 }
 
 /// Move-only authority to publish one successful lazy load.
 ///
-/// The exact cache and generation are captured on the caller before worker
-/// admission. A clear or any later publication intent makes this intent stale,
-/// so delayed worker completion cannot repopulate or replace newer state.
+/// The exact cache is captured on the caller before worker admission. The
+/// intent publishes only after its worker and destination process both commit.
+/// Merely reserving or failing a later operation cannot suppress this store.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CaCertsLazyFillIntent {
     cache: Arc<CaCertsCache>,
-    generation: u64,
 }
 
 /// Move-only authority to publish one explicit cache replacement.
 ///
-/// The exact cache and generation are captured on the caller before worker
-/// admission. A later load or clear wins even if this intent completes later.
+/// The exact cache is captured on the caller before worker admission. The
+/// intent publishes only after its worker and destination process both commit.
+/// Successful loads and clears linearize at their actual cache mutation.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CaCertsExplicitReplaceIntent {
     cache: Arc<CaCertsCache>,
-    generation: u64,
 }
 
 /// Raw CA certificate bytes cached for one VM.
@@ -68,14 +67,14 @@ impl CaCertsCache {
             .clone()
     }
 
-    /// Capture the current snapshot or reserve an exact lazy-fill generation.
+    /// Capture the current snapshot or reserve one lazy-fill transaction.
     ///
     /// Snapshot selection and miss reservation occur under one write lock, so
     /// the worker never has to rediscover an ambient VM or cache.
     #[doc(hidden)]
     pub fn snapshot_or_lazy_fill(
         self: &Arc<Self>,
-    ) -> Result<CaCertsLookup, CaCertsGenerationExhausted> {
+    ) -> Result<CaCertsLookup, CaCertsTransactionExhausted> {
         let mut state = self
             .state
             .write()
@@ -83,19 +82,18 @@ impl CaCertsCache {
         if let Some(ders) = state.ders.as_ref() {
             return Ok(CaCertsLookup::Cached(Arc::clone(ders)));
         }
-        let generation = reserve_generation(&mut state)?;
+        reserve_transaction(&mut state)?;
         Ok(CaCertsLookup::LazyFill(CaCertsLazyFillIntent {
             cache: Arc::clone(self),
-            generation,
         }))
     }
 
-    /// Reserve the exact generation for one explicit cache replacement.
+    /// Reserve one explicit cache-replacement transaction.
     #[doc(hidden)]
     pub fn explicit_replace(
         self: &Arc<Self>,
-    ) -> Result<CaCertsExplicitReplaceIntent, CaCertsGenerationExhausted> {
-        let generation = reserve_generation(
+    ) -> Result<CaCertsExplicitReplaceIntent, CaCertsTransactionExhausted> {
+        reserve_transaction(
             &mut self
                 .state
                 .write()
@@ -103,7 +101,6 @@ impl CaCertsCache {
         )?;
         Ok(CaCertsExplicitReplaceIntent {
             cache: Arc::clone(self),
-            generation,
         })
     }
 
@@ -112,94 +109,94 @@ impl CaCertsCache {
     ///
     /// # Errors
     ///
-    /// Returns [`CaCertsGenerationExhausted`] without changing the cache when
-    /// its non-wrapping generation space is exhausted.
-    pub fn replace(&self, ders: Vec<Vec<u8>>) -> Result<(), CaCertsGenerationExhausted> {
+    /// Returns [`CaCertsTransactionExhausted`] without changing the cache when
+    /// its non-wrapping reservation space is exhausted.
+    pub fn replace(&self, ders: Vec<Vec<u8>>) -> Result<(), CaCertsTransactionExhausted> {
         self.replace_prebuilt(ders.into())
     }
 
     /// Replace the cache with a snapshot whose allocation is already complete.
     ///
-    /// The generation advance and `Arc` swap occur under one lock. Exhaustion
-    /// preserves both the prior snapshot and the final representable
-    /// generation.
+    /// The reservation advance and `Arc` swap occur under one lock. Exhaustion
+    /// preserves both the prior snapshot and the final representable counter.
     ///
     /// # Errors
     ///
-    /// Returns [`CaCertsGenerationExhausted`] without changing the cache when
-    /// its non-wrapping generation space is exhausted.
-    pub fn replace_prebuilt(&self, ders: Arc<[Vec<u8>]>) -> Result<(), CaCertsGenerationExhausted> {
+    /// Returns [`CaCertsTransactionExhausted`] without changing the cache when
+    /// its non-wrapping reservation space is exhausted.
+    pub fn replace_prebuilt(
+        &self,
+        ders: Arc<[Vec<u8>]>,
+    ) -> Result<(), CaCertsTransactionExhausted> {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reserve_generation(&mut state)?;
+        reserve_transaction(&mut state)?;
         state.ders = Some(ders);
         Ok(())
     }
 
     /// Clear the cache, returning whether it held a certificate set.
     ///
-    /// An empty clear still advances the generation so an in-flight lazy fill
-    /// cannot repopulate the cache after the caller observed `false`.
+    /// An empty clear still consumes one reservation. A successful load that
+    /// stores later may repopulate the cache, matching OTP's ordering of the
+    /// actual `persistent_term:erase/1` and `persistent_term:put/2` calls.
     ///
     /// # Errors
     ///
-    /// Returns [`CaCertsGenerationExhausted`] without changing the cache when
-    /// its non-wrapping generation space is exhausted.
-    pub fn clear(&self) -> Result<bool, CaCertsGenerationExhausted> {
+    /// Returns [`CaCertsTransactionExhausted`] without changing the cache when
+    /// its non-wrapping reservation space is exhausted.
+    pub fn clear(&self) -> Result<bool, CaCertsTransactionExhausted> {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reserve_generation(&mut state)?;
+        reserve_transaction(&mut state)?;
         Ok(state.ders.take().is_some())
     }
 }
 
 impl CaCertsLazyFillIntent {
-    /// Publish a fully allocated DER snapshot if this generation is current.
+    /// Publish a fully allocated DER snapshot as one successful store.
     ///
-    /// This consumes the move-only intent. Publication only compares one
-    /// scalar and swaps one `Arc` while holding the cache lock.
+    /// This consumes the move-only intent. Publication swaps one `Arc` while
+    /// holding the cache lock. Reservation order does not arbitrate stores
+    /// because OTP only orders successful `persistent_term:put/2` calls; a
+    /// failed later load performs no store.
     #[doc(hidden)]
-    #[must_use]
-    pub fn publish(self, ders: Arc<[Vec<u8>]>) -> bool {
-        publish_if_current(&self.cache, self.generation, ders)
+    pub fn publish(self, ders: Arc<[Vec<u8>]>) {
+        publish(&self.cache, ders);
     }
 }
 
 impl CaCertsExplicitReplaceIntent {
-    /// Publish a fully allocated DER snapshot if this generation is current.
+    /// Publish a fully allocated DER snapshot as one successful store.
     ///
-    /// This consumes the move-only intent. Publication only compares one
-    /// scalar and swaps one `Arc` while holding the cache lock.
+    /// This consumes the move-only intent. Publication swaps one `Arc` while
+    /// holding the cache lock. Concurrent successful stores linearize in
+    /// publication order, matching OTP's `persistent_term:put/2` boundary.
     #[doc(hidden)]
-    #[must_use]
-    pub fn publish(self, ders: Arc<[Vec<u8>]>) -> bool {
-        publish_if_current(&self.cache, self.generation, ders)
+    pub fn publish(self, ders: Arc<[Vec<u8>]>) {
+        publish(&self.cache, ders);
     }
 }
 
-fn reserve_generation(state: &mut CaCertsCacheState) -> Result<u64, CaCertsGenerationExhausted> {
-    let generation = state
-        .generation
+fn reserve_transaction(state: &mut CaCertsCacheState) -> Result<(), CaCertsTransactionExhausted> {
+    let reservation = state
+        .reservations
         .checked_add(1)
-        .ok_or(CaCertsGenerationExhausted)?;
-    state.generation = generation;
-    Ok(generation)
+        .ok_or(CaCertsTransactionExhausted)?;
+    state.reservations = reservation;
+    Ok(())
 }
 
-fn publish_if_current(cache: &CaCertsCache, generation: u64, ders: Arc<[Vec<u8>]>) -> bool {
+fn publish(cache: &CaCertsCache, ders: Arc<[Vec<u8>]>) {
     let mut state = cache
         .state
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.generation != generation {
-        return false;
-    }
     state.ders = Some(ders);
-    true
 }
 
 #[cfg(test)]
@@ -236,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_intents_are_move_only_and_publish_prebuilt_identity() {
+    fn store_intents_are_move_only_and_publish_prebuilt_identity() {
         assert_not_impl!(CaCertsLazyFillIntent: Clone);
         assert_not_impl!(CaCertsExplicitReplaceIntent: Clone);
 
@@ -247,7 +244,7 @@ mod tests {
         let prepared: Arc<[Vec<u8>]> = Arc::from([vec![1, 2, 3]]);
         let identity = Arc::clone(&prepared);
 
-        assert!(fill.publish(prepared));
+        fill.publish(prepared);
         assert!(Arc::ptr_eq(
             &identity,
             &cache.snapshot().expect("published snapshot")
@@ -255,46 +252,81 @@ mod tests {
     }
 
     #[test]
-    fn later_load_and_clear_make_older_publications_stale() {
+    fn later_failed_reservation_does_not_suppress_earlier_success() {
         let cache = Arc::new(CaCertsCache::default());
-        let CaCertsLookup::LazyFill(fill) = cache.snapshot_or_lazy_fill().unwrap() else {
+        let first = cache.explicit_replace().unwrap();
+        let failed = cache.explicit_replace().unwrap();
+        drop(failed);
+
+        first.publish(Arc::from([vec![1]]));
+        assert_eq!(cache.snapshot().unwrap().as_ref(), [vec![1]]);
+    }
+
+    #[test]
+    fn later_cancelled_reservation_does_not_suppress_earlier_success() {
+        let cache = Arc::new(CaCertsCache::default());
+        let CaCertsLookup::LazyFill(first) = cache.snapshot_or_lazy_fill().unwrap() else {
             panic!("empty cache reserves a lazy fill")
         };
-        let replacement = cache.explicit_replace().unwrap();
-        let newer: Arc<[Vec<u8>]> = Arc::from([vec![4, 5, 6]]);
+        let cancelled = cache.explicit_replace().unwrap();
+        drop(cancelled);
 
-        assert!(!fill.publish(Arc::from([vec![1, 2, 3]])));
-        assert!(replacement.publish(Arc::clone(&newer)));
-        assert!(Arc::ptr_eq(
-            &newer,
-            &cache.snapshot().expect("newer replacement")
-        ));
+        first.publish(Arc::from([vec![2]]));
+        assert_eq!(cache.snapshot().unwrap().as_ref(), [vec![2]]);
+    }
 
-        let stale_replace = cache.explicit_replace().unwrap();
+    #[test]
+    fn clear_and_load_linearize_at_their_successful_store() {
+        let cache = Arc::new(CaCertsCache::default());
+        cache.replace(vec![vec![0]]).unwrap();
+        let load_after_clear = cache.explicit_replace().unwrap();
+
         assert!(cache.clear().unwrap());
-        assert!(!stale_replace.publish(Arc::from([vec![7, 8, 9]])));
+        load_after_clear.publish(Arc::from([vec![3]]));
+        assert_eq!(cache.snapshot().unwrap().as_ref(), [vec![3]]);
+
+        let load_before_clear = cache.explicit_replace().unwrap();
+        load_before_clear.publish(Arc::from([vec![4]]));
+        assert!(cache.clear().unwrap());
         assert!(cache.snapshot().is_none());
     }
 
     #[test]
-    fn final_generation_publishes_once_and_exhaustion_preserves_state() {
+    fn two_successes_linearize_in_publication_order() {
+        let cache = Arc::new(CaCertsCache::default());
+        let first = cache.explicit_replace().unwrap();
+        let second = cache.explicit_replace().unwrap();
+
+        second.publish(Arc::from([vec![2]]));
+        first.publish(Arc::from([vec![1]]));
+        assert_eq!(cache.snapshot().unwrap().as_ref(), [vec![1]]);
+
+        let third = cache.explicit_replace().unwrap();
+        let fourth = cache.explicit_replace().unwrap();
+        third.publish(Arc::from([vec![3]]));
+        fourth.publish(Arc::from([vec![4]]));
+        assert_eq!(cache.snapshot().unwrap().as_ref(), [vec![4]]);
+    }
+
+    #[test]
+    fn final_reservation_publishes_once_and_exhaustion_preserves_state() {
         let cache = Arc::new(CaCertsCache::default());
         {
             let mut state = cache.state.write().unwrap();
-            state.generation = u64::MAX - 1;
+            state.reservations = u64::MAX - 1;
         }
         let final_intent = cache.explicit_replace().unwrap();
         let final_snapshot: Arc<[Vec<u8>]> = Arc::from([vec![9]]);
-        assert!(final_intent.publish(Arc::clone(&final_snapshot)));
+        final_intent.publish(Arc::clone(&final_snapshot));
 
         assert_eq!(
             cache.explicit_replace().unwrap_err(),
-            CaCertsGenerationExhausted
+            CaCertsTransactionExhausted
         );
-        assert_eq!(cache.clear().unwrap_err(), CaCertsGenerationExhausted);
+        assert_eq!(cache.clear().unwrap_err(), CaCertsTransactionExhausted);
         assert_eq!(
             cache.replace(vec![vec![0]]).unwrap_err(),
-            CaCertsGenerationExhausted
+            CaCertsTransactionExhausted
         );
         assert!(Arc::ptr_eq(
             &final_snapshot,

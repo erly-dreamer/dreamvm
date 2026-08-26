@@ -90,6 +90,7 @@
 
 mod backend;
 mod cacerts;
+mod certificate_result;
 mod cipher;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
@@ -120,7 +121,7 @@ pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
 #[cfg(test)]
 mod selected_source_guards {
     #[test]
-    fn selected_crypto_recipes_retain_no_legacy_term_authority() {
+    fn selected_crypto_recipes_replace_legacy_trap_builders() {
         let rows = [
             (include_str!("pbkdf2.rs"), 1_usize, 1_usize),
             (include_str!("generate_key.rs"), 1, 1),
@@ -131,6 +132,29 @@ mod selected_source_guards {
                 resume_calls
             );
             assert_eq!(source.matches("trap_blocking_with(").count(), legacy_calls);
+            assert!(source.contains(
+                "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    {\n        dreamvm_resources::native_trap::trap_blocking_with("
+            ));
+            assert!(source.contains(
+                "#[cfg(feature = \"term-heap-kernel-migration\")]\n    {\n        dreamvm_resources::native_trap::trap_blocking_resume_with("
+            ));
+        }
+
+        let cacerts = include_str!("cacerts.rs");
+        assert_eq!(cacerts.matches("trap_blocking_resume_with(").count(), 2);
+        assert_eq!(cacerts.matches("trap_blocking_with(").count(), 2);
+        assert!(!cacerts.contains("OffHeapTerm"));
+        assert!(!cacerts.contains("Arena::current"));
+        assert!(!cacerts.contains("copy_into"));
+        assert!(cacerts.contains("snapshot_or_lazy_fill"));
+        assert!(cacerts.contains("explicit_replace"));
+
+        let certificate = include_str!("certificate_result.rs");
+        for rejected in ["PlainTerm", "Answer", "TermLike", "OffHeapTerm"] {
+            assert!(
+                !certificate.contains(rejected),
+                "certificate result must not contain generic or detached term carrier {rejected}"
+            );
         }
     }
 }

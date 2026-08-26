@@ -40,20 +40,30 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelToken;
 #[cfg(test)]
 use dreamvm_resources::async_bif;
-use dreamvm_resources::cacerts_cache::CaCertsGenerationExhausted;
-use dreamvm_term::{Arena, OffHeapTerm, Term};
+use dreamvm_resources::cacerts_cache::CaCertsTransactionExhausted;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::cacerts_cache::{
+    CaCertsExplicitReplaceIntent, CaCertsLazyFillIntent, CaCertsLookup,
+};
+use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
 use rustls_pemfile::{Item, read_one_from_slice};
 
-use crate::pki::{combined_cert_from_der, t_list};
+use crate::certificate_result::{CertificateResult, CombinedCertificateResult};
+use crate::pki::{combined_certificate_result_from_der, otp_certificate_result_from_der, t_list};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -88,6 +98,17 @@ const LINUX_PATHS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_error::Class;
+    use dreamvm_term::ReprView;
+
+    fn assert_system_limit(exception: Exception) {
+        assert_eq!(exception.class, Class::Error);
+        assert_eq!(exception.flags.reason_code_index(), 15);
+        assert!(matches!(
+            exception.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "system_limit"
+        ));
+    }
 
     #[test]
     fn linux_default_paths_match_otp_29() {
@@ -125,6 +146,115 @@ mod tests {
             "scheduler attribution must prevent synchronous CA filesystem work"
         );
     }
+
+    #[test]
+    fn transaction_exhaustion_prevents_load_and_lazy_get_success() {
+        let load_error = finish_load(Ok(LoadedCerts { certs: Vec::new() }), |_ders| {
+            Err(cache_exhausted(CaCertsTransactionExhausted))
+        })
+        .unwrap_err();
+        assert_system_limit(load_error);
+
+        let get_error = finish_get(
+            Ok(GetWork::Loaded(LoadedCerts { certs: Vec::new() })),
+            |_ders| Err(cache_exhausted(CaCertsTransactionExhausted)),
+        )
+        .unwrap_err();
+        assert_system_limit(get_error);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fixture_loaded_certificates() -> LoadedCerts {
+        let certs = certs_from_pem(
+            include_bytes!("../tests/fixtures/cacerts_bundle.pem"),
+            &CancelToken::never(),
+            true,
+        )
+        .expect("fixture PEM decodes");
+        LoadedCerts { certs }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_recipes_build_typed_certificate_and_failure_results() {
+        let get = CacertsGetResumeRecipe {
+            completion: SelectedGetCompletion {
+                result: Ok(GetWork::Loaded(fixture_loaded_certificates())),
+                publication: None,
+            },
+        };
+        let (terminal, returns, raises) = crate::trap_resume::probe_recipe(get);
+        assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Returned);
+        assert_eq!((returns, raises), (1, 0));
+
+        let get_error = CacertsGetResumeRecipe {
+            completion: SelectedGetCompletion {
+                result: Err(WorkerFailure::Load(LoadFailure::Enoent)),
+                publication: None,
+            },
+        };
+        let (terminal, returns, raises) = crate::trap_resume::probe_recipe(get_error);
+        assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Raised);
+        assert_eq!((returns, raises), (0, 1));
+
+        let load_error = CacertsLoadResumeRecipe {
+            completion: SelectedLoadCompletion {
+                result: Err(WorkerFailure::Load(LoadFailure::NoCaCertsFound)),
+                publication: None,
+            },
+        };
+        let (terminal, returns, raises) = crate::trap_resume::probe_recipe(load_error);
+        assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Returned);
+        assert_eq!((returns, raises), (1, 0));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn destination_rejection_does_not_publish_lazy_cache_fill() {
+        struct RejectDestination;
+
+        impl dreamvm_error::ResumeDestination for RejectDestination {
+            fn install_return_term(
+                &mut self,
+                _plan: dreamvm_term::PreparedTermBuildPlan,
+            ) -> Result<(), ResumeFailure> {
+                Err(ResumeFailure::new(
+                    dreamvm_error::ResumeFailureKind::Install,
+                    false,
+                ))
+            }
+
+            fn install_raise_term(
+                &mut self,
+                _class: Class,
+                _plan: dreamvm_term::PreparedTermBuildPlan,
+            ) -> Result<(), ResumeFailure> {
+                unreachable!("success recipe returns")
+            }
+
+            fn install_raise_owned_exception(
+                &mut self,
+                _exception: dreamvm_error::OwnedException,
+            ) -> Result<(), ResumeFailure> {
+                unreachable!("success recipe returns")
+            }
+        }
+
+        let cache = Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default());
+        let CaCertsLookup::LazyFill(publication) = cache.snapshot_or_lazy_fill().unwrap() else {
+            panic!("empty cache reserves lazy publication")
+        };
+        let recipe = CacertsGetResumeRecipe {
+            completion: SelectedGetCompletion {
+                result: Ok(GetWork::Loaded(fixture_loaded_certificates())),
+                publication: Some(publication),
+            },
+        };
+        let mut destination = RejectDestination;
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(Box::new(recipe).resume(&mut context).is_err());
+        assert!(cache.snapshot().is_none());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +276,22 @@ impl LoadFailure {
             Self::UnsupportedOs => Term::tuple(vec![atom("enotsup"), atom("os")]),
         }
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build<'build>(
+        self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Enoent => builder.atom(Atom::known("enoent")),
+            Self::NoCaCertsFound => builder.atom(Atom::known("no_cacerts_found")),
+            Self::UnsupportedOs => {
+                let enotsup = builder.atom(Atom::known("enotsup"))?;
+                let os = builder.atom(Atom::known("os"))?;
+                builder.tuple(&[enotsup, os])
+            }
+        }
+    }
 }
 
 enum WorkerFailure {
@@ -155,7 +301,7 @@ enum WorkerFailure {
 
 struct ValidatedCert {
     der: Vec<u8>,
-    record: Option<OffHeapTerm>,
+    certificate: Option<CertificateResult>,
 }
 
 struct LoadedCerts {
@@ -163,14 +309,21 @@ struct LoadedCerts {
 }
 
 impl LoadedCerts {
-    fn split(self) -> (Vec<Vec<u8>>, Vec<OffHeapTerm>) {
-        self.certs
-            .into_iter()
-            .fold((Vec::new(), Vec::new()), |(mut ders, mut records), cert| {
+    fn split(self) -> (Arc<[Vec<u8>]>, Vec<CombinedCertificateResult>) {
+        let (ders, records) = self.certs.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut ders, mut records), cert| {
+                if let Some(certificate) = cert.certificate {
+                    records.push(CombinedCertificateResult {
+                        der: cert.der.clone(),
+                        certificate,
+                    });
+                }
                 ders.push(cert.der);
-                records.extend(cert.record);
                 (ders, records)
-            })
+            },
+        );
+        (ders.into(), records)
     }
 }
 
@@ -281,10 +434,10 @@ fn cert_ders_from_pem(pem: &[u8], cancel: &CancelToken) -> Result<Vec<Vec<u8>>, 
 }
 
 fn validated_cert(der: Vec<u8>, keep_record: bool) -> Option<ValidatedCert> {
-    let record = combined_cert_from_der(&der)?;
+    let certificate = otp_certificate_result_from_der(&der)?;
     Some(ValidatedCert {
         der,
-        record: keep_record.then(|| OffHeapTerm::detach(&record)),
+        certificate: keep_record.then_some(certificate),
     })
 }
 
@@ -392,20 +545,52 @@ fn load_default(cancel: &CancelToken, keep_records: bool) -> WorkerResult<Loaded
 ///
 /// Raises an `error`-class exception carrying `{failed_load_cacerts, Reason}`
 /// when the platform trust store cannot be read, matching OTP. Raises
-/// `error:badarg` when the dirty-worker pool is unavailable.
+/// `error:badarg` when the dirty-worker pool is unavailable and
+/// `error:system_limit` when the cache transaction counter is exhausted.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_get", arity = 0, cost = 50)]
 pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
-    let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
-    let snapshot = cache.snapshot();
-    let work = move |cancel: CancelToken| match snapshot {
-        Some(ders) => decode_cached(&ders, &cancel).map(GetWork::Cached),
-        None => load_default(&cancel, true).map(GetWork::Loaded),
-    };
-    dreamvm_resources::native_trap::trap_blocking_with(
-        work,
-        move |result| finish_get(result, |ders| cache.replace(ders).map_err(cache_exhausted)),
-        rust_panic_dead,
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
+        let snapshot = cache.snapshot();
+        let work = move |cancel: CancelToken| match snapshot {
+            Some(ders) => decode_cached(&ders, &cancel).map(GetWork::Cached),
+            None => load_default(&cancel, true).map(GetWork::Loaded),
+        };
+        dreamvm_resources::native_trap::trap_blocking_with(
+            work,
+            move |result| {
+                finish_get(result, |ders| {
+                    cache.replace_prebuilt(ders).map_err(cache_exhausted)
+                })
+            },
+            rust_panic_dead,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
+        let request = match cache.snapshot_or_lazy_fill().map_err(cache_exhausted)? {
+            CaCertsLookup::Cached(ders) => SelectedGetRequest::Cached(ders),
+            CaCertsLookup::LazyFill(publication) => SelectedGetRequest::Lazy(publication),
+        };
+        dreamvm_resources::native_trap::trap_blocking_resume_with(
+            move |cancel| match request {
+                SelectedGetRequest::Cached(ders) => SelectedGetCompletion {
+                    result: decode_cached(&ders, &cancel).map(GetWork::Cached),
+                    publication: None,
+                },
+                SelectedGetRequest::Lazy(publication) => SelectedGetCompletion {
+                    result: load_default(&cancel, true).map(GetWork::Loaded),
+                    publication: Some(publication),
+                },
+            },
+            finish_selected_get,
+            |completion| Box::new(CacertsGetResumeRecipe { completion }),
+            || Box::new(CacertsGetResumeRecipe::worker_dead()),
+        )
+    }
 }
 
 /// `public_key:cacerts_load() -> ok | {error, Reason}`.
@@ -415,9 +600,10 @@ pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the dirty-worker pool is unavailable. A trust
-/// store that cannot be read is `{error, Reason}` in the return value, not an
-/// exception -- `cacerts_load` reports, where `cacerts_get` raises.
+/// Raises `error:badarg` when the dirty-worker pool is unavailable and
+/// `error:system_limit` when the cache transaction counter is exhausted. A
+/// trust store that cannot be read is `{error, Reason}` in the return value,
+/// not an exception. `cacerts_load` reports where `cacerts_get` raises.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 0, cost = 50)]
 pub fn bif_cacerts_load_0() -> Result<NativeOutcome, Exception> {
     schedule_load(|cancel| load_default(cancel, false))
@@ -431,9 +617,10 @@ pub fn bif_cacerts_load_0() -> Result<NativeOutcome, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the dirty-worker pool is unavailable. A trust
-/// store that cannot be read is `{error, Reason}` in the return value, not an
-/// exception -- `cacerts_load` reports, where `cacerts_get` raises.
+/// Raises `error:badarg` when the dirty-worker pool is unavailable and
+/// `error:system_limit` when the cache transaction counter is exhausted. A
+/// trust store that cannot be read is `{error, Reason}` in the return value,
+/// not an exception. `cacerts_load` reports where `cacerts_get` raises.
 /// A `Path` that is neither a charlist nor a binary is `{error, Reason}` on the
 /// same footing.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 1, cost = 50)]
@@ -460,8 +647,8 @@ pub fn bif_cacerts_load_1(path_term: Term) -> Result<NativeOutcome, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the dirty-worker pool is unavailable. An absent
-/// cache is `false` in the return value, not an error.
+/// Raises `error:system_limit` when the cache transaction counter is
+/// exhausted. An absent cache is `false` in the return value, not an error.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_clear", arity = 0, cost = 5)]
 pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
     let had = dreamvm_resources::vm_settings::current_or_standalone_cacerts()
@@ -475,25 +662,221 @@ pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 enum GetWork {
-    Cached(Vec<OffHeapTerm>),
+    Cached(Vec<CombinedCertificateResult>),
     Loaded(LoadedCerts),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedGetRequest {
+    Cached(Arc<[Vec<u8>]>),
+    Lazy(CaCertsLazyFillIntent),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedGetCompletion {
+    result: WorkerResult<GetWork>,
+    publication: Option<CaCertsLazyFillIntent>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedLoadCompletion {
+    result: WorkerResult<LoadedCerts>,
+    publication: Option<CaCertsExplicitReplaceIntent>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CacertsGetResumeRecipe {
+    completion: SelectedGetCompletion,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CacertsGetResumeRecipe {
+    fn worker_dead() -> Self {
+        Self {
+            completion: SelectedGetCompletion {
+                result: Err(WorkerFailure::Cancelled),
+                publication: None,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for CacertsGetResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { completion } = *self;
+        let SelectedGetCompletion {
+            result,
+            publication,
+        } = completion;
+        match result {
+            Ok(GetWork::Cached(records)) => return_certificate_records(context, records),
+            Ok(GetWork::Loaded(loaded)) => {
+                let (ders, records) = loaded.split();
+                let disposition = return_certificate_records(context, records)?;
+                if let Some(publication) = publication {
+                    publication.publish(ders);
+                }
+                Ok(disposition)
+            }
+            Err(WorkerFailure::Load(reason)) => {
+                context.raise_term(Class::Error, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let failed = builder.atom(Atom::known("failed_load_cacerts"))?;
+                    let reason = reason.build(builder)?;
+                    let tuple = builder.tuple(&[failed, reason])?;
+                    builder.select_result(tuple)
+                })
+            }
+            Err(WorkerFailure::Cancelled) => {
+                crate::trap_resume::raise_atom(context, Atom::known("rust_panic"))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CacertsLoadResumeRecipe {
+    completion: SelectedLoadCompletion,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CacertsLoadResumeRecipe {
+    fn worker_dead() -> Self {
+        Self {
+            completion: SelectedLoadCompletion {
+                result: Err(WorkerFailure::Cancelled),
+                publication: None,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for CacertsLoadResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { completion } = *self;
+        let SelectedLoadCompletion {
+            result,
+            publication,
+        } = completion;
+        match result {
+            Ok(loaded) => {
+                let (ders, _records) = loaded.split();
+                let disposition = context.return_term(|builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let ok = builder.atom(Atom::known("ok"))?;
+                    builder.select_result(ok)
+                })?;
+                if let Some(publication) = publication {
+                    publication.publish(ders);
+                }
+                Ok(disposition)
+            }
+            Err(WorkerFailure::Load(reason)) => context.return_term(move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let error = builder.atom(Atom::known("error"))?;
+                let reason = reason.build(builder)?;
+                let tuple = builder.tuple(&[error, reason])?;
+                builder.select_result(tuple)
+            }),
+            Err(WorkerFailure::Cancelled) => {
+                crate::trap_resume::raise_atom(context, Atom::known("rust_panic"))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn return_certificate_records(
+    context: &mut ResumeContext<'_>,
+    records: Vec<CombinedCertificateResult>,
+) -> Result<ResumeDisposition, ResumeFailure> {
+    context.return_term(move |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let mut built = Vec::new();
+        built
+            .try_reserve_exact(records.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for record in records {
+            built.push(record.build(builder)?);
+        }
+        let list = crate::trap_resume::binary_list(builder, &built)?;
+        builder.select_result(list)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn finish_selected_get(completion: SelectedGetCompletion) -> Result<Term, Exception> {
+    let SelectedGetCompletion {
+        result,
+        publication,
+    } = completion;
+    finish_get(result, move |ders| {
+        if let Some(publication) = publication {
+            publication.publish(ders);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn finish_selected_load(completion: SelectedLoadCompletion) -> Result<Term, Exception> {
+    let SelectedLoadCompletion {
+        result,
+        publication,
+    } = completion;
+    finish_load(result, move |ders| {
+        if let Some(publication) = publication {
+            publication.publish(ders);
+        }
+        Ok(())
+    })
 }
 
 fn schedule_load<Op>(op: Op) -> Result<NativeOutcome, Exception>
 where
     Op: FnOnce(&CancelToken) -> WorkerResult<LoadedCerts> + Send + 'static,
 {
-    let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
-    dreamvm_resources::native_trap::trap_blocking_with(
-        move |cancel| op(&cancel),
-        move |result| finish_load(result, |ders| cache.replace(ders).map_err(cache_exhausted)),
-        rust_panic_dead,
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
+        dreamvm_resources::native_trap::trap_blocking_with(
+            move |cancel| op(&cancel),
+            move |result| {
+                finish_load(result, |ders| {
+                    cache.replace_prebuilt(ders).map_err(cache_exhausted)
+                })
+            },
+            rust_panic_dead,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
+        let publication = cache.explicit_replace().map_err(cache_exhausted)?;
+        dreamvm_resources::native_trap::trap_blocking_resume_with(
+            move |cancel| SelectedLoadCompletion {
+                result: op(&cancel),
+                publication: Some(publication),
+            },
+            finish_selected_load,
+            |completion| Box::new(CacertsLoadResumeRecipe { completion }),
+            || Box::new(CacertsLoadResumeRecipe::worker_dead()),
+        )
+    }
 }
 
 fn finish_load(
     result: WorkerResult<LoadedCerts>,
-    replace: impl FnOnce(Vec<Vec<u8>>) -> Result<(), Exception>,
+    replace: impl FnOnce(Arc<[Vec<u8>]>) -> Result<(), Exception>,
 ) -> Result<Term, Exception> {
     match result {
         Ok(loaded) => {
@@ -508,7 +891,7 @@ fn finish_load(
 
 fn finish_get(
     result: WorkerResult<GetWork>,
-    replace: impl FnOnce(Vec<Vec<u8>>) -> Result<(), Exception>,
+    replace: impl FnOnce(Arc<[Vec<u8>]>) -> Result<(), Exception>,
 ) -> Result<Term, Exception> {
     match result {
         Ok(GetWork::Cached(records)) => Ok(records_to_cert_list(records)),
@@ -526,30 +909,27 @@ fn finish_get(
     }
 }
 
-fn decode_cached(ders: &[Vec<u8>], cancel: &CancelToken) -> WorkerResult<Vec<OffHeapTerm>> {
+fn decode_cached(
+    ders: &[Vec<u8>],
+    cancel: &CancelToken,
+) -> WorkerResult<Vec<CombinedCertificateResult>> {
     let mut records = Vec::with_capacity(ders.len());
     for der in ders {
         if cancel.is_cancelled() {
             return Err(WorkerFailure::Cancelled);
         }
-        if let Some(record) = combined_cert_from_der(der) {
-            records.push(OffHeapTerm::detach(&record));
+        if let Some(record) = combined_certificate_result_from_der(der) {
+            records.push(record);
         }
     }
     Ok(records)
 }
 
-/// Copy detached worker output into the resumed process's current arena.
-fn records_to_cert_list(records: Vec<OffHeapTerm>) -> Term {
-    let mut arena = Arena::current();
-    let records = records
-        .into_iter()
-        .map(|record| record.as_term().copy_into(&mut arena))
-        .collect();
-    t_list(records)
+fn records_to_cert_list(records: Vec<CombinedCertificateResult>) -> Term {
+    t_list(records.into_iter().map(|record| record.to_term()).collect())
 }
 
-fn cache_exhausted(_error: CaCertsGenerationExhausted) -> Exception {
+fn cache_exhausted(_error: CaCertsTransactionExhausted) -> Exception {
     Exception::system_limit_no_interner()
 }
 

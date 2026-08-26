@@ -74,6 +74,14 @@ use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
+use crate::certificate_result::{
+    AccessDescription, AlgorithmIdentifierResult, AlgorithmParameters, Asn1StringKind,
+    AttributeTypeAndValueResult, AttributeValue, CertificateExtensionResult,
+    CertificateExtensionValue, CertificateProfile, CertificatePublicKey, CertificateResult,
+    CertificateValidity, CertificateVersion, CombinedCertificateResult, DistinguishedName,
+    GeneralName, KeyUsageFlag, Oid, PolicyInformation, PolicyQualifier, PublicKeyAlgorithmResult,
+    PublicKeyParameters, SubjectPublicKeyInfoResult, TbsCertificateResult, TimeKind, TimeValue,
+};
 use crate::hash::{atom_badarg, atom_notsup};
 
 // ---------------------------------------------------------------------------
@@ -214,20 +222,17 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     Ok(t_list(entries))
 }
 
-/// Build a single OTP `combined_cert()` record (`{cert, Der, OtpCert}`) from one
-/// certificate DER. `OtpCert` uses the deep `pkix_decode_cert(Der, otp)` shape;
-/// `None` means that decode failed, in which case OTP drops the certificate.
-///
-/// Used by the cacerts cache, which stores raw DERs and rebuilds the record
-/// list per `cacerts_get/0` call. See `combined_certs_from_pem` for the bundle
-/// form and the OTP citation.
-pub(crate) fn combined_cert_from_der(der: &[u8]) -> Option<Term> {
-    let otp = decode_cert_deep(der).ok()?;
-    Some(Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"cert").expect("ascii")),
-        Term::binary(der.to_vec()),
-        otp,
-    ]))
+pub(crate) fn combined_certificate_result_from_der(
+    der: &[u8],
+) -> Option<CombinedCertificateResult> {
+    Some(CombinedCertificateResult {
+        der: der.to_vec(),
+        certificate: otp_certificate_result_from_der(der)?,
+    })
+}
+
+pub(crate) fn otp_certificate_result_from_der(der: &[u8]) -> Option<CertificateResult> {
+    decode_certificate_result(der, CertificateProfile::OtpDeep).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2518,30 +2523,6 @@ fn decode_policy_qualifiers(body: &[u8]) -> Option<Term> {
     Some(t_list(items))
 }
 
-/// The deep SPKI term OTP's `pkix_decode_cert(_, otp)` produces:
-/// `{'OTPSubjectPublicKeyInfo', {'PublicKeyAlgorithm', Oid, Params}, KeyRecord}`
-/// where `KeyRecord` is `{'RSAPublicKey', N, E}` or `{'ECPoint', <<Point>>}`.
-/// `spki_der` is the full `SubjectPublicKeyInfo` SEQUENCE DER.
-///
-/// Returns `None` for a key algorithm the decoder does not model (DSA / ML-DSA /
-/// ...); the caller then keeps the bare `'SubjectPublicKeyInfo'` record.
-fn otp_spki_deep_term(spki_der: &[u8]) -> Option<Term> {
-    let (_, spki) = SubjectPublicKeyInfo::from_der(spki_der).ok()?;
-    let alg_oid = oid_term(&spki.algorithm.algorithm);
-    let params = spki_alg_params(&spki);
-    let alg = record("PublicKeyAlgorithm", vec![alg_oid, params]);
-    let key_data = spki.subject_public_key.data.as_ref();
-    let key = match spki.parsed().ok()? {
-        PublicKey::RSA(_) => decode_rsa_pub_key(key_data).ok()?,
-        PublicKey::EC(ec_point) => Term::tuple(vec![
-            Term::atom(Atom::from_utf8(b"ECPoint").expect("ascii")),
-            Term::binary(ec_point.data().to_vec()),
-        ]),
-        _ => return None,
-    };
-    Some(record("OTPSubjectPublicKeyInfo", vec![alg, key]))
-}
-
 /// `der_decode('EcpkParameters', Der)` -> the `ECParameters` CHOICE.
 ///
 /// `ECParameters` (the `EC PARAMETERS` PEM body) is a CHOICE; for a named curve
@@ -2605,6 +2586,409 @@ fn decode_dh_parameter(der: &[u8]) -> Result<Term, Exception> {
     Ok(record("DHParameter", vec![prime, base, pvl]))
 }
 
+// ---------------------------------------------------------------------------
+// Typed X.509 certificate result walker
+// ---------------------------------------------------------------------------
+
+fn oid_result(bytes: &[u8]) -> Oid {
+    let mut arcs = Vec::new();
+    if bytes.is_empty() {
+        return Oid(arcs);
+    }
+    arcs.push(i64::from(bytes[0] / 40));
+    arcs.push(i64::from(bytes[0] % 40));
+    let mut position = 1;
+    while position < bytes.len() {
+        let mut value = 0_u64;
+        loop {
+            let byte = bytes[position];
+            position += 1;
+            value = (value << 7) | u64::from(byte & 0x7f);
+            if byte & 0x80 == 0 || position >= bytes.len() {
+                break;
+            }
+        }
+        arcs.push(value as i64);
+    }
+    Oid(arcs)
+}
+
+fn signed_integer_result(content: &[u8]) -> num_bigint::BigInt {
+    if content.is_empty() {
+        return num_bigint::BigInt::from(0);
+    }
+    if content[0] & 0x80 == 0 {
+        return num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, content);
+    }
+    let magnitude = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, content);
+    magnitude - (num_bigint::BigInt::from(1) << (8 * content.len()))
+}
+
+fn algorithm_identifier_result(
+    sequence_content: &[u8],
+) -> Result<AlgorithmIdentifierResult, DerErr> {
+    let oid_bytes = der_oid_bytes(sequence_content)?;
+    let oid_consumed = der_tlv(sequence_content)?.total;
+    let rest = &sequence_content[oid_consumed..];
+    Ok(AlgorithmIdentifierResult {
+        oid: oid_result(oid_bytes),
+        parameters: if rest.is_empty() {
+            AlgorithmParameters::Absent
+        } else {
+            AlgorithmParameters::OpenType(rest.to_vec())
+        },
+    })
+}
+
+fn attribute_value_result(oid_content: &[u8], value: &DerTlv<'_>) -> AttributeValue {
+    if atav_oid_is_bare_string(oid_content) {
+        return AttributeValue::BareCharlist(value.content.to_vec());
+    }
+    match value.tag {
+        0x0c => AttributeValue::Utf8Binary(value.content.to_vec()),
+        0x13 => AttributeValue::NamedCharlist(Asn1StringKind::Printable, value.content.to_vec()),
+        0x14 => AttributeValue::NamedCharlist(Asn1StringKind::Teletex, value.content.to_vec()),
+        0x16 => AttributeValue::NamedCharlist(Asn1StringKind::Ia5, value.content.to_vec()),
+        0x1e => AttributeValue::NamedCharlist(Asn1StringKind::Bmp, value.content.to_vec()),
+        0x12 => AttributeValue::NamedCharlist(Asn1StringKind::Numeric, value.content.to_vec()),
+        0x1b => AttributeValue::NamedCharlist(Asn1StringKind::General, value.content.to_vec()),
+        0x15 => AttributeValue::NamedCharlist(Asn1StringKind::Videotex, value.content.to_vec()),
+        0x1c => AttributeValue::NamedCharlist(Asn1StringKind::Universal, value.content.to_vec()),
+        _ => AttributeValue::RawBinary(value.content.to_vec()),
+    }
+}
+
+fn distinguished_name_result(sequence_body: &[u8]) -> Result<DistinguishedName, DerErr> {
+    let mut rdns = Vec::new();
+    let mut position = 0;
+    while position < sequence_body.len() {
+        let set = der_tlv(&sequence_body[position..])?;
+        position += set.total;
+        let mut atavs = Vec::new();
+        let mut set_position = 0;
+        while set_position < set.content.len() {
+            let atav = der_tlv(&set.content[set_position..])?;
+            set_position += atav.total;
+            let oid_bytes = der_oid_bytes(atav.content)?;
+            let oid_consumed = der_tlv(atav.content)?.total;
+            let value = der_tlv(&atav.content[oid_consumed..])?;
+            atavs.push(AttributeTypeAndValueResult {
+                oid: oid_result(oid_bytes),
+                value: attribute_value_result(oid_bytes, &value),
+            });
+        }
+        rdns.push(atavs);
+    }
+    Ok(DistinguishedName { rdns })
+}
+
+fn time_value_result(value: &DerTlv<'_>) -> TimeValue {
+    TimeValue {
+        kind: if value.tag == 0x18 {
+            TimeKind::General
+        } else {
+            TimeKind::Utc
+        },
+        bytes: value.content.to_vec(),
+    }
+}
+
+fn key_usage_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    const FLAGS: [KeyUsageFlag; 9] = [
+        KeyUsageFlag::DigitalSignature,
+        KeyUsageFlag::NonRepudiation,
+        KeyUsageFlag::KeyEncipherment,
+        KeyUsageFlag::DataEncipherment,
+        KeyUsageFlag::KeyAgreement,
+        KeyUsageFlag::KeyCertSign,
+        KeyUsageFlag::CrlSign,
+        KeyUsageFlag::EncipherOnly,
+        KeyUsageFlag::DecipherOnly,
+    ];
+    let value = der_tlv(raw).ok()?;
+    if value.tag != 0x03 || value.content.is_empty() {
+        return None;
+    }
+    let mut flags = Vec::new();
+    for (byte_index, byte) in value.content[1..].iter().copied().enumerate() {
+        for bit in 0..8_u32 {
+            let index = byte_index * 8 + bit as usize;
+            if index >= FLAGS.len() {
+                break;
+            }
+            if (byte >> (7 - bit)) & 1 == 1 {
+                flags.push(FLAGS[index]);
+            }
+        }
+    }
+    Some(CertificateExtensionValue::KeyUsage(flags))
+}
+
+fn basic_constraints_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let body = der_seq(raw).ok()?;
+    let mut ca = false;
+    let mut path_len = None;
+    let mut position = 0;
+    while position < body.len() {
+        let value = der_tlv(&body[position..]).ok()?;
+        match value.tag {
+            0x01 => ca = value.content.first().copied().unwrap_or(0) != 0,
+            0x02 => path_len = Some(signed_integer_result(value.content)),
+            _ => {}
+        }
+        position += value.total;
+    }
+    Some(CertificateExtensionValue::BasicConstraints { ca, path_len })
+}
+
+fn extended_key_usage_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let body = der_seq(raw).ok()?;
+    let mut oids = Vec::new();
+    let mut position = 0;
+    while position < body.len() {
+        let value = der_tlv(&body[position..]).ok()?;
+        if value.tag != 0x06 {
+            return None;
+        }
+        oids.push(oid_result(value.content));
+        position += value.total;
+    }
+    Some(CertificateExtensionValue::ExtendedKeyUsage(oids))
+}
+
+fn general_name_result(value: &DerTlv<'_>) -> Option<GeneralName> {
+    match value.tag {
+        0x81 => Some(GeneralName::Rfc822(value.content.to_vec())),
+        0x82 => Some(GeneralName::Dns(value.content.to_vec())),
+        0x86 => Some(GeneralName::Uri(value.content.to_vec())),
+        0x87 => Some(GeneralName::Ip(value.content.to_vec())),
+        0x88 => Some(GeneralName::RegisteredId(oid_result(value.content))),
+        0xa4 => {
+            let inner = der_tlv(value.content).ok()?;
+            (inner.tag == 0x30)
+                .then(|| distinguished_name_result(inner.content).ok())
+                .flatten()
+                .map(GeneralName::DirectoryName)
+        }
+        _ => None,
+    }
+}
+
+fn general_names_result(body: &[u8]) -> Option<Vec<GeneralName>> {
+    let mut names = Vec::new();
+    let mut position = 0;
+    while position < body.len() {
+        let value = der_tlv(&body[position..]).ok()?;
+        position += value.total;
+        names.push(general_name_result(&value)?);
+    }
+    Some(names)
+}
+
+fn subject_alt_name_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    Some(CertificateExtensionValue::SubjectAltName(
+        general_names_result(der_seq(raw).ok()?)?,
+    ))
+}
+
+fn subject_key_identifier_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let (bytes, _) = der_oct_str(raw).ok()?;
+    Some(CertificateExtensionValue::SubjectKeyIdentifier(
+        bytes.to_vec(),
+    ))
+}
+
+fn authority_key_identifier_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let body = der_seq(raw).ok()?;
+    let mut key_identifier = None;
+    let mut issuer = None;
+    let mut serial = None;
+    let mut position = 0;
+    while position < body.len() {
+        let value = der_tlv(&body[position..]).ok()?;
+        position += value.total;
+        match value.tag {
+            0x80 => key_identifier = Some(value.content.to_vec()),
+            0xa1 => issuer = Some(general_names_result(value.content)?),
+            0x82 => serial = Some(signed_integer_result(value.content)),
+            _ => {}
+        }
+    }
+    Some(CertificateExtensionValue::AuthorityKeyIdentifier {
+        key_identifier,
+        issuer,
+        serial,
+    })
+}
+
+fn policy_qualifiers_result(body: &[u8]) -> Option<Vec<PolicyQualifier>> {
+    const CPS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x02, 0x01];
+    let mut qualifiers = Vec::new();
+    let mut position = 0;
+    while position < body.len() {
+        let qualifier = der_tlv(&body[position..]).ok()?;
+        position += qualifier.total;
+        if qualifier.tag != 0x30 {
+            return None;
+        }
+        let oid = der_oid_bytes(qualifier.content).ok()?;
+        let after_oid = der_tlv(qualifier.content).ok()?.total;
+        let value = der_tlv(&qualifier.content[after_oid..]).ok()?;
+        if oid != CPS || value.tag != 0x16 {
+            return None;
+        }
+        qualifiers.push(PolicyQualifier {
+            oid: oid_result(oid),
+            uri: value.content.to_vec(),
+        });
+    }
+    Some(qualifiers)
+}
+
+fn certificate_policies_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let body = der_seq(raw).ok()?;
+    let mut policies = Vec::new();
+    let mut position = 0;
+    while position < body.len() {
+        let policy = der_tlv(&body[position..]).ok()?;
+        position += policy.total;
+        if policy.tag != 0x30 {
+            return None;
+        }
+        let oid = der_oid_bytes(policy.content).ok()?;
+        let after_oid = der_tlv(policy.content).ok()?.total;
+        let qualifiers = if after_oid < policy.content.len() {
+            let sequence = der_tlv(&policy.content[after_oid..]).ok()?;
+            if sequence.tag != 0x30 {
+                return None;
+            }
+            Some(policy_qualifiers_result(sequence.content)?)
+        } else {
+            None
+        };
+        policies.push(PolicyInformation {
+            oid: oid_result(oid),
+            qualifiers,
+        });
+    }
+    Some(CertificateExtensionValue::CertificatePolicies(policies))
+}
+
+fn authority_info_access_result(raw: &[u8]) -> Option<CertificateExtensionValue> {
+    let body = der_seq(raw).ok()?;
+    let mut descriptions = Vec::new();
+    let mut position = 0;
+    while position < body.len() {
+        let description = der_tlv(&body[position..]).ok()?;
+        position += description.total;
+        if description.tag != 0x30 {
+            return None;
+        }
+        let method = der_oid_bytes(description.content).ok()?;
+        let after_method = der_tlv(description.content).ok()?.total;
+        let location = der_tlv(&description.content[after_method..]).ok()?;
+        descriptions.push(AccessDescription {
+            method: oid_result(method),
+            location: general_name_result(&location)?,
+        });
+    }
+    Some(CertificateExtensionValue::AuthorityInfoAccess(descriptions))
+}
+
+fn deep_extension_result(oid: &[u8], raw: &[u8]) -> Option<CertificateExtensionValue> {
+    match oid {
+        [0x55, 0x1d, 0x0f] => key_usage_result(raw),
+        [0x55, 0x1d, 0x13] => basic_constraints_result(raw),
+        [0x55, 0x1d, 0x25] => extended_key_usage_result(raw),
+        [0x55, 0x1d, 0x11] => subject_alt_name_result(raw),
+        [0x55, 0x1d, 0x0e] => subject_key_identifier_result(raw),
+        [0x55, 0x1d, 0x23] => authority_key_identifier_result(raw),
+        [0x55, 0x1d, 0x20] => certificate_policies_result(raw),
+        [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01] => authority_info_access_result(raw),
+        _ => None,
+    }
+}
+
+fn certificate_extensions_result(
+    sequence_body: &[u8],
+    deep: bool,
+) -> Result<Vec<CertificateExtensionResult>, DerErr> {
+    let mut extensions = Vec::new();
+    let mut position = 0;
+    while position < sequence_body.len() {
+        let extension = der_tlv(&sequence_body[position..])?;
+        position += extension.total;
+        let oid = der_oid_bytes(extension.content)?;
+        let oid_end = der_tlv(extension.content)?.total;
+        let next = der_tlv(&extension.content[oid_end..])?;
+        let (critical, value_start) = if next.tag == 0x01 {
+            (
+                next.content.first().copied().unwrap_or(0) != 0,
+                oid_end + next.total,
+            )
+        } else {
+            (false, oid_end)
+        };
+        let (raw, _) = der_oct_str(&extension.content[value_start..])?;
+        let value = if deep {
+            deep_extension_result(oid, raw)
+                .unwrap_or_else(|| CertificateExtensionValue::Raw(raw.to_vec()))
+        } else {
+            CertificateExtensionValue::Raw(raw.to_vec())
+        };
+        extensions.push(CertificateExtensionResult {
+            oid: oid_result(oid),
+            critical,
+            value,
+        });
+    }
+    Ok(extensions)
+}
+
+fn public_key_parameters_result(spki: &SubjectPublicKeyInfo<'_>) -> PublicKeyParameters {
+    let Some(parameters) = &spki.algorithm.parameters else {
+        return PublicKeyParameters::Absent;
+    };
+    if parameters.tag().0 == 0x05 {
+        return PublicKeyParameters::Null;
+    }
+    if parameters.tag().0 == 0x06
+        && let Ok(oid) = parameters.as_oid()
+    {
+        return PublicKeyParameters::NamedCurve(oid_result(oid.as_bytes()));
+    }
+    PublicKeyParameters::Absent
+}
+
+fn deep_subject_public_key_result(spki_der: &[u8]) -> Option<SubjectPublicKeyInfoResult> {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+
+    let (_, spki) = SubjectPublicKeyInfo::from_der(spki_der).ok()?;
+    let algorithm = PublicKeyAlgorithmResult {
+        oid: oid_result(spki.algorithm.algorithm.as_bytes()),
+        parameters: public_key_parameters_result(&spki),
+    };
+    let key_data = spki.subject_public_key.data.as_ref();
+    let key = match spki.parsed().ok()? {
+        PublicKey::RSA(_) => {
+            let key = rsa::RsaPublicKey::from_pkcs1_der(key_data).ok()?;
+            CertificatePublicKey::Rsa {
+                modulus: num_bigint::BigInt::from_biguint(
+                    num_bigint::Sign::Plus,
+                    BigUint::from_bytes_be(&key.n().to_bytes_be()),
+                ),
+                public_exponent: num_bigint::BigInt::from_biguint(
+                    num_bigint::Sign::Plus,
+                    BigUint::from_bytes_be(&key.e().to_bytes_be()),
+                ),
+            }
+        }
+        PublicKey::EC(point) => CertificatePublicKey::EcPoint(point.data().to_vec()),
+        _ => return None,
+    };
+    Some(SubjectPublicKeyInfoResult::Deep { algorithm, key })
+}
+
 /// The record-tag set that distinguishes OTP's `der_decode('Certificate', _)`
 /// (plain) shape from its `der_decode('OTPCertificate', _)` shape.
 ///
@@ -2614,23 +2998,14 @@ fn decode_dh_parameter(der: &[u8]) -> Result<Term, Exception> {
 /// records, the time strings, the open-type params) is the same.
 struct CertTags {
     cert: &'static str,
-    tbs: &'static str,
-    tbs_sig: &'static str,
-    sig_alg: &'static str,
 }
 
 const PLAIN_CERT_TAGS: CertTags = CertTags {
     cert: "Certificate",
-    tbs: "TBSCertificate",
-    tbs_sig: "TBSCertificate_signature",
-    sig_alg: "Certificate_algorithmIdentifier",
 };
 
 const OTP_CERT_TAGS: CertTags = CertTags {
     cert: "OTPCertificate",
-    tbs: "OTPTBSCertificate",
-    tbs_sig: "OTPTBSCertificate_signature",
-    sig_alg: "OTPCertificate_signatureAlgorithm",
 };
 
 /// How deeply to decode a certificate.
@@ -2737,8 +3112,22 @@ fn decode_cert_with_tags(
     tags: &CertTags,
     depth: DecodeDepth,
 ) -> Result<Term, Exception> {
+    let profile = if depth == DecodeDepth::Deep {
+        CertificateProfile::OtpDeep
+    } else if tags.cert == PLAIN_CERT_TAGS.cert {
+        CertificateProfile::Plain
+    } else {
+        CertificateProfile::OtpBare
+    };
+    Ok(decode_certificate_result(der, profile)?.to_term())
+}
+
+fn decode_certificate_result(
+    der: &[u8],
+    profile: CertificateProfile,
+) -> Result<CertificateResult, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let deep = depth == DecodeDepth::Deep;
+    let deep = profile == CertificateProfile::OtpDeep;
 
     let cert_body = der_seq(der).map_err(|_| bad())?;
 
@@ -2753,19 +3142,18 @@ fn decode_cert_with_tags(
 
     // [0] version OPTIONAL DEFAULT v1
     let first = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
-    let version_term = if first.tag == 0xa0 {
+    let version = if first.tag == 0xa0 {
         pos += first.total;
         let (v, _) = der_int(first.content).map_err(|_| bad())?;
-        let name = match v {
-            0 => "v1",
-            1 => "v2",
-            2 => "v3",
-            _ => "v3",
-        };
-        Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii"))
+        match v {
+            0 => CertificateVersion::V1,
+            1 => CertificateVersion::V2,
+            2 => CertificateVersion::V3,
+            _ => CertificateVersion::V3,
+        }
     } else {
         // Absent => DEFAULT v1.
-        Term::atom(Atom::from_utf8(b"v1").expect("ascii"))
+        CertificateVersion::V1
     };
 
     // serialNumber INTEGER (may exceed i64; decode as bignum-safe integer).
@@ -2774,40 +3162,35 @@ fn decode_cert_with_tags(
         return Err(bad());
     }
     pos += serial_tlv.total;
-    let serial = signed_int_term(serial_tlv.content);
+    let serial = signed_integer_result(serial_tlv.content);
 
     // signature AlgorithmIdentifier. The deep `pkix_decode_cert(_, otp)`
     // transform renders BOTH the tbs `signature` and the outer
     // `signatureAlgorithm` as `'SignatureAlgorithm'` (OTP `dec_transform`);
     // the bare `der_decode` keeps the distinct generated tags.
-    let tbs_sig_tag = if deep {
-        "SignatureAlgorithm"
-    } else {
-        tags.tbs_sig
-    };
     let sig_alg_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += sig_alg_tlv.total;
-    let tbs_sig = alg_id_term(tbs_sig_tag, sig_alg_tlv.content).map_err(|_| bad())?;
+    let tbs_signature = algorithm_identifier_result(sig_alg_tlv.content).map_err(|_| bad())?;
 
     // issuer Name
     let issuer_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += issuer_tlv.total;
-    let issuer = name_term(issuer_tlv.content).map_err(|_| bad())?;
+    let issuer = distinguished_name_result(issuer_tlv.content).map_err(|_| bad())?;
 
     // validity SEQUENCE { notBefore Time, notAfter Time }
     let validity_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += validity_tlv.total;
     let nb = der_tlv(validity_tlv.content).map_err(|_| bad())?;
     let na = der_tlv(&validity_tlv.content[nb.total..]).map_err(|_| bad())?;
-    let validity = record(
-        "Validity",
-        vec![time_choice_term(&nb), time_choice_term(&na)],
-    );
+    let validity = CertificateValidity {
+        not_before: time_value_result(&nb),
+        not_after: time_value_result(&na),
+    };
 
     // subject Name
     let subject_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += subject_tlv.total;
-    let subject = name_term(subject_tlv.content).map_err(|_| bad())?;
+    let subject = distinguished_name_result(subject_tlv.content).map_err(|_| bad())?;
 
     // subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier,
     //                                 subjectPublicKey BIT STRING }
@@ -2817,26 +3200,25 @@ fn decode_cert_with_tags(
     // Deep: `{'OTPSubjectPublicKeyInfo', {'PublicKeyAlgorithm', Oid, Params},
     // KeyRecord}` (deep-decoded key). Falls back to the bare shape when the key
     // algorithm is one the deep decoder does not model.
-    let spki = deep
-        .then(|| otp_spki_deep_term(spki_der))
+    let subject_public_key_info = deep
+        .then(|| deep_subject_public_key_result(spki_der))
         .flatten()
-        .map(Ok::<Term, Exception>)
+        .map(Ok::<SubjectPublicKeyInfoResult, Exception>)
         .unwrap_or_else(|| {
             let spki_alg_tlv = der_tlv(spki_tlv.content).map_err(|_| bad())?;
-            let spki_alg =
-                alg_id_term("AlgorithmIdentifier", spki_alg_tlv.content).map_err(|_| bad())?;
+            let algorithm = algorithm_identifier_result(spki_alg_tlv.content).map_err(|_| bad())?;
             let (key_bits, _) =
                 der_bit_str(&spki_tlv.content[spki_alg_tlv.total..]).map_err(|_| bad())?;
-            Ok(record(
-                "SubjectPublicKeyInfo",
-                vec![spki_alg, Term::binary(key_bits.to_vec())],
-            ))
+            Ok(SubjectPublicKeyInfoResult::Bare {
+                algorithm,
+                key_bits: key_bits.to_vec(),
+            })
         })?;
 
     // [1] issuerUniqueID OPT, [2] subjectUniqueID OPT, [3] extensions OPT.
-    let mut issuer_uid = Term::atom(atom_novalue().clone());
-    let mut subject_uid = Term::atom(atom_novalue().clone());
-    let mut extensions = Term::atom(atom_novalue().clone());
+    let mut issuer_unique_id = None;
+    let mut subject_unique_id = None;
+    let mut extensions = None;
     while pos < tbs_body.len() {
         let tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
         match tlv.tag {
@@ -2847,7 +3229,7 @@ fn decode_cert_with_tags(
                 } else {
                     &tlv.content[1..]
                 };
-                issuer_uid = Term::binary(data.to_vec());
+                issuer_unique_id = Some(data.to_vec());
             }
             0xa2 => {
                 let data = if tlv.content.is_empty() {
@@ -2855,52 +3237,47 @@ fn decode_cert_with_tags(
                 } else {
                     &tlv.content[1..]
                 };
-                subject_uid = Term::binary(data.to_vec());
+                subject_unique_id = Some(data.to_vec());
             }
             0xa3 => {
                 // [3] explicit -> inner SEQUENCE OF Extension.
                 let inner = der_tlv(tlv.content).map_err(|_| bad())?;
-                extensions = extensions_term(inner.content, deep).map_err(|_| bad())?;
+                extensions =
+                    Some(certificate_extensions_result(inner.content, deep).map_err(|_| bad())?);
             }
             _ => break,
         }
         pos += tlv.total;
     }
 
-    let tbs_term = record(
-        tags.tbs,
-        vec![
-            version_term,
-            serial,
-            tbs_sig,
-            issuer,
-            validity,
-            subject,
-            spki,
-            issuer_uid,
-            subject_uid,
-            extensions,
-        ],
-    );
-
-    // signatureAlgorithm AlgorithmIdentifier (deep normalises the tag; see the
-    // tbs `signature` note above).
-    let outer_sig_tag = if deep {
-        "SignatureAlgorithm"
-    } else {
-        tags.sig_alg
+    let tbs = TbsCertificateResult {
+        version,
+        serial,
+        signature: tbs_signature,
+        issuer,
+        validity,
+        subject,
+        subject_public_key_info,
+        issuer_unique_id,
+        subject_unique_id,
+        extensions,
     };
+
+    // signatureAlgorithm AlgorithmIdentifier.
     let outer_sig_alg_tlv = der_tlv(&cert_body[after_tbs..]).map_err(|_| bad())?;
     after_tbs += outer_sig_alg_tlv.total;
-    let outer_sig_alg = alg_id_term(outer_sig_tag, outer_sig_alg_tlv.content).map_err(|_| bad())?;
+    let signature_algorithm =
+        algorithm_identifier_result(outer_sig_alg_tlv.content).map_err(|_| bad())?;
 
     // signatureValue BIT STRING
     let (sig_bits, _) = der_bit_str(&cert_body[after_tbs..]).map_err(|_| bad())?;
 
-    Ok(record(
-        tags.cert,
-        vec![tbs_term, outer_sig_alg, Term::binary(sig_bits.to_vec())],
-    ))
+    Ok(CertificateResult {
+        profile,
+        tbs,
+        signature_algorithm,
+        signature: sig_bits.to_vec(),
+    })
 }
 
 /// `der_decode('CertificateList', Der)` -> the `#'CertificateList'{}` record.

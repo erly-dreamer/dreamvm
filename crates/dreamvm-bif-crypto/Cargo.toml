@@ -14,6 +14,7 @@ default = []
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]
@@ -146,6 +147,7 @@ ml-dsa = { workspace = true }
 openssl = { version = "0.10", optional = true }
 
 [dev-dependencies]
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 serde = { workspace = true }
