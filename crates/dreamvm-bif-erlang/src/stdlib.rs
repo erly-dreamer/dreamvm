@@ -5409,26 +5409,28 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 
         let chunk_size = remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
         let chunk_start = remaining - chunk_size;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(chunk_size)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        bytes.resize(chunk_size, 0);
-        if !context.copy_binary_window(self.binary, chunk_start, &mut bytes)? {
+        let acc = self.acc;
+        let installed = context.replace_root_from_binary_window(
+            self.binary,
+            chunk_start,
+            chunk_size,
+            acc,
+            &[acc],
+            |bytes, builder, roots| {
+                let retained = roots
+                    .get(0)
+                    .expect("the accumulator root is declared to replace_root_from_binary_window");
+                let mut tail = builder.existing(retained)?;
+                for &byte in bytes.iter().rev() {
+                    let byte = builder.small(i64::from(byte))?;
+                    tail = builder.cons(byte, tail)?;
+                }
+                builder.select_result(tail)
+            },
+        )?;
+        if !installed {
             return Err(YieldingResumeFailure::Projection);
         }
-        let acc = self.acc;
-        context.replace_root(acc, &[acc], move |builder, roots| {
-            let retained = roots
-                .get(0)
-                .expect("the accumulator root is declared to replace_root");
-            let mut tail = builder.existing(retained)?;
-            for byte in bytes.into_iter().rev() {
-                let byte = builder.small(i64::from(byte))?;
-                tail = builder.cons(byte, tail)?;
-            }
-            builder.select_result(tail)
-        })?;
         self.remaining = Some(chunk_start);
 
         let reductions = Self::reductions_for(chunk_size);
@@ -5438,6 +5440,318 @@ impl YieldingBifContinuation for BinaryToListContinuation {
         } else {
             Ok(YieldingBifStep::Yielded { reductions })
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_binary_to_list_tests {
+    use core::num::NonZeroU64;
+
+    use super::{BINARY_TO_LIST_BYTES_PER_SLICE, BinaryToListContinuation};
+    use dreamvm_error::{
+        YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowPairVisitor,
+        YieldingBinaryWindowVisitor, YieldingBuildTarget, YieldingEquality, YieldingListCell,
+        YieldingMapSnapshotId, YieldingMapSnapshotStep, YieldingResumeContext,
+        YieldingResumeDestination, YieldingResumeFailure, YieldingResumeTerminal, YieldingRootId,
+    };
+
+    fn root(slot: usize) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(NonZeroU64::MIN, slot, NonZeroU64::MIN)
+    }
+
+    struct Destination {
+        binary: Vec<u8>,
+        windows: Vec<(usize, usize)>,
+        visits: usize,
+        installed: usize,
+        install_attempts: usize,
+        reject_install: bool,
+        window_available: bool,
+        returned: bool,
+    }
+
+    impl Destination {
+        fn new(binary: Vec<u8>) -> Self {
+            Self {
+                binary,
+                windows: Vec::new(),
+                visits: 0,
+                installed: 0,
+                install_attempts: 0,
+                reject_install: false,
+                window_available: true,
+                returned: false,
+            }
+        }
+
+        fn continuation(&self) -> BinaryToListContinuation {
+            BinaryToListContinuation {
+                binary: root(0),
+                acc: root(1),
+                remaining: None,
+            }
+        }
+    }
+
+    impl YieldingResumeDestination for Destination {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn binary_len(
+            &mut self,
+            binary: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            if binary != root(0) {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            }
+            Ok(Some(self.binary.len()))
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            panic!("selected binary_to_list must lend its source window")
+        }
+
+        fn visit_binary_window(
+            &mut self,
+            binary: YieldingRootId,
+            start: usize,
+            len: usize,
+            visitor: &mut dyn YieldingBinaryWindowVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            if binary != root(0) {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            }
+            if !self.window_available {
+                return Ok(false);
+            }
+            let end = start
+                .checked_add(len)
+                .ok_or(YieldingResumeFailure::Projection)?;
+            if end > self.binary.len() {
+                return Ok(false);
+            }
+            self.windows.push((start, len));
+            self.visits += 1;
+            visitor.visit(&self.binary[start..end]);
+            Ok(true)
+        }
+
+        fn visit_binary_window_pair(
+            &mut self,
+            _left: YieldingRootId,
+            _left_start: usize,
+            _right: YieldingRootId,
+            _right_start: usize,
+            _len: usize,
+            _visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(roots, &[root(1)]);
+            assert_eq!(target, YieldingBuildTarget::Retained(root(1)));
+            self.install_attempts += 1;
+            if self.reject_install {
+                return Err(YieldingResumeFailure::RootInventory);
+            }
+            self.installed += 1;
+            Ok(())
+        }
+
+        fn install_return_root(
+            &mut self,
+            returned: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(returned, root(1));
+            assert!(!self.returned);
+            self.returned = true;
+            Ok(())
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+    }
+
+    fn resume(
+        continuation: &mut BinaryToListContinuation,
+        destination: &mut Destination,
+    ) -> Result<(YieldingBifStep, YieldingResumeTerminal), YieldingResumeFailure> {
+        let mut context = YieldingResumeContext::new(destination);
+        let step = continuation.resume(&mut context)?;
+        Ok((step, context.into_terminal()))
+    }
+
+    fn assert_complete(step: YieldingBifStep, reductions: u32) {
+        assert!(matches!(
+            step,
+            YieldingBifStep::Complete {
+                reductions: observed,
+            } if observed == reductions
+        ));
+    }
+
+    fn assert_yielded(step: YieldingBifStep, reductions: u32) {
+        assert!(matches!(
+            step,
+            YieldingBifStep::Yielded {
+                reductions: observed,
+            } if observed == reductions
+        ));
+    }
+
+    #[test]
+    fn selected_binary_to_list_preserves_empty_and_one_byte_shapes() {
+        let mut empty = Destination::new(Vec::new());
+        let mut continuation = empty.continuation();
+        let (step, terminal) = resume(&mut continuation, &mut empty).unwrap();
+        assert_complete(step, 0);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert!(empty.returned);
+        assert_eq!(empty.install_attempts, 0);
+
+        let mut one = Destination::new(vec![0x2a]);
+        let mut continuation = one.continuation();
+        let (step, terminal) = resume(&mut continuation, &mut one).unwrap();
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(one.windows, [(0, 1)]);
+        assert_eq!(one.installed, 1);
+        assert!(one.returned);
+        assert_eq!(continuation.remaining, Some(0));
+    }
+
+    #[test]
+    fn selected_binary_to_list_keeps_exact_slice_and_slice_plus_one_charges() {
+        let mut exact = Destination::new(vec![0x5a; BINARY_TO_LIST_BYTES_PER_SLICE]);
+        let mut continuation = exact.continuation();
+        let (step, terminal) = resume(&mut continuation, &mut exact).unwrap();
+        assert_complete(step, 4_001);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(exact.windows, [(0, BINARY_TO_LIST_BYTES_PER_SLICE)]);
+        assert_eq!(exact.installed, 1);
+
+        let mut over = Destination::new(vec![0xa5; BINARY_TO_LIST_BYTES_PER_SLICE + 1]);
+        let mut continuation = over.continuation();
+        let (step, terminal) = resume(&mut continuation, &mut over).unwrap();
+        assert_yielded(step, 4_001);
+        assert_eq!(terminal, YieldingResumeTerminal::Active);
+        assert_eq!(continuation.remaining, Some(1));
+        assert_eq!(over.windows, [(1, BINARY_TO_LIST_BYTES_PER_SLICE)]);
+
+        let (step, terminal) = resume(&mut continuation, &mut over).unwrap();
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(over.windows, [(1, BINARY_TO_LIST_BYTES_PER_SLICE), (0, 1)]);
+        assert_eq!(over.installed, 2);
+    }
+
+    #[test]
+    fn selected_binary_to_list_retries_projection_and_install_atomically() {
+        let mut destination = Destination::new(vec![1, 2, 3]);
+        destination.window_available = false;
+        let mut continuation = destination.continuation();
+        assert!(matches!(
+            resume(&mut continuation, &mut destination),
+            Err(YieldingResumeFailure::Projection)
+        ));
+        assert_eq!(continuation.remaining, Some(3));
+        assert_eq!(destination.visits, 0);
+        assert_eq!(destination.install_attempts, 0);
+
+        destination.window_available = true;
+        destination.reject_install = true;
+        assert!(matches!(
+            resume(&mut continuation, &mut destination),
+            Err(YieldingResumeFailure::RootInventory)
+        ));
+        assert_eq!(continuation.remaining, Some(3));
+        assert_eq!(destination.install_attempts, 1);
+        assert_eq!(destination.installed, 0);
+
+        destination.reject_install = false;
+        let (step, terminal) = resume(&mut continuation, &mut destination).unwrap();
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.remaining, Some(0));
+        assert_eq!(destination.windows, [(0, 3), (0, 3)]);
+        assert_eq!(destination.installed, 1);
     }
 }
 

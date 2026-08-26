@@ -140,6 +140,14 @@ once when it reports success and not at all when it reports absence; the
 context rejects every contradictory result as `BackendInvariant`. The paired
 form applies the same law to two windows and permits both roots to name the
 same resident value.
+The binary-window retained-root convenience composes that lexical loan with
+the existing semantic term-plan transaction. Its HRTB callback seals an owned
+plan from the borrowed bytes and the declared local-root cohort, the byte loan
+ends, and only then can the destination install the plan into the target root.
+An unavailable window invokes no build. Projection, build, and installation
+failure leave the retained target unchanged. This is a convenience over the
+existing destination operations, not another destination method or root
+authority.
 `length/1` has a dedicated terminal
 that installs the original argument and `erl_erts_errors` metadata in the late
 improper-list exception without reconstructing a detached argument list.

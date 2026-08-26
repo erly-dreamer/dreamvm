@@ -809,9 +809,14 @@ per-slice charge, and byte order; the real `.beam` fixture pins sibling
 interleaving, tail-position completion, and the up-front `badarg` shape.
 Binary contents have no content-dependent late-error path: OTP rejects a
 non-bitstring or non-byte-aligned bitstring before continuation state exists.
-Under the selected heap, those roots are opaque resident IDs. Each slice copies
-only its bounded source window into host scratch and replaces the retained
-partial list through a destination-scoped term build.
+Under the selected heap, those roots are opaque resident IDs. Each slice lends
+its bounded source window to one HRTB build callback, consumes the bytes in
+reverse into cons nodes rooted at the retained accumulator, ends the loan, and
+atomically installs that prepared plan back into the same root. The remaining
+byte cursor changes only after installation succeeds. An unavailable window,
+projection failure, plan rejection, or destination rejection therefore leaves
+both the accumulator and cursor ready for an exact retry, without a temporary
+byte vector.
 
 `erlang:crc32/1,2` likewise follows OTP's checksum budget: ten bytes consume
 one reduction and an activation processes at most 40,000 bytes. Its

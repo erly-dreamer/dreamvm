@@ -2246,6 +2246,53 @@ impl<'resume> YieldingResumeContext<'resume> {
             .install_term_plan(plan, local_roots, YieldingBuildTarget::Retained(target))
     }
 
+    /// Project one binary window and atomically replace a retained root with
+    /// a graph prepared from its borrowed bytes.
+    ///
+    /// The build callback runs inside the lexical byte loan and produces only
+    /// an owned semantic plan. The loan ends before the destination receives
+    /// that plan through the existing retained-root installation transaction.
+    /// `Ok(false)` means the requested window was unavailable and the callback
+    /// did not run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects the source projection, the graph build fails, or
+    /// the destination rejects the atomic retained-root installation. Every
+    /// rejection leaves the target root unchanged.
+    pub fn replace_root_from_binary_window(
+        &mut self,
+        source: YieldingRootId,
+        start: usize,
+        len: usize,
+        target: YieldingRootId,
+        local_roots: &[YieldingRootId],
+        build: impl for<'bytes, 'build> FnOnce(
+            &'bytes [u8],
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        )
+            -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let local_root_count = local_roots.len();
+        let plan = self.with_binary_window(source, start, len, move |bytes| {
+            dreamvm_term::PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
+                build(bytes, builder, roots)
+            })
+        })?;
+        let Some(plan) = plan else {
+            return Ok(false);
+        };
+        let plan = plan.map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination.install_term_plan(
+            plan,
+            local_roots,
+            YieldingBuildTarget::Retained(target),
+        )?;
+        Ok(true)
+    }
+
     /// Prepare and atomically publish one graph as the final BIF result.
     ///
     /// # Errors
@@ -3661,6 +3708,9 @@ mod selected_yielding_resume_tests {
         length_badarg: Option<YieldingRootId>,
         reject_length_badarg: bool,
         window_behavior: WindowBehavior,
+        installed_target: Option<YieldingRootId>,
+        install_attempts: usize,
+        reject_install: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -3858,10 +3908,18 @@ mod selected_yielding_resume_tests {
         fn install_term_plan(
             &mut self,
             _plan: dreamvm_term::PreparedTermBuildPlan,
-            _local_roots: &[YieldingRootId],
-            _target: YieldingBuildTarget,
+            local_roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
         ) -> Result<(), YieldingResumeFailure> {
-            unreachable!()
+            self.install_attempts += 1;
+            assert_eq!(local_roots, &[self.valid]);
+            assert_eq!(target, YieldingBuildTarget::Retained(self.valid));
+            if self.reject_install {
+                return Err(YieldingResumeFailure::RootInventory);
+            }
+            assert!(self.installed_target.is_none());
+            self.installed_target = Some(self.valid);
+            Ok(())
         }
 
         fn install_return_root(
@@ -3897,6 +3955,9 @@ mod selected_yielding_resume_tests {
             length_badarg: None,
             reject_length_badarg: false,
             window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
 
@@ -3945,6 +4006,9 @@ mod selected_yielding_resume_tests {
                 length_badarg: None,
                 reject_length_badarg: false,
                 window_behavior: behavior,
+                installed_target: None,
+                install_attempts: 0,
+                reject_install: false,
             };
             let mut context = YieldingResumeContext::new(&mut destination);
             let mut callbacks = 0;
@@ -3964,6 +4028,9 @@ mod selected_yielding_resume_tests {
             length_badarg: None,
             reject_length_badarg: false,
             window_behavior: WindowBehavior::Unavailable,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         let mut callbacks = 0;
@@ -3994,6 +4061,9 @@ mod selected_yielding_resume_tests {
             length_badarg: None,
             reject_length_badarg: false,
             window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_eq!(
@@ -4045,6 +4115,121 @@ mod selected_yielding_resume_tests {
     }
 
     #[test]
+    fn binary_window_root_replacement_ends_the_loan_before_install() {
+        let valid = root(1, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
+        };
+        let mut callbacks = 0;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(
+            context
+                .replace_root_from_binary_window(
+                    valid,
+                    1,
+                    2,
+                    valid,
+                    &[valid],
+                    |bytes, builder, roots| {
+                        callbacks += 1;
+                        assert_eq!(bytes, [20, 30]);
+                        let retained = roots.get(0).expect("one retained test root");
+                        let mut tail = builder.existing(retained)?;
+                        for &byte in bytes.iter().rev() {
+                            let byte = builder.small(i64::from(byte))?;
+                            tail = builder.cons(byte, tail)?;
+                        }
+                        builder.select_result(tail)
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(callbacks, 1);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 1);
+        assert_eq!(destination.installed_target, Some(valid));
+    }
+
+    #[test]
+    fn binary_window_root_replacement_failures_leave_target_unpublished() {
+        let valid = root(1, 0, 1);
+        let foreign = root(2, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Unavailable,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
+        };
+
+        let mut callbacks = 0;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(
+            !context
+                .replace_root_from_binary_window(valid, 0, 4, valid, &[valid], |_, _, _| {
+                    callbacks += 1;
+                    Ok(())
+                },)
+                .unwrap()
+        );
+        assert_eq!(callbacks, 0);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 0);
+        assert_eq!(destination.installed_target, None);
+
+        destination.window_behavior = WindowBehavior::Available;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context
+                .replace_root_from_binary_window(foreign, 0, 1, valid, &[valid], |_, _, _| Ok(()),),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 0);
+        assert_eq!(destination.installed_target, None);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.replace_root_from_binary_window(valid, 0, 1, valid, &[valid], |_, _, _| {
+                Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)
+            },),
+            Err(YieldingResumeFailure::Build)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 0);
+        assert_eq!(destination.installed_target, None);
+
+        destination.reject_install = true;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.replace_root_from_binary_window(
+                valid,
+                0,
+                1,
+                valid,
+                &[valid],
+                |_, builder, roots| {
+                    let retained = roots.get(0).expect("one retained test root");
+                    let retained = builder.existing(retained)?;
+                    builder.select_result(retained)
+                },
+            ),
+            Err(YieldingResumeFailure::RootInventory)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 1);
+        assert_eq!(destination.installed_target, None);
+    }
+
+    #[test]
     fn length_badarg_is_terminal_and_destination_failure_is_atomic() {
         let original = root(1, 0, 1);
         let mut destination = ProjectionDestination {
@@ -4052,6 +4237,9 @@ mod selected_yielding_resume_tests {
             length_badarg: None,
             reject_length_badarg: false,
             window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         context.raise_length_badarg(original).unwrap();
@@ -4063,6 +4251,9 @@ mod selected_yielding_resume_tests {
             length_badarg: None,
             reject_length_badarg: true,
             window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
         };
         let mut context = YieldingResumeContext::new(&mut rejecting);
         assert_eq!(

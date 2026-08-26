@@ -40,9 +40,8 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
         "cursor: YieldingRootId",
         "binary: YieldingRootId",
         "acc: YieldingRootId",
-        "context.copy_binary_window(",
+        "context.replace_root_from_binary_window(",
         "context.raise_length_badarg(self.original)?",
-        "context.replace_root(acc, &[acc]",
     ] {
         assert!(
             stdlib.contains(required),
@@ -142,4 +141,53 @@ fn selected_binary_join_lends_segments_and_retires_completed_roots() {
             "missing selected join evidence: {evidence}"
         );
     }
+}
+
+#[test]
+fn selected_binary_to_list_builds_inside_the_window_loan() {
+    let error = include_str!("../../dreamvm-error/src/lib.rs");
+    let stdlib = include_str!("../src/stdlib.rs");
+    let selected = stdlib
+        .split(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for BinaryToListContinuation",
+        )
+        .nth(1)
+        .and_then(|tail| tail.split("erlang:binary_to_list/3").next())
+        .expect("selected binary-to-list continuation remains delimited");
+
+    for required in [
+        "pub fn replace_root_from_binary_window(",
+        "PreparedTermBuildPlan::build(local_root_count",
+        "let Some(plan) = plan else",
+        "YieldingBuildTarget::Retained(target)",
+    ] {
+        assert!(
+            error.contains(required),
+            "missing binary-window build law: {required}"
+        );
+    }
+    for required in [
+        "context.replace_root_from_binary_window(",
+        "for &byte in bytes.iter().rev()",
+        "if !installed",
+        "self.remaining = Some(chunk_start);",
+        "selected_binary_to_list_preserves_empty_and_one_byte_shapes",
+        "selected_binary_to_list_keeps_exact_slice_and_slice_plus_one_charges",
+        "selected_binary_to_list_retries_projection_and_install_atomically",
+    ] {
+        assert!(
+            selected.contains(required),
+            "missing selected binary-to-list law: {required}"
+        );
+    }
+    assert!(!selected.contains("context.copy_binary_window("));
+    assert!(!selected.contains("let mut bytes = Vec::new()"));
+    assert!(!selected.contains("context.replace_root(acc, &[acc]"));
+    assert!(
+        selected.find("if !installed").expect("install check")
+            < selected
+                .find("self.remaining = Some(chunk_start);")
+                .expect("progress update"),
+        "binary-to-list progress changes only after installation"
+    );
 }
