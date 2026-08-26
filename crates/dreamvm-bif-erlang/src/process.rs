@@ -35,6 +35,10 @@
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec, NativeCall,
+};
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_error::{
     BifCostMetadata, BifCostModel, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, Exception,
@@ -50,6 +54,10 @@ use dreamvm_process::{
     ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, OutgoingMonitorTarget,
     ProcessBifFn, ProcessBifRegistration, ProcessPriority, ProcessStatus, RegName, ResidentOps,
     SpawnIntent, SpawnLimitError, SpawnOpts,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{
+    ProcessBifContext, ProcessBifIndex, SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
@@ -302,6 +310,7 @@ fn bif_self(
 /// name.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `node_0` / `erts_this_node`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
     name = "node",
@@ -322,6 +331,33 @@ fn bif_node_0(
     // distribution has not started.
     let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| table.local_node().clone());
     Ok(Term::atom(node))
+}
+
+/// Selected lexical `erlang:node/0` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "node",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_node_0_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| process.local_node());
+    match call.return_built(args, &[], move |builder| {
+        let node = builder.atom(node)?;
+        builder.select(node)
+    }) {
+        Ok(outcome) => outcome,
+        Err(_) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected node build leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6131,6 +6167,15 @@ pub(crate) fn is_builtin_atoms(
             return true;
         }
     }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
+        if entry.arity == arity
+            && module_atom.as_str() == entry.module
+            && function_atom.as_str() == entry.function
+        {
+            return true;
+        }
+    }
     false
 }
 
@@ -10288,6 +10333,16 @@ pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLoc
 pub static ENV_BIF_REGISTRY: LazyLock<Vec<EnvBifRegistration>> =
     LazyLock::new(|| inventory::iter::<EnvBifRegistration>().copied().collect());
 
+/// Process MFAs whose complete selected producer and consumer boundary is
+/// lexical rather than term-slice based.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistration>> =
+    LazyLock::new(|| {
+        inventory::iter::<SelectedProcessBifRegistration>()
+            .copied()
+            .collect()
+    });
+
 // ---------------------------------------------------------------------------
 // Hand-written process-BIF registrations
 // ---------------------------------------------------------------------------
@@ -10301,90 +10356,30 @@ pub static ENV_BIF_REGISTRY: LazyLock<Vec<EnvBifRegistration>> =
 // the two-origin collision diagnostic in `ProcessBifTable::new`.
 //
 // The cost each carries mirrors the constant the retired static array used.
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "exit",
-        arity: 2,
-        cost_model: dreamvm_error::BifCostModel::Constant(EXIT2_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_exit_2,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
+macro_rules! submit_legacy_process_bif {
+    ($function:literal, $arity:literal, $cost:expr, $shim:path) => {
+        inventory::submit! {
+            ProcessBifRegistration {
+                module: "erlang",
+                function: $function,
+                arity: $arity,
+                cost_model: dreamvm_error::BifCostModel::Constant($cost),
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                func: $shim,
+                origin: module_path!(),
+                native_impl: env!("CARGO_PKG_NAME"),
+            }
+        }
+    };
 }
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "exit",
-        arity: 3,
-        cost_model: dreamvm_error::BifCostModel::Constant(EXIT2_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_exit_3,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "exit_signal",
-        arity: 2,
-        cost_model: dreamvm_error::BifCostModel::Constant(EXIT_SIGNAL_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_exit_signal_2,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "exit_signal",
-        arity: 3,
-        cost_model: dreamvm_error::BifCostModel::Constant(EXIT_SIGNAL_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_exit_signal_3,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "alias",
-        arity: 0,
-        cost_model: dreamvm_error::BifCostModel::Constant(ALIAS_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_alias_0,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "alias",
-        arity: 1,
-        cost_model: dreamvm_error::BifCostModel::Constant(ALIAS_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_alias_1,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-inventory::submit! {
-    ProcessBifRegistration {
-        module: "erlang",
-        function: "unalias",
-        arity: 1,
-        cost_model: dreamvm_error::BifCostModel::Constant(UNALIAS_COST),
-        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-        func: shim_unalias_1,
-        origin: module_path!(),
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
+
+submit_legacy_process_bif!("exit", 2, EXIT2_COST, shim_exit_2);
+submit_legacy_process_bif!("exit", 3, EXIT2_COST, shim_exit_3);
+submit_legacy_process_bif!("exit_signal", 2, EXIT_SIGNAL_COST, shim_exit_signal_2);
+submit_legacy_process_bif!("exit_signal", 3, EXIT_SIGNAL_COST, shim_exit_signal_3);
+submit_legacy_process_bif!("alias", 0, ALIAS_COST, shim_alias_0);
+submit_legacy_process_bif!("alias", 1, ALIAS_COST, shim_alias_1);
+submit_legacy_process_bif!("unalias", 1, UNALIAS_COST, shim_unalias_1);
 
 /// A resolved process-BIF slot: the dispatchable function and its flat or
 /// argument-dependent reduction cost.
@@ -10400,8 +10395,18 @@ inventory::submit! {
 /// `dreamvm-process`.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     cost_model: BifCostModel,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    cost_model: SelectedProcessBifCostModel,
     body: ProcessBifBody,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedProcessBifCostModel {
+    Legacy(BifCostModel),
+    Selected(SelectedBifCostModel),
 }
 
 /// Cold inspection record for one resolved process-context BIF slot.
@@ -10420,7 +10425,14 @@ pub struct ProcessBifEntryView {
     /// BEAM arity.
     pub arity: u32,
     /// Executable model stored in the hot slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub cost_model: BifCostModel,
+    /// Legacy model retained by an unconverted selected row.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub legacy_cost_model: Option<BifCostModel>,
+    /// Lexical model owned by a converted selected row.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub selected_cost_model: Option<SelectedBifCostModel>,
     /// Source declaration metadata retained for audit tooling.
     pub cost_metadata: BifCostMetadata,
     /// Why this executable model won during table construction.
@@ -10442,8 +10454,17 @@ pub struct ProcessBifEntryView {
 /// The interpreter branches on this to decide which borrow to hand the body --
 /// [`ProcessBifTable::kind`] answers in one load, no vtable and no lookup.
 #[derive(Clone, Copy)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ProcessBifBody {
     Table(ProcessBifFn),
+    Env(EnvBifFn),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum ProcessBifBody {
+    Legacy(ProcessBifFn),
+    Selected(SelectedProcessBifFn),
     Env(EnvBifFn),
 }
 
@@ -10455,6 +10476,9 @@ enum ProcessBifBody {
 pub enum ProcessBifKind {
     /// `#[bif(wants_process = true)]`: the body drives `&mut dreamvm_process::ResidentOps<'_>`.
     Table,
+    /// A selected lexical process body.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SelectedTable,
     /// `#[bif(wants_env = true)]`: the body drives `&mut dyn EnvOps`.
     Env,
 }
@@ -10500,11 +10524,23 @@ impl ProcessBifTable {
     /// Build both process-context poles against one executable-embedded cost
     /// overlay. Resolution is completed before the table is returned.
     pub fn with_cost_overlay(cost_overlay: EmbeddedBifCostOverlay) -> Self {
-        Self::build(
-            PROCESS_BIF_REGISTRY.iter().copied(),
-            ENV_BIF_REGISTRY.iter().copied(),
-            cost_overlay,
-        )
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Self::build(
+                PROCESS_BIF_REGISTRY.iter().copied(),
+                ENV_BIF_REGISTRY.iter().copied(),
+                cost_overlay,
+            )
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            Self::build(
+                PROCESS_BIF_REGISTRY.iter().copied(),
+                ENV_BIF_REGISTRY.iter().copied(),
+                SELECTED_PROCESS_BIF_REGISTRY.iter().copied(),
+                cost_overlay,
+            )
+        }
     }
 
     /// Build the table from an explicit sequence of registrations.
@@ -10521,7 +10557,19 @@ impl ProcessBifTable {
     /// static-array path could only name the last writer.
     #[cfg(test)]
     fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
-        Self::build(regs, std::iter::empty(), EmbeddedBifCostOverlay::EMPTY)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Self::build(regs, std::iter::empty(), EmbeddedBifCostOverlay::EMPTY)
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            Self::build(
+                regs,
+                std::iter::empty(),
+                std::iter::empty(),
+                EmbeddedBifCostOverlay::EMPTY,
+            )
+        }
     }
 
     #[cfg(test)]
@@ -10530,7 +10578,14 @@ impl ProcessBifTable {
         env_regs: impl IntoIterator<Item = EnvBifRegistration>,
         cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
-        Self::build(process_regs, env_regs, cost_overlay)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Self::build(process_regs, env_regs, cost_overlay)
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            Self::build(process_regs, env_regs, std::iter::empty(), cost_overlay)
+        }
     }
 
     /// Build the table from both poles' registrations: the `wants_process`
@@ -10541,6 +10596,7 @@ impl ProcessBifTable {
     /// `wants_process` BIF already owns is the same duplicate-registration
     /// invariant violation as a collision within either pole, and panics with
     /// both origins named.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn build(
         process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
         env_regs: impl IntoIterator<Item = EnvBifRegistration>,
@@ -10627,6 +10683,161 @@ impl ProcessBifTable {
         table
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build(
+        process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
+        env_regs: impl IntoIterator<Item = EnvBifRegistration>,
+        selected_regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
+        cost_overlay: EmbeddedBifCostOverlay,
+    ) -> Self {
+        cost_overlay.validate();
+        let mut table = Self {
+            by_mfa: HashMap::default(),
+            slots: Vec::new(),
+            inspection: Vec::new(),
+        };
+        let mut origins: HashMap<(&'static str, &'static str, u32), &'static str> =
+            HashMap::default();
+
+        for reg in process_regs {
+            let key = (reg.module, reg.function, reg.arity);
+            if let Some(first_origin) = origins.get(&key) {
+                panic!(
+                    "duplicate process BIF registration for {}:{}/{}: claimed by both `{}` and `{}`",
+                    reg.module, reg.function, reg.arity, first_origin, reg.origin,
+                );
+            }
+            origins.insert(key, reg.origin);
+            let idx = table.slots.len();
+            table
+                .by_mfa
+                .entry(reg.module)
+                .or_default()
+                .entry(reg.function)
+                .or_default()
+                .insert(reg.arity, idx);
+
+            let resolved = cost_overlay.resolve(
+                BifCostPole::Process,
+                reg.module,
+                reg.function,
+                reg.arity,
+                reg.native_impl,
+                reg.origin,
+                reg.cost_model,
+                reg.cost_metadata,
+            );
+            table.inspection.push(ProcessBifEntryView {
+                pole: BifCostPole::Process,
+                module: reg.module,
+                function: reg.function,
+                arity: reg.arity,
+                legacy_cost_model: Some(resolved.model),
+                selected_cost_model: None,
+                cost_metadata: reg.cost_metadata,
+                resolved_cost_provenance: resolved.provenance,
+                native_impl: reg.native_impl,
+                origin: reg.origin,
+            });
+            table.slots.push(ProcessBifSlot {
+                cost_model: SelectedProcessBifCostModel::Legacy(resolved.model),
+                body: ProcessBifBody::Legacy(reg.func),
+            });
+        }
+
+        for reg in env_regs {
+            let key = (reg.module, reg.function, reg.arity);
+            if let Some(first_origin) = origins.get(&key) {
+                panic!(
+                    "duplicate process BIF registration for {}:{}/{}: claimed by both `{}` and `{}`",
+                    reg.module, reg.function, reg.arity, first_origin, reg.origin,
+                );
+            }
+            origins.insert(key, reg.origin);
+            let idx = table.slots.len();
+            table
+                .by_mfa
+                .entry(reg.module)
+                .or_default()
+                .entry(reg.function)
+                .or_default()
+                .insert(reg.arity, idx);
+            let resolved = cost_overlay.resolve(
+                BifCostPole::Env,
+                reg.module,
+                reg.function,
+                reg.arity,
+                reg.native_impl,
+                reg.origin,
+                reg.cost_model,
+                reg.cost_metadata,
+            );
+            table.inspection.push(ProcessBifEntryView {
+                pole: BifCostPole::Env,
+                module: reg.module,
+                function: reg.function,
+                arity: reg.arity,
+                legacy_cost_model: Some(resolved.model),
+                selected_cost_model: None,
+                cost_metadata: reg.cost_metadata,
+                resolved_cost_provenance: resolved.provenance,
+                native_impl: reg.native_impl,
+                origin: reg.origin,
+            });
+            table.slots.push(ProcessBifSlot {
+                cost_model: SelectedProcessBifCostModel::Legacy(resolved.model),
+                body: ProcessBifBody::Env(reg.func),
+            });
+        }
+
+        for reg in selected_regs {
+            let key = (reg.module, reg.function, reg.arity);
+            if let Some(first_origin) = origins.get(&key) {
+                panic!(
+                    "duplicate process BIF registration for {}:{}/{}: claimed by both `{}` and `{}`",
+                    reg.module, reg.function, reg.arity, first_origin, reg.origin,
+                );
+            }
+            origins.insert(key, reg.origin);
+            let idx = table.slots.len();
+            table
+                .by_mfa
+                .entry(reg.module)
+                .or_default()
+                .entry(reg.function)
+                .or_default()
+                .insert(reg.arity, idx);
+            let resolved = dreamvm_bif_traits::resolve_bif_cost_for_pole(
+                cost_overlay,
+                BifCostPole::Process,
+                reg.module,
+                reg.function,
+                reg.arity,
+                reg.native_impl,
+                reg.origin,
+                reg.cost_model,
+                reg.cost_metadata,
+            );
+            table.inspection.push(ProcessBifEntryView {
+                pole: BifCostPole::Process,
+                module: reg.module,
+                function: reg.function,
+                arity: reg.arity,
+                legacy_cost_model: None,
+                selected_cost_model: Some(resolved.model),
+                cost_metadata: reg.cost_metadata,
+                resolved_cost_provenance: resolved.provenance,
+                native_impl: reg.native_impl,
+                origin: reg.origin,
+            });
+            table.slots.push(ProcessBifSlot {
+                cost_model: SelectedProcessBifCostModel::Selected(resolved.model),
+                body: ProcessBifBody::Selected(reg.func),
+            });
+        }
+        table
+    }
+
     /// Inspect the identity, declaration metadata, and resolved cost of a slot.
     ///
     /// This is a cold-path view parallel to the compact dispatch slots.
@@ -10639,9 +10850,22 @@ impl ProcessBifTable {
     /// the slots that want one. `None` for an out-of-range index.
     pub fn kind(&self, idx: usize) -> Option<ProcessBifKind> {
         self.slots.get(idx).map(|slot| match slot.body {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ProcessBifBody::Table(_) => ProcessBifKind::Table,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ProcessBifBody::Legacy(_) => ProcessBifKind::Table,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ProcessBifBody::Selected(_) => ProcessBifKind::SelectedTable,
             ProcessBifBody::Env(_) => ProcessBifKind::Env,
         })
+    }
+
+    /// Return a branded process slot after table validation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_index(&self, idx: usize) -> Option<ProcessBifIndex> {
+        matches!(self.slots.get(idx)?.body, ProcessBifBody::Selected(_))
+            .then(|| ProcessBifIndex::from_validated_slot(idx))
     }
 
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.
@@ -10669,9 +10893,70 @@ impl ProcessBifTable {
     /// arguments. Dynamic registrations use their callback; flat registrations
     /// return the stored constant. `None` indicates an out-of-range index.
     pub fn cost(&self, idx: usize, args: &[Term]) -> Option<u32> {
-        self.slots
-            .get(idx)
-            .map(|slot| slot.cost_model.evaluate(args))
+        let slot = self.slots.get(idx)?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Some(slot.cost_model.evaluate(args))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            match slot.cost_model {
+                SelectedProcessBifCostModel::Legacy(model) => Some(model.evaluate(args)),
+                SelectedProcessBifCostModel::Selected(_) => None,
+            }
+        }
+    }
+
+    /// Evaluate one converted process row against its lexical arguments.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_cost(
+        &self,
+        idx: ProcessBifIndex,
+        args: BifArgs<'_>,
+    ) -> Result<u32, crate::dispatch::StatelessDispatchFault> {
+        let slot = self.slots.get(idx.slot()).ok_or(
+            crate::dispatch::StatelessDispatchFault::MissingEntry {
+                index: idx.slot() as u32,
+                inventory_len: self.slots.len(),
+                extension_len: 0,
+            },
+        )?;
+        let SelectedProcessBifCostModel::Selected(model) = slot.cost_model else {
+            return Err(
+                crate::dispatch::StatelessDispatchFault::ProcessBifSentinel {
+                    index: idx.slot() as u32,
+                },
+            );
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.evaluate(args))).map_err(
+            |_| crate::dispatch::StatelessDispatchFault::CostCallbackPanicked {
+                index: idx.slot() as u32,
+            },
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_outcome_contract<'call>(
+        idx: ProcessBifIndex,
+        call: &NativeCall<'call>,
+        outcome: &dreamvm_bif_traits::NativeOutcome<'call>,
+    ) -> Result<(), crate::dispatch::StatelessDispatchFault> {
+        let (name, synchronous) = match outcome {
+            dreamvm_bif_traits::NativeOutcome::Return(_) => ("Return", true),
+            dreamvm_bif_traits::NativeOutcome::Except(_) => ("Except", true),
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(_) => ("TrapFuture", false),
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(_) => ("YieldingBifStart", false),
+        };
+        let terminal_installed = call.terminal_installed();
+        if synchronous != terminal_installed {
+            return Err(crate::dispatch::StatelessDispatchFault::OutcomeContract {
+                index: idx.slot() as u32,
+                outcome: name,
+                terminal_installed,
+            });
+        }
+        Ok(())
     }
 
     /// Dispatch a process BIF by index.
@@ -10716,13 +11001,68 @@ impl ProcessBifTable {
                 self.slots.len()
             )
         });
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let ProcessBifBody::Table(func) = slot.body else {
             panic!(
                 "ProcessBifTable::dispatch on an Env-pole slot ({idx}) -- the interpreter must \
                  consult `kind` and route a `wants_env` body to `dispatch_env`"
             );
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let ProcessBifBody::Legacy(func) = slot.body else {
+            panic!("legacy ProcessBifTable::dispatch reached a converted or Env-pole slot ({idx})");
+        };
         Self::dispatch_isolated(|| func(caller, args, residents))
+    }
+
+    /// Dispatch one converted lexical process row.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn dispatch_selected<'call>(
+        &self,
+        idx: ProcessBifIndex,
+        caller: &Pid,
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+        process: &mut ProcessBifContext<'_>,
+    ) -> Result<dreamvm_bif_traits::NativeOutcome<'call>, crate::dispatch::StatelessDispatchFault>
+    {
+        let slot = self.slots.get(idx.slot()).ok_or(
+            crate::dispatch::StatelessDispatchFault::MissingEntry {
+                index: idx.slot() as u32,
+                inventory_len: self.slots.len(),
+                extension_len: 0,
+            },
+        )?;
+        let ProcessBifBody::Selected(func) = slot.body else {
+            return Err(
+                crate::dispatch::StatelessDispatchFault::ProcessBifSentinel {
+                    index: idx.slot() as u32,
+                },
+            );
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            func(caller, call, args, process)
+        }));
+        match outcome {
+            Ok(outcome) => {
+                Self::selected_outcome_contract(idx, call, &outcome)?;
+                Ok(outcome)
+            }
+            Err(_) if !call.terminal_installed() => {
+                call.raise(ExceptionSpec::RustPanic).map_err(|rejection| {
+                    crate::dispatch::StatelessDispatchFault::PanicExceptionInstall {
+                        index: idx.slot() as u32,
+                        rejection,
+                    }
+                })
+            }
+            Err(_) => Err(
+                crate::dispatch::StatelessDispatchFault::PanicAfterTerminal {
+                    index: idx.slot() as u32,
+                },
+            ),
+        }
     }
 
     /// Dispatch an Env-holding (`wants_env`) process BIF by index.

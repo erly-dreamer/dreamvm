@@ -1067,6 +1067,34 @@ pub fn resolve_bif_cost(
     source_model: BifCostModel,
     metadata: BifCostMetadata,
 ) -> ResolvedBifCost {
+    resolve_bif_cost_for_pole(
+        overlay,
+        BifCostPole::Stateless,
+        module,
+        function,
+        arity,
+        native_impl,
+        origin,
+        source_model,
+        metadata,
+    )
+}
+
+/// Resolve one selected cost for an explicit registration pole.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+#[must_use]
+pub fn resolve_bif_cost_for_pole(
+    overlay: EmbeddedBifCostOverlay,
+    pole: BifCostPole,
+    module: &'static str,
+    function: &'static str,
+    arity: u32,
+    native_impl: &'static str,
+    origin: &'static str,
+    source_model: BifCostModel,
+    metadata: BifCostMetadata,
+) -> ResolvedBifCost {
     if metadata.declared_provenance == DeclaredBifCostProvenance::Explicit {
         return ResolvedBifCost {
             model: source_model,
@@ -1078,7 +1106,7 @@ pub fn resolve_bif_cost(
         && metadata.charge_owner == ReductionChargeOwner::DispatchDescriptor;
     if eligible
         && let Some(row) = overlay.entries().iter().find(|row| {
-            row.pole == BifCostPole::Stateless
+            row.pole == pole
                 && row.module == module
                 && row.function == function
                 && row.arity == arity

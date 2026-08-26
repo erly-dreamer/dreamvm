@@ -117,6 +117,26 @@ and environment registrations keep their distinct live-term cost adapters.
 The macro's source census fixes the existing body categories so a new
 unclassified signature cannot silently enter either pole.
 
+An explicitly converted selected process BIF uses the internal lexical
+kernel callback:
+
+```text
+for<'call, 'resident> fn(
+    &Pid,
+    &mut NativeCall<'call>,
+    BifArgs<'call>,
+    &mut ProcessBifContext<'resident>,
+) -> NativeOutcome<'call>
+```
+
+The macro emits that MFA into the selected process inventory and emits no
+legacy shadow row. Unconverted process and environment declarations retain
+their existing registrations and authoring ABI. This callback is migration
+kernel machinery, not the proposed permanent BIF-authoring surface. Broader
+conversion waits for ordinary scoped projections and completion adapters to
+establish a smaller authoring contract; it does not grow a continuation macro
+around `NativeCall` and `BifArgs`.
+
 Use `Bytes` for an owned BEAM binary and `ByteList` for a proper list of byte
 integers. A direct `Vec<u8>` argument or return is rejected at macro expansion
 so the signature cannot silently choose the list shape when the author meant a

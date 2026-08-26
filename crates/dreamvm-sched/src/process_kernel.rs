@@ -5791,6 +5791,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
         mut request: dreamvm_interp::ResidentStatelessBifRequest,
     ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
@@ -5857,9 +5858,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )?;
             }
 
-            let invocation = task
-                .interp
-                .invoke_resident_stateless_bif(target, heap_scope, table)?;
+            let invocation = match request.target() {
+                dreamvm_interp::ResidentBifTarget::Stateless(_) => task
+                    .interp
+                    .invoke_resident_stateless_bif(target, heap_scope, table)?,
+                dreamvm_interp::ResidentBifTarget::Process(_) => {
+                    let caller = self.process().pid.clone();
+                    let key = LocalPidKey::validated(self.context.state.identity_domain(), &caller)
+                        .expect("an active BEAM resident retains exact local identity");
+                    let mut backend = self.resident_callback_backend();
+                    let residents = ResidentOps::bind_callbacks(
+                        &mut backend,
+                        Some(CurrentResident::new(&caller, &key)),
+                    );
+                    let mut process =
+                        dreamvm_process::ProcessBifContext::from_resident_ops(residents);
+                    task.interp.invoke_resident_process_bif(
+                        target,
+                        heap_scope,
+                        process_table,
+                        &caller,
+                        &mut process,
+                    )?
+                }
+            };
             match invocation {
                 ResidentStatelessBifInvocation::Trap(future) => task
                     .interp
@@ -5929,9 +5951,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .interp
                                 .finish_resident_stateless_bif_guard_failure(target);
                         }
-                        let entry = table
-                            .entry_view(request.bif())
-                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let (entry_module, entry_function, entry_arity) = match request.target() {
+                            dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
+                                let entry = table
+                                    .entry_view(bif)
+                                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                                (entry.module, entry.function, entry.arity)
+                            }
+                            dreamvm_interp::ResidentBifTarget::Process(index) => {
+                                let entry = process_table
+                                    .entry_view(index.slot())
+                                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                                (entry.module, entry.function, entry.arity)
+                            }
+                        };
                         let reason = match spec {
                             dreamvm_bif_traits::selected::ExceptionSpec::Badarg => ("badarg", 3),
                             dreamvm_bif_traits::selected::ExceptionSpec::Badarith => {
@@ -5952,9 +5985,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         let mut selected = Vec::new();
                         selected
-                            .try_reserve_exact(entry.arity as usize + usize::from(value.is_some()))
+                            .try_reserve_exact(entry_arity as usize + usize::from(value.is_some()))
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        for index in 0..entry.arity as usize {
+                        for index in 0..entry_arity as usize {
                             selected.push(
                                 task.interp.pin_resident_stateless_bif_argument(
                                     target, heap_scope, index,
@@ -5966,11 +5999,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             selected.push(pin);
                             role
                         });
-                        let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                        let module = erly_symbols::Atom::from_utf8(entry_module.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                        let function = erly_symbols::Atom::from_utf8(entry_function.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let arity = entry.arity as usize;
+                        let arity = entry_arity as usize;
                         let plan =
                             PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
                                 let existing =

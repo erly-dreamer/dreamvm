@@ -100,6 +100,16 @@ violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
 
+The process table is mixed during the selected cut. Legacy process rows and
+environment rows keep their existing callback ABI and stable slot order.
+Explicit lexical process rows are appended from a separate inventory, share
+the same MFA collision check and cost overlay, and have no legacy shadow row.
+`erlang:node/0` is the first current consumer: its selected body reads no
+`Term` argument slice and builds the exact node atom through its call-local
+destination. Cost, body, synchronous terminal, and panic contracts match the
+selected stateless table without merging the process capability pole into the
+stateless registry.
+
 The feature selects the same term boundary in every normal dependency that
 owns one: file BIFs, BIF traits, errors, GC, processes, resources, and terms.
 The file family forwards it into inet as well. This makes a selected

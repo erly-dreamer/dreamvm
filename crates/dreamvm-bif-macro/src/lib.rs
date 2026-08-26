@@ -503,6 +503,37 @@ mod selected_generation_tests {
     }
 
     #[test]
+    fn selected_process_signature_emits_only_the_lexical_registration() {
+        let output = expand(
+            quote! {
+                module = "erlang",
+                name = "node",
+                arity = 0,
+                cost = 1,
+                wants_process = true
+            },
+            syn::parse_quote! {
+                fn selected_node<'call>(
+                    caller: &::dreamvm_term::Pid,
+                    call: &mut ::dreamvm_bif_traits::NativeCall<'call>,
+                    args: ::dreamvm_bif_traits::BifArgs<'call>,
+                    process: &mut ::dreamvm_process::ProcessBifContext<'_>,
+                ) -> ::dreamvm_bif_traits::NativeOutcome<'call> {
+                    let _ = (caller, process);
+                    call.return_argument(args, 0).expect("test body is not called")
+                }
+            },
+        );
+
+        assert!(output.contains("__dreamvm_selected_process_bif"));
+        assert!(output.contains(":: dreamvm_process :: SelectedProcessBifRegistration"));
+        assert!(output.contains("args . len () , 0u32 as usize"));
+        assert!(output.contains("ProcessBifContext"));
+        assert!(!output.contains(":: dreamvm_process :: ProcessBifRegistration"));
+        assert!(!output.contains("args : & [:: dreamvm_term :: Term]"));
+    }
+
+    #[test]
     fn canonical_selected_body_uses_declared_beam_arity() {
         let output = expand(
             quote! { module = "erlang", arity = 3 },
@@ -631,10 +662,10 @@ mod selected_generation_tests {
         assert_eq!(
             actual,
             Census {
-                total: 618,
+                total: 619,
                 legacy_stateless: 477,
                 selected_stateless: 0,
-                process: 131,
+                process: 132,
                 env: 10,
                 dirty: 3,
             }
@@ -1190,12 +1221,19 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // (the historic diagnostic, unchanged). With `arity` omitted, the same
     // arithmetic runs backwards -- `arity = param_count - adjustment` -- so the
     // one number the reader would otherwise repeat is read off the signature.
-    let selected_native_signature = !args.wants_process
+    let selected_process_signature = args.wants_process
         && !args.wants_env
         && args.schedule == Schedule::Normal
-        && has_selected_native_signature(&user_fn);
+        && has_selected_process_signature(&user_fn);
+    let selected_native_signature = selected_process_signature
+        || (!args.wants_process
+            && !args.wants_env
+            && args.schedule == Schedule::Normal
+            && has_selected_native_signature(&user_fn));
     let param_count = user_fn.sig.inputs.len() as u32;
-    let form_adjustment: u32 = if args.wants_process || rustler_dirty {
+    let form_adjustment: u32 = if selected_process_signature {
+        0
+    } else if args.wants_process || rustler_dirty {
         2
     } else if args.wants_env || args.schedule.is_dirty() {
         1
@@ -1552,7 +1590,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         } else {
             quote! {}
         };
-        if args.wants_process {
+        if selected_process_signature {
+            build_selected_process_shim_fn(&shim_name, &inner_name, arity)
+        } else if args.wants_process {
             build_shim_fn(
                 &shim_name,
                 &inner_name,
@@ -1792,17 +1832,36 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         //
         // `origin` is `module_path!()` at the submission site so a
         // duplicate-MFA collision across crates names both sides.
-        quote! {
-            ::inventory::submit! {
-                ::dreamvm_process::ProcessBifRegistration {
-                    module: #module_str,
-                    function: #bif_name_str,
-                    arity: #arity_val,
-                    cost_model: #cost_model_token,
-                    cost_metadata: #cost_metadata_token,
-                    func: #shim_name,
-                    origin: ::core::module_path!(),
-                    native_impl: ::core::env!("CARGO_PKG_NAME"),
+        if selected_process_signature {
+            quote! {
+                ::dreamvm_process::__dreamvm_selected_process_bif! {
+                    ::inventory::submit! {
+                        ::dreamvm_process::SelectedProcessBifRegistration {
+                            module: #module_str,
+                            function: #bif_name_str,
+                            arity: #arity_val,
+                            cost_model: #selected_cost_model_token,
+                            cost_metadata: #cost_metadata_token,
+                            func: #shim_name,
+                            origin: ::core::module_path!(),
+                            native_impl: ::core::env!("CARGO_PKG_NAME"),
+                        }
+                    }
+                }
+            }
+        } else {
+            quote! {
+                ::inventory::submit! {
+                    ::dreamvm_process::ProcessBifRegistration {
+                        module: #module_str,
+                        function: #bif_name_str,
+                        arity: #arity_val,
+                        cost_model: #cost_model_token,
+                        cost_metadata: #cost_metadata_token,
+                        func: #shim_name,
+                        origin: ::core::module_path!(),
+                        native_impl: ::core::env!("CARGO_PKG_NAME"),
+                    }
                 }
             }
         }
@@ -1939,6 +1998,31 @@ fn build_selected_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> 
                 stringify!(#shim_name),
             );
             #inner_name(call, args)
+        }
+    }
+}
+
+fn build_selected_process_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+) -> TokenStream2 {
+    quote! {
+        /// Selected lexical process-BIF shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'call, 'resident>(
+            caller: &::dreamvm_term::Pid,
+            call: &mut ::dreamvm_bif_traits::NativeCall<'call>,
+            args: ::dreamvm_bif_traits::BifArgs<'call>,
+            process: &mut ::dreamvm_process::ProcessBifContext<'resident>,
+        ) -> ::dreamvm_bif_traits::NativeOutcome<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "selected process BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            #inner_name(caller, call, args, process)
         }
     }
 }
@@ -2900,6 +2984,55 @@ fn has_selected_native_signature(user_fn: &ItemFn) -> bool {
         return false;
     };
     if !type_path_ends_with(&args.ty, "BifArgs") || inputs.next().is_some() {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "NativeOutcome")
+}
+
+/// Whether a process-aware body uses the lexical resident callback shape.
+fn has_selected_process_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(caller)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(caller_ref) = caller.ty.as_ref() else {
+        return false;
+    };
+    if caller_ref.mutability.is_some() || !type_path_ends_with(&caller_ref.elem, "Pid") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "NativeCall") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "BifArgs") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(process)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(process_ref) = process.ty.as_ref() else {
+        return false;
+    };
+    if process_ref.mutability.is_none()
+        || !type_path_ends_with(&process_ref.elem, "ProcessBifContext")
+        || inputs.next().is_some()
+    {
         return false;
     }
 

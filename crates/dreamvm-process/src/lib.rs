@@ -266,7 +266,28 @@ pub use process::{
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use process_bif::{
+    ProcessBifContext, ProcessBifIndex, SelectedProcessBifFn, SelectedProcessBifRegistration,
+};
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
+
+/// Emit one selected process-BIF item when the resident boundary is active.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_selected_process_bif {
+    ($($item:tt)*) => { $($item)* };
+}
+
+/// Discard selected process-BIF items outside the resident boundary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dreamvm_selected_process_bif {
+    ($($item:tt)*) => {};
+}
+
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

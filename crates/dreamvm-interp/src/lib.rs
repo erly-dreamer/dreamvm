@@ -4122,6 +4122,17 @@ pub enum ResidentStatelessBifSite {
     GcBif,
 }
 
+/// Exact registration pole selected for one resident BIF request.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentBifTarget {
+    /// Stateless lexical inventory row.
+    Stateless(BifRef),
+    /// Process-capability inventory row.
+    Process(dreamvm_process::ProcessBifIndex),
+}
+
 /// Failure to preserve one selected stateless-BIF transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -4166,7 +4177,7 @@ pub enum ResidentStatelessBifFailure {
 pub struct ResidentStatelessBifRequest {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
-    bif: BifRef,
+    target: ResidentBifTarget,
     site: ResidentStatelessBifSite,
     destination: Register,
     fail: Label,
@@ -4184,7 +4195,7 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
             .debug_struct("ResidentStatelessBifRequest")
             .field("generation", &self.generation)
             .field("resume_ip", &self.resume_ip)
-            .field("bif", &self.bif)
+            .field("target", &self.target)
             .field("site", &self.site)
             .field("destination", &self.destination)
             .field("fail", &self.fail)
@@ -4195,10 +4206,10 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStatelessBifRequest {
-    /// Exact BIF-table handle selected by the interpreter route.
+    /// Exact stateless or process target selected by the interpreter route.
     #[must_use]
-    pub const fn bif(&self) -> BifRef {
-        self.bif
+    pub const fn target(&self) -> ResidentBifTarget {
+        self.target
     }
 
     /// Move the exact activated literal cohort into its scheduler transaction.
@@ -4235,7 +4246,7 @@ enum ResidentStatelessBifTerminal {
 struct ResidentStatelessBifCohort {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
-    bif: BifRef,
+    target: ResidentBifTarget,
     site: ResidentStatelessBifSite,
     destination: Register,
     fail: Label,
@@ -12728,7 +12739,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[allow(clippy::too_many_arguments)]
     fn reserve_resident_stateless_bif(
         &mut self,
-        bif: BifRef,
+        target: ResidentBifTarget,
         site: ResidentStatelessBifSite,
         destination: Register,
         fail: Label,
@@ -12741,7 +12752,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let resume_ip = self.ip;
         if let Some(holder) = self.resident_stateless_bif.as_ref() {
             if holder.resume_ip == resume_ip
-                && holder.bif == bif
+                && holder.target == target
                 && holder.site == site
                 && holder.destination == destination
                 && holder.fail == fail
@@ -12766,7 +12777,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_stateless_bif = Some(ResidentStatelessBifCohort {
             generation,
             resume_ip,
-            bif,
+            target,
             site,
             destination,
             fail,
@@ -12781,7 +12792,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             request: ResidentStatelessBifRequest {
                 generation,
                 resume_ip,
-                bif,
+                target,
                 site,
                 destination,
                 fail,
@@ -12808,7 +12819,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         if self.resident_stateless_bif.is_some() {
             return self.reserve_resident_stateless_bif(
-                bif,
+                ResidentBifTarget::Stateless(bif),
                 site,
                 destination,
                 fail,
@@ -12866,7 +12877,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         }
         self.reserve_resident_stateless_bif(
-            bif,
+            ResidentBifTarget::Stateless(bif),
             site,
             destination,
             fail,
@@ -12895,7 +12906,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let arguments = self.x_regs[..argument_count].to_vec();
         self.reserve_resident_stateless_bif(
-            bif,
+            ResidentBifTarget::Stateless(bif),
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            arguments,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resident_process_bif_x_prefix(
+        &mut self,
+        bif: dreamvm_process::ProcessBifIndex,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<(), InterpError> {
+        if argument_count > self.x_regs.len() {
+            return Err(ResidentStatelessBifFailure::ForeignOperand.into());
+        }
+        let arguments = self.x_regs[..argument_count].to_vec();
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::Process(bif),
             site,
             destination,
             fail,
@@ -13497,7 +13537,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
-            || holder.bif != request.bif
+            || holder.target != request.target
             || holder.site != request.site
             || holder.destination != request.destination
             || holder.fail != request.fail
@@ -13611,8 +13651,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, &term_backend);
         let args = BifArgs::from_scope(term_scope);
+        let ResidentBifTarget::Stateless(bif) = holder.target else {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        };
         let raw_cost = table
-            .reduction_cost(holder.bif, args)
+            .reduction_cost(bif, args)
             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
         let scaled = raw_cost
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -13623,7 +13666,97 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let mut call_backend = ResidentStatelessBifCallBackend::new();
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
-        let dispatch = table.dispatch(holder.bif, &mut call, args);
+        let dispatch = table.dispatch(bif, &mut call, args);
+        let asynchronous = match dispatch {
+            Ok(SelectedNativeOutcome::Return(_)) | Ok(SelectedNativeOutcome::Except(_)) => None,
+            Ok(SelectedNativeOutcome::TrapFuture(future)) => {
+                Some(ResidentStatelessBifInvocation::Trap(future))
+            }
+            Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
+                Some(ResidentStatelessBifInvocation::Yielding(start))
+            }
+            Err(_) => {
+                drop(call);
+                let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+                let scaled_extra = extra
+                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32;
+                *fcalls = fcalls.saturating_sub(scaled_extra);
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+        drop(call);
+        let invocation = match asynchronous {
+            Some(invocation) => invocation,
+            None => {
+                let terminal = call_backend
+                    .terminal
+                    .take()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal,
+                    retained_pins: call_backend.retained_pins,
+                }
+            }
+        };
+        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+        let scaled_extra = extra
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        *fcalls = fcalls.saturating_sub(scaled_extra);
+        Ok(invocation)
+    }
+
+    /// Evaluate cost and invoke one selected process body over the same args.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn invoke_resident_process_bif(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::ProcessBifTable,
+        caller: &Pid,
+        process: &mut dreamvm_process::ProcessBifContext<'_>,
+    ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
+        let Self {
+            resident_stateless_bif,
+            fcalls,
+            ..
+        } = self;
+        let holder = resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation || holder.terminal.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let ResidentBifTarget::Process(bif) = holder.target else {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        };
+
+        let term_backend = ResidentStatelessBifTermBackend {
+            arguments: &holder.arguments,
+            scope: std::cell::RefCell::new(scope),
+        };
+        let brand = NativeCallBrand::new();
+        let term_scope = TermScope::from_backend(&brand, &term_backend);
+        let args = BifArgs::from_scope(term_scope);
+        let raw_cost = table
+            .selected_cost(bif, args)
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        let scaled = raw_cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        *fcalls = fcalls.saturating_sub(scaled);
+
+        let mut call_backend = ResidentStatelessBifCallBackend::new();
+        let mut call = NativeCall::from_backend(&brand, &mut call_backend);
+        let dispatch = table.dispatch_selected(bif, caller, &mut call, args, process);
         let asynchronous = match dispatch {
             Ok(SelectedNativeOutcome::Return(_)) | Ok(SelectedNativeOutcome::Except(_)) => None,
             Ok(SelectedNativeOutcome::TrapFuture(future)) => {
@@ -22994,11 +23127,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         bif: BifRef,
         arity: u32,
     ) -> Result<DispatchStep, InterpError> {
-        if self.bif_table.process_bif_index(bif).is_some() {
-            return Err(InterpError::UnsupportedInstruction {
-                opcode: 0,
-                name: "selected_nif_start_process_bif",
-            });
+        if let Some(idx) = self.bif_table.process_bif_index(bif) {
+            let selected = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.process_bif_table.selected_index(idx))
+                .ok_or(InterpError::UnsupportedInstruction {
+                    opcode: 0,
+                    name: "selected_nif_start_legacy_process_bif",
+                })?;
+            self.process.prepare_resident_process_bif_x_prefix(
+                selected,
+                ResidentStatelessBifSite::NifStartBifIntercept,
+                Register::X(0),
+                Label::NO_FAIL,
+                true,
+                self.cur_module.owner().dispatch_borrow(),
+                arity as usize,
+            )?;
+            return self.finish_resident_stateless_bif_replay();
         }
         self.process.prepare_resident_stateless_bif_x_prefix(
             bif,
@@ -32007,6 +32154,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .map(|idx| idx as usize)
                 .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
             if let Some(idx) = process_bif_idx {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(selected) = ctx.process_bif_table.selected_index(idx) {
+                    trace_dispatch(
+                        trace_label,
+                        module_name,
+                        func_name,
+                        arity,
+                        DispatchOutcome::ProcessBif,
+                    );
+                    discard_pending_pdict_writes(self.process, ctx);
+                    self.native_call_entry_trace(module_name, func_name, arity, arg_count, is_tail);
+                    let selected_site = if is_tail {
+                        ResidentStatelessBifSite::CallExtOnly
+                    } else {
+                        ResidentStatelessBifSite::CallExt
+                    };
+                    let result = self.process.prepare_resident_process_bif_x_prefix(
+                        selected,
+                        selected_site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        is_tail,
+                        self.cur_module.owner().dispatch_borrow(),
+                        arg_count,
+                    );
+                    return Handled(
+                        result.and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
                 let requires_committed_activation =
                     process_bif_target_requires_wrapper(ctx.process_bif_table, idx, module_name);
                 let loaded_resource_call = if requires_committed_activation {
@@ -34509,11 +34685,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let module_name = module.atom(dest.module).atom().as_str();
         let function_name = module.atom(dest.function).atom().as_str();
-        let bif = self
-            .bif_table
-            .lookup(module_name, function_name, 0)
+        if let Some(bif) = self.bif_table.lookup(module_name, function_name, 0) {
+            return self.dispatch_resident_stateless_opcode(bif, &[], *dst, Label::NO_FAIL, false);
+        }
+        let selected = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.process_bif_table.lookup(module_name, function_name, 0))
+            .and_then(|idx| {
+                self.proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.process_bif_table.selected_index(idx))
+            })
             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-        self.dispatch_resident_stateless_opcode(bif, &[], *dst, Label::NO_FAIL, false)
+        trace_dispatch(
+            "Bif0",
+            module_name,
+            function_name,
+            0,
+            DispatchOutcome::ProcessBif,
+        );
+        self.process.prepare_resident_process_bif_x_prefix(
+            selected,
+            ResidentStatelessBifSite::Bif,
+            *dst,
+            Label::NO_FAIL,
+            false,
+            self.cur_module.owner().dispatch_borrow(),
+            0,
+        )?;
+        self.finish_resident_stateless_bif_replay()
     }
 
     /// gc_bif2 {fail, live, bif, a, b, dst}

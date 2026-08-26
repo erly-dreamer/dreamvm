@@ -827,6 +827,15 @@ consumes the holder at the same instruction position. Abort and resident
 transaction failure retire it, and both hibernate lifecycles reject an
 in-flight holder.
 
+That request now carries a branded `ResidentBifTarget`, either the existing
+stateless `BifRef` or a validated `ProcessBifIndex`. Selected `Bif0`, direct and
+tail external calls, dynamic apply resolution, and a process sentinel reached
+through `nif_start` all reserve the same holder for `erlang:node/0`. The
+process callback receives the identical lexical argument cohort used for cost,
+runs once, and returns only the existing staged settlement protocol. The
+interpreter does not expose this kernel seam as a general process-BIF authoring
+abstraction and does not adapt it back to `Term` or `[Term]`.
+
 Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
 compiled out entirely. The pick is one branch at the slot boundary, driven by
 whether the previous slot actually ran generated code. A process that spends

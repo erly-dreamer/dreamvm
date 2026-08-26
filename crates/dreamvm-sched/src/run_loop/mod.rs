@@ -2788,6 +2788,7 @@ impl Scheduler {
                             task,
                             &mut heap_scope,
                             &slot.env.bifs.bif_table,
+                            &slot.env.bifs.process_bif_table,
                             request,
                         ) {
                             Ok(()) => continue,

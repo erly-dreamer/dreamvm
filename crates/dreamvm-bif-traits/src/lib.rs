@@ -102,7 +102,7 @@ pub use selected::{
     NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBrand,
     NativeCallInstallRejection, NativeOutcome, NativePinned, RegionTermRefPairVisitor,
     RegionTermRefVisitor, ResolvedBifCost, TermNumber, TermRef, TermScope, TermScopeBackend,
-    bif_cost_arg_len, resolve_bif_cost,
+    bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
 };
 
 /// Emit one selected stateless BIF item when the execution-word boundary is active.

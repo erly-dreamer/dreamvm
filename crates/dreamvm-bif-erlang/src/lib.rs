@@ -224,6 +224,8 @@ pub use time_calendar::os_system_time_us;
 // for backward compatibility with downstream consumers that referenced
 // `dreamvm_bif_erlang::ProcessBifFn`.
 pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use process::SELECTED_PROCESS_BIF_REGISTRY;
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,

@@ -25,7 +25,70 @@
 use dreamvm_error::{BifCostModel, NativeOutcome};
 use dreamvm_term::{Pid, Term};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOutcome};
+
 use crate::ResidentOps;
+
+/// Stable dense index of one process-aware BIF registration.
+///
+/// The raw slot is private to the process dispatch table. Interpreter and
+/// scheduler requests carry this value so a stateless [`dreamvm_term::BifRef`]
+/// can never be confused with a process-capability target.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessBifIndex(usize);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessBifIndex {
+    /// Brand one table-validated dense slot.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_validated_slot(slot: usize) -> Self {
+        Self(slot)
+    }
+
+    /// Recover the table-local slot after request validation.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn slot(self) -> usize {
+        self.0
+    }
+}
+
+/// Heapless semantic process capability for one selected BIF body.
+///
+/// Lexical arguments retain the sole current-heap borrow through [`BifArgs`].
+/// This context deliberately binds [`ResidentOps`] without a current heap, so
+/// a body can inspect identity and perform typed nonheap mutations without
+/// recovering a process word, raw heap, or owning term carrier. Later
+/// root-bearing effects join this boundary through closed staged recipes.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct ProcessBifContext<'resident> {
+    residents: ResidentOps<'resident>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'resident> ProcessBifContext<'resident> {
+    /// Join one heapless resident-operation facade to a lexical native call.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_resident_ops(residents: ResidentOps<'resident>) -> Self {
+        Self { residents }
+    }
+
+    /// Return the current VM's wire-visible node atom.
+    #[must_use]
+    pub fn local_node(&self) -> erly_symbols::Atom {
+        self.residents.local_node()
+    }
+
+    /// Borrow the exact current process identity installed by the scheduler.
+    #[must_use]
+    pub fn current_pid(&self) -> Option<&Pid> {
+        self.residents.current_pid()
+    }
+}
 
 /// The process-aware BIF function pointer type.
 ///
@@ -39,6 +102,15 @@ use crate::ResidentOps;
 /// `dreamvm-bif-ssl` re-export it rather than declaring their own clones.
 pub type ProcessBifFn =
     fn(caller: &Pid, args: &[Term], residents: &mut ResidentOps<'_>) -> NativeOutcome;
+
+/// Selected lexical process-aware callback.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub type SelectedProcessBifFn = for<'call, 'resident> fn(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'resident>,
+) -> SelectedNativeOutcome<'call>;
 
 /// A process-aware BIF registration, submitted via `inventory::submit!` by the
 /// `#[bif(..., wants_process)]` macro (and by the handful of hand-written
@@ -75,3 +147,33 @@ pub struct ProcessBifRegistration {
 }
 
 inventory::collect!(ProcessBifRegistration);
+
+/// One lexical process-BIF registration at the selected resident boundary.
+///
+/// This inventory is deliberately distinct from [`ProcessBifRegistration`].
+/// Unconverted process and environment poles retain their canonical table and
+/// callback ABI while an explicitly converted MFA replaces its own producer
+/// and consumer boundary without a legacy shadow row.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+pub struct SelectedProcessBifRegistration {
+    /// The Erlang module name.
+    pub module: &'static str,
+    /// The Erlang function name.
+    pub function: &'static str,
+    /// The Erlang arity.
+    pub arity: u32,
+    /// Executable lexical reduction cost.
+    pub cost_model: dreamvm_bif_traits::BifCostModel,
+    /// Cold authoring metadata for cost audit and calibration tooling.
+    pub cost_metadata: dreamvm_error::BifCostMetadata,
+    /// The lexical process-aware body.
+    pub func: SelectedProcessBifFn,
+    /// Rust declaration origin used by duplicate and overlay diagnostics.
+    pub origin: &'static str,
+    /// Cargo package that emitted this registration.
+    pub native_impl: &'static str,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+inventory::collect!(SelectedProcessBifRegistration);

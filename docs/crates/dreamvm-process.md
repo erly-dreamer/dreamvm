@@ -1299,6 +1299,17 @@ for audit and calibration, but is intentionally discarded when the runtime
 builds that slot. The registration also keeps the declaring Cargo package and
 Rust module path as cold executable-census evidence.
 
+The selected resident boundary keeps that legacy registration intact for
+unconverted process MFAs and adds `SelectedProcessBifRegistration` only for an
+MFA whose complete producer and consumer have moved. Its higher-ranked body
+receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
+heapless `ProcessBifContext`. The context binds `ResidentOps` without a current
+heap and exposes typed identity observation only; it cannot recover `Term`, a
+raw heap, or owning off-heap storage. `ProcessBifIndex` brands the validated
+table slot carried through interpreter and scheduler settlement. These are
+internal runtime capabilities. Application and ordinary BIF authoring APIs
+should hide them behind later scoped projection and completion adapters.
+
 The C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
 This crate now owns its exhaustive private semantic backend and the safe,
 doc-hidden higher-ranked callback constructor that is the only cross-crate

@@ -1682,8 +1682,9 @@ impl BifTable {
     ///
     /// Both poles of the process-context surface are hinted here, in the SAME
     /// order `ProcessBifTable::build` assigns slots: the `wants_process`
-    /// registrations first, the `wants_env` ones appended after. The sentinel's
-    /// offset IS the slot index, so the two walks must not diverge.
+    /// registrations first, the `wants_env` ones appended after, and any
+    /// explicitly converted lexical rows last. The sentinel's offset IS the
+    /// slot index, so the walks must not diverge.
     ///
     /// # Panics
     ///
@@ -1703,7 +1704,15 @@ impl BifTable {
         let env = crate::process::ENV_BIF_REGISTRY
             .iter()
             .map(|e| (e.module, e.function, e.arity));
-        for (offset, (module, function, arity)) in process.chain(env).enumerate() {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let registrations = process.chain(env);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let registrations = process.chain(env).chain(
+            crate::process::SELECTED_PROCESS_BIF_REGISTRY
+                .iter()
+                .map(|e| (e.module, e.function, e.arity)),
+        );
+        for (offset, (module, function, arity)) in registrations.enumerate() {
             let key = (module.to_string(), function.to_string(), arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
             assert!(

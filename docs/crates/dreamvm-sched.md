@@ -862,6 +862,14 @@ A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
 
+The same withdrawn-slot transaction accepts a branded selected process target.
+The scheduler binds a heapless `ProcessBifContext` from the current resident
+callbacks, invokes the process table over the request's existing `BifArgs`, and
+settles through the same argument, pinned-build, exception, trap, yield,
+hibernate, abort, and replay laws. Exception metadata is resolved from the
+target's own table row, so the synthetic MFA and argument frame remain exact.
+No callback receives the run lease, process heap, or a legacy term slice.
+
 The global lock order is:
 
 ```text
