@@ -13,6 +13,7 @@ use dreamvm_term::{Pid, Ref, ReprView, Term};
 
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use super::runtime_module_info::module_info_answer;
 
 /// The real `load_nif/2` caller projected to Rustler's narrow load-callback
@@ -391,6 +392,7 @@ fn dispatch_code_loading_bif_complete(
                 });
 
             if let Some(module_arc) = module_arc {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 return Some(module_info_answer(
                     &m_atom,
                     module_arc.as_ref(),
@@ -398,6 +400,10 @@ fn dispatch_code_loading_bif_complete(
                     arity,
                     args.get(1),
                 ));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                unreachable!(
+                    "selected module-info dispatch is intercepted before the Term-only adapter"
+                );
             }
 
             if is_preloaded && let Ok(module) = ctx.atom_table.intern(m_atom.as_str()) {

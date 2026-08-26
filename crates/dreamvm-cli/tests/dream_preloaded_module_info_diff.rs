@@ -114,6 +114,7 @@ const BATTERY: &str = r#"#!/usr/bin/env escript
 main(_) ->
     Mods = [erlang, init, prim_file, erts_internal, atomics, persistent_term],
     [probe(M) || M <- Mods],
+    route_probe(lists),
     ok.
 
 probe(M) ->
@@ -123,6 +124,31 @@ probe(M) ->
     pp(io_lib:format("~w.compile", [M]), erlang:get_module_info(M, compile)),
     pp(io_lib:format("~w.exports_len", [M]),
        length(erlang:get_module_info(M, exports))).
+
+route_probe(M) ->
+    All = erlang:get_module_info(M),
+    pp("routes.info_keys", [K || {K, _} <- All]),
+    Keys = [module, md5, exports, functions, nifs, attributes, compile,
+            native_addresses, native],
+    [pp(io_lib:format("routes.~w", [K]), shape(erlang:get_module_info(M, K)))
+     || K <- Keys],
+    Direct = tail_direct(M, module),
+    Apply3 = tail_apply3(M, module),
+    F = fun erlang:get_module_info/2,
+    CallFun = tail_fun(F, M, module),
+    Apply2 = apply(F, [M, module]),
+    [Staged] = lists:map(fun erlang:get_module_info/1, [M]),
+    pp("routes.equal", Direct =:= Apply3 andalso Apply3 =:= CallFun
+       andalso CallFun =:= Apply2 andalso Staged =:= All).
+
+tail_direct(M, K) -> erlang:get_module_info(M, K).
+tail_apply3(M, K) -> apply(erlang, get_module_info, [M, K]).
+tail_fun(F, M, K) -> F(M, K).
+
+shape(V) when is_list(V) -> {list, length(V)};
+shape(V) when is_binary(V) -> {binary, byte_size(V)};
+shape(V) when is_atom(V) -> {atom, V};
+shape(_) -> other.
 
 pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 "#;
@@ -174,6 +200,11 @@ fn preloaded_get_module_info_matches_otp() {
         "prim_file.attributes => []",
         "prim_file.compile => []",
         "erts_internal.attributes => []",
+        "routes.info_keys => [module,exports,attributes,compile,md5]",
+        "routes.md5 => {binary,16}",
+        "routes.native_addresses => {list,0}",
+        "routes.native => {atom,false}",
+        "routes.equal => true",
     ] {
         assert!(
             reference.stdout.contains(needle),

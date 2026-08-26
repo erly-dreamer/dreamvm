@@ -4,9 +4,14 @@
 //! for the `get_module_info` arms, and tested directly from the lib.rs test
 //! module. `extract_prepared_code_bytes` is a helper for `finish_loading/1`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_ir::PortableModuleTermRef;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprView;
+use dreamvm_term::Term;
 
 /// Compute the answer for `erlang:get_module_info/{1,2}` against a loaded
 /// module.
@@ -34,11 +39,12 @@ use dreamvm_term::{ReprView, Term};
 ///   synthesised without a loader pass (rare; only test modules).
 /// - `native`: always `false`: DREAM has no native (HiPE or JIT-ahead)
 ///   modules.
-/// - `nifs` / `deprecated`: empty list; no NIFs. Deprecated
-///   attribute decode is a separate concern that runs off `attributes`.
+/// - `nifs` / `native_addresses`: empty lists; DREAM publishes no NIF or
+///   native-address rows through module metadata.
 ///
 /// Unknown Key on /2 raises `badarg` (BEAM-compat: OTP's
 /// `module_info(unknown_key)` raises BADARG).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn module_info_answer(
     module_atom: &erly_symbols::Atom,
     owner: &ActivatedExecutionModule,
@@ -89,6 +95,12 @@ pub(crate) fn module_info_answer(
     };
 
     let answer_for = |key: &str| -> Option<Term> {
+        let metadata = |index| {
+            let PortableModuleTermRef::Etf(value) = module.literal_image.get(index)? else {
+                return None;
+            };
+            dreamvm_etf::etf_to_dream_unindexed(value).ok()
+        };
         match key {
             "module" => Some(Term::atom(module_atom.clone())),
             "exports" => Some(exports_list()),
@@ -98,8 +110,7 @@ pub(crate) fn module_info_answer(
                 module
                     .metadata
                     .attributes
-                    .as_ref()
-                    .map(|term| term.as_term().clone())
+                    .and_then(metadata)
                     .unwrap_or_else(Term::nil),
             ),
             "compile" if stripped => Some(Term::nil()),
@@ -107,26 +118,24 @@ pub(crate) fn module_info_answer(
                 module
                     .metadata
                     .compile
-                    .as_ref()
-                    .map(|term| term.as_term().clone())
+                    .and_then(metadata)
                     .unwrap_or_else(Term::nil),
             ),
             "md5" => Some(Term::binary(module.metadata.md5.to_vec())),
             "native" => Some(atom("false")),
-            "nifs" | "deprecated" => Some(Term::nil()),
+            "nifs" | "native_addresses" => Some(Term::nil()),
             _ => None,
         }
     };
 
     if arity == 1 {
         // /1 returns the canonical proplist in OTP's order:
-        // module, exports, attributes, compile, native, md5.
+        // module, exports, attributes, compile, md5.
         let pairs = [
             ("module", answer_for("module").unwrap()),
             ("exports", answer_for("exports").unwrap()),
             ("attributes", answer_for("attributes").unwrap()),
             ("compile", answer_for("compile").unwrap()),
-            ("native", answer_for("native").unwrap()),
             ("md5", answer_for("md5").unwrap()),
         ];
         let mut list = Term::nil();
