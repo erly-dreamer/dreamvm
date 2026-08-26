@@ -43,6 +43,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, TermBuilder};
 use dreamvm_term::{ReprView, Term};
 
 use crate::atoms::{
@@ -295,6 +297,8 @@ fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOut
                     Some(addrs) if !addrs.is_empty() => addrs_ok(&addrs, first_only),
                     _ => error_tuple(atom_nxdomain()),
                 },
+                #[cfg(feature = "term-heap-kernel-migration")]
+                move |addrs, builder| build_addrs_result(addrs, first_only, builder),
             )
         }
     }
@@ -327,6 +331,28 @@ fn addrs_ok(addrs: &[IpAddr], first_only: bool) -> Term {
             .fold(Term::nil(), |tail, ip| Term::cons(ip_to_tuple(*ip), tail));
         ok_tuple(list)
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_addrs_result(
+    addrs: Option<Vec<IpAddr>>,
+    first_only: bool,
+    builder: &mut TermBuilder<'_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let Some(addrs) = addrs.filter(|addrs| !addrs.is_empty()) else {
+        return crate::selected_build::error_result(builder, atom_nxdomain());
+    };
+    let value = if first_only {
+        crate::selected_build::ip(builder, addrs[0])?
+    } else {
+        let mut values = Vec::with_capacity(addrs.len());
+        for address in addrs {
+            values.push(crate::selected_build::ip(builder, address)?);
+        }
+        crate::selected_build::list(builder, &values)?
+    };
+    let result = crate::selected_build::ok_value(builder, value)?;
+    builder.select_result(result)
 }
 
 /// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
@@ -389,7 +415,44 @@ fn gethostbyaddr_impl(address: Term) -> Result<NativeOutcome, Exception> {
             Some(name) => ok_tuple(make_hostent(&name, ip)),
             None => error_tuple(atom_nxdomain()),
         },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |name, builder| build_reverse_result(name, ip, builder),
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_reverse_result(
+    name: Option<String>,
+    ip: IpAddr,
+    builder: &mut TermBuilder<'_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let Some(name) = name else {
+        return crate::selected_build::error_result(builder, atom_nxdomain());
+    };
+    let tag = crate::selected_build::atom(builder, "hostent")?;
+    let name = crate::selected_build::charlist(builder, name.as_bytes())?;
+    let aliases = builder.nil()?;
+    let address_type = builder.atom(if ip.is_ipv6() {
+        atom_inet6()
+    } else {
+        atom_inet()
+    })?;
+    let address_length = builder.small(if ip.is_ipv6() { 16 } else { 4 })?;
+    let address = crate::selected_build::ip(builder, ip)?;
+    let address_list = crate::selected_build::list(builder, &[address])?;
+    let hostent = crate::selected_build::tuple(
+        builder,
+        &[
+            tag,
+            name,
+            aliases,
+            address_type,
+            address_length,
+            address_list,
+        ],
+    )?;
+    let result = crate::selected_build::ok_value(builder, hostent)?;
+    builder.select_result(result)
 }
 
 /// Resolve the local reverse-lookup subset in OTP order.

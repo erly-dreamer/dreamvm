@@ -338,15 +338,19 @@ fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Excep
 /// OTP source: `erts/emulator/beam/erl_errno_str.c` (`erl_errno_id`);
 /// `lib/kernel/src/inet.erl` (`posix_error`).
 fn io_error_term(e: &std::io::Error) -> Term {
+    Term::atom(io_error_atom(e))
+}
+
+fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     // Prefer the errno the host actually set. `std::io::ErrorKind` is coarser
     // than `erl_errno_id`: `EPERM` and `EACCES` share `PermissionDenied`, so
     // deciding on the kind alone renamed an `EPERM` -- what `setns(2)` answers
     // an unprivileged caller -- as `eacces`.
     #[cfg(unix)]
     if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
-        return Term::atom(atom);
+        return atom;
     }
-    let atom = match e.kind() {
+    match e.kind() {
         std::io::ErrorKind::AddrInUse => atom_eaddrinuse(),
         std::io::ErrorKind::ConnectionRefused => atom_econnrefused(),
         std::io::ErrorKind::TimedOut => atom_etimedout(),
@@ -365,24 +369,57 @@ fn io_error_term(e: &std::io::Error) -> Term {
             // `erts/emulator/beam/erl_errno_str.c`: `EMFILE` -> `"emfile"`.
             #[cfg(unix)]
             if let Some(24) = e.raw_os_error() {
-                return Term::atom(atom_emfile());
+                return atom_emfile();
             }
             #[cfg(unix)]
             if let Some(code) = e.raw_os_error()
                 && code == libc::EMSGSIZE
             {
-                return Term::atom(atom_emsgsize());
+                return atom_emsgsize();
             }
             // An address the builder rejected before any syscall carries no
             // errno. `inet_drv.c:inet_set_address` refuses those with
             // `str_einval`.
             if e.kind() == std::io::ErrorKind::InvalidInput {
-                return Term::atom(atom_einval());
+                return atom_einval();
             }
             atom_closed()
         }
-    };
-    Term::atom(atom)
+    }
+}
+
+enum TcpTrapReply {
+    Atom(erly_symbols::Atom),
+    Error(erly_symbols::Atom),
+    Resource(dreamvm_term::ResourceRef),
+}
+
+impl crate::trap::IntoTrapResult for TcpTrapReply {
+    fn into_trap_term(self) -> Term {
+        tcp_trap_reply_to_term(self)
+    }
+}
+
+fn tcp_trap_reply_to_term(reply: TcpTrapReply) -> Term {
+    match reply {
+        TcpTrapReply::Atom(atom) => Term::atom(atom),
+        TcpTrapReply::Error(reason) => error_tuple(Term::atom(reason)),
+        TcpTrapReply::Resource(resource) => ok_tuple(Term::resource(resource)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_tcp_trap_reply(
+    reply: TcpTrapReply,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    match reply {
+        TcpTrapReply::Atom(atom) => crate::selected_build::atom_result(builder, atom),
+        TcpTrapReply::Error(reason) => crate::selected_build::error_result(builder, reason),
+        TcpTrapReply::Resource(resource) => {
+            crate::selected_build::resource_result(builder, resource)
+        }
+    }
 }
 
 /// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
@@ -1241,12 +1278,23 @@ fn listen_unix(
 /// on the connecting process blocked forever (e.g. `erl_epmd:names/1`'s NAMES
 /// round-trip). The pending-arm record is only set for active modes; a passive
 /// connect leaves it `None`.
+#[cfg(test)]
 fn register_and_arm_connected_socket(
     registry: &TcpRegistry,
     state: SocketState,
     _owner: Option<dreamvm_term::Pid>,
     active: InitialActive,
 ) -> Term {
+    ok_tuple(Term::resource(register_and_arm_connected_socket_ref(
+        registry, state, active,
+    )))
+}
+
+fn register_and_arm_connected_socket_ref(
+    registry: &TcpRegistry,
+    state: SocketState,
+    active: InitialActive,
+) -> dreamvm_term::ResourceRef {
     if active.mode.is_active() {
         state.set_pending_active(active.mode);
     }
@@ -1254,7 +1302,7 @@ fn register_and_arm_connected_socket(
         state.set_pending_passive();
     }
     let (_key, rref) = register_socket_on(registry, Resource::new_unregistered(state));
-    ok_tuple(Term::resource(rref))
+    rref
 }
 
 /// Arm the pending connect-time active-mode reader for `socket_term`, if it
@@ -1513,34 +1561,41 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
 
     // Await accept off-slot, register through the captured VM registry, and
     // resume the parked caller with the result.
-    trap_io(async move {
-        match listener_accept(&cell).await {
-            Ok(stream) => {
-                if soft_opts.priority_explicit
-                    && socket_set_priority(&stream, soft_opts.priority).is_err()
-                {
-                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+    trap_io(
+        async move {
+            match listener_accept(&cell).await {
+                Ok(stream) => {
+                    if soft_opts.priority_explicit
+                        && socket_set_priority(&stream, soft_opts.priority).is_err()
+                    {
+                        return TcpTrapReply::Error(crate::atoms::atom_einval());
+                    }
+                    let state = SocketState::new(stream, owner, io_accounting);
+                    state.set_soft_opts(soft_opts);
+                    // Accepted-socket active-mode inheritance: a listen
+                    // socket opened `{active, _}` arms the accepted socket's reader
+                    // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
+                    // accepted-descriptor option inheritance). The reader cannot be
+                    // armed here (this runs on a tokio worker thread with no per-VM
+                    // registry installed), so the mode is parked and armed on-slot when
+                    // the accept trap resumes -- the same register+spawn-reader path
+                    // connect uses, via `arm_connect_active_if_pending` in
+                    // `resume_completed_traps`. Passive inheritance is a no-op.
+                    if listen_active.is_active() {
+                        state.set_pending_active(listen_active);
+                    }
+                    let (_key, rref) =
+                        register_socket_on(&registry, Resource::new_unregistered(state));
+                    TcpTrapReply::Resource(rref)
                 }
-                let state = SocketState::new(stream, owner, io_accounting);
-                state.set_soft_opts(soft_opts);
-                // Accepted-socket active-mode inheritance: a listen
-                // socket opened `{active, _}` arms the accepted socket's reader
-                // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
-                // accepted-descriptor option inheritance). The reader cannot be
-                // armed here (this runs on a tokio worker thread with no per-VM
-                // registry installed), so the mode is parked and armed on-slot when
-                // the accept trap resumes -- the same register+spawn-reader path
-                // connect uses, via `arm_connect_active_if_pending` in
-                // `resume_completed_traps`. Passive inheritance is a no-op.
-                if listen_active.is_active() {
-                    state.set_pending_active(listen_active);
-                }
-                let (_key, rref) = register_socket_on(&registry, Resource::new_unregistered(state));
-                ok_tuple(Term::resource(rref))
+                Err(e) => TcpTrapReply::Error(io_error_atom(&e)),
             }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tcp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_tcp_trap_reply,
+    )
 }
 
 /// `gen_tcp:accept(ListenSocket, Timeout) -> {ok, Socket} | {error, Reason}`
@@ -1586,47 +1641,54 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
     let registry = current_or_standalone_tcp_registry();
 
     // Trap with the optional timeout inside the driver future.
-    trap_io(async move {
-        let result = match timeout_ms {
-            None => listener_accept(&cell).await,
-            Some(ms) => {
-                let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, listener_accept(&cell)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+    trap_io(
+        async move {
+            let result = match timeout_ms {
+                None => listener_accept(&cell).await,
+                Some(ms) => {
+                    let duration = std::time::Duration::from_millis(ms);
+                    match tokio::time::timeout(duration, listener_accept(&cell)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                    }
                 }
-            }
-        };
-        match result {
-            Ok(stream) => {
-                if soft_opts.priority_explicit
-                    && socket_set_priority(&stream, soft_opts.priority).is_err()
-                {
-                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+            };
+            match result {
+                Ok(stream) => {
+                    if soft_opts.priority_explicit
+                        && socket_set_priority(&stream, soft_opts.priority).is_err()
+                    {
+                        return TcpTrapReply::Error(crate::atoms::atom_einval());
+                    }
+                    let state = SocketState::new(stream, owner, io_accounting);
+                    state.set_soft_opts(soft_opts);
+                    // Accepted-socket active-mode inheritance: a listen
+                    // socket opened `{active, _}` arms the accepted socket's reader
+                    // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
+                    // accepted-descriptor option inheritance). The reader cannot be
+                    // armed here (this runs on a tokio worker thread with no per-VM
+                    // registry installed), so the mode is parked and armed on-slot when
+                    // the accept trap resumes -- the same register+spawn-reader path
+                    // connect uses, via `arm_connect_active_if_pending` in
+                    // `resume_completed_traps`. Passive inheritance is a no-op.
+                    if listen_active.is_active() {
+                        state.set_pending_active(listen_active);
+                    }
+                    let (_key, rref) =
+                        register_socket_on(&registry, Resource::new_unregistered(state));
+                    TcpTrapReply::Resource(rref)
                 }
-                let state = SocketState::new(stream, owner, io_accounting);
-                state.set_soft_opts(soft_opts);
-                // Accepted-socket active-mode inheritance: a listen
-                // socket opened `{active, _}` arms the accepted socket's reader
-                // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
-                // accepted-descriptor option inheritance). The reader cannot be
-                // armed here (this runs on a tokio worker thread with no per-VM
-                // registry installed), so the mode is parked and armed on-slot when
-                // the accept trap resumes -- the same register+spawn-reader path
-                // connect uses, via `arm_connect_active_if_pending` in
-                // `resume_completed_traps`. Passive inheritance is a no-op.
-                if listen_active.is_active() {
-                    state.set_pending_active(listen_active);
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    TcpTrapReply::Error(atom_timeout())
                 }
-                let (_key, rref) = register_socket_on(&registry, Resource::new_unregistered(state));
-                ok_tuple(Term::resource(rref))
+                Err(e) => TcpTrapReply::Error(io_error_atom(&e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tcp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_tcp_trap_reply,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1975,72 +2037,82 @@ pub fn bif_connect_3(
 
     // The trap future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
-    trap_io(async move {
-        let result: Result<AcceptedStream, ConnectError> = match host {
-            ConnectHost::Ip(ip) => {
-                // A literal address: a single connect attempt.
-                connect_tcp(
-                    netns.as_deref(),
-                    SocketAddr::new(ip, port),
-                    &connect_kernel_opts,
-                )
-                .await
-                .map(AcceptedStream::Tcp)
-                .map_err(ConnectError::Io)
-            }
-            ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
-            ConnectHost::Name(name) => {
-                // Resolve the hostname, then try each address in order until one
-                // connects -- OTP's `gen_tcp` connect loop tries the full
-                // `getaddrs_tm/3` list (e.g. both the IPv4 and IPv6 records for
-                // "localhost"). A resolution failure or empty result is
-                // `nxdomain` (OTP `inet:format_error(nxdomain)`); `getaddrinfo`
-                // reports failures with an inconsistent `io::ErrorKind`, so a
-                // failed lookup is nxdomain regardless of kind.
-                match tokio::net::lookup_host((name.as_str(), port)).await {
-                    Ok(it) => {
-                        let addrs: Vec<SocketAddr> = it.collect();
-                        if addrs.is_empty() {
-                            Err(ConnectError::NxDomain)
-                        } else {
-                            let mut last_err = None;
-                            let mut connected = None;
-                            for addr in addrs {
-                                match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
-                                    .await
-                                {
-                                    Ok(s) => {
-                                        connected = Some(s);
-                                        break;
+    trap_io(
+        async move {
+            let result: Result<AcceptedStream, ConnectError> = match host {
+                ConnectHost::Ip(ip) => {
+                    // A literal address: a single connect attempt.
+                    connect_tcp(
+                        netns.as_deref(),
+                        SocketAddr::new(ip, port),
+                        &connect_kernel_opts,
+                    )
+                    .await
+                    .map(AcceptedStream::Tcp)
+                    .map_err(ConnectError::Io)
+                }
+                ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
+                ConnectHost::Name(name) => {
+                    // Resolve the hostname, then try each address in order until one
+                    // connects -- OTP's `gen_tcp` connect loop tries the full
+                    // `getaddrs_tm/3` list (e.g. both the IPv4 and IPv6 records for
+                    // "localhost"). A resolution failure or empty result is
+                    // `nxdomain` (OTP `inet:format_error(nxdomain)`); `getaddrinfo`
+                    // reports failures with an inconsistent `io::ErrorKind`, so a
+                    // failed lookup is nxdomain regardless of kind.
+                    match tokio::net::lookup_host((name.as_str(), port)).await {
+                        Ok(it) => {
+                            let addrs: Vec<SocketAddr> = it.collect();
+                            if addrs.is_empty() {
+                                Err(ConnectError::NxDomain)
+                            } else {
+                                let mut last_err = None;
+                                let mut connected = None;
+                                for addr in addrs {
+                                    match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
+                                        .await
+                                    {
+                                        Ok(s) => {
+                                            connected = Some(s);
+                                            break;
+                                        }
+                                        Err(e) => last_err = Some(e),
                                     }
-                                    Err(e) => last_err = Some(e),
+                                }
+                                match connected {
+                                    Some(s) => Ok(AcceptedStream::Tcp(s)),
+                                    None => Err(ConnectError::Io(
+                                        last_err.expect("non-empty addr list had an error"),
+                                    )),
                                 }
                             }
-                            match connected {
-                                Some(s) => Ok(AcceptedStream::Tcp(s)),
-                                None => Err(ConnectError::Io(
-                                    last_err.expect("non-empty addr list had an error"),
-                                )),
-                            }
                         }
+                        Err(_) => Err(ConnectError::NxDomain),
                     }
-                    Err(_) => Err(ConnectError::NxDomain),
                 }
-            }
-        };
+            };
 
-        match result {
-            Ok(stream) => {
-                let state = SocketState::new(stream, owner.clone(), io_accounting);
-                state.set_soft_opts(open_soft_opts);
-                register_and_arm_connected_socket(&registry, state, owner, active_mode)
+            match result {
+                Ok(stream) => {
+                    let state = SocketState::new(stream, owner.clone(), io_accounting);
+                    state.set_soft_opts(open_soft_opts);
+                    TcpTrapReply::Resource(register_and_arm_connected_socket_ref(
+                        &registry,
+                        state,
+                        active_mode,
+                    ))
+                }
+                Err(ConnectError::NxDomain) => TcpTrapReply::Error(crate::atoms::atom_nxdomain()),
+                // connect/3 has no timeout: this arm is unreachable but required for exhaustiveness.
+                Err(ConnectError::Timeout) => TcpTrapReply::Error(atom_timeout()),
+                Err(ConnectError::Io(e)) => TcpTrapReply::Error(io_error_atom(&e)),
             }
-            Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
-            // connect/3 has no timeout: this arm is unreachable but required for exhaustiveness.
-            Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),
-            Err(ConnectError::Io(e)) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tcp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_tcp_trap_reply,
+    )
 }
 
 /// `gen_tcp:connect(Host, Port, Opts, Timeout) -> {ok, Socket} | {error, Reason}`
@@ -2100,74 +2172,89 @@ pub fn bif_connect_4(
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
     let registry = current_or_standalone_tcp_registry();
 
-    trap_io(async move {
-        let connect_fut = async {
-            match host {
-                ConnectHost::Ip(ip) => connect_tcp(
-                    netns.as_deref(),
-                    SocketAddr::new(ip, port),
-                    &connect_kernel_opts,
-                )
-                .await
-                .map(AcceptedStream::Tcp)
-                .map_err(ConnectError::Io),
-                ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
-                ConnectHost::Name(name) => {
-                    match tokio::net::lookup_host((name.as_str(), port)).await {
-                        Ok(it) => {
-                            let addrs: Vec<SocketAddr> = it.collect();
-                            if addrs.is_empty() {
-                                Err(ConnectError::NxDomain)
-                            } else {
-                                let mut last_err = None;
-                                let mut connected = None;
-                                for addr in addrs {
-                                    match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
+    trap_io(
+        async move {
+            let connect_fut = async {
+                match host {
+                    ConnectHost::Ip(ip) => connect_tcp(
+                        netns.as_deref(),
+                        SocketAddr::new(ip, port),
+                        &connect_kernel_opts,
+                    )
+                    .await
+                    .map(AcceptedStream::Tcp)
+                    .map_err(ConnectError::Io),
+                    ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
+                    ConnectHost::Name(name) => {
+                        match tokio::net::lookup_host((name.as_str(), port)).await {
+                            Ok(it) => {
+                                let addrs: Vec<SocketAddr> = it.collect();
+                                if addrs.is_empty() {
+                                    Err(ConnectError::NxDomain)
+                                } else {
+                                    let mut last_err = None;
+                                    let mut connected = None;
+                                    for addr in addrs {
+                                        match connect_tcp(
+                                            netns.as_deref(),
+                                            addr,
+                                            &connect_kernel_opts,
+                                        )
                                         .await
-                                    {
-                                        Ok(s) => {
-                                            connected = Some(s);
-                                            break;
+                                        {
+                                            Ok(s) => {
+                                                connected = Some(s);
+                                                break;
+                                            }
+                                            Err(e) => last_err = Some(e),
                                         }
-                                        Err(e) => last_err = Some(e),
+                                    }
+                                    match connected {
+                                        Some(s) => Ok(AcceptedStream::Tcp(s)),
+                                        None => Err(ConnectError::Io(
+                                            last_err.expect("non-empty addr list had an error"),
+                                        )),
                                     }
                                 }
-                                match connected {
-                                    Some(s) => Ok(AcceptedStream::Tcp(s)),
-                                    None => Err(ConnectError::Io(
-                                        last_err.expect("non-empty addr list had an error"),
-                                    )),
-                                }
                             }
+                            Err(_) => Err(ConnectError::NxDomain),
                         }
-                        Err(_) => Err(ConnectError::NxDomain),
                     }
                 }
-            }
-        };
+            };
 
-        let result: Result<AcceptedStream, ConnectError> = match timeout_ms {
-            None => connect_fut.await,
-            Some(ms) => {
-                match tokio::time::timeout(std::time::Duration::from_millis(ms), connect_fut).await
-                {
-                    Ok(r) => r,
-                    Err(_elapsed) => Err(ConnectError::Timeout),
+            let result: Result<AcceptedStream, ConnectError> = match timeout_ms {
+                None => connect_fut.await,
+                Some(ms) => {
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), connect_fut)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_elapsed) => Err(ConnectError::Timeout),
+                    }
                 }
-            }
-        };
+            };
 
-        match result {
-            Ok(stream) => {
-                let state = SocketState::new(stream, owner.clone(), io_accounting);
-                state.set_soft_opts(open_soft_opts);
-                register_and_arm_connected_socket(&registry, state, owner, active_mode)
+            match result {
+                Ok(stream) => {
+                    let state = SocketState::new(stream, owner.clone(), io_accounting);
+                    state.set_soft_opts(open_soft_opts);
+                    TcpTrapReply::Resource(register_and_arm_connected_socket_ref(
+                        &registry,
+                        state,
+                        active_mode,
+                    ))
+                }
+                Err(ConnectError::NxDomain) => TcpTrapReply::Error(crate::atoms::atom_nxdomain()),
+                Err(ConnectError::Timeout) => TcpTrapReply::Error(atom_timeout()),
+                Err(ConnectError::Io(e)) => TcpTrapReply::Error(io_error_atom(&e)),
             }
-            Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
-            Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),
-            Err(ConnectError::Io(e)) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tcp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_tcp_trap_reply,
+    )
 }
 
 /// Connect a TCP stream, honouring a `{netns, Path}` open option.
@@ -2459,28 +2546,34 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
     // If send_timeout is set, race the write against a tokio timeout.
     // On timeout: return {error, timeout} and optionally close the socket
     // (send_timeout_close=true), matching OTP's tcp_senddata_error path.
-    trap_io(async move {
-        let result = if let Some(ms) = send_timeout_ms {
-            let duration = std::time::Duration::from_millis(ms);
-            match tokio::time::timeout(duration, socket_send(&inner_arc, data)).await {
-                Ok(r) => r,
-                Err(_elapsed) => {
-                    // Timeout: optionally close the socket before returning.
-                    if send_timeout_close {
-                        socket_close(&inner_arc);
+    trap_io(
+        async move {
+            let result = if let Some(ms) = send_timeout_ms {
+                let duration = std::time::Duration::from_millis(ms);
+                match tokio::time::timeout(duration, socket_send(&inner_arc, data)).await {
+                    Ok(r) => r,
+                    Err(_elapsed) => {
+                        // Timeout: optionally close the socket before returning.
+                        if send_timeout_close {
+                            socket_close(&inner_arc);
+                        }
+                        return TcpTrapReply::Error(atom_timeout());
                     }
-                    return error_tuple(Term::atom(atom_timeout()));
                 }
-            }
-        } else {
-            socket_send(&inner_arc, data).await
-        };
+            } else {
+                socket_send(&inner_arc, data).await
+            };
 
-        match result {
-            Ok(()) => Term::atom(atom_ok()),
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+            match result {
+                Ok(()) => TcpTrapReply::Atom(atom_ok()),
+                Err(e) => TcpTrapReply::Error(io_error_atom(&e)),
+            }
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        tcp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_tcp_trap_reply,
+    )
 }
 
 // The `{packet, http | http_bin}` term builder lives in
@@ -2614,6 +2707,8 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
             }
         },
         move |io| recv_io_to_term(io, binary_mode, header),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |io, builder| build_recv_io(io, binary_mode, header, builder),
     )
 }
 
@@ -2672,6 +2767,44 @@ fn recv_err_to_term(e: &std::io::Error) -> Term {
     } else {
         error_tuple(io_error_term(e))
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_recv_io(
+    io: RecvIo,
+    binary_mode: bool,
+    header: u32,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let result = match io {
+        RecvIo::Http {
+            binary,
+            parsed: Ok(parsed),
+        } => {
+            let parsed = crate::selected_build::http(builder, parsed, binary)?;
+            crate::selected_build::ok_value(builder, parsed)?
+        }
+        RecvIo::Http {
+            parsed: Err(error), ..
+        }
+        | RecvIo::Data(Err(error)) => {
+            let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                atom_timeout()
+            } else {
+                io_error_atom(&error)
+            };
+            crate::selected_build::error(builder, reason)?
+        }
+        RecvIo::Data(Ok(data)) => {
+            let payload = if binary_mode {
+                crate::selected_build::binary_with_header(builder, data, header)?
+            } else {
+                crate::selected_build::charlist(builder, &data)?
+            };
+            crate::selected_build::ok_value(builder, payload)?
+        }
+    };
+    builder.select_result(result)
 }
 
 /// `gen_tcp:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
@@ -2794,6 +2927,8 @@ pub fn bif_recv_3(
             }
         },
         move |io| recv_io_to_term(io, binary_mode, header),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |io, builder| build_recv_io(io, binary_mode, header, builder),
     )
 }
 

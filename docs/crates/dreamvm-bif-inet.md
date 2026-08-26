@@ -167,13 +167,14 @@ legacy native-message inbox ABI.
 
 Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
-`OffHeapTerm`, or a process-local exception. The remaining classic and modern
-socket bodies still use the legacy `Term` construction surface, including the
-native-inbox notification producers. Converting those bodies requires the
-interpreter to supply the selected `BifArgs` and `NativeCall` backend so each
-source process can detach an `OwnedTerm` and each resumed destination can build
-through `TermBuilder`. The selected build keeps those call sites as an explicit
-compile frontier instead of reintroducing an `OffHeapTerm` bridge.
+`OffHeapTerm`, or a process-local exception. TCP, UDP, SCTP, hostname, and
+registry-order waits now cross that boundary as typed host DTOs and build their
+exact result under the resumed destination. The remaining native-inbox
+notification producers need owned message envelopes. `prim_net:getaddrinfo/2`
+also remains outside the selected route because its exact result contains
+multi-pair maps and the destination builder currently exposes only the
+singleton-map constructor. Those two boundaries stay compiler-visible instead
+of reintroducing a legacy detached-term bridge or changing an OTP result shape.
 
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.

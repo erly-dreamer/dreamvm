@@ -110,6 +110,8 @@ mod net_nif;
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_build;
 // Native `gen_sctp` host. SCTP descriptors share the datagram registry with
 // `gen_udp`; only the wire format is its own.
 pub(crate) mod sctp;

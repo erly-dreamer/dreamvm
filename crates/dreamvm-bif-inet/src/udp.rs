@@ -947,12 +947,16 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 }
 
 fn io_error_term(e: &std::io::Error) -> Term {
+    Term::atom(io_error_atom(e))
+}
+
+fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     use std::io::ErrorKind;
     if matches!(
         e.raw_os_error(),
         Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)
     ) {
-        return Term::atom(atom_einval());
+        return atom_einval();
     }
     // Prefer the errno the host actually set: `std::io::ErrorKind` is coarser
     // than `erl_errno_id` (`EPERM` and `EACCES` share `PermissionDenied`), and
@@ -960,9 +964,9 @@ fn io_error_term(e: &std::io::Error) -> Term {
     // as `tcp.rs`'s `io_error_term`.
     #[cfg(unix)]
     if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
-        return Term::atom(atom);
+        return atom;
     }
-    let atom = match e.kind() {
+    match e.kind() {
         ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
         ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
         ErrorKind::TimedOut => crate::atoms::atom_etimedout(),
@@ -977,12 +981,47 @@ fn io_error_term(e: &std::io::Error) -> Term {
             // POSIX EMFILE = 24. See tcp.rs `io_error_term` for rationale.
             #[cfg(unix)]
             if let Some(24) = e.raw_os_error() {
-                return Term::atom(crate::atoms::atom_emfile());
+                return crate::atoms::atom_emfile();
             }
             atom_closed()
         }
-    };
-    Term::atom(atom)
+    }
+}
+
+enum UdpTrapReply {
+    Atom(erly_symbols::Atom),
+    Error(erly_symbols::Atom),
+    Ip(IpAddr),
+}
+
+fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
+    match reply {
+        UdpTrapReply::Atom(atom) => Term::atom(atom),
+        UdpTrapReply::Error(reason) => error_tuple(Term::atom(reason)),
+        UdpTrapReply::Ip(address) => ok_tuple(ip_addr_to_tuple(address)),
+    }
+}
+
+impl crate::trap::IntoTrapResult for UdpTrapReply {
+    fn into_trap_term(self) -> Term {
+        udp_trap_reply_to_term(self)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_udp_trap_reply(
+    reply: UdpTrapReply,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    match reply {
+        UdpTrapReply::Atom(atom) => crate::selected_build::atom_result(builder, atom),
+        UdpTrapReply::Error(reason) => crate::selected_build::error_result(builder, reason),
+        UdpTrapReply::Ip(address) => {
+            let address = crate::selected_build::ip(builder, address)?;
+            let result = crate::selected_build::ok_value(builder, address)?;
+            builder.select_result(result)
+        }
+    }
 }
 
 /// Parse an IPv4 `{A, B, C, D}` tuple or an IPv6 `{S0,..,S7}` tuple.
@@ -2221,7 +2260,13 @@ pub fn bif_udp_send_3(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+    trap_io(
+        async move { udp_send_resolved(&inner, host, dest_port, data).await },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        udp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_udp_trap_reply,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2266,7 +2311,13 @@ pub fn bif_udp_send_4(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+    trap_io(
+        async move { udp_send_resolved(&inner, host, dest_port, data).await },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        udp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_udp_trap_reply,
+    )
 }
 
 /// Resolve a `(Host, Port)` send destination to candidate `SocketAddr`s.
@@ -2522,19 +2573,19 @@ async fn udp_send_resolved(
     host: crate::tcp::ConnectHost,
     port: u16,
     data: Vec<u8>,
-) -> Term {
+) -> UdpTrapReply {
     let dests = match resolve_send_dest(host, port).await {
         Ok(d) => d,
-        Err(reason) => return error_tuple(Term::atom(reason)),
+        Err(reason) => return UdpTrapReply::Error(reason),
     };
     let mut last_err = None;
     for dest in &dests {
         match udp_send(inner, dest, data.clone()).await {
-            Ok(()) => return Term::atom(atom_ok()),
+            Ok(()) => return UdpTrapReply::Atom(atom_ok()),
             Err(e) => last_err = Some(e),
         }
     }
-    error_tuple(io_error_term(
+    UdpTrapReply::Error(io_error_atom(
         &last_err.expect("non-empty dest list had an error"),
     ))
 }
@@ -2545,15 +2596,15 @@ async fn udp_send_resolved_ancillary(
     port: u16,
     data: Vec<u8>,
     ancillary: SendAncillary,
-) -> Term {
+) -> UdpTrapReply {
     let dests = match resolve_send_dest(host, port).await {
         Ok(d) => d,
-        Err(reason) => return error_tuple(Term::atom(reason)),
+        Err(reason) => return UdpTrapReply::Error(reason),
     };
     let _io_guard = inner.lock_descriptor_io().await;
     let socket = { inner.socket.lock().await.clone() };
     let Some(socket) = socket else {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     };
 
     // Per-datagram IP control messages are `IPPROTO_IP` / `IPPROTO_IPV6`
@@ -2561,22 +2612,22 @@ async fn udp_send_resolved_ancillary(
     // `local_udp:send/4` only accepts the empty ancillary list (a non-empty one
     // reaches `inet_drv`'s cmsg encoder, which rejects it).
     let Some(inet_socket) = socket.as_inet() else {
-        return error_tuple(Term::atom(atom_einval()));
+        return UdpTrapReply::Error(atom_einval());
     };
     let mut last_err = None;
     for destination in dests {
         let Endpoint::Inet(destination) = destination else {
-            return error_tuple(Term::atom(atom_einval()));
+            return UdpTrapReply::Error(atom_einval());
         };
         match udp_send_ancillary(inet_socket, destination, &data, ancillary).await {
             Ok(bytes) => {
                 inner.stats.record_send(bytes);
-                return Term::atom(atom_ok());
+                return UdpTrapReply::Atom(atom_ok());
             }
             Err(error) => last_err = Some(error),
         }
     }
-    error_tuple(io_error_term(
+    UdpTrapReply::Error(io_error_atom(
         &last_err.expect("non-empty destination list had an error"),
     ))
 }
@@ -2676,9 +2727,12 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutc
     // Split async I/O from the payload BUILD so a list-mode datagram's charlist
     // is consed in-slot at resume (GC-reclaimable) rather than off-slot on a
     // tokio worker. See `trap_io_build`.
-    trap_io_build(async move { udp_recv(&inner, None).await }, move |io| {
-        udp_recv_io_to_term(io, binary_mode)
-    })
+    trap_io_build(
+        async move { udp_recv(&inner, None).await },
+        move |io| udp_recv_io_to_term(io, binary_mode),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |io, builder| build_udp_recv_io(io, binary_mode, builder),
+    )
 }
 
 /// Build the udp recv `{ok, {IP, Port, Data}}` / `{error, _}` term from the raw
@@ -2692,6 +2746,68 @@ fn udp_recv_io_to_term(io: Result<ReceivedDatagram, std::io::Error>, binary_mode
         }
         Err(e) => error_tuple(io_error_term(&e)),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_udp_recv_io(
+    io: Result<ReceivedDatagram, std::io::Error>,
+    binary_mode: bool,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let result = match io {
+        Ok((from, ancillary, data)) => {
+            let (address, port) = match from {
+                Endpoint::Inet(from) => (
+                    crate::selected_build::ip(builder, from.ip())?,
+                    builder.small(i64::from(from.port()))?,
+                ),
+                Endpoint::Unix(path) if path.is_empty() => {
+                    let family = crate::selected_build::atom(builder, "unspec")?;
+                    let path = crate::selected_build::binary(builder, Vec::new())?;
+                    (
+                        crate::selected_build::tuple(builder, &[family, path])?,
+                        builder.small(0)?,
+                    )
+                }
+                Endpoint::Unix(path) => {
+                    let family = crate::selected_build::atom(builder, "local")?;
+                    let path = crate::selected_build::binary(builder, path)?;
+                    (
+                        crate::selected_build::tuple(builder, &[family, path])?,
+                        builder.small(0)?,
+                    )
+                }
+            };
+            let payload = crate::selected_build::bytes(builder, &data, binary_mode)?;
+            let inner = if ancillary.is_empty() {
+                crate::selected_build::tuple(builder, &[address, port, payload])?
+            } else {
+                let mut values = Vec::with_capacity(ancillary.len());
+                for item in ancillary {
+                    let (name, value) = match item {
+                        DatagramAncillary::Ttl(value) => ("ttl", value),
+                        DatagramAncillary::Tos(value) => ("tos", value),
+                        DatagramAncillary::TClass(value) => ("tclass", value),
+                    };
+                    let name = crate::selected_build::atom(builder, name)?;
+                    let value = builder.small(i64::from(value))?;
+                    values.push(crate::selected_build::tuple(builder, &[name, value])?);
+                }
+                let ancillary = crate::selected_build::list(builder, &values)?;
+                crate::selected_build::tuple(builder, &[address, port, ancillary, payload])?
+            };
+            crate::selected_build::ok_value(builder, inner)?
+        }
+        Err(error) => {
+            let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                atom_timeout()
+            } else {
+                io_error_atom(&error)
+            };
+            crate::selected_build::error(builder, reason)?
+        }
+    };
+    builder.select_result(result)
 }
 
 /// Return `true` if the UDP socket is currently in an active mode (`once`,
@@ -2779,6 +2895,8 @@ pub fn bif_udp_recv_3(
             }
         },
         move |io| udp_recv_io_to_term(io, binary_mode),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |io, builder| build_udp_recv_io(io, binary_mode, builder),
     )
 }
 
@@ -3028,16 +3146,22 @@ pub fn bif_udp_connect_3(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        let dests = match resolve_send_dest(host, dest_port).await {
-            Ok(d) => d,
-            Err(reason) => return error_tuple(Term::atom(reason)),
-        };
-        if inner.is_closed() {
-            return error_tuple(Term::atom(atom_closed()));
-        }
-        udp_reconnect_resolved(&inner, dests).await
-    })
+    trap_io(
+        async move {
+            let dests = match resolve_send_dest(host, dest_port).await {
+                Ok(d) => d,
+                Err(reason) => return UdpTrapReply::Error(reason),
+            };
+            if inner.is_closed() {
+                return UdpTrapReply::Error(atom_closed());
+            }
+            udp_reconnect_resolved(&inner, dests).await
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        udp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_udp_trap_reply,
+    )
 }
 
 /// Replace a datagram socket's kernel peer and publish its terminal snapshot.
@@ -3046,7 +3170,7 @@ pub fn bif_udp_connect_3(
 /// final publication shares the synchronous reconnect-state mutex with close,
 /// so close and commit have one unambiguous winner without holding that mutex
 /// across any await.
-async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term {
+async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> UdpTrapReply {
     // `UdpSocket::connect` only sets the default peer (no handshake); try each
     // resolved address (a v4-bound socket cannot connect a v6 peer). The
     // reconnect marker pauses the active reader and keeps synchronous observers
@@ -3054,26 +3178,26 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term 
     // mutation against passive I/O and every send path.
     let _serial = inner.reconnect.serial.lock().await;
     if inner.is_closed() {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     }
     let mut transition = inner.begin_reconnect();
     inner.wait_active_reader_quiescent().await;
     if inner.is_closed() {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     }
     let io_guard = inner.reconnect.io_gate.write().await;
     if inner.is_closed() {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     }
     let guard = inner.socket.lock().await;
     if inner.is_closed() {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     }
     let Some(sock) = &*guard else {
         drop(guard);
         drop(io_guard);
         transition.rearm();
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     };
     #[cfg(target_os = "linux")]
     let was_connected = inner.connected_peer().is_some();
@@ -3084,18 +3208,18 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term 
     #[cfg(target_os = "linux")]
     if was_connected && matches!(sock.as_ref(), DatagramSocket::Inet(_)) {
         if inner.is_closed() {
-            return error_tuple(Term::atom(atom_closed()));
+            return UdpTrapReply::Error(atom_closed());
         }
         let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
     }
     let mut outcome = None;
     for dest in dests {
         if inner.is_closed() {
-            return error_tuple(Term::atom(atom_closed()));
+            return UdpTrapReply::Error(atom_closed());
         }
         let connected = sock.connect(&dest).await;
         if inner.is_closed() {
-            return error_tuple(Term::atom(atom_closed()));
+            return UdpTrapReply::Error(atom_closed());
         }
         match connected {
             Ok(()) => {
@@ -3108,7 +3232,7 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term 
                 // errno. A failed syscall leaves no old peer.
                 if !matches!(sock.as_ref(), DatagramSocket::Sctp(_)) {
                     if inner.is_closed() {
-                        return error_tuple(Term::atom(atom_closed()));
+                        return UdpTrapReply::Error(atom_closed());
                     }
                     let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
                 }
@@ -3118,11 +3242,11 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term 
     }
     let outcome = outcome.expect("non-empty destination list has an outcome");
     let reply = match &outcome {
-        Ok(_) => Term::atom(atom_ok()),
-        Err(error) => error_tuple(io_error_term(error)),
+        Ok(_) => UdpTrapReply::Atom(atom_ok()),
+        Err(error) => UdpTrapReply::Error(io_error_atom(error)),
     };
     if !transition.publish(outcome.ok()) {
-        return error_tuple(Term::atom(atom_closed()));
+        return UdpTrapReply::Error(atom_closed());
     }
     drop(guard);
     drop(io_guard);
@@ -3163,12 +3287,18 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        match udp_send_connected(&inner, data).await {
-            Ok(()) => Term::atom(atom_ok()),
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+    trap_io(
+        async move {
+            match udp_send_connected(&inner, data).await {
+                Ok(()) => UdpTrapReply::Atom(atom_ok()),
+                Err(e) => UdpTrapReply::Error(io_error_atom(&e)),
+            }
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        udp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_udp_trap_reply,
+    )
 }
 
 /// Send through the kernel's current datagram association.
@@ -3243,11 +3373,21 @@ pub fn bif_udp_send_5(
         .map_err(|_| badarg())?;
 
     if ancillary.count == 0 {
-        trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+        trap_io(
+            async move { udp_send_resolved(&inner, host, dest_port, data).await },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            udp_trap_reply_to_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            build_udp_trap_reply,
+        )
     } else {
-        trap_io(async move {
-            udp_send_resolved_ancillary(&inner, host, dest_port, data, ancillary).await
-        })
+        trap_io(
+            async move { udp_send_resolved_ancillary(&inner, host, dest_port, data, ancillary).await },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            udp_trap_reply_to_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            build_udp_trap_reply,
+        )
     }
 }
 
@@ -4137,18 +4277,24 @@ pub fn bif_ip_1(arg: Term) -> Result<NativeOutcome, Exception> {
         return Ok(NativeOutcome::Return(ok_tuple(tuple)));
     }
 
-    trap_io(async move {
-        match tokio::net::lookup_host((name.as_str(), 0)).await {
-            Ok(it) => {
-                let first = it.map(|sa| sa.ip()).find(|ip| ip.is_ipv4());
-                match first {
-                    Some(ip) => ok_tuple(ip_addr_to_tuple(ip)),
-                    None => error_tuple(Term::atom(atom_nxdomain())),
+    trap_io(
+        async move {
+            match tokio::net::lookup_host((name.as_str(), 0)).await {
+                Ok(it) => {
+                    let first = it.map(|sa| sa.ip()).find(|ip| ip.is_ipv4());
+                    match first {
+                        Some(ip) => UdpTrapReply::Ip(ip),
+                        None => UdpTrapReply::Error(atom_nxdomain()),
+                    }
                 }
+                Err(_) => UdpTrapReply::Error(atom_nxdomain()),
             }
-            Err(_) => error_tuple(Term::atom(atom_nxdomain())),
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        udp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_udp_trap_reply,
+    )
 }
 
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome, Exception> {
@@ -4181,6 +4327,8 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome
     // folded into the uniform split. `name` is cloned into the build closure
     // since the I/O future consumes it for the lookup.
     let name_for_build = name.clone();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let name_for_resume = name.clone();
     trap_io_build(
         async move {
             // Port 0: lookup_host needs a port but we discard it.
@@ -4199,7 +4347,35 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome
             }
             _ => error_tuple(Term::atom(atom_nxdomain())),
         },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        move |addrs, builder| build_hostent_result(addrs, name_for_resume, want_v6, builder),
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_hostent_result(
+    addrs: Option<Vec<IpAddr>>,
+    name: String,
+    want_v6: bool,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(addrs) = addrs.filter(|addrs| !addrs.is_empty()) else {
+        return crate::selected_build::error_result(builder, atom_nxdomain());
+    };
+    let tag = crate::selected_build::atom(builder, "hostent")?;
+    let name = crate::selected_build::charlist(builder, name.as_bytes())?;
+    let aliases = builder.nil()?;
+    let family = crate::selected_build::atom(builder, if want_v6 { "inet6" } else { "inet" })?;
+    let length = builder.small(if want_v6 { 16 } else { 4 })?;
+    let mut addresses = Vec::with_capacity(addrs.len());
+    for address in addrs {
+        addresses.push(crate::selected_build::ip(builder, address)?);
+    }
+    let addresses = crate::selected_build::list(builder, &addresses)?;
+    let hostent =
+        crate::selected_build::tuple(builder, &[tag, name, aliases, family, length, addresses])?;
+    let result = crate::selected_build::ok_value(builder, hostent)?;
+    builder.select_result(result)
 }
 
 /// Build an OTP `hostent` record term for a single address.
@@ -6734,7 +6910,7 @@ mod tests {
             };
             let (reply, ()) = tokio::join!(reconnect, close);
 
-            assert_eq!(error_reason_atom(&reply), "closed");
+            assert_eq!(error_reason_atom(&udp_trap_reply_to_term(reply)), "closed");
             let terminal = reconnect_test_publication(&inner);
             reconnect_test_assert_endpoint(
                 &terminal.0,

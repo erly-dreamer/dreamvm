@@ -319,6 +319,55 @@ pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     }
 }
 
+enum SocketTrapReply {
+    Ok,
+    Ref(dreamvm_term::Ref),
+}
+
+fn socket_trap_reply_to_term(reply: SocketTrapReply) -> Term {
+    match reply {
+        SocketTrapReply::Ok => ok(),
+        SocketTrapReply::Ref(reference) => ok_tuple(Term::reference(reference)),
+    }
+}
+
+impl crate::trap::IntoTrapResult for SocketTrapReply {
+    fn into_trap_term(self) -> Term {
+        socket_trap_reply_to_term(self)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_socket_trap_reply(
+    reply: SocketTrapReply,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let result = match reply {
+        SocketTrapReply::Ok => crate::selected_build::ok(builder)?,
+        SocketTrapReply::Ref(reference) => {
+            let reference = builder.reference(reference)?;
+            crate::selected_build::ok_value(builder, reference)?
+        }
+    };
+    builder.select_result(result)
+}
+
+fn ok_reference(result: &Term) -> Option<dreamvm_term::Ref> {
+    let ReprView::Tuple(elements) = result.view() else {
+        return None;
+    };
+    let [tag, reference] = elements else {
+        return None;
+    };
+    if atom_name(tag) != Some("ok") {
+        return None;
+    }
+    let ReprView::Ref(reference) = reference.view() else {
+        return None;
+    };
+    Some((*reference).clone())
+}
+
 pub(crate) fn io_err(e: &io::Error) -> Term {
     err_atom(io_reason(e))
 }
@@ -3443,8 +3492,14 @@ fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
 pub fn bif_ps_open_2(fd: Term, opts: Term) -> Result<NativeOutcome, Exception> {
     let (result, registered) = ps_open_2(fd, opts)?;
     if registered && async_bif::owning_pid_attribution().is_some() {
-        let result = OffHeapTerm::detach(&result);
-        trap_io(async move { result.into_term() })
+        let reference = ok_reference(&result).expect("open success carries a reference");
+        trap_io(
+            async move { SocketTrapReply::Ref(reference) },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            socket_trap_reply_to_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            build_socket_trap_reply,
+        )
     } else {
         Ok(NativeOutcome::Return(result))
     }
@@ -3462,8 +3517,14 @@ pub fn bif_ps_open_4(
         // Preserve the NIF's message-order guarantee: a following
         // `socket:which_sockets/0,1` request must enter the registry mailbox
         // after this add notification.
-        let result = OffHeapTerm::detach(&result);
-        trap_io(async move { result.into_term() })
+        let reference = ok_reference(&result).expect("open success carries a reference");
+        trap_io(
+            async move { SocketTrapReply::Ref(reference) },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            socket_trap_reply_to_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            build_socket_trap_reply,
+        )
     } else {
         Ok(NativeOutcome::Return(result))
     }
@@ -3737,8 +3798,14 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
             );
             let result = ok_tuple(accepted);
             if use_registry && async_bif::owning_pid_attribution().is_some() {
-                let result = OffHeapTerm::detach(&result);
-                trap_io(async move { result.into_term() })
+                let reference = ok_reference(&result).expect("accept success carries a reference");
+                trap_io(
+                    async move { SocketTrapReply::Ref(reference) },
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    socket_trap_reply_to_term,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    build_socket_trap_reply,
+                )
             } else {
                 Ok(NativeOutcome::Return(result))
             }
@@ -6633,7 +6700,13 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         // A following cancel-monitor or enumeration request must enter the
         // registry mailbox after the delete, just as it does after OTP's NIF
         // sends the delete synchronously from `close`.
-        trap_io(async { ok() })
+        trap_io(
+            async { SocketTrapReply::Ok },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            socket_trap_reply_to_term,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            build_socket_trap_reply,
+        )
     } else {
         Ok(NativeOutcome::Return(ok()))
     }
@@ -8751,7 +8824,13 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 // after this call returns. Park for one scheduler turn so the
                 // preceding add message is physically in the registry mailbox
                 // first, preserving the NIF's send-order contract.
-                return trap_io(async { ok() });
+                return trap_io(
+                    async { SocketTrapReply::Ok },
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    socket_trap_reply_to_term,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    build_socket_trap_reply,
+                );
             }
             returned(ok())
         }

@@ -105,7 +105,118 @@ fn badarg() -> Exception {
 /// Map an OS error onto the POSIX atom OTP's inet driver reports
 /// (`erl_errno_id`), shared with the modern `socket` host.
 fn io_reason(error: &std::io::Error) -> Term {
-    atom(crate::socket_nif::io_reason(error))
+    Term::atom(io_reason_atom(error))
+}
+
+fn io_reason_atom(error: &std::io::Error) -> erly_symbols::Atom {
+    erly_symbols::Atom::from_utf8(crate::socket_nif::io_reason(error).as_bytes())
+        .expect("POSIX reason is a valid atom")
+}
+
+enum SctpTrapReply {
+    Atom(erly_symbols::Atom),
+    Error(erly_symbols::Atom),
+    Recv {
+        message: DecodedMessage,
+        list_mode: bool,
+    },
+    Assoc(SctpEvent),
+    Unexpected {
+        message: DecodedMessage,
+        list_mode: bool,
+    },
+}
+
+fn sctp_trap_reply_to_term(reply: SctpTrapReply) -> Term {
+    match reply {
+        SctpTrapReply::Atom(value) => Term::atom(value),
+        SctpTrapReply::Error(reason) => error_tuple(Term::atom(reason)),
+        SctpTrapReply::Recv { message, list_mode } => recv_reply(message, list_mode),
+        SctpTrapReply::Assoc(event) => assoc_result(event),
+        SctpTrapReply::Unexpected { message, list_mode } => {
+            error_tuple(unwrap_ok(recv_reply(message, list_mode)))
+        }
+    }
+}
+
+impl crate::trap::IntoTrapResult for SctpTrapReply {
+    fn into_trap_term(self) -> Term {
+        sctp_trap_reply_to_term(self)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_sctp_trap_reply(
+    reply: SctpTrapReply,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let result = match reply {
+        SctpTrapReply::Atom(value) => builder.atom(value)?,
+        SctpTrapReply::Error(reason) => crate::selected_build::error(builder, reason)?,
+        SctpTrapReply::Recv { message, list_mode } => {
+            let is_error =
+                matches!(&message.payload, DecodedPayload::Event(event) if event.is_error());
+            let inner = build_sctp_message(message, list_mode, builder)?;
+            if is_error {
+                crate::selected_build::error_value(builder, inner)?
+            } else {
+                crate::selected_build::ok_value(builder, inner)?
+            }
+        }
+        SctpTrapReply::Assoc(event) => {
+            let up = matches!(
+                event,
+                SctpEvent::AssocChange {
+                    state: SctpAssocState::CommUp,
+                    ..
+                }
+            );
+            let event = crate::selected_build::sctp_event(builder, event)?;
+            if up {
+                crate::selected_build::ok_value(builder, event)?
+            } else {
+                crate::selected_build::error_value(builder, event)?
+            }
+        }
+        SctpTrapReply::Unexpected { message, list_mode } => {
+            let inner = build_sctp_message(message, list_mode, builder)?;
+            crate::selected_build::error_value(builder, inner)?
+        }
+    };
+    builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_sctp_message<'build>(
+    message: DecodedMessage,
+    list_mode: bool,
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut ancillary = Vec::with_capacity(message.ancillary.len());
+    for info in message.ancillary {
+        ancillary.push(crate::selected_build::sctp_info(builder, info)?);
+    }
+    let ancillary = crate::selected_build::list(builder, &ancillary)?;
+    match message.payload {
+        DecodedPayload::Data(data) => {
+            let address = crate::selected_build::ip(builder, message.from.ip())?;
+            let port = builder.small(i64::from(message.from.port()))?;
+            let data = crate::selected_build::bytes(builder, &data, !list_mode)?;
+            crate::selected_build::tuple(builder, &[address, port, ancillary, data])
+        }
+        DecodedPayload::Event(event) if event.is_error() => {
+            let address = crate::udp::encode_port_peer_pub(&Endpoint::Inet(message.from));
+            let address = crate::selected_build::charlist(builder, &address)?;
+            let event = crate::selected_build::sctp_event(builder, event)?;
+            crate::selected_build::tuple(builder, &[address, ancillary, event])
+        }
+        DecodedPayload::Event(event) => {
+            let address = crate::selected_build::ip(builder, message.from.ip())?;
+            let port = builder.small(i64::from(message.from.port()))?;
+            let event = crate::selected_build::sctp_event(builder, event)?;
+            crate::selected_build::tuple(builder, &[address, port, ancillary, event])
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,45 +1161,51 @@ fn recv_impl(socket_term: Term, timeout_ms: Option<u64>) -> Result<NativeOutcome
         .with_value(|us| (us.clone_inner(), !us.binary_mode()))
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        let Some(descriptor) = as_sctp(&inner.sock_handle) else {
-            return error_atom("einval");
-        };
-        // `descriptor` borrows a socket this future cloned out of the resource,
-        // so the association stays open no matter what the registry does:
-        // without racing the close signal, a `gen_sctp:close/1` from another
-        // process would leave this receive parked on an fd no BEAM process can
-        // reach again, where OTP answers `{error, closed}`. Arm before reading
-        // the closed flag so a close landing in the gap is not missed by both.
-        let closed = inner.shutdown.notified();
-        tokio::pin!(closed);
-        closed.as_mut().enable();
-        if inner.is_closed() {
-            return error_atom("closed");
-        }
-        let receive = async {
-            loop {
-                match recv_one(descriptor).await {
-                    Ok(Some(message)) => return recv_reply(message, list_mode),
-                    Ok(None) => continue,
-                    Err(error) => return error_tuple(io_reason(&error)),
+    trap_io(
+        async move {
+            let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("einval"));
+            };
+            // `descriptor` borrows a socket this future cloned out of the resource,
+            // so the association stays open no matter what the registry does:
+            // without racing the close signal, a `gen_sctp:close/1` from another
+            // process would leave this receive parked on an fd no BEAM process can
+            // reach again, where OTP answers `{error, closed}`. Arm before reading
+            // the closed flag so a close landing in the gap is not missed by both.
+            let closed = inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+            }
+            let receive = async {
+                loop {
+                    match recv_one(descriptor).await {
+                        Ok(Some(message)) => return SctpTrapReply::Recv { message, list_mode },
+                        Ok(None) => continue,
+                        Err(error) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                    }
                 }
+            };
+            let raced = async {
+                tokio::select! {
+                    term = receive => term,
+                    () = &mut closed => SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+                }
+            };
+            match timeout_ms {
+                None => raced.await,
+                Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), raced).await {
+                    Ok(term) => term,
+                    Err(_elapsed) => SctpTrapReply::Error(erly_symbols::Atom::known("timeout")),
+                },
             }
-        };
-        let raced = async {
-            tokio::select! {
-                term = receive => term,
-                () = &mut closed => error_atom("closed"),
-            }
-        };
-        match timeout_ms {
-            None => raced.await,
-            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), raced).await {
-                Ok(term) => term,
-                Err(_elapsed) => error_atom("timeout"),
-            },
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        sctp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_sctp_trap_reply,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,48 +1518,59 @@ fn connect_impl(
     }
 
     let socket = Arc::clone(&socket);
-    trap_io(async move {
-        let Some(descriptor) = as_sctp(&socket) else {
-            return error_atom("einval");
-        };
-        let wait = async {
-            match waiter {
-                // Active socket: the reader hands over the notification.
-                Some(rx) => match rx.await {
-                    Ok(event) => assoc_result(event),
-                    Err(_) => error_atom("closed"),
-                },
-                // Passive socket: read it here, exactly as
-                // `inet_sctp:connect_get_assoc/5` calls `recv/2`.
-                None => loop {
-                    match recv_one(descriptor).await {
-                        Ok(Some(message)) => match message.payload {
-                            DecodedPayload::Event(SctpEvent::AssocChange { .. }) => {
+    trap_io(
+        async move {
+            let Some(descriptor) = as_sctp(&socket) else {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("einval"));
+            };
+            let wait = async {
+                match waiter {
+                    // Active socket: the reader hands over the notification.
+                    Some(rx) => match rx.await {
+                        Ok(event) => SctpTrapReply::Assoc(event),
+                        Err(_) => SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+                    },
+                    // Passive socket: read it here, exactly as
+                    // `inet_sctp:connect_get_assoc/5` calls `recv/2`.
+                    None => loop {
+                        match recv_one(descriptor).await {
+                            Ok(Some(message))
+                                if matches!(
+                                    &message.payload,
+                                    DecodedPayload::Event(SctpEvent::AssocChange { .. })
+                                ) =>
+                            {
                                 let DecodedPayload::Event(event) = message.payload else {
-                                    unreachable!("just matched an event payload")
+                                    unreachable!("guard selected the association event")
                                 };
-                                return assoc_result(event);
+                                return SctpTrapReply::Assoc(event);
                             }
-                            // Any other message is an error for connect, which
-                            // is what OTP returns from `connect_get_assoc`.
-                            _ => return error_tuple(unwrap_ok(recv_reply(message, list_mode))),
-                        },
-                        Ok(None) => continue,
-                        Err(error) => return error_tuple(io_reason(&error)),
-                    }
+                            // Any other message is an error for connect, which is
+                            // what OTP returns from `connect_get_assoc`.
+                            Ok(Some(message)) => {
+                                return SctpTrapReply::Unexpected { message, list_mode };
+                            }
+                            Ok(None) => continue,
+                            Err(error) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                        }
+                    },
+                }
+            };
+            let outcome = match timeout_ms {
+                None => wait.await,
+                Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), wait).await {
+                    Ok(term) => term,
+                    Err(_elapsed) => SctpTrapReply::Error(erly_symbols::Atom::known("timeout")),
                 },
-            }
-        };
-        let outcome = match timeout_ms {
-            None => wait.await,
-            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), wait).await {
-                Ok(term) => term,
-                Err(_elapsed) => error_atom("timeout"),
-            },
-        };
-        descriptor.clear_pending_connect();
-        outcome
-    })
+            };
+            descriptor.clear_pending_connect();
+            outcome
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        sctp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_sctp_trap_reply,
+    )
 }
 
 /// `{ok, Ev}` for `comm_up`, `{error, Ev}` for every other state.
@@ -1675,26 +1803,32 @@ fn send_impl(
         })
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        let Some(descriptor) = as_sctp(&socket) else {
-            return error_atom("einval");
-        };
-        loop {
-            let mut guard = match descriptor.io().writable().await {
-                Ok(guard) => guard,
-                Err(error) => return error_tuple(io_reason(&error)),
+    trap_io(
+        async move {
+            let Some(descriptor) = as_sctp(&socket) else {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("einval"));
             };
-            let raw = sys::raw_fd(descriptor.socket());
-            match guard.try_io(|_| sys::send_message(raw, &data, None, Some(&info))) {
-                Ok(Ok(sent)) => {
-                    stats.record_send(sent);
-                    return Term::atom(atom_ok());
+            loop {
+                let mut guard = match descriptor.io().writable().await {
+                    Ok(guard) => guard,
+                    Err(error) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                };
+                let raw = sys::raw_fd(descriptor.socket());
+                match guard.try_io(|_| sys::send_message(raw, &data, None, Some(&info))) {
+                    Ok(Ok(sent)) => {
+                        stats.record_send(sent);
+                        return SctpTrapReply::Atom(atom_ok());
+                    }
+                    Ok(Err(error)) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                    Err(_would_block) => continue,
                 }
-                Ok(Err(error)) => return error_tuple(io_reason(&error)),
-                Err(_would_block) => continue,
             }
-        }
-    })
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        sctp_trap_reply_to_term,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        build_sctp_trap_reply,
+    )
 }
 
 // ---------------------------------------------------------------------------

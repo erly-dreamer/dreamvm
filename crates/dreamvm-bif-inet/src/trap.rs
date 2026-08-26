@@ -19,6 +19,18 @@ use dreamvm_term::{RegionSetTermBuildRejection, TermBuilder};
 
 type TrapResult = Result<Term, Exception>;
 
+#[doc(hidden)]
+pub trait IntoTrapResult {
+    /// Materialize the default-ABI result after its host DTO crosses the trap.
+    fn into_trap_term(self) -> Term;
+}
+
+impl IntoTrapResult for Term {
+    fn into_trap_term(self) -> Term {
+        self
+    }
+}
+
 /// `{error, closed}` for an abandoned I/O producer.
 fn closed_dead() -> TrapResult {
     let atom = |name: &[u8]| {
@@ -50,12 +62,16 @@ fn blocking_worker_dead() -> TrapResult {
 /// [`Exception::system_limit`]. The future's own result cannot fail: this
 /// adapter only detaches and re-attaches the completed [`Term`].
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn trap_io<F>(future: F) -> Result<NativeOutcome, Exception>
+pub fn trap_io<F, T>(future: F) -> Result<NativeOutcome, Exception>
 where
-    F: Future<Output = Term> + Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+    T: IntoTrapResult + Send + 'static,
 {
     dreamvm_resources::native_trap::trap_future_with(
-        async move { OffHeapTerm::detach(&future.await) },
+        async move {
+            let term = future.await.into_trap_term();
+            OffHeapTerm::detach(&term)
+        },
         |term| Ok(term.into_term()),
         closed_dead,
     )
@@ -122,7 +138,7 @@ impl ResumeRecipe for InetDeadRecipe {
 /// the synchronous native-call path, while `build` runs only after the exact
 /// destination process is reinstalled.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub fn trap_io<F, T, OffSlot, Build>(
+pub fn trap_io<F, T, OffSlot, OffOutput, Build>(
     future: F,
     off_slot: OffSlot,
     build: Build,
@@ -130,14 +146,15 @@ pub fn trap_io<F, T, OffSlot, Build>(
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
-    OffSlot: FnOnce(T) -> TrapResult,
+    OffSlot: FnOnce(T) -> OffOutput,
+    OffOutput: IntoTrapResult,
     Build: Send
         + 'static
         + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
 {
     dreamvm_resources::native_trap::trap_future_resume_with(
         future,
-        off_slot,
+        move |data| Ok(off_slot(data).into_trap_term()),
         closed_dead,
         move |data| Box::new(InetResumeRecipe { data, build }),
         || Box::new(InetDeadRecipe::Closed),
@@ -169,7 +186,7 @@ where
 
 /// Drive selected I/O and build its result only under the destination.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub fn trap_io_build<F, T, OffSlot, Build>(
+pub fn trap_io_build<F, T, OffSlot, OffOutput, Build>(
     future: F,
     off_slot: OffSlot,
     build: Build,
@@ -177,7 +194,8 @@ pub fn trap_io_build<F, T, OffSlot, Build>(
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
-    OffSlot: FnOnce(T) -> TrapResult,
+    OffSlot: FnOnce(T) -> OffOutput,
+    OffOutput: IntoTrapResult,
     Build: Send
         + 'static
         + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
@@ -208,7 +226,7 @@ where
 
 /// Drive selected blocking work with a destination-scoped result builder.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub fn trap_blocking_build<OP, T, OffSlot, Build>(
+pub fn trap_blocking_build<OP, T, OffSlot, OffOutput, Build>(
     op: OP,
     off_slot: OffSlot,
     build: Build,
@@ -216,14 +234,15 @@ pub fn trap_blocking_build<OP, T, OffSlot, Build>(
 where
     OP: FnOnce(CancelToken) -> T + Send + 'static,
     T: Send + 'static,
-    OffSlot: FnOnce(T) -> TrapResult,
+    OffSlot: FnOnce(T) -> OffOutput,
+    OffOutput: IntoTrapResult,
     Build: Send
         + 'static
         + for<'build> FnOnce(T, &mut TermBuilder<'build>) -> Result<(), RegionSetTermBuildRejection>,
 {
     dreamvm_resources::native_trap::trap_blocking_resume_with(
         op,
-        off_slot,
+        move |data| Ok(off_slot(data).into_trap_term()),
         move |data| Box::new(InetResumeRecipe { data, build }),
         || Box::new(InetDeadRecipe::SystemLimit),
     )

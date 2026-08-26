@@ -23,11 +23,11 @@ fn canonical_tcp_and_udp_state_machines_remain_present() {
 fn selected_trap_adapters_use_destination_scoped_recipes() {
     let source = include_str!("../src/trap.rs");
     let selected_async = source
-        .split_once("pub fn trap_io<F, T, OffSlot, Build>(")
+        .split_once("pub fn trap_io<F, T, OffSlot, OffOutput, Build>(")
         .expect("selected async adapter")
         .1;
     let selected_blocking = source
-        .split_once("pub fn trap_blocking_build<OP, T, OffSlot, Build>(")
+        .split_once("pub fn trap_blocking_build<OP, T, OffSlot, OffOutput, Build>(")
         .expect("selected blocking adapter")
         .1;
 
@@ -36,6 +36,29 @@ fn selected_trap_adapters_use_destination_scoped_recipes() {
     assert!(source.contains("context.return_term("));
     assert!(!selected_async.contains("OffHeapTerm::detach"));
     assert!(!selected_blocking.contains("OffHeapTerm::detach"));
+}
+
+#[test]
+fn selected_waiting_routes_cross_with_host_dtos() {
+    let tcp = include_str!("../src/tcp.rs");
+    assert!(tcp.contains("enum TcpTrapReply"));
+    assert!(tcp.contains("build_tcp_trap_reply"));
+    assert!(tcp.contains("build_recv_io"));
+
+    let udp = include_str!("../src/udp.rs");
+    assert!(udp.contains("enum UdpTrapReply"));
+    assert!(udp.contains("build_udp_recv_io"));
+    assert!(udp.contains("build_hostent_result"));
+
+    let sctp = include_str!("../src/sctp.rs");
+    assert!(sctp.contains("enum SctpTrapReply"));
+    assert!(sctp.contains("build_sctp_trap_reply"));
+    assert!(sctp.contains("build_sctp_message"));
+
+    let socket = include_str!("../src/socket_nif.rs");
+    assert!(socket.contains("enum SocketTrapReply"));
+    assert!(!socket.contains("trap_io(async move { result.into_term() })"));
+    assert!(!socket.contains("trap_io(async { ok() })"));
 }
 
 #[test]
