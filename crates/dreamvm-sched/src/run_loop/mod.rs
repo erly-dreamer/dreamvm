@@ -2776,6 +2776,30 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::StatelessBifDispatchRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.loaded_modules_scratch = iteration_loaded_modules;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_resident_stateless_bif(
+                            task,
+                            &mut heap_scope,
+                            &slot.env.bifs.bif_table,
+                            request,
+                        ) {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
                         *slot.signal_wakeups_scratch = iteration_signal_wakeups;

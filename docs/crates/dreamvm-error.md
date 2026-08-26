@@ -79,6 +79,10 @@ the reason, synthetic MFA frame, arguments, and EEP-54 error-info map in one
 ordered transaction. Re-raise joins the original reason and provided
 stacktrace without rebuilding the caught trace. The resident holder can expose
 their typed role order to the complete root inventory, but never its raw slots.
+The selected stateless-BIF schema accepts every named OTP reason used by the
+lexical call boundary, including `case_clause` and the contained
+`rust_panic`. A contained Rust panic remains an ordinary catchable error;
+OTP's panic flag continues to mean uncatchable process termination.
 
 With `unsafe-arena` enabled, `Exception::detach_from_arena` performs the same
 copy for an escaping in-place exception. `term_roots_mut` visits every

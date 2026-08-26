@@ -851,6 +851,17 @@ stateless BIF table and uses that same value to build the process and
 environment poles. Each table stores resolved executable models before the
 shared environment is published; scheduler slots never consult overlay rows.
 
+Under `term-heap-kernel-migration`, a selected stateless BIF request is handled
+while the process slot remains withdrawn. The scheduler imports the request's
+activated literals through a complete running `RootInventory`, invokes the
+interpreter's call-local `BifArgs` authority, and settles the owned result
+recipe before replay. Argument returns publish directly. Pinned returns and
+build recipes use `prepare_term_build_with_pins`; named errors build the reason,
+synthetic MFA, argument list, and EEP-54 metadata in one resident transaction.
+A guard failure branches before that allocation. Trap and yielding starts use
+their existing scheduler paths. Any failed settlement aborts the exact request
+before the shared resident transaction-failure terminal is installed.
+
 The global lock order is:
 
 ```text

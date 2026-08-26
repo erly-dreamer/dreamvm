@@ -805,6 +805,23 @@ checks. Safe interpretation and compiler lowering remain available. The
 [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
 records the checked composition matrix.
 
+Selected stateless BIF routes withdraw one exact resident request before
+calling native code. The request preserves its generation, instruction
+position, `BifRef`, active module owner, route, destination, failure label,
+tail shape, and ordered X, Y, unwritten-X, and activated-literal operands. A
+call-local `TermScopeBackend` lends those roots through `BifArgs`; cost and body
+receive the same facade and each callback runs once. Synchronous results remain
+private settlement recipes until the scheduler publishes them. Trap and yield
+recipes reuse the existing interpreter continuations. Guard exceptions branch
+without constructing an exception, while non-guard exceptions reenter the
+resident unwind authority.
+
+The holder is part of the running complete-root inventory, including its
+argument cohort, return slot, and any staged `ResidentException`. Replay
+consumes the holder at the same instruction position. Abort and resident
+transaction failure retire it, and both hibernate lifecycles reject an
+in-flight holder.
+
 Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
 compiled out entirely. The pick is one branch at the slot boundary, driven by
 whether the previous slot actually ran generated code. A process that spends

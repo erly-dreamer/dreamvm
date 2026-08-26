@@ -378,9 +378,25 @@ impl ResidentExceptionInstallMetadata {
     /// Panics if the fixed synthetic-frame role schema is invalid.
     #[must_use]
     pub fn bif_badarg_with_synthetic_frame() -> Self {
+        Self::bif_error_with_synthetic_frame(3)
+    }
+
+    /// Prepare one selected stateless-BIF error with an exact synthetic frame.
+    ///
+    /// `reason_code` is the pinned OTP error-table index. Contained Rust
+    /// panics use the ordinary catchable error-class shape here; OTP's panic
+    /// flag is reserved for uncatchable process termination.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixed synthetic-frame role schema is invalid or the
+    /// reason index is outside OTP's representable non-reserved range.
+    #[must_use]
+    pub fn bif_error_with_synthetic_frame(reason_code: u8) -> Self {
+        let flags = ExceptionFlags::generic_error().with_reason_code(reason_code);
         Self {
             class: Class::Error,
-            flags: ExceptionFlags::generic_error().with_reason_code(3),
+            flags,
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
             layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
@@ -2006,6 +2022,21 @@ mod tests {
                 OwnedExceptionTermRole::TopFrameErrorInfo,
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_selected_bif_errors_preserve_named_reason_codes() {
+        let nil = dreamvm_term::execution_word_proof().nil();
+        for reason_code in [0, 3, 4, 6, 7, 15] {
+            let metadata =
+                ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(reason_code);
+            let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+            assert_eq!(resident.class(), Class::Error);
+            assert_eq!(resident.flags().reason_code_index(), reason_code);
+            assert!(!resident.flags().is_panic());
+            assert_eq!(resident.term_root_count(), 5);
+        }
     }
 
     #[test]

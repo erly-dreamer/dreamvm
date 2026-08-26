@@ -48,6 +48,8 @@ use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegi
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ExecutionWord, OwnedTerm, SchedulerTermLease};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
@@ -5657,6 +5659,317 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(())
             }
             Err(failure) => match task.interp.abort_resident_module_info(request) {
+                Ok(()) => Err(failure),
+                Err(abort_failure) => Err(abort_failure),
+            },
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_running_resident_stateless_term(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let atom_table = self.context.state.arc_atom_table();
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build_with_pins(
+                    term_lease,
+                    plan,
+                    pins,
+                    |atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(PreparationFailure::Inventory(_)) => {
+                        return Err(ResidentStatelessBifFailure::RootInventory);
+                    }
+                    Err(
+                        PreparationFailure::TermDomain(_)
+                        | PreparationFailure::Pins(_)
+                        | PreparationFailure::Plan(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => return Err(ResidentStatelessBifFailure::TerminalInstall),
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("a stateless BIF term build admitted its complete inventory");
+                let commit = prepared
+                    .build()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                Ok::<_, ResidentStatelessBifFailure>(built)
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    /// Materialize, invoke, and settle one selected stateless BIF while its
+    /// process remains withdrawn from the scheduler store.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_resident_stateless_bif(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        mut request: dreamvm_interp::ResidentStatelessBifRequest,
+    ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
+        use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as LiteralPreparationFailure;
+        use dreamvm_interp::{
+            ResidentStatelessBifFailure, ResidentStatelessBifInvocation,
+            ResidentStatelessBifStagedTerminal,
+        };
+
+        let transaction = (|| {
+            let target = task.interp.prepare_resident_stateless_bif(&request)?;
+            let literal_slots = request.literal_slots().to_vec();
+            let literals = request.take_activated_values();
+            if !literals.is_empty() {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let built = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut retained_zero_roots = None;
+                            let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                                term_lease,
+                                literals,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok(roots)
+                                },
+                            );
+                            let prepared = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(LiteralPreparationFailure::Inventory(_)) => {
+                                    return Err(ResidentStatelessBifFailure::RootInventory);
+                                }
+                                Err(
+                                    LiteralPreparationFailure::Literal(_)
+                                    | LiteralPreparationFailure::TermDomain(_)
+                                    | LiteralPreparationFailure::RootScratchAllocationFailure,
+                                ) => return Err(ResidentStatelessBifFailure::LiteralInstall),
+                            };
+                            let retained_zero_roots = retained_zero_roots.expect(
+                                "a stateless BIF literal install admitted its complete inventory",
+                            );
+                            let commit = prepared
+                                .install()
+                                .map_err(|_| ResidentStatelessBifFailure::LiteralInstall)?;
+                            let (built, _report, _retirement_incident) = commit.into_parts();
+                            drop(retained_zero_roots);
+                            Ok::<_, ResidentStatelessBifFailure>(built)
+                        },
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                task.interp.publish_resident_stateless_bif_literals(
+                    target,
+                    &literal_slots,
+                    built,
+                )?;
+            }
+
+            let invocation = task
+                .interp
+                .invoke_resident_stateless_bif(target, heap_scope, table)?;
+            match invocation {
+                ResidentStatelessBifInvocation::Trap(future) => task
+                    .interp
+                    .finish_resident_stateless_bif_trap(target, future),
+                ResidentStatelessBifInvocation::Yielding(start) => task
+                    .interp
+                    .finish_resident_stateless_bif_yielding(target, start),
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal,
+                    mut retained_pins,
+                } => match terminal {
+                    ResidentStatelessBifStagedTerminal::ReturnArgument(index) => task
+                        .interp
+                        .finish_resident_stateless_bif_return_argument(target, index),
+                    ResidentStatelessBifStagedTerminal::ReturnTerm(pin) => {
+                        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                            let value = builder.existing(
+                                roots
+                                    .get(0)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?;
+                            builder.select_result(value)
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let built = self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            vec![pin],
+                        )?;
+                        task.interp
+                            .finish_resident_stateless_bif_return_build(target, built)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        arguments,
+                        pins,
+                        plan,
+                    } => {
+                        let mut selected = Vec::new();
+                        selected
+                            .try_reserve_exact(arguments.len().saturating_add(pins.len()))
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        for index in arguments {
+                            selected.push(
+                                task.interp.pin_resident_stateless_bif_argument(
+                                    target, heap_scope, index,
+                                )?,
+                            );
+                        }
+                        for ordinal in pins {
+                            selected.push(
+                                retained_pins
+                                    .get_mut(ordinal)
+                                    .and_then(Option::take)
+                                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                            );
+                        }
+                        let built = self.build_running_resident_stateless_term(
+                            task, heap_scope, plan, selected,
+                        )?;
+                        task.interp
+                            .finish_resident_stateless_bif_return_build(target, built)
+                    }
+                    ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
+                        if request.has_failure_branch() {
+                            return task
+                                .interp
+                                .finish_resident_stateless_bif_guard_failure(target);
+                        }
+                        let entry = table
+                            .entry_view(request.bif())
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let reason = match spec {
+                            dreamvm_bif_traits::selected::ExceptionSpec::Badarg => ("badarg", 3),
+                            dreamvm_bif_traits::selected::ExceptionSpec::Badarith => {
+                                ("badarith", 4)
+                            }
+                            dreamvm_bif_traits::selected::ExceptionSpec::FunctionClause => {
+                                ("function_clause", 6)
+                            }
+                            dreamvm_bif_traits::selected::ExceptionSpec::SystemLimit => {
+                                ("system_limit", 15)
+                            }
+                            dreamvm_bif_traits::selected::ExceptionSpec::RustPanic => {
+                                ("rust_panic", 0)
+                            }
+                            dreamvm_bif_traits::selected::ExceptionSpec::CaseClause => {
+                                ("case_clause", 7)
+                            }
+                        };
+                        let mut selected = Vec::new();
+                        selected
+                            .try_reserve_exact(entry.arity as usize + usize::from(value.is_some()))
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        for index in 0..entry.arity as usize {
+                            selected.push(
+                                task.interp.pin_resident_stateless_bif_argument(
+                                    target, heap_scope, index,
+                                )?,
+                            );
+                        }
+                        let case_role = value.map(|pin| {
+                            let role = selected.len();
+                            selected.push(pin);
+                            role
+                        });
+                        let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let arity = entry.arity as usize;
+                        let plan =
+                            PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
+                                let existing =
+                                    |builder: &mut dreamvm_term::TermBuilder<'_>, ordinal| {
+                                        builder.existing(
+                                            roots.get(ordinal).ok_or(
+                                                RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                            )?,
+                                        )
+                                    };
+                                let mut args = builder.nil()?;
+                                for ordinal in (0..arity).rev() {
+                                    let argument = existing(builder, ordinal)?;
+                                    args = builder.cons(argument, args)?;
+                                }
+                                let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
+                                let reason = match case_role {
+                                    Some(role) => {
+                                        let value = existing(builder, role)?;
+                                        builder.tuple(&[tag, value])?
+                                    }
+                                    None => tag,
+                                };
+                                let module = builder.atom(module.clone())?;
+                                let function = builder.atom(function.clone())?;
+                                let key = builder.atom(erly_symbols::Atom::known("module"))?;
+                                let error_module =
+                                    builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+                                let error_info = builder.singleton_map(key, error_module)?;
+                                let roles =
+                                    builder.tuple(&[reason, module, function, args, error_info])?;
+                                builder.select_result(roles)
+                            })
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let built = self.build_running_resident_stateless_term(
+                            task, heap_scope, plan, selected,
+                        )?;
+                        let owner_nil = heap_scope.nil();
+                        let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+                        let mut roles = [owner_nil; 5];
+                        heap_scope
+                            .unpack_built_tuple_into(built, &mut roles)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        installed[..5].copy_from_slice(&roles);
+                        let metadata =
+                            ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
+                                reason.1,
+                            );
+                        let exception = metadata.finish_installed(installed, owner_nil);
+                        task.interp
+                            .finish_resident_stateless_bif_exception(target, exception)
+                    }
+                },
+            }
+        })();
+
+        match transaction {
+            Ok(()) => Ok(()),
+            Err(failure) => match task.interp.abort_resident_stateless_bif(request) {
                 Ok(()) => Err(failure),
                 Err(abort_failure) => Err(abort_failure),
             },
