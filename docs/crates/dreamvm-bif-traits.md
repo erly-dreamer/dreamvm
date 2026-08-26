@@ -136,7 +136,11 @@ cannot return a word, owner, slot, or storage projection. A body projects
 individual arguments as copyable, non-`Send`, non-`Sync` `TermRef` handles.
 The handle exposes canonical atom, owned numeric and binary-string
 observations, total order, small, nil, equality, hash, tuple, and cons
-operations, never an execution word or atom registry index.
+operations, never an execution word or atom registry index. Its current
+whole-binary observation is an owned, correctness-first kernel projection.
+The selected typed SDK does not activate on that copy: byte-aligned leased
+storage must instead be borrowed for the lexical call scope, with bounded
+call-scope fallback storage for inline packed binaries.
 
 `NativeCall` shares the same private brand as its `BifArgs`. A synchronous
 return or resident exception is staged through its hidden backend before the
@@ -186,8 +190,15 @@ roots. `ExecutionWord`, `TermScope`, `TermRef`, `BifArgs`, and resident builders
 are not `Send`. Raw and old-owner conversions, ambient term construction, and
 raw-term trap or mailbox constructors are absent from this selected stateless
 boundary.
-`YieldingBifContinuation` remains process-owned with exact resident roots
-rather than being forced through the owned async path.
+`YieldingBifContinuation` remains process-owned rather than being forced
+through the owned async path. The continuation retains opaque
+`YieldingRootId` values while the interpreter slab owns and enumerates its
+resident words.
+
+`NativeCall`, `BifArgs`, pins, prepared builds, and root identifiers are
+internal execution-kernel capabilities. The intended native authoring surface
+remains typed `#[bif]` arguments and returns through `DecodeRef`, `Decode`,
+`Encode`, `TermRef`, `OwnedTerm`, and standard return and raise helpers.
 
 The entire `scheduler_thread` module is hidden Rustler compatibility plumbing,
 not an application-facing scheduler API. DREAM-native callbacks use their

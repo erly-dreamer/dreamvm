@@ -1271,6 +1271,17 @@ replace them in 5b. If 5c later selects attachment, it may add
 `TermBuilder::attach_owned`. Cross-VM conversion uses the destination factory
 rather than reinterpreting the backing.
 
+`NativeCall`, `BifArgs`, `ExecutionWord`, `YieldingRootId`, the interpreter
+root slab, and prepared build plans are kernel capabilities, not the intended
+native authoring API. Ordinary Rust code continues to author typed `#[bif]`
+functions through `DecodeRef`, `Decode`, `Encode`, `TermRef`, `OwnedTerm`, and
+the standard return and raise verbs. The selected lower projection currently
+copies whole binary observations and bounded binary windows. SDK activation
+must instead borrow byte-aligned leased storage for the lexical call scope and
+provide bounded call-scope fallback storage for inline packed binaries. It
+must preserve the `DecodeRef<'a>` lifetime without exposing a word, lease, or
+storage descriptor.
+
 A call with no live structural borrow may allocate directly in the process
 heap through rewritable root slots. When a structural borrow is live, the call
 scope freezes movement of that process heap. Further allocation goes to a call
@@ -1350,18 +1361,19 @@ inventory-named durable owner. C2 converts no remaining holder.
 The selected trap future is `Send` and yields only:
 
 ```text
-TrapCompletion::Owned(Result<OwnedTerm, OwnedException>)
 TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
 ```
 
 `OwnedException` uses `OwnedTerm` for every term field. A `ResumeRecipe` owns
-typed `Send + 'static` plain data and may retain exact detached resources. It
+typed `Send + 'static` plain data and may retain `OwnedTerm`,
+`OwnedException`, or exact detached resources. Owned results travel inside
+that one recipe rather than through a second completion arm. The recipe
 consumes itself under a `ResumeContext<'_>`, constructs through that context's
 `TermBuilder`, and returns only a `Returned` or `Raised` disposition after
 destination installation. It cannot return or retain an `ExecutionWord` or
-`TermRef`. This preserves two efficient producer shapes: build a complete
-owned graph, or publish typed data and exact detached resources and construct
-the result on the scheduler.
+`TermRef`. This preserves two efficient producer shapes: move a complete owned
+graph inside a recipe, or publish typed data and exact detached resources and
+construct the result on the scheduler.
 
 Producer adapters require every capture and builder to be `Send + 'static`.
 Scoped handles, resident builders, and running authorities are `!Send`, so a
@@ -1395,10 +1407,14 @@ state-returning built-ins use this builder path, and mailbox await itself is not
 disabled.
 
 `YieldingBifContinuation` and `DeferredMessageBuilder` remain process-owned,
-non-`Send` resident state. Their term-bearing fields become exact
-`ExecutionWord` slots with immutable declared counts and one complete mutable
-enumeration through `RootInventory`. They are not converted to Fragments and
-are not hidden behind an opaque root exemption.
+non-`Send` resident state, but their root contracts differ. A selected yielding
+continuation retains only scalar or host-owned state and opaque
+`YieldingRootId` values. Its interpreter-owned generational slab stores the
+execution words and exposes only occupied slots to `RootInventory`; the
+continuation has no selected word visitor. A selected deferred builder retains
+its exact `ExecutionWord` fields and supplies the immutable count and complete
+mutable enumeration. Neither protocol is converted to a Fragment or hidden
+behind an uncounted root exemption.
 
 ## Safety feature and migration control
 
@@ -1770,14 +1786,15 @@ Convert all term-bearing signal, staging, cross-scheduler, token, and reply
 records to `DetachedTerm` as one exhaustive change. Drain through
 `TermBuilder` into the heap-only resident mailbox value. Slice 5b has no
 `AttachedFragment` arm.
-Convert `TrapFuture` to owned completion or a `ResumeRecipe`, convert mailbox
-wake to
-`MailboxResumeRecipe`, and delete their raw-term constructors. Keep yielding
-and deferred-builder continuations resident with exact execution-word root
-counts and scans. Convert `FiberPark::MultiCall` replies and server-down reasons
-to `DetachedTerm`, and convert `FiberDeliver` eval return, reason, and
-stacktrace fields to exact owned completion values with the terminal rules
-above.
+Convert `TrapFuture` to the one-arm `ResumeRecipe` completion, carrying owned
+values inside a recipe where needed. Convert mailbox wake to
+`MailboxResumeRecipe` and delete their raw-term constructors. Keep yielding and
+deferred-builder continuations resident. The interpreter slab counts and scans
+occupied yielding words behind `YieldingRootId`; deferred builders retain their
+exact execution-word root counts and scans. Convert `FiberPark::MultiCall`
+replies and server-down reasons to `DetachedTerm`, and convert `FiberDeliver`
+eval return, reason, and stacktrace fields to exact owned completion values
+with the terminal rules above.
 
 If Slice 5c selects attachment, it extends the complete major or explicit full
 trace with typed quiescence, receiver-exit cleanup, attachment retirement and
@@ -2097,8 +2114,9 @@ prove all of the following:
   constructors are deleted, compile checks reject resident word or handle
   capture, `MailboxAwait` owns exactly one move-only recipe while parked, and
   every recipe terminal conserves detached and builder ownership; and
-- every yielding or deferred-builder term field appears in its exact immutable
-  count and complete mutable `RootInventory` enumeration.
+- every occupied yielding slab slot and every deferred-builder term field
+  appears in its exact immutable count and complete mutable `RootInventory`
+  enumeration.
 
 No reachable runtime `OffHeapTerm` use survives the Slice 5b deletion gate.
 Public boundary values use `OwnedTerm`; VM holders use `ExecutionWord`,
@@ -2280,7 +2298,7 @@ packet reruns applicable rows against this safe production oracle.
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
 | Binaries and resources | Heap binary descriptor, shared bytes, sub-binary, resource and magic payload, success, panic, partial build, integration, and receiver exit | Manifest acquire/transfer/release counters plus destructor-once assertions |
 | Rust borrow | Decode borrowed list and tuple, allocate with no borrow, allocate with a structural borrow, return nested subterm, badarg, panic, and collection requested while frozen | Compile-fail lifetime tests, call-fragment counters, thaw-time GC, and no stale projection |
-| Async and dirty work | Attempted borrowed escape, owned completion, plain-data or detached-resource resume recipe, dirty thread transfer, cancellation, process exit, result or exception return, mailbox message, timeout, interruption, await install failure, builder failure, and dynamic reentry with stale epochs | Compile-fail rejection of scoped handle and mutation-authority capture, repository proof that no completion interface accepts or projects an inert word, typed runtime rejection, exactly-once recipe and owned-graph retirement, zero process-word-root mailbox await with exact recipe ownership, builder rollback and lease conservation, exact yielding and builder root scans, ownership accounting, and scheduler liveness |
+| Async and dirty work | Attempted borrowed escape, owned value inside a resume recipe, plain-data or detached-resource recipe, dirty thread transfer, cancellation, process exit, result or exception return, mailbox message, timeout, interruption, await install failure, builder failure, and dynamic reentry with stale epochs | Compile-fail rejection of scoped handle and mutation-authority capture, repository proof that no completion interface accepts or projects an inert word, typed runtime rejection, exactly-once recipe and owned-graph retirement, zero process-word-root mailbox await with exact recipe ownership, builder rollback and lease conservation, exact occupied yielding-slab and deferred-builder scans, ownership accounting, and scheduler liveness |
 | Cross-VM | Same semantic value in distinct VMs, local PID and reference, literal-backed term, detached term, shared binary, invalid destination, and stale VM identity | Equality and wire differentials, explicit classification, and copy/context counters |
 | Native boundary | All generated native execution rejected in the initial build; later arbitrary inputs, literals, helpers, exceptions, returns, live registers, spills, and side exits at every statepoint | VM admission assertions first, then RA-6 root-map verification and interpreter differential |
 | Density | Empty, immediate-only, one cons, one tuple, mailbox fragment, large and nested HAMTs, deep signal and mailbox backlogs, resume recipes, many small live objects, large transient peak, and shrink at 10K and 100K processes | PSS slope; descriptor, HAMT, Fragment, queue, recipe, heap, and manifest counters; the 5b heap-only mailbox-entry bound; old control and safe new-word comparison; and pinned OTP reference. Later 5c or unsafe packets add only their own selected comparison. |

@@ -249,6 +249,14 @@ referenced allocation and lease.
 - `prepare_term_build` consumes a `PreparedTermBuildPlan` into unpublished
   destination slots.
 
+The copied binary observations are a correctness-first kernel seam, not the
+selected native authoring endpoint. A byte-aligned leased binary has directly
+borrowable backing and must eventually be lent through a lexical scoped
+callback. An inline binary is packed into semantic words and therefore needs
+bounded call-scope fallback storage. That split must back selected
+`DecodeRef<'a>` without exposing the lease, descriptor, owner, or execution
+word, and without giving a borrowed slice an unconstrained temporary lifetime.
+
 The direct plan builder also admits canonical `Ref`, `Port`, `Pid`, and
 `ResourceRef` identities and exact signed or unsigned machine integers. Local
 identities are qualified against the destination VM before allocation;

@@ -109,6 +109,15 @@ may add `TermBuilder::attach_owned`. Async and dirty code must own an
 current ambient arena remains only production behavior until that atomic
 migration lands; it is not the selected facade contract.
 
+The selected lower term kernel currently copies binary observations. That
+kernel seam cannot activate this crate's selected facade by itself because a
+temporary owned buffer does not satisfy `DecodeRef<'a>`. Activation requires
+the call adapter to borrow byte-aligned leased storage for the lexical scope
+and retain bounded fallback storage for inline packed binaries for the same
+scope. These mechanics remain hidden behind `TermRef`; native authors continue
+to use `DecodeRef`, `Decode`, `Encode`, and `OwnedTerm` rather than
+`ExecutionWord`, `NativeCall`, root identifiers, or prepared build plans.
+
 ## Wire shapes
 
 The derives use these default shapes:

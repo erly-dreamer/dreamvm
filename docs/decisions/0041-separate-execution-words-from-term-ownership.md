@@ -158,6 +158,15 @@ structural borrows are live and allocate further results in a call Fragment.
 Async, dirty, suspended, cross-thread, and cross-VM work converts explicitly
 to owned storage before escape.
 
+The selected lower kernel currently offers correctness-first owned binary
+observations and bounded copied windows. That is an internal projection seam,
+not the completed authoring contract. Before the selected SDK facade activates,
+a byte-aligned leased binary must be borrowable for the lexical call scope and
+an inline packed binary must use bounded call-scope fallback storage. Neither
+path may expose its lease, storage descriptor, or execution word. This is the
+required backing for `DecodeRef<'a>` on `&'a [u8]` and `&'a str`; copying into
+an unconstrained temporary `Vec` does not satisfy that lifetime contract.
+
 `PortableImmediate` admits only the portable small-integer, atom, and nil
 forms and never admits the interpreter non-value. Every compound or boxed
 `OwnedTerm` is Fragment-backed. Borrowing an `OwnedTerm` creates a `TermRef`
@@ -1036,19 +1045,18 @@ The selected `TrapFuture` is a `Send` future whose output is
 `TrapCompletion`:
 
 ```text
-TrapCompletion =
-    Owned(Result<OwnedTerm, OwnedException>)
-  | Resume(Box<dyn ResumeRecipe + Send>)
+TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
 ```
 
-`OwnedException` stores every term field as `OwnedTerm`. The `Owned` arm is
-for a complete owned BEAM result graph. A `ResumeRecipe` owns typed
-`Send + 'static` plain data and may own exact detached resources, including
+`OwnedException` stores every term field as `OwnedTerm`. An owned return or
+exception travels inside the one consuming recipe rather than in a second
+completion arm. A `ResumeRecipe` owns typed `Send + 'static` plain data and may
+own `OwnedTerm`, `OwnedException`, or exact detached resources, including
 Fragment-backed values and external leases. It consumes itself under a
 `ResumeContext<'_>`. That context supplies the exact process, a `TermBuilder`,
 and the destination installer. The recipe returns only a `Returned` or
-`Raised` disposition after installing its result; it cannot return or retain an
-`ExecutionWord` or `TermRef`. A detached resource remains visible in the
+`Raised` disposition after installing its result; it cannot return or retain
+an `ExecutionWord` or `TermRef`. A detached resource remains visible in the
 recipe's ownership accounting until it is transferred to the builder or
 released.
 
@@ -1085,12 +1093,16 @@ Raw and state-returning built-ins use this builder and installer rather than a
 raw-term shortcut.
 
 `YieldingBifContinuation` and `DeferredMessageBuilder` are deliberately
-different. They remain process-owned, non-`Send` state with exact
-`ExecutionWord` fields, declared `RootInventory` counts, and one complete
-mutable scan. They are neither fragmented nor rejected. The migration build
-removes the old trap and mailbox constructors in the same series, converts the
-central native-trap and generated dirty paths first, then converts manual
-producers. It does not blanket-disable traps or mailbox awaits.
+different. A selected yielding continuation retains only scalar or host-owned
+state and opaque `YieldingRootId` values. The interpreter-owned generational
+slab stores its execution words, and only occupied slab slots enter the
+complete `RootInventory`; the continuation has no selected word visitor.
+Selected deferred message builders remain process-owned, non-`Send` state with
+exact `ExecutionWord` fields, a declared count, and one complete mutable scan.
+Neither protocol is fragmented or rejected. The migration build removes the
+old trap and mailbox constructors in the same series, converts the central
+native-trap and generated dirty paths first, then converts manual producers.
+It does not blanket-disable traps or mailbox awaits.
 
 ### Fail-closed build combinations
 
@@ -1221,11 +1233,12 @@ explicitly marked 5c; no 5c row defers holder correctness:
   eval raise, failed resume installation, and exactly-once detached or owned
   retirement;
 - compile-fail and runtime tests proving that trap futures cannot capture or
-  return `ExecutionWord` or `TermRef`, owned completions and resume recipes
+  return `ExecutionWord` or `TermRef`, owned recipe payloads and resume recipes
   retire exactly once, mailbox await has zero process-word roots while retaining
   its exact recipe ownership, every match, timeout, interruption, cancellation,
   exit, and install-failure terminal conserves recipe and builder resources, and
-  yielding or deferred builder roots are counted and scanned exactly;
+  occupied yielding slab roots and deferred builder roots are counted and
+  scanned exactly;
 - one real pinned-OTP `.beam` fixture that constructs a map above the flat-map
   limit with nested list and tuple keys and values, captures it in a fun,
   crosses a signal and cross-scheduler boundary, forces collection and yield,

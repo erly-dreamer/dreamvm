@@ -169,10 +169,13 @@ TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
 ```
 
 `ResumeRecipe` owns typed `Send + 'static` plain data and may own exact detached
-resources. It consumes itself under `ResumeContext<'_>`. That context supplies
-one exact scheduler destination and can atomically return a
-`PreparedTermBuildPlan` or raise one `OwnedException`. It cannot return or
-retain an `ExecutionWord`, `TermRef`, process heap, or root handle.
+resources, `OwnedTerm`, or `OwnedException`. Owned return and exception values
+remain inside that consuming recipe; they are not additional
+`TrapCompletion` variants. The recipe consumes itself under
+`ResumeContext<'_>`. That context supplies one exact scheduler destination and
+can atomically return an owned value or prepared build, or raise one
+`OwnedException`. It cannot return or retain an `ExecutionWord`, `TermRef`,
+process heap, or root handle.
 
 `ResumeContext` is single-use and thread-bound. Its independent terminal latch
 moves from `Unattempted` to `Failed` before an install, then to `Returned` or
@@ -207,6 +210,12 @@ words. `DeferredMessageBuilder` is a separate process-owned protocol: selected
 builders still expose their actual resident execution-word fields through its
 exact root visitor. Neither protocol becomes an async future or a Fragment
 owner.
+
+`TrapCompletion`, `ResumeContext`, `YieldingRootId`, and the interpreter slab
+are internal kernel coordination. They do not replace the typed `#[bif]`,
+codec, `TermRef`, `OwnedTerm`, and standard return or raise surfaces used by
+native authors. Higher layers adapt those authoring verbs to this crate's
+single-use terminals without exposing a root identifier or execution word.
 
 This vocabulary is a bounded authority cut. It does not claim that every
 dirty, code-service, mailbox, or manual native producer has joined the recipe

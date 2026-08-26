@@ -1,0 +1,147 @@
+//! Exact structural guard for the selected completion and yielding-root law.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn source(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path.as_ref())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
+}
+
+fn lexical_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    source
+        .split_once(start)
+        .unwrap_or_else(|| panic!("missing section start: {start}"))
+        .1
+        .split_once(end)
+        .unwrap_or_else(|| panic!("missing section end: {end}"))
+        .0
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("dreamvm-error remains below the workspace crates directory")
+        .parent()
+        .expect("workspace crates directory remains below the workspace root")
+        .to_owned()
+}
+
+#[test]
+fn selected_trap_completion_has_one_resume_arm() {
+    let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
+    let completion = lexical_section(
+        &error,
+        "pub enum TrapCompletion {",
+        "/// Single-use destination-scoped continuation for one native completion.",
+    );
+
+    let variants: Vec<_> = completion
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "}" && !line.starts_with("///"))
+        .collect();
+    assert_eq!(variants, ["Resume(Box<dyn ResumeRecipe + Send>),"]);
+    for forbidden in [
+        "Owned(Result<OwnedTerm, OwnedException>)",
+        "Owned(OwnedTerm)",
+        "Raised(OwnedException)",
+    ] {
+        assert!(
+            !completion.contains(forbidden),
+            "TrapCompletion recovered a second owned terminal: {forbidden}"
+        );
+    }
+
+    assert!(error.contains("std::future::Future<Output = TrapCompletion> + Send + 'static"));
+}
+
+#[test]
+fn selected_yielding_continuations_retain_only_root_identifiers() {
+    let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
+    let root_id = lexical_section(
+        &error,
+        "pub struct YieldingRootId {",
+        "/// Opaque identity of one process-resident immutable map snapshot.",
+    );
+    for field in ["wrapper_generation:", "slot_index:", "slot_generation:"] {
+        assert!(
+            root_id.contains(field),
+            "missing yielding-root field: {field}"
+        );
+    }
+    assert!(!root_id.contains("ExecutionWord"));
+    assert!(!root_id.contains("OwnedTerm"));
+
+    let continuation = lexical_section(
+        &error,
+        "pub trait YieldingBifContinuation: 'static {",
+        "/// One bounded slice of a mailbox message whose payload is built directly",
+    );
+    assert!(continuation.contains("context: &mut YieldingResumeContext<'_>"));
+    assert!(!continuation.contains("fn execution_word_roots_mut"));
+}
+
+#[test]
+fn interpreter_slab_owns_and_enumerates_selected_yielding_words() {
+    let root = workspace_root();
+    let interp = source(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let slab = lexical_section(
+        &interp,
+        "struct ResidentYieldingRootSlot {",
+        "struct ResidentYieldingMapSnapshotSlot {",
+    );
+
+    for required in [
+        "value: Option<ProcessWord>",
+        "struct ResidentYieldingRootSlab {",
+        "slots: Vec<ResidentYieldingRootSlot>",
+        "occupied: usize",
+        "fn root_count(&self) -> usize",
+        "fn visit_roots_mut<'roots>",
+        "if let Some(value) = slot.value.as_mut()",
+    ] {
+        assert!(
+            slab.contains(required),
+            "missing yielding-slab law: {required}"
+        );
+    }
+
+    let inventory = lexical_section(
+        &interp,
+        "pub fn visit_execution_roots_mut<'roots>(",
+        "/// Declare exact execution-root counts without invoking a mutable visitor.",
+    );
+    assert!(inventory.contains("continuation.visit_roots_mut(|slot|"));
+    assert!(inventory.contains("InterpreterExecutionRootRole::YieldingBif"));
+}
+
+#[test]
+fn governing_docs_do_not_restore_retired_completion_or_yielding_visitor_contracts() {
+    let root = workspace_root();
+    for relative in [
+        "docs/decisions/0041-separate-execution-words-from-term-ownership.md",
+        "docs/design/term/term-heap-kernel-migration.md",
+        "docs/design/term/execution-word-holder-inventory.md",
+        "docs/design/term/slice-5b-production-cutover-inventory.md",
+    ] {
+        let document = source(root.join(relative));
+        assert!(
+            !document.contains("TrapCompletion::Owned"),
+            "{relative} restored the retired owned completion arm"
+        );
+        assert!(
+            !document.contains("Owned(Result<OwnedTerm, OwnedException>)"),
+            "{relative} restored the retired owned completion arm"
+        );
+    }
+
+    let decision =
+        source(root.join("docs/decisions/0041-separate-execution-words-from-term-ownership.md"));
+    let design = source(root.join("docs/design/term/term-heap-kernel-migration.md"));
+    for document in [&decision, &design] {
+        assert!(document.contains("YieldingRootId"));
+        assert!(document.contains("interpreter-owned generational"));
+        assert!(document.contains("continuation has no selected word visitor"));
+    }
+}

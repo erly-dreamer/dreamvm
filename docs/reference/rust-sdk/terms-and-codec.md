@@ -213,6 +213,12 @@ copies the binary into Rust-owned storage. Use `DecodeRef` with `&[u8]` or
 `&str` for a borrowed view of a byte-aligned binary. `&str` also validates
 UTF-8.
 
+That borrow is an authoring contract, not permission to expose VM storage.
+Directly borrowable binary backing is lent only for the lexical call scope.
+Packed inline binaries use bounded storage owned by that same scope. An
+internal projection that returns an owned temporary buffer does not satisfy
+`DecodeRef<'a>` and cannot be used to activate the selected codec adapter.
+
 Encoding a `Bytes` or `String` by reference copies its buffer. The by-value
 `Encode::encode_owned` path avoids that preliminary clone, and derived types
 and containers preserve the by-value handoff for their fields. DREAM's term
