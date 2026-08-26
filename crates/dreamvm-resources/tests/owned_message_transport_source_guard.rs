@@ -55,7 +55,12 @@ fn selected_carriers_retain_owned_payloads_and_typed_identity_only() {
     }
 
     let recipe = declaration_body(&cross, "pub enum OwnedMessageBuildRecipe");
-    for required in ["SocketRegistry", "SocketSelect", "InetAsync"] {
+    for required in [
+        "SocketRegistry",
+        "SocketSelect",
+        "InetAsync",
+        "PrimTtySelect",
+    ] {
         assert!(recipe.contains(required));
     }
     for forbidden in ["OffHeapTerm", "ExecutionWord", "Term,"] {

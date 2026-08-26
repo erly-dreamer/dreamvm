@@ -123,6 +123,51 @@ fn native_recipe_clones_keep_exact_cancellation_identity_and_fifo() {
 }
 
 #[test]
+fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
+    let reader_ref = reference(31);
+    let tty = dreamvm_term::ResourceRef::from_erased(
+        std::sync::Arc::new(TestResource),
+        std::any::type_name::<TestResource>(),
+    );
+    let envelope = OwnedMessageEnvelope::from_recipe(
+        OwnedMessageBuildRecipe::PrimTtySelect {
+            tty,
+            reader_ref: reader_ref.clone(),
+        },
+        StagedToken::Preserve,
+        false,
+    );
+    assert!(matches!(envelope.token(), StagedToken::Preserve));
+    assert!(!envelope.priority());
+    let (payload, _, _) = envelope.into_parts();
+    let OwnedMessagePayload::Recipe(recipe) = payload else {
+        panic!("prim_tty readiness must remain a destination recipe")
+    };
+    assert!(matches!(
+        recipe.as_ref(),
+        OwnedMessageBuildRecipe::PrimTtySelect {
+            reader_ref: retained,
+            ..
+        } if retained == &reader_ref
+    ));
+}
+
+#[derive(Debug)]
+struct TestResource;
+
+impl dreamvm_term::ErasedResource for TestResource {
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn force_close(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
 fn distribution_message_variants_retain_destination_and_delivery_metadata() {
     let destination = pid(3);
     let registered = message("registered", StagedToken::Preserve, false);

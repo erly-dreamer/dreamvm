@@ -568,11 +568,12 @@ Under `term-heap-kernel-migration`, the `Exit` and `MonitorDown` variants of
 transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload or one closed
 native build recipe, a typed preserve/reset/install sequence-token action, and
 the scalar EEP-76 priority intent. Native recipes cover socket-registry
-lifecycle, socket select or abort, and classic inet async accept messages. They
-retain only `Ref`, `ResourceRef`, atom, and scalar DTOs. Recipe clones share one
-publication identity so cancellation removes exactly the queued notification,
-not a value-equal sibling. An install token retains its label as a separate
-`OwnedTerm` plus only scalar metadata and typed sender identity.
+lifecycle, socket select or abort, classic inet async accept, and `prim_tty`
+readiness messages. They retain only `Ref`, `ResourceRef`, atom, and scalar
+DTOs. Recipe clones share one publication identity so cancellation removes
+exactly the queued notification, not a value-equal sibling. An install token
+retains its label as a separate `OwnedTerm` plus only scalar metadata and typed
+sender identity.
 `CrossSchedSignal::Send`, inbound
 distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered
 messages retain that envelope through their lower queues. Their default-build

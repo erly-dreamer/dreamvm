@@ -96,7 +96,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, OffHeapTerm, ReprView, ResourceRef, SortedMap, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{ErasedResource, ReprView, ResourceRef, SortedMap, Term};
 use rustix::termios::{self, OptionalActions, Termios};
 
 // ---------------------------------------------------------------------------
@@ -867,8 +871,20 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let Ok(fd_in) = with_state(tty, |s| Ok(s.fd_in.clone())) else {
         return;
     };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let tty = OffHeapTerm::detach(tty);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let reader_ref = OffHeapTerm::detach(reader_ref);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let Some(tty) = tty.as_resource().cloned() else {
+        return;
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let ReprView::Ref(reader_ref) = reader_ref.view() else {
+        return;
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let reader_ref = reader_ref.clone();
     // Capture *this VM's* completion inbox on the scheduler thread, before the
     // spawn. The watcher task runs on a tokio worker thread without the
     // scheduler's slot-installed `CURRENT_INBOX`; resolving the inbox there
@@ -878,13 +894,25 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let inbox = dreamvm_resources::native_message_inbox::current_or_fallback();
     handle.spawn(async move {
         if await_readable(fd_in.borrowed()).await {
-            let msg = Term::tuple(vec![
-                cached_atom!(SELECT, b"select"),
-                tty.as_term().clone(),
-                reader_ref.as_term().clone(),
-                cached_atom!(READY_INPUT, b"ready_input"),
-            ]);
-            inbox.push(to, OffHeapTerm::detach(&msg));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let msg = Term::tuple(vec![
+                    cached_atom!(SELECT, b"select"),
+                    tty.as_term().clone(),
+                    reader_ref.as_term().clone(),
+                    cached_atom!(READY_INPUT, b"ready_input"),
+                ]);
+                inbox.push(to, OffHeapTerm::detach(&msg));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            inbox.push(
+                to,
+                OwnedMessageEnvelope::from_recipe(
+                    OwnedMessageBuildRecipe::PrimTtySelect { tty, reader_ref },
+                    StagedToken::Preserve,
+                    false,
+                ),
+            );
         }
         // Reactor registration failure / shutdown: deliver nothing. The
         // reader stays parked and is reaped at teardown. Pushing here

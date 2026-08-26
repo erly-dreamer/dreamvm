@@ -266,6 +266,8 @@ pub enum OwnedMessageBuildRecipe {
         reference: i64,
         result: InetAsyncResult,
     },
+    /// One `prim_tty` readiness edge delivered to its exact reader.
+    PrimTtySelect { tty: ResourceRef, reader_ref: Ref },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -334,6 +336,13 @@ impl OwnedMessageBuildRecipe {
                     };
                     let result = builder.tuple(&[status, value])?;
                     builder.tuple(&[tag, listener, reference, result])?
+                }
+                Self::PrimTtySelect { tty, reader_ref } => {
+                    let tag = builder.atom(Self::atom(b"select"))?;
+                    let tty = builder.resource(tty)?;
+                    let reader_ref = builder.reference(reader_ref)?;
+                    let ready_input = builder.atom(Self::atom(b"ready_input"))?;
+                    builder.tuple(&[tag, tty, reader_ref, ready_input])?
                 }
             };
             builder.select_result(result)

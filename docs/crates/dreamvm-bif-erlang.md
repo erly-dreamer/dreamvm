@@ -530,6 +530,19 @@ actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes
 (`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno)
 and raises `badarg` for an argument that names no stream at all.
 
+Under the selected heap, the readiness watcher carries only the exact TTY
+resource and reader reference. It publishes a preserve-token
+`OwnedMessageEnvelope`; the scheduler constructs
+`{select, TTY, Ref, ready_input}` inside the destination mailbox transaction
+and applies the ordinary FIFO and wake rules.
+
+The selected process-pole exit path remains pending at its argument boundary.
+An arbitrary `exit/2` reason currently reaches the legacy body as `Term`, while
+the resident signal recipe requires `OwnedTerm` before it can install an
+opaque `ResidentSignalRoot`. That cut must retain the exact lexical argument
+and detach it under the caller's complete roots. It does not use a raw inbox,
+`OffHeapTerm`, or an inactive owned-signal precursor.
+
 ### BEAM environment
 
 Each VM owns an `EnvStore`. `os:getenv`, `os:putenv`, and `os:unsetenv` read and
