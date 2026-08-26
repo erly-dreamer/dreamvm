@@ -90,6 +90,22 @@ overlay. `BifEntryView` exposes the resolution provenance. `ProcessBifTable`
 uses the same overlay for both its process and environment poles and retains a
 parallel cold inspection view, leaving the hot slot as model plus body.
 
+Under `term-heap-kernel-migration`, the stateless table contains only the
+selected `dreamvm-bif-traits::BifRegistration`. Both dispatch and dynamic cost
+evaluation borrow the same lexical `BifArgs` cohort, with no `[Term]` overload
+or shadow array. Dispatch validates synchronous terminal installation and
+isolates a body panic by staging `ExceptionSpec::RustPanic`. Invalid handles,
+process sentinels, panicking costs, post-terminal panics, and terminal-contract
+violations return `StatelessDispatchFault`; selected dirty rows are rejected
+at admission. Process, environment, apply-fun, and mailbox operations retain
+their separate poles.
+
+The feature selects the same term boundary in every normal dependency that
+owns one: file BIFs, BIF traits, errors, GC, processes, resources, and terms.
+The file family forwards it into inet as well. This makes a selected
+`dreamvm-bif-erlang` build one real provider composition rather than a
+feature-unified top crate linked to default lower crates.
+
 `BifTable` also implements the inverse `BifSymbolizer` seam. Static and
 extension handles use the authoritative entry table. Process-context sentinel
 handles use a vector populated by the same ordered registry traversal that

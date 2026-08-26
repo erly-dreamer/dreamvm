@@ -22,8 +22,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_bif_traits::{ExportLookup, LocalPidDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome, OffHeapException};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::{Pid, Ref, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 
 pub(crate) struct DirtyRustlerVm {
@@ -132,9 +135,9 @@ impl<'dispatch> RustlerDirtyDispatch<'dispatch> {
 /// Call-bounded exact-VM verbs available inside one admitted worker.
 ///
 /// The private field prevents construction outside this module. The lifetime
-/// is introduced by [`run_admitted`]'s higher-ranked callback, so safe
-/// generated or application code cannot retain this value after the worker
-/// call returns.
+/// is introduced by the default provider's `run_admitted` higher-ranked
+/// callback, so safe generated or application code cannot retain this value
+/// after the worker call returns.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct RustlerDirtyVm<'call> {
@@ -266,11 +269,13 @@ impl<'call> RustlerDirtyVm<'call> {
 }
 
 /// Higher-ranked companion called only for a marked Rustler dirty registration.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub type RustlerDirtyBifFn =
     for<'dispatch> fn(RustlerDirtyDispatch<'dispatch>, &[Term]) -> NativeOutcome;
 
 /// Link-time companion for one generated Rustler dirty registration.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct RustlerDirtyRegistration {
@@ -290,6 +295,7 @@ pub struct RustlerDirtyRegistration {
     pub func: RustlerDirtyBifFn,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 inventory::collect!(RustlerDirtyRegistration);
 
 pub(crate) fn bind(
@@ -352,6 +358,7 @@ pub(crate) fn bind_process_effects(
 /// scheduler that re-polls on the wake reads the slot rather than the worker
 /// handle, so it cannot observe "woken but still pending" and park again.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn run_admitted<F>(dispatch: RustlerDirtyDispatch<'_>, work: F) -> NativeOutcome
 where
     F: for<'call> FnOnce(RustlerDirtyVm<'call>) -> Result<Term, Exception> + Send + 'static,
@@ -398,6 +405,7 @@ where
 /// exact VM selected. D1 work therefore remains synchronous while any D2 verb
 /// fails loudly through the Rustler NIF panic boundary.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn run_unbound(work: impl FnOnce() -> Result<Term, Exception>) -> NativeOutcome {
     match work() {
         Ok(term) => NativeOutcome::Return(term),
@@ -405,12 +413,13 @@ pub fn run_unbound(work: impl FnOnce() -> Result<Term, Exception>) -> NativeOutc
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rust_panic_exception() -> Exception {
     let atom = Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom");
     Exception::error(Term::atom(atom))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod completion_wake_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
