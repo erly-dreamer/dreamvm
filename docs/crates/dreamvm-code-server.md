@@ -249,7 +249,12 @@ process-aware decision:
   validation keeps every later batch tied to that exact attempt.
 - `complete_old_callable_purge` consumes the token and retires the exact old
   slot. No raw old-removal API remains.
-- `kill_pids_in_old` signals only the already-decided hard-purge holder set.
+- The default compatibility helper `kill_pids_in_old` signals only the
+  already-decided hard-purge holder set through the exact process-table route.
+  The selected build omits that legacy `ProcessTable` boundary. Its owning
+  scheduler publishes the scalar kill through the resident signal transaction,
+  so code-server never converts an `OwnedTerm` back through `Term` or
+  `OffHeapTerm` and never routes delivery over the raw control lane.
 - `dreamvm-interp` scans active, dispatch, return, higher-order, and catch
   owners by an opaque old-code identity. Soft purge refuses when any holder
   matches. Hard purge signals holders in bounded batches and completes only

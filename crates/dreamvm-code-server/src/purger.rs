@@ -22,7 +22,7 @@
 //! old-generation token
 //! before its process-code scan, aborts a false soft scan, and completes a
 //! successful scan. Hard purge claims that token before signaling the decided
-//! holder set through [`crate::registry::kill_pids_in_old`].
+//! holder set through the owning runtime's process-delivery boundary.
 //!
 //! # `on_load` finish semantics
 //!

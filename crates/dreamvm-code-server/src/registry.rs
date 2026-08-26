@@ -41,9 +41,12 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use dreamvm_term::{FunClosure, VmIdentityDomain};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use erly_symbols::Pid as ErlPid;
 use thiserror::Error;
 
 use crate::ActivatedExecutionModule;
@@ -5825,6 +5828,7 @@ impl CodeServer {
 /// `Atom::from_utf8(b"nonode@nohost").expect(...)` only fails if that fixed
 /// ASCII literal exceeded the atom table's 255-codepoint cap, which it does
 /// not.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_term::Pid]) {
     use dreamvm_resources::cross_sched::CrossSchedSignal;
     use dreamvm_term::{OffHeapTerm, Pid, Term};

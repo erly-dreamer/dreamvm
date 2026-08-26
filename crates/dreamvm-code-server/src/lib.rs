@@ -129,6 +129,8 @@ pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use registry::kill_pids_in_old;
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use registry::{
@@ -146,7 +148,7 @@ pub use registry::{
     ModuleActivationRetry, ModuleEntry, ModuleGeneration, ModuleSnapshot, OldCodeScanIdentity,
     PendingModule, PendingModuleError, PendingOnLoadExecutionLease, PendingOnLoadState,
     PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
-    StagedModuleToken, kill_pids_in_old,
+    StagedModuleToken,
 };
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///
