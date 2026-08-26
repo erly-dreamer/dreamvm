@@ -61,6 +61,9 @@ mod catch_frame;
 mod class;
 mod exception;
 mod flags;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub mod resume;
 mod stack_trace;
 
 pub use app_env::AppEnvLookupError;

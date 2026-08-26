@@ -110,6 +110,12 @@ destination. Cost, body, synchronous terminal, and panic contracts match the
 selected stateless table without merging the process capability pole into the
 stateless registry.
 
+Selected async routes whose worker already returns one complete `OwnedTerm`
+use `dreamvm-error`'s consuming owned-return adapter. The shared
+`owned_trap_reply` seam is the first consumer. Destination-specific geometry,
+sibling acknowledgement, and process-pole argument recipes remain explicit
+until their complete producer and consumer boundaries migrate.
+
 The feature selects the same term boundary in every normal dependency that
 owns one: file BIFs, BIF traits, errors, GC, processes, resources, and terms.
 The file family forwards it into inet as well. This makes a selected

@@ -1,6 +1,29 @@
 //! Selected owned I/O and sibling-reply boundary guard.
 
 #[test]
+fn selected_common_owned_reply_uses_the_shared_completion_adapter() {
+    let erlang = include_str!("../src/lib.rs");
+    let resume = include_str!("../../dreamvm-error/src/resume.rs");
+
+    assert!(erlang.contains("dreamvm_error::resume::return_owned(reply)"));
+    assert!(!erlang.contains("struct OwnedTrapReply("));
+    assert!(!erlang.contains("impl dreamvm_error::ResumeRecipe for OwnedTrapReply {"));
+
+    for required in [
+        "enum OwnedCompletionRecipe {",
+        "pub fn return_owned(value: OwnedTerm) -> Box<dyn ResumeRecipe + Send>",
+        "pub fn raise_owned(exception: OwnedException) -> Box<dyn ResumeRecipe + Send>",
+        "Self::Return(value) => context.return_owned_term(value)",
+        "Self::Raise(exception) => context.raise_owned_exception(exception)",
+    ] {
+        assert!(
+            resume.contains(required),
+            "missing shared owned adapter: {required}"
+        );
+    }
+}
+
+#[test]
 fn selected_io_replies_use_closed_owners_and_destination_builds() {
     let io = include_str!("../src/io_format.rs");
     let process = include_str!("../src/process.rs");

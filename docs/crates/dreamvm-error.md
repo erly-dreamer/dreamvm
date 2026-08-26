@@ -177,6 +177,13 @@ can atomically return an owned value or prepared build, or raise one
 `OwnedException`. It cannot return or retain an `ExecutionWord`, `TermRef`,
 process heap, or root handle.
 
+The selected-only `resume::return_owned` and `resume::raise_owned` adapters
+cover the common case where a worker already owns the complete return or
+exception cohort. Both use one private consuming recipe and delegate only to
+the matching `ResumeContext` terminal. They do not add another
+`TrapCompletion` arm or provide scalar, tuple, list, or binary construction
+helpers.
+
 `ResumeContext` is single-use and thread-bound. Its independent terminal latch
 moves from `Unattempted` to `Failed` before an install, then to `Returned` or
 `Raised` only after destination publication commits. The scheduler consumes

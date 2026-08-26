@@ -129,22 +129,11 @@ mod int_fast;
 pub(crate) mod io_format;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct OwnedTrapReply(dreamvm_term::OwnedTerm);
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl dreamvm_error::ResumeRecipe for OwnedTrapReply {
-    fn resume(
-        self: Box<Self>,
-        context: &mut dreamvm_error::ResumeContext<'_>,
-    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        context.return_owned_term(self.0)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn owned_trap_reply(reply: dreamvm_term::DetachedTerm) -> dreamvm_error::TrapCompletion {
     match reply.into_owned() {
-        Ok(reply) => dreamvm_error::TrapCompletion::Resume(Box::new(OwnedTrapReply(reply))),
+        Ok(reply) => {
+            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_owned(reply))
+        }
         Err(_) => dreamvm_error::TrapCompletion::Resume(Box::new(OwnedTrapReplyFailure)),
     }
 }
