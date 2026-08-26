@@ -37,7 +37,8 @@ fn node_selected_body_is_lexical_and_has_no_legacy_shadow() {
     assert!(body.contains("NativeCall<'call>"));
     assert!(body.contains("BifArgs<'call>"));
     assert!(body.contains("ProcessBifContext<'_>"));
-    assert!(body.contains("return_built"));
+    assert!(body.contains("return_atom(args, node)"));
+    assert!(!body.contains("return_built"));
     assert!(!body.contains("&[Term]"));
     assert!(!body.contains("OffHeapTerm"));
 

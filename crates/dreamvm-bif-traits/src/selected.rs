@@ -799,6 +799,87 @@ impl<'call> NativeCall<'call> {
         }))
     }
 
+    /// Build and install one canonical atom as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_atom(
+        &mut self,
+        args: BifArgs<'call>,
+        value: Atom,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built(args, &[], move |builder| {
+            let value = builder.atom(value)?;
+            builder.select(value)
+        })
+    }
+
+    /// Build and install one canonical boolean atom as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_bool(
+        &mut self,
+        args: BifArgs<'call>,
+        value: bool,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_atom(args, Atom::known(if value { "true" } else { "false" }))
+    }
+
+    /// Build and install one signed small integer as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_small(
+        &mut self,
+        args: BifArgs<'call>,
+        value: i64,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built(args, &[], move |builder| {
+            let value = builder.small(value)?;
+            builder.select(value)
+        })
+    }
+
+    /// Build and install canonical nil as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_nil(
+        &mut self,
+        args: BifArgs<'call>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built(args, &[], |builder| {
+            let value = builder.nil()?;
+            builder.select(value)
+        })
+    }
+
+    /// Build and install one whole-byte binary as the synchronous result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    pub fn return_binary(
+        &mut self,
+        args: BifArgs<'call>,
+        bytes: Vec<u8>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.return_built(args, &[], move |builder| {
+            let value = builder.binary(bytes)?;
+            builder.select(value)
+        })
+    }
+
     /// Build and install one synchronous result against selected arguments.
     ///
     /// `arguments` names the top-level argument roots available to the build,
@@ -1175,6 +1256,7 @@ mod tests {
         returned_terms: Vec<RegionSetPinnedTerm>,
         retained_pins: Vec<RegionSetPinnedTerm>,
         built: bool,
+        fail_build_allocation: bool,
         exception: Option<ExceptionSpec>,
         exception_values: Vec<RegionSetPinnedTerm>,
     }
@@ -1315,8 +1397,12 @@ mod tests {
             pins: &[usize],
             _plan: PreparedTermBuildPlan,
         ) -> bool {
-            self.built =
-                (arguments == [0] && pins.is_empty()) || (arguments.is_empty() && pins == [0]);
+            if self.fail_build_allocation {
+                return false;
+            }
+            self.built = (arguments == [0] && pins.is_empty())
+                || (arguments.is_empty() && pins == [0])
+                || (arguments.is_empty() && pins.is_empty());
             self.built
         }
 
@@ -1451,6 +1537,108 @@ mod tests {
 
         assert!(matches!(outcome, NativeOutcome::Return(_)));
         assert!(recording.built);
+    }
+
+    #[test]
+    fn named_scalar_returns_use_the_existing_build_terminal() {
+        fn assert_returned(outcome: NativeOutcome<'_>) {
+            assert!(matches!(outcome, NativeOutcome::Return(_)));
+        }
+
+        let brand = NativeCallBrand::new();
+        let arguments = EmptyArgs;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+
+        let mut atom = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut atom)
+                .return_atom(args, Atom::known("ok"))
+                .unwrap(),
+        );
+
+        let mut boolean = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut boolean)
+                .return_bool(args, true)
+                .unwrap(),
+        );
+
+        let mut small = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut small)
+                .return_small(args, 17)
+                .unwrap(),
+        );
+
+        let mut nil = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut nil)
+                .return_nil(args)
+                .unwrap(),
+        );
+
+        let mut binary = RecordingCall::default();
+        assert_returned(
+            NativeCall::from_backend(&brand, &mut binary)
+                .return_binary(args, vec![0xde, 0xad])
+                .unwrap(),
+        );
+        assert!(atom.built);
+        assert!(boolean.built);
+        assert!(small.built);
+        assert!(nil.built);
+        assert!(binary.built);
+    }
+
+    #[test]
+    fn named_scalar_returns_preserve_foreign_brand_and_latch_laws() {
+        let brand = NativeCallBrand::new();
+        let foreign_brand = NativeCallBrand::new();
+        let arguments = EmptyArgs;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+
+        let mut foreign = RecordingCall::default();
+        let mut call = NativeCall::from_backend(&foreign_brand, &mut foreign);
+        assert!(matches!(
+            call.return_atom(args, Atom::known("ok")),
+            Err(NativeCallInstallRejection::ForeignCall)
+        ));
+        assert!(matches!(
+            call.raise(ExceptionSpec::SystemLimit),
+            Ok(NativeOutcome::Except(_))
+        ));
+
+        let mut latched = RecordingCall::default();
+        let mut call = NativeCall::from_backend(&brand, &mut latched);
+        assert!(matches!(
+            call.return_nil(args),
+            Ok(NativeOutcome::Return(_))
+        ));
+        assert!(matches!(
+            call.return_bool(args, false),
+            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+        ));
+    }
+
+    #[test]
+    fn named_scalar_destination_allocation_failure_does_not_latch() {
+        let brand = NativeCallBrand::new();
+        let arguments = EmptyArgs;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let mut rejected = RecordingCall {
+            fail_build_allocation: true,
+            ..RecordingCall::default()
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut rejected);
+        assert!(matches!(
+            call.return_binary(args, vec![1, 2, 3]),
+            Err(NativeCallInstallRejection::BackendInvariant)
+        ));
+        assert!(matches!(
+            call.raise(ExceptionSpec::SystemLimit),
+            Ok(NativeOutcome::Except(_))
+        ));
+        assert!(!rejected.built);
     }
 
     #[test]

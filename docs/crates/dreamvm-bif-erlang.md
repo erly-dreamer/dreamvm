@@ -105,10 +105,10 @@ environment rows keep their existing callback ABI and stable slot order.
 Explicit lexical process rows are appended from a separate inventory, share
 the same MFA collision check and cost overlay, and have no legacy shadow row.
 `erlang:node/0` is the first current consumer: its selected body reads no
-`Term` argument slice and builds the exact node atom through its call-local
-destination. Cost, body, synchronous terminal, and panic contracts match the
-selected stateless table without merging the process capability pole into the
-stateless registry.
+`Term` argument slice and returns the exact node atom through the call-local
+named scalar adapter. Cost, body, synchronous terminal, and panic contracts
+match the selected stateless table without merging the process capability pole
+into the stateless registry.
 
 Selected async routes whose worker already returns one complete `OwnedTerm`
 use `dreamvm-error`'s consuming owned-return adapter. The shared

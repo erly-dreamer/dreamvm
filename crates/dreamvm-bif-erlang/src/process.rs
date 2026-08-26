@@ -349,10 +349,7 @@ fn bif_node_0_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| process.local_node());
-    match call.return_built(args, &[], move |builder| {
-        let node = builder.atom(node)?;
-        builder.select(node)
-    }) {
+    match call.return_atom(args, node) {
         Ok(outcome) => outcome,
         Err(_) => call
             .raise(ExceptionSpec::SystemLimit)
