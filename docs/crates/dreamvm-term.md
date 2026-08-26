@@ -236,7 +236,10 @@ referenced allocation and lease.
   `RegionSetTermRef` without exposing a raw word or owner. Its bounded
   structural-length projection preserves exact binary, tuple, and map sizes,
   caps list-spine inspection at the caller's limit, and keeps the nonzero
-  fallback for other term families;
+  fallback for other term families. Its yielding-BIF projections return the
+  length of a whole-byte binary view or copy one bounded byte window into
+  caller-owned scratch. A partial bitstring, nonbinary value, or unavailable
+  window changes no caller storage;
 - `detach_message_root_batch` creates one exact move-only mailbox cohort;
 - `prepare_fragment_root_install` admits a sealed Fragment root batch;
 - `prepare_same_vm_owned_term_install`,

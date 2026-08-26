@@ -735,6 +735,13 @@ this scope page.
 
 ## Scheduler continuation boundary
 
+The selected `binary:longest_common_prefix/1`,
+`binary:longest_common_suffix/1`, and `binary:join/2` continuations retain only
+opaque resident root IDs and host-owned lengths, offsets, or output bytes.
+Every activation copies bounded binary windows through the destination scope.
+The one-element `binary:join/2` path returns its original resident binary root
+instead of rebuilding an equal value.
+
 `erlang:binary_to_list/1` follows OTP's explicit C continuation. It retains the
 source binary and partial list as its two GC roots, builds from the end, and
 processes at most `(reds_left + 1) * 256` bytes per activation. A full
@@ -744,6 +751,9 @@ per-slice charge, and byte order; the real `.beam` fixture pins sibling
 interleaving, tail-position completion, and the up-front `badarg` shape.
 Binary contents have no content-dependent late-error path: OTP rejects a
 non-bitstring or non-byte-aligned bitstring before continuation state exists.
+Under the selected heap, those roots are opaque resident IDs. Each slice copies
+only its bounded source window into host scratch and replaces the retained
+partial list through a destination-scoped term build.
 
 `erlang:crc32/1,2` likewise follows OTP's checksum budget: ten bytes consume
 one reduction and an activation processes at most 40,000 bytes. Its
@@ -759,6 +769,9 @@ Direct tests pin the 39,999/40,000/40,001-byte boundary, root rewriting,
 binary retention, staging order, and late `badarg`. The real fixture compares
 flat, nested, seeded, late-error, and one-scheduler sibling-progress
 observations against pinned C BEAM.
+The selected continuation keeps its traversal stack as opaque root IDs, stages
+only host bytes, and classifies an improper byte tail through the resident
+small-integer projection.
 
 `erlang:length/1` follows OTP's `erts_trapping_length_1` and the `i_length`
 opcode pair. It retains the same three values OTP keeps live across a slice
@@ -770,6 +783,10 @@ has it any other way, so the continuation stamps the
 `{erlang, length, [List]}` top frame and its EEP-54 `error_info` itself. A list
 of exactly one slice's length completes in that slice, matching OTP's
 classify-after-the-loop shape.
+The selected continuation retains the original and cursor roots while keeping
+the running count as a host scalar. It probes an exact slice boundary through a
+temporary retained root, so classifying the next cons neither advances the
+cursor nor charges an extra cell.
 
 Compiled `length/1` is a `gc_bif`, not a call, so this depends on the
 interpreter carrying an opcode's destination register and failure label through

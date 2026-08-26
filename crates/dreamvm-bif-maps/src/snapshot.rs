@@ -187,6 +187,29 @@ mod tests {
             Err(YieldingResumeFailure::InvalidRoot)
         }
 
+        fn binary_len(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            Err(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            Err(YieldingResumeFailure::InvalidRoot)
+        }
+
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            Err(YieldingResumeFailure::InvalidRoot)
+        }
+
         fn install_map_snapshot_step(
             &mut self,
             snapshot: YieldingMapSnapshotId,
@@ -220,6 +243,13 @@ mod tests {
         }
 
         fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            Err(YieldingResumeFailure::Build)
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
             Err(YieldingResumeFailure::Build)
         }
     }

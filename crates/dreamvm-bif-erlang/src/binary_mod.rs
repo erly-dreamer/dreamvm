@@ -28,9 +28,13 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_bif_traits::EnvOps;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::extra_reductions::charge_extra_reductions;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
+    YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 
@@ -879,6 +883,8 @@ const COMMON_LOOP_FACTOR: usize = 10;
 const COMMON_REDUCTIONS_PER_SLICE: usize = 4_000;
 const COMMON_BITS_PER_SLICE: usize = COMMON_LOOP_FACTOR * COMMON_REDUCTIONS_PER_SLICE;
 const COMMON_STRIDE_BYTES: usize = 64;
+#[cfg(feature = "term-heap-kernel-migration")]
+const COMMON_SETUP_CELLS_PER_SLICE: usize = 64_000;
 
 #[derive(Clone, Copy)]
 enum CommonDirection {
@@ -886,6 +892,7 @@ enum CommonDirection {
     Suffix,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_longest_common(
     bins: Term,
     direction: CommonDirection,
@@ -936,6 +943,7 @@ fn start_longest_common(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct LongestCommonContinuation {
     direction: CommonDirection,
     binaries: Vec<Term>,
@@ -944,6 +952,7 @@ struct LongestCommonContinuation {
     binary_index: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl LongestCommonContinuation {
     fn byte_at(&self, binary_index: usize, offset: usize) -> u8 {
         let ReprView::Binary(bytes) = self.binaries[binary_index].view() else {
@@ -964,6 +973,7 @@ impl LongestCommonContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for LongestCommonContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut remaining_bits = COMMON_BITS_PER_SLICE as isize;
@@ -1004,6 +1014,190 @@ impl YieldingBifContinuation for LongestCommonContinuation {
 
     fn term_root_count(&self) -> usize {
         self.binaries.len()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_longest_common(
+    _bins: Term,
+    direction: CommonDirection,
+) -> Result<NativeOutcome, Exception> {
+    Ok(NativeOutcome::Yielding(YieldingBifStart::new(
+        LongestCommonSeed { direction },
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct LongestCommonSeed {
+    direction: CommonDirection,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for LongestCommonSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [list] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(LongestCommonContinuation {
+            direction: self.direction,
+            list: *list,
+            binaries: Vec::new(),
+            min_len: usize::MAX,
+            setup_complete: false,
+            position: 0,
+            binary_index: 1,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct LongestCommonContinuation {
+    direction: CommonDirection,
+    list: YieldingRootId,
+    binaries: Vec<(YieldingRootId, usize)>,
+    min_len: usize,
+    setup_complete: bool,
+    position: usize,
+    binary_index: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl LongestCommonContinuation {
+    fn return_length(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let length = i64::try_from(self.position).map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_term(&[], |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let length = builder.signed_integer(length)?;
+            builder.select_result(length)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+
+    fn finish_setup(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        if self.binaries.is_empty() {
+            context.raise_badarg()?;
+            return Ok(Some(YieldingBifStep::Complete { reductions: 0 }));
+        }
+        if self.binaries.len() == 1 || self.min_len == 0 {
+            self.position = self.min_len;
+            return self.return_length(context, 0).map(Some);
+        }
+        self.setup_complete = true;
+        Ok(None)
+    }
+
+    fn prepare_binaries(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        for _ in 0..COMMON_SETUP_CELLS_PER_SLICE {
+            match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => return self.finish_setup(context),
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(Some(YieldingBifStep::Complete { reductions: 0 }));
+                }
+                YieldingListCell::Cons { head } => {
+                    let Some(length) = context.binary_len(head)? else {
+                        context.raise_badarg()?;
+                        return Ok(Some(YieldingBifStep::Complete { reductions: 0 }));
+                    };
+                    self.binaries
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.binaries.push((head, length));
+                    self.min_len = self.min_len.min(length);
+                }
+            }
+        }
+        Ok(Some(YieldingBifStep::Yielded { reductions: 0 }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for LongestCommonContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.setup_complete
+            && let Some(step) = self.prepare_binaries(context)?
+        {
+            return Ok(step);
+        }
+
+        let mut remaining_bits = COMMON_BITS_PER_SLICE as isize;
+        let mut first = [0_u8; COMMON_STRIDE_BYTES];
+        let mut other = [0_u8; COMMON_STRIDE_BYTES];
+        while self.position < self.min_len {
+            if remaining_bits < 0 {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: COMMON_REDUCTIONS_PER_SLICE as u32,
+                });
+            }
+
+            let stride = (self.min_len - self.position).min(COMMON_STRIDE_BYTES);
+            let (first_root, first_len) = self.binaries[0];
+            let (other_root, other_len) = self.binaries[self.binary_index];
+            let first_start = match self.direction {
+                CommonDirection::Prefix => self.position,
+                CommonDirection::Suffix => first_len - self.position - stride,
+            };
+            let other_start = match self.direction {
+                CommonDirection::Prefix => self.position,
+                CommonDirection::Suffix => other_len - self.position - stride,
+            };
+            if !context.copy_binary_window(first_root, first_start, &mut first[..stride])?
+                || !context.copy_binary_window(other_root, other_start, &mut other[..stride])?
+            {
+                return Err(YieldingResumeFailure::Projection);
+            }
+            let matched = match self.direction {
+                CommonDirection::Prefix => (0..stride)
+                    .find(|&offset| first[offset] != other[offset])
+                    .unwrap_or(stride),
+                CommonDirection::Suffix => (0..stride)
+                    .find(|&offset| first[stride - 1 - offset] != other[stride - 1 - offset])
+                    .unwrap_or(stride),
+            };
+            if matched != stride {
+                self.min_len = self.position + matched;
+            }
+            remaining_bits -= (matched * 8) as isize;
+            self.binary_index += 1;
+            if self.position == self.min_len {
+                break;
+            }
+            if self.binary_index == self.binaries.len() {
+                self.position += matched;
+                self.binary_index = 1;
+            }
+        }
+        let reductions = ((COMMON_BITS_PER_SLICE as isize - remaining_bits) as usize
+            / COMMON_LOOP_FACTOR) as u32;
+        self.return_length(context, reductions)
     }
 }
 
@@ -1368,6 +1562,7 @@ const JOIN_LIST_CELL_UNITS: usize = JOIN_BYTES_PER_REDUCTION / JOIN_LIST_CELLS_P
 const JOIN_REDUCTIONS_PER_SLICE: usize = 4_000;
 const JOIN_UNITS_PER_SLICE: usize = JOIN_BYTES_PER_REDUCTION * JOIN_REDUCTIONS_PER_SLICE;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_binary_join(first: Term, list: Term, separator: Term) -> NativeOutcome {
     let mut continuation = Box::new(BinaryJoinContinuation {
         list,
@@ -1394,11 +1589,13 @@ fn start_binary_join(first: Term, list: Term, separator: Term) -> NativeOutcome 
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct BinaryJoinCursor {
     term: Term,
     offset: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct BinaryJoinContinuation {
     list: Term,
     separator: Term,
@@ -1407,6 +1604,7 @@ struct BinaryJoinContinuation {
     output: Vec<u8>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BinaryJoinContinuation {
     fn reductions_for(units: usize) -> u32 {
         units
@@ -1445,6 +1643,7 @@ impl BinaryJoinContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for BinaryJoinContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut units = 0usize;
@@ -1530,6 +1729,249 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
 
     fn term_root_count(&self) -> usize {
         2 + usize::from(self.part.is_some())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_binary_join(_first: Term, _list: Term, _separator: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(BinaryJoinSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryJoinSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BinaryJoinSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [list, separator] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(BinaryJoinContinuation {
+            list: *list,
+            separator: *separator,
+            separator_len: None,
+            part: None,
+            pending_part: None,
+            separator_offset: None,
+            output: Vec::new(),
+            initialized: false,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryJoinCursor {
+    root: YieldingRootId,
+    len: usize,
+    offset: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryJoinContinuation {
+    list: YieldingRootId,
+    separator: YieldingRootId,
+    separator_len: Option<usize>,
+    part: Option<BinaryJoinCursor>,
+    pending_part: Option<BinaryJoinCursor>,
+    separator_offset: Option<usize>,
+    output: Vec<u8>,
+    initialized: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BinaryJoinContinuation {
+    fn reductions_for(units: usize) -> u32 {
+        units
+            .div_ceil(JOIN_BYTES_PER_REDUCTION)
+            .try_into()
+            .expect("one binary join slice is bounded")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        units: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions_for(units),
+        })
+    }
+
+    fn complete(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        units: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let bytes = std::mem::take(&mut self.output);
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select_result(binary)
+        })?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions_for(units),
+        })
+    }
+
+    fn copy_segment(
+        context: &mut YieldingResumeContext<'_>,
+        output: &mut Vec<u8>,
+        root: YieldingRootId,
+        len: usize,
+        offset: &mut usize,
+        limit: usize,
+    ) -> Result<usize, YieldingResumeFailure> {
+        let take = (len - *offset).min(limit);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(take)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        bytes.resize(take, 0);
+        if !context.copy_binary_window(root, *offset, &mut bytes)? {
+            return Err(YieldingResumeFailure::Projection);
+        }
+        output
+            .try_reserve(take)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        output.extend_from_slice(&bytes);
+        *offset += take;
+        Ok(take)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BinaryJoinContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut units = 0usize;
+        if !self.initialized {
+            let Some(separator_len) = context.binary_len(self.separator)? else {
+                return Self::badarg(context, 0);
+            };
+            self.separator_len = Some(separator_len);
+            let first = match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => return self.complete(context, 0),
+                YieldingListCell::Improper => return Self::badarg(context, 0),
+                YieldingListCell::Cons { head } => head,
+            };
+            let Some(first_len) = context.binary_len(first)? else {
+                return Self::badarg(context, 0);
+            };
+            let second = match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => {
+                    context.return_root(first)?;
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+                }
+                YieldingListCell::Improper => return Self::badarg(context, 0),
+                YieldingListCell::Cons { head } => head,
+            };
+            units += JOIN_LIST_CELL_UNITS;
+            let Some(second_len) = context.binary_len(second)? else {
+                return Self::badarg(context, units);
+            };
+            self.part = Some(BinaryJoinCursor {
+                root: first,
+                len: first_len,
+                offset: 0,
+            });
+            self.pending_part = Some(BinaryJoinCursor {
+                root: second,
+                len: second_len,
+                offset: 0,
+            });
+            self.initialized = true;
+        }
+
+        loop {
+            if let Some(mut offset) = self.separator_offset.take() {
+                let len = self
+                    .separator_len
+                    .expect("selected separator was validated");
+                units += Self::copy_segment(
+                    context,
+                    &mut self.output,
+                    self.separator,
+                    len,
+                    &mut offset,
+                    JOIN_UNITS_PER_SLICE - units,
+                )?;
+                if offset < len {
+                    self.separator_offset = Some(offset);
+                }
+                if units == JOIN_UNITS_PER_SLICE {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: JOIN_REDUCTIONS_PER_SLICE as u32,
+                    });
+                }
+                continue;
+            }
+
+            if let Some(mut cursor) = self.part.take() {
+                units += Self::copy_segment(
+                    context,
+                    &mut self.output,
+                    cursor.root,
+                    cursor.len,
+                    &mut cursor.offset,
+                    JOIN_UNITS_PER_SLICE - units,
+                )?;
+                if cursor.offset < cursor.len {
+                    self.part = Some(cursor);
+                }
+                if units == JOIN_UNITS_PER_SLICE {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: JOIN_REDUCTIONS_PER_SLICE as u32,
+                    });
+                }
+                continue;
+            }
+
+            if let Some(next) = self.pending_part.take() {
+                self.part = Some(next);
+                self.separator_offset = Some(0);
+                continue;
+            }
+            if units + JOIN_LIST_CELL_UNITS > JOIN_UNITS_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions_for(units),
+                });
+            }
+            match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => return self.complete(context, units),
+                YieldingListCell::Improper => return Self::badarg(context, units),
+                YieldingListCell::Cons { head } => {
+                    units += JOIN_LIST_CELL_UNITS;
+                    let Some(len) = context.binary_len(head)? else {
+                        return Self::badarg(context, units);
+                    };
+                    self.part = Some(BinaryJoinCursor {
+                        root: head,
+                        len,
+                        offset: 0,
+                    });
+                    self.separator_offset = Some(0);
+                }
+            }
+        }
     }
 }
 

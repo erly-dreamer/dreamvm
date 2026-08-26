@@ -2700,6 +2700,96 @@ impl RegionSetTermRef<'_> {
         Ok(Some(bytes))
     }
 
+    /// Return the byte length of one whole-byte resident binary view.
+    ///
+    /// This includes a byte-aligned match context's remaining window. Partial
+    /// bitstrings and every non-binary family return `Ok(None)`. No backing,
+    /// lease identity, or owner capability escapes the projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when resident storage is malformed or
+    /// the byte extent cannot fit the host address space.
+    pub fn binary_len(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|budget| {
+            LiveRegionSemanticSource::new(self.owner, self.word, budget)
+        })
+        .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = operation
+            .prepared()
+            .root_value()
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(None);
+        }
+        usize::try_from(binary.bit_len() / 8)
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)
+    }
+
+    /// Copy one exact resident binary byte window into a caller-owned buffer.
+    ///
+    /// `Ok(false)` means the root is not a whole-byte binary view or the
+    /// requested window is outside its exact extent. The destination remains
+    /// byte-for-byte unchanged on every false or error result. Work and scratch
+    /// allocation are bounded by `destination.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when resident storage is malformed or
+    /// bounded scratch cannot be allocated.
+    pub fn copy_binary_window(
+        &self,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|budget| {
+            LiveRegionSemanticSource::new(self.owner, self.word, budget)
+        })
+        .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = operation
+            .prepared()
+            .root_value()
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(false);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(false);
+        }
+        let byte_len = usize::try_from(binary.bit_len() / 8)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        let Some(end) = start.checked_add(destination.len()) else {
+            return Ok(false);
+        };
+        if end > byte_len {
+            return Ok(false);
+        }
+
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(destination.len())
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        for index in start..end {
+            let bit_start = u64::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(8))
+                .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+            let (chunk, width) = binary
+                .chunk_bits(bit_start)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if width < 8 {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            scratch.push((chunk >> 56) as u8);
+        }
+        destination.copy_from_slice(&scratch);
+        Ok(true)
+    }
+
     /// Hash this lexical root under the same exact law used by resident
     /// equality buckets.
     ///
@@ -36116,6 +36206,30 @@ mod tests {
                     outer
                         .with_tuple_element(index, |value| {
                             assert_eq!(value.bounded_structural_len(160_000).unwrap(), expected);
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+                outer
+                    .with_tuple_element(0, |binary| {
+                        assert_eq!(binary.binary_len().unwrap(), Some(7));
+                        let mut window = [0xa5; 3];
+                        assert!(binary.copy_binary_window(2, &mut window).unwrap());
+                        assert_eq!(window, [0x5a; 3]);
+
+                        let mut rejected = [0xa5; 3];
+                        assert!(!binary.copy_binary_window(6, &mut rejected).unwrap());
+                        assert_eq!(rejected, [0xa5; 3]);
+                    })
+                    .unwrap()
+                    .unwrap();
+                for index in [5, 6] {
+                    outer
+                        .with_tuple_element(index, |not_binary| {
+                            assert_eq!(not_binary.binary_len().unwrap(), None);
+                            let mut rejected = [0xa5; 1];
+                            assert!(!not_binary.copy_binary_window(0, &mut rejected).unwrap());
+                            assert_eq!(rejected, [0xa5; 1]);
                         })
                         .unwrap()
                         .unwrap();

@@ -668,6 +668,11 @@ process-owned `ExecutionWord` spill through the versioned scheduler statepoint
 segment instead. The
 running scope admits its selected X and Y extents, dictionary, caught trace,
 exception, pending exception events, pending apply state, and yielding BIF.
+The yielding holder owns a generational root slab. Binary-length, bounded
+binary-window, and small-integer requests validate the wrapper and slot
+generations before joining the process term scope, while the complete root
+inventory visits only occupied slots. Return builds and late `length/1`
+exceptions settle through the same resident transaction authority.
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried
 `select_val`. Hibernate asserts that all one-shot holders are absent.

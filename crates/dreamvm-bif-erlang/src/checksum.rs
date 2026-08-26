@@ -29,11 +29,17 @@
 
 use std::sync::OnceLock;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::extra_reductions::charge_extra_reductions;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
+    YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{ReprOwned, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprOwned;
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -489,7 +495,7 @@ pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
     charge_owner = "continuation"
 )]
 pub fn bif_crc32_1(data: Term) -> Result<NativeOutcome, Exception> {
-    Ok(start_crc32(crc32fast::Hasher::new(), data))
+    Ok(start_crc32(crc32fast::Hasher::new(), data, 0))
 }
 
 /// `erlang:crc32(PrevCRC, IoData) -> integer()`
@@ -507,7 +513,11 @@ pub fn bif_crc32_1(data: Term) -> Result<NativeOutcome, Exception> {
 )]
 pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<NativeOutcome, Exception> {
     let prev = term_to_u32(&prev_crc)?;
-    Ok(start_crc32(crc32fast::Hasher::new_with_initial(prev), data))
+    Ok(start_crc32(
+        crc32fast::Hasher::new_with_initial(prev),
+        data,
+        1,
+    ))
 }
 
 const CRC32_BYTES_PER_REDUCTION: usize = 10;
@@ -515,7 +525,8 @@ const CRC32_REDUCTIONS_PER_SLICE: usize = 4_000;
 const CRC32_BYTES_PER_SLICE: usize = CRC32_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE;
 const CRC32_LIST_STAGING_BYTES: usize = 1_024;
 
-fn start_crc32(hasher: crc32fast::Hasher, data: Term) -> NativeOutcome {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn start_crc32(hasher: crc32fast::Hasher, data: Term, _data_argument: usize) -> NativeOutcome {
     let mut continuation = Box::new(Crc32Continuation {
         hasher,
         work: vec![data],
@@ -536,17 +547,20 @@ fn start_crc32(hasher: crc32fast::Hasher, data: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct Crc32BinaryCursor {
     term: Term,
     offset: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct Crc32Continuation {
     hasher: crc32fast::Hasher,
     work: Vec<Term>,
     binary: Option<Crc32BinaryCursor>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Crc32Continuation {
     fn reductions_for(bytes: usize) -> u32 {
         (bytes / CRC32_BYTES_PER_REDUCTION)
@@ -576,6 +590,7 @@ impl Crc32Continuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for Crc32Continuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut processed = 0usize;
@@ -648,6 +663,190 @@ impl YieldingBifContinuation for Crc32Continuation {
 
     fn term_root_count(&self) -> usize {
         usize::from(self.binary.is_some()) + self.work.len()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_crc32(hasher: crc32fast::Hasher, _data: Term, data_argument: usize) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(Crc32Seed {
+        hasher,
+        data_argument,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct Crc32Seed {
+    hasher: crc32fast::Hasher,
+    data_argument: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for Crc32Seed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(self.data_argument))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [data] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let mut work = Vec::new();
+        work.try_reserve_exact(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        work.push(*data);
+        Ok(Box::new(Crc32Continuation {
+            hasher: self.hasher,
+            work,
+            binary: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct Crc32BinaryCursor {
+    root: YieldingRootId,
+    len: usize,
+    offset: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct Crc32Continuation {
+    hasher: crc32fast::Hasher,
+    work: Vec<YieldingRootId>,
+    binary: Option<Crc32BinaryCursor>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Crc32Continuation {
+    fn reductions_for(bytes: usize) -> u32 {
+        (bytes / CRC32_BYTES_PER_REDUCTION)
+            .try_into()
+            .expect("one CRC32 slice is bounded")
+    }
+
+    fn flush_staged(&mut self, staged: &[u8; CRC32_LIST_STAGING_BYTES], staged_len: &mut usize) {
+        if *staged_len != 0 {
+            self.hasher.update(&staged[..*staged_len]);
+            *staged_len = 0;
+        }
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        processed: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions_for(processed),
+        })
+    }
+
+    fn complete(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        processed: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let checksum = i64::from(self.hasher.clone().finalize());
+        context.return_term(&[], |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let checksum = builder.small(checksum)?;
+            builder.select_result(checksum)
+        })?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions_for(processed),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for Crc32Continuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut processed = 0usize;
+        let mut staged = [0_u8; CRC32_LIST_STAGING_BYTES];
+        let mut staged_len = 0usize;
+        loop {
+            if self.binary.is_none() && self.work.is_empty() {
+                self.flush_staged(&staged, &mut staged_len);
+                return self.complete(context, processed);
+            }
+            if processed == CRC32_BYTES_PER_SLICE {
+                self.flush_staged(&staged, &mut staged_len);
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions_for(processed),
+                });
+            }
+
+            if let Some(mut cursor) = self.binary.take() {
+                self.flush_staged(&staged, &mut staged_len);
+                let take = (cursor.len - cursor.offset).min(CRC32_BYTES_PER_SLICE - processed);
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                bytes.resize(take, 0);
+                if !context.copy_binary_window(cursor.root, cursor.offset, &mut bytes)? {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                self.hasher.update(&bytes);
+                cursor.offset += take;
+                processed += take;
+                if cursor.offset < cursor.len {
+                    self.binary = Some(cursor);
+                } else {
+                    context.release_root(cursor.root)?;
+                }
+                continue;
+            }
+
+            let root = self.work.pop().expect("nonempty checked above");
+            if let Some(len) = context.binary_len(root)? {
+                self.binary = Some(Crc32BinaryCursor {
+                    root,
+                    len,
+                    offset: 0,
+                });
+                continue;
+            }
+            match context.pop_list_root(root)? {
+                YieldingListCell::Nil => context.release_root(root)?,
+                YieldingListCell::Cons { head } => {
+                    self.work
+                        .try_reserve(2)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.work.push(root);
+                    self.work.push(head);
+                }
+                YieldingListCell::Improper => {
+                    let Some(byte) = context.small_integer(root)? else {
+                        return Self::badarg(context, processed);
+                    };
+                    if !(0..=255).contains(&byte) {
+                        return Self::badarg(context, processed);
+                    }
+                    staged[staged_len] = byte as u8;
+                    staged_len += 1;
+                    processed += 1;
+                    context.release_root(root)?;
+                    if staged_len == staged.len() {
+                        self.flush_staged(&staged, &mut staged_len);
+                    }
+                }
+            }
+        }
     }
 }
 

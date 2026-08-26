@@ -22,6 +22,11 @@ use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
     extra_reductions::charge_extra_reductions,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use erly_file_host_core::posix::io_error_to_posix;
 
@@ -207,10 +212,12 @@ const LENGTH_REDUCTIONS_PER_SLICE: i64 = 4_000;
 const LENGTH_CELLS_PER_SLICE: i64 = LENGTH_CELLS_PER_REDUCTION * LENGTH_REDUCTIONS_PER_SLICE;
 
 /// Intern one of the fixed atoms in `length/1`'s synthesised error frame.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn length_frame_atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_length(list: Term) -> NativeOutcome {
     let mut continuation = Box::new(LengthContinuation {
         original: list.clone(),
@@ -232,6 +239,7 @@ fn start_length(list: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct LengthContinuation {
     /// The BIF's original argument (OTP's `reg[live+2]`). Retained only so an
     /// improper-list fault can name it in the top stack frame; the walk never
@@ -243,6 +251,7 @@ struct LengthContinuation {
     count: i64,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl LengthContinuation {
     /// Reductions this slice owes, given the running total already charged.
     ///
@@ -278,6 +287,7 @@ impl LengthContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for LengthContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         // OTP's `while (is_list(list) && max_iter != 0) { list = CDR(...); }`
@@ -322,6 +332,129 @@ impl YieldingBifContinuation for LengthContinuation {
 
     fn term_root_count(&self) -> usize {
         2
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_length(_list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(LengthSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct LengthSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for LengthSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(0)]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [original, cursor] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(LengthContinuation {
+            original: *original,
+            cursor: *cursor,
+            count: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct LengthContinuation {
+    original: YieldingRootId,
+    cursor: YieldingRootId,
+    count: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl LengthContinuation {
+    fn reductions_since(&self, already_charged: i64) -> u32 {
+        (self.count / LENGTH_CELLS_PER_REDUCTION - already_charged)
+            .try_into()
+            .expect("one length slice is bounded")
+    }
+
+    fn complete(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[], |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let length = builder.signed_integer(self.count)?;
+            builder.select_result(length)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+
+    fn improper(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_length_badarg(self.original)?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for LengthContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let already_charged = self.count / LENGTH_CELLS_PER_REDUCTION;
+        let mut visited = 0_i64;
+        while visited < LENGTH_CELLS_PER_SLICE {
+            match context.pop_list_root(self.cursor)? {
+                YieldingListCell::Cons { head } => {
+                    context.release_root(head)?;
+                    self.count += 1;
+                    visited += 1;
+                }
+                YieldingListCell::Nil => {
+                    let reductions = self.reductions_since(already_charged);
+                    return self.complete(context, reductions);
+                }
+                YieldingListCell::Improper => {
+                    let reductions = self.reductions_since(already_charged);
+                    return self.improper(context, reductions);
+                }
+            }
+        }
+
+        let reductions = self.reductions_since(already_charged);
+        let probe = context.retain_root(self.cursor)?;
+        match context.pop_list_root(probe)? {
+            YieldingListCell::Cons { head } => {
+                context.release_root(head)?;
+                context.release_root(probe)?;
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+            YieldingListCell::Nil => {
+                context.release_root(probe)?;
+                self.complete(context, reductions)
+            }
+            YieldingListCell::Improper => {
+                context.release_root(probe)?;
+                self.improper(context, reductions)
+            }
+        }
     }
 }
 
@@ -5107,6 +5240,7 @@ const BINARY_TO_LIST_REDUCTIONS_PER_SLICE: usize = 4_000;
 const BINARY_TO_LIST_BYTES_PER_SLICE: usize =
     (BINARY_TO_LIST_REDUCTIONS_PER_SLICE + 1) * BINARY_TO_LIST_BYTES_PER_REDUCTION;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_binary_to_list(binary: Term, remaining: usize) -> NativeOutcome {
     let mut continuation = Box::new(BinaryToListContinuation {
         binary,
@@ -5128,12 +5262,14 @@ fn start_binary_to_list(binary: Term, remaining: usize) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct BinaryToListContinuation {
     binary: Term,
     acc: Term,
     remaining: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl BinaryToListContinuation {
     fn reductions_for(bytes: usize) -> u32 {
         bytes
@@ -5143,6 +5279,7 @@ impl BinaryToListContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for BinaryToListContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let chunk_size = self.remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
@@ -5181,6 +5318,124 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 
     fn term_root_count(&self) -> usize {
         2
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_binary_to_list(_binary: Term, _remaining: usize) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(BinaryToListSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryToListSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BinaryToListSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Nil]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [binary, acc] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(BinaryToListContinuation {
+            binary: *binary,
+            acc: *acc,
+            remaining: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryToListContinuation {
+    binary: YieldingRootId,
+    acc: YieldingRootId,
+    remaining: Option<usize>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BinaryToListContinuation {
+    fn reductions_for(bytes: usize) -> u32 {
+        bytes
+            .div_ceil(BINARY_TO_LIST_BYTES_PER_REDUCTION)
+            .try_into()
+            .expect("one binary_to_list slice is bounded")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete { reductions: 0 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BinaryToListContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let remaining = match self.remaining {
+            Some(remaining) => remaining,
+            None => {
+                let Some(remaining) = context.binary_len(self.binary)? else {
+                    return Self::badarg(context);
+                };
+                self.remaining = Some(remaining);
+                remaining
+            }
+        };
+        if remaining == 0 {
+            context.return_root(self.acc)?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+
+        let chunk_size = remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
+        let chunk_start = remaining - chunk_size;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(chunk_size)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        bytes.resize(chunk_size, 0);
+        if !context.copy_binary_window(self.binary, chunk_start, &mut bytes)? {
+            return Err(YieldingResumeFailure::Projection);
+        }
+        let acc = self.acc;
+        context.replace_root(acc, &[acc], move |builder, roots| {
+            let retained = roots
+                .get(0)
+                .expect("the accumulator root is declared to replace_root");
+            let mut tail = builder.existing(retained)?;
+            for byte in bytes.into_iter().rev() {
+                let byte = builder.small(i64::from(byte))?;
+                tail = builder.cons(byte, tail)?;
+            }
+            builder.select_result(tail)
+        })?;
+        self.remaining = Some(chunk_start);
+
+        let reductions = Self::reductions_for(chunk_size);
+        if chunk_start == 0 {
+            context.return_root(self.acc)?;
+            Ok(YieldingBifStep::Complete { reductions })
+        } else {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
     }
 }
 

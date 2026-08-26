@@ -1674,6 +1674,21 @@ pub trait YieldingResumeDestination {
     /// Hash one retained root using BEAM exact term semantics.
     fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure>;
 
+    /// Return the exact byte length of a whole-byte resident binary view.
+    fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure>;
+
+    /// Copy one exact byte window without exposing resident backing.
+    fn copy_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Project one resident small integer into host scalar state.
+    fn small_integer(&mut self, root: YieldingRootId)
+    -> Result<Option<i64>, YieldingResumeFailure>;
+
     /// Atomically cons one Store-selected snapshot role onto a retained
     /// accumulator. The implementation publishes no owner or resident word.
     fn install_map_snapshot_step(
@@ -1696,6 +1711,16 @@ pub trait YieldingResumeDestination {
 
     /// Atomically install the canonical `badarg` resident exception.
     fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
+
+    /// Atomically install `length/1`'s late improper-list `badarg`.
+    ///
+    /// The exception retains `original` in the synthetic
+    /// `{erlang, length, [Original]}` top frame and installs
+    /// `#{module => erl_erts_errors}` as its EEP-54 error information.
+    fn install_length_badarg(
+        &mut self,
+        original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure>;
 }
 
 /// Scheduler-observed terminal of one yielding-resume context.
@@ -1847,6 +1872,52 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.root_hash(root)
     }
 
+    /// Return the byte length of one retained whole-byte binary view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn binary_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.binary_len(root)
+    }
+
+    /// Copy one exact retained binary byte window into host-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection. The destination buffer remains
+    /// unchanged when the requested window is not available.
+    pub fn copy_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .copy_binary_window(root, start, destination)
+    }
+
+    /// Project one retained small integer into host scalar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection.
+    pub fn small_integer(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<i64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.small_integer(root)
+    }
+
     /// Advance one exact resident map snapshot and directly update the
     /// retained accumulator with the requested result role.
     ///
@@ -1934,6 +2005,24 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
         self.destination.install_badarg()?;
+        self.terminal = YieldingResumeTerminal::Raised;
+        Ok(())
+    }
+
+    /// Atomically raise `length/1`'s late improper-list `badarg` while
+    /// preserving the exact original argument in its synthetic top frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the atomic exception publication.
+    pub fn raise_length_badarg(
+        &mut self,
+        original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        self.destination.install_length_badarg(original)?;
         self.terminal = YieldingResumeTerminal::Raised;
         Ok(())
     }
@@ -3261,6 +3350,214 @@ mod extra_reduction_tests {
         charge_extra_reductions(1);
 
         assert_eq!(take_extra_reductions(), u32::MAX);
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_yielding_resume_tests {
+    use core::num::NonZeroU64;
+
+    use super::*;
+
+    fn root(wrapper: u64, slot: usize, generation: u64) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(
+            NonZeroU64::new(wrapper).unwrap(),
+            slot,
+            NonZeroU64::new(generation).unwrap(),
+        )
+    }
+
+    struct ProjectionDestination {
+        valid: YieldingRootId,
+        length_badarg: Option<YieldingRootId>,
+        reject_length_badarg: bool,
+    }
+
+    impl ProjectionDestination {
+        fn validate(&self, candidate: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            (candidate == self.valid)
+                .then_some(())
+                .ok_or(YieldingResumeFailure::InvalidRoot)
+        }
+    }
+
+    impl YieldingResumeDestination for ProjectionDestination {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn binary_len(
+            &mut self,
+            candidate: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            self.validate(candidate)?;
+            Ok(Some(4))
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            candidate: YieldingRootId,
+            start: usize,
+            destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            self.validate(candidate)?;
+            let bytes = [10_u8, 20, 30, 40];
+            let Some(end) = start.checked_add(destination.len()) else {
+                return Ok(false);
+            };
+            let Some(source) = bytes.get(start..end) else {
+                return Ok(false);
+            };
+            destination.copy_from_slice(source);
+            Ok(true)
+        }
+
+        fn small_integer(
+            &mut self,
+            candidate: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            self.validate(candidate)?;
+            Ok(Some(7))
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            _local_roots: &[YieldingRootId],
+            _target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            self.validate(original)?;
+            if self.reject_length_badarg {
+                return Err(YieldingResumeFailure::Build);
+            }
+            self.length_badarg = Some(original);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn projections_reject_foreign_roots_without_mutating_host_scratch() {
+        let valid = root(1, 0, 1);
+        let foreign = root(2, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+
+        assert_eq!(context.binary_len(valid).unwrap(), Some(4));
+        assert_eq!(context.small_integer(valid).unwrap(), Some(7));
+        let mut window = [0xa5; 2];
+        assert!(context.copy_binary_window(valid, 1, &mut window).unwrap());
+        assert_eq!(window, [20, 30]);
+
+        let mut rejected = [0xa5; 2];
+        assert_eq!(
+            context.copy_binary_window(foreign, 1, &mut rejected),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(rejected, [0xa5; 2]);
+        assert_eq!(
+            context.binary_len(foreign),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+    }
+
+    #[test]
+    fn length_badarg_is_terminal_and_destination_failure_is_atomic() {
+        let original = root(1, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid: original,
+            length_badarg: None,
+            reject_length_badarg: false,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context.raise_length_badarg(original).unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Raised);
+        assert_eq!(destination.length_badarg, Some(original));
+
+        let mut rejecting = ProjectionDestination {
+            valid: original,
+            length_badarg: None,
+            reject_length_badarg: true,
+        };
+        let mut context = YieldingResumeContext::new(&mut rejecting);
+        assert_eq!(
+            context.raise_length_badarg(original),
+            Err(YieldingResumeFailure::Build)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
+        assert_eq!(rejecting.length_badarg, None);
     }
 }
 
