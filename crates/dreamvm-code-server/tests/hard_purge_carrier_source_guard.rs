@@ -38,6 +38,7 @@ fn hard_purge_delivery_uses_only_the_owner_for_each_term_configuration() {
     let registry = read(workspace, "crates/dreamvm-code-server/src/registry.rs");
     let facade = read(workspace, "crates/dreamvm-code-server/src/lib.rs");
     let manifest = read(workspace, "crates/dreamvm-code-server/Cargo.toml");
+    let interp_manifest = read(workspace, "crates/dreamvm-interp/Cargo.toml");
 
     let signature =
         "pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_term::Pid])";
@@ -73,4 +74,8 @@ fn hard_purge_delivery_uses_only_the_owner_for_each_term_configuration() {
             "selected code-server omits carrier owner {forwarded}"
         );
     }
+    assert!(
+        interp_manifest.contains("dreamvm-code-server/term-heap-kernel-migration"),
+        "selected interpreter omits the code-server carrier boundary"
+    );
 }
