@@ -671,7 +671,10 @@ exception, pending exception events, pending apply state, and yielding BIF.
 The yielding holder owns a generational root slab. Binary-length, bounded
 binary-window, and small-integer requests validate the wrapper and slot
 generations before joining the process term scope, while the complete root
-inventory visits only occupied slots. Return builds and late `length/1`
+inventory visits only occupied slots. A scoped binary-window request delegates
+from the installed slab word through `RegionSetTermRef`; borrowed storage never
+leaves the callback, and a released, stale, or foreign ID fails before the
+callback runs. Return builds and late `length/1`
 exceptions settle through the same resident transaction authority.
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried

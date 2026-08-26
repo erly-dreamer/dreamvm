@@ -4948,6 +4948,56 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    /// Resume one selected CPU continuation while its process remains
+    /// withdrawn under this exact active resident lease.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resume_running_yielding_bif(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
+        let mut continuation = task.interp.take_resident_yielding_continuation()?;
+        let (step, terminal) = {
+            let mut destination = RunningYieldingResumeDestination {
+                resident: self,
+                task,
+                heap_scope,
+            };
+            let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
+            let step = continuation.resume(&mut context);
+            (step, context.into_terminal())
+        };
+        match (step, terminal) {
+            (
+                Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }),
+                dreamvm_error::YieldingResumeTerminal::Active,
+            ) => {
+                task.interp.charge_resident_yielding_reductions(reductions);
+                task.interp
+                    .restore_resident_yielding_continuation(continuation)?;
+                Ok(RunningYieldingSlice::Yielded)
+            }
+            (
+                Ok(dreamvm_error::YieldingBifStep::Complete { reductions }),
+                dreamvm_error::YieldingResumeTerminal::Returned
+                | dreamvm_error::YieldingResumeTerminal::Raised,
+            ) => {
+                task.interp.charge_resident_yielding_reductions(reductions);
+                task.interp.retire_resident_yielding_bif();
+                Ok(RunningYieldingSlice::Complete)
+            }
+            (Err(error), dreamvm_error::YieldingResumeTerminal::Active)
+            | (Err(error), dreamvm_error::YieldingResumeTerminal::Failed) => {
+                task.interp.retire_resident_yielding_bif();
+                Err(error)
+            }
+            _ => {
+                task.interp.retire_resident_yielding_bif();
+                Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
+            }
+        }
+    }
+
     pub(crate) fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
         self.context.state.identity_domain()
     }
@@ -6587,6 +6637,406 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             retirement,
         });
         Ok(())
+    }
+}
+
+/// Scheduler disposition of one completed selected yielding slice.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningYieldingSlice {
+    Yielded,
+    Complete,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RunningYieldingResumeDestination<'resume, 'scope> {
+    resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
+    task: &'resume mut crate::Task<crate::LatencyPolicy>,
+    heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl RunningYieldingResumeDestination<'_, '_> {
+    fn build_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+        let ordinals = self
+            .task
+            .interp
+            .resident_yielding_root_category_ordinals(local_roots)?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+        );
+        let root_map = root_plan
+            .yielding_bif_term_build_root_map(ordinals)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+        let atom_table = self.resident.context.state.arc_atom_table();
+        self.resident
+            .with_running_root_inventory(
+                self.task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = self.heap_scope.prepare_term_build(
+                        term_lease,
+                        plan,
+                        root_map,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                        }
+                        Err(
+                            PreparationFailure::TermDomain(_)
+                            | PreparationFailure::Plan(_)
+                            | PreparationFailure::Pins(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => return Err(dreamvm_error::YieldingResumeFailure::Build),
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
+                    let commit = prepared
+                        .build()
+                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok(built)
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+    }
+
+    fn install_exception_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        metadata: dreamvm_error::ResidentExceptionInstallMetadata,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let built = self.build_plan(plan, local_roots)?;
+        let owner_nil = self.heap_scope.nil();
+        let mut installed = [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+        let term_count = metadata.term_count();
+        self.heap_scope
+            .unpack_built_tuple_into(built, &mut installed[..term_count])
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let exception = metadata.finish_installed(installed, owner_nil);
+        self.task.interp.install_resident_exception(exception);
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
+    fn pop_list_root(
+        &mut self,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .pop_resident_yielding_list_root(self.heap_scope, source)
+    }
+
+    fn tuple_arity(
+        &mut self,
+        tuple: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_tuple_arity(self.heap_scope, tuple)
+    }
+
+    fn retain_tuple_element(
+        &mut self,
+        tuple: dreamvm_error::YieldingRootId,
+        index: usize,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .retain_resident_yielding_tuple_element(self.heap_scope, tuple, index)
+    }
+
+    fn retain_root(
+        &mut self,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.retain_resident_yielding_root(source)
+    }
+
+    fn release_root(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.release_resident_yielding_root(root)
+    }
+
+    fn roots_equal(
+        &mut self,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        relation: dreamvm_error::YieldingEquality,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_roots_equal(self.heap_scope, left, right, relation)
+    }
+
+    fn root_hash(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<u64, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_root_hash(self.heap_scope, root)
+    }
+
+    fn binary_len(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_binary_len(self.heap_scope, root)
+    }
+
+    fn copy_binary_window(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.copy_resident_yielding_binary_window(
+            self.heap_scope,
+            root,
+            start,
+            destination,
+        )
+    }
+
+    fn visit_binary_window(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        start: usize,
+        len: usize,
+        visitor: &mut dyn dreamvm_error::YieldingBinaryWindowVisitor,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.visit_resident_yielding_binary_window(
+            self.heap_scope,
+            root,
+            start,
+            len,
+            visitor,
+        )
+    }
+
+    fn small_integer(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<i64>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_small_integer(self.heap_scope, root)
+    }
+
+    fn install_map_snapshot_step(
+        &mut self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+        accumulator: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingMapSnapshotStep, dreamvm_error::YieldingResumeFailure> {
+        let prepared = self
+            .task
+            .interp
+            .prepare_resident_yielding_map_snapshot_step(snapshot, accumulator)?;
+        let local = self
+            .task
+            .interp
+            .resident_yielding_root_category_ordinals(&[
+                prepared.map_root(),
+                prepared.accumulator_root(),
+            ])?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+        );
+        let map = root_plan
+            .yielding_bif_complete_ordinal(local[0])
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+        let accumulator = root_plan
+            .yielding_bif_complete_ordinal(local[1])
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+        let direction = match prepared.direction() {
+            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
+            }
+            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
+            }
+        };
+        let role = match prepared.role() {
+            dreamvm_error::YieldingMapSnapshotRole::Association => {
+                dreamvm_term::RegionSetPersistentMapSnapshotRole::Association
+            }
+            dreamvm_error::YieldingMapSnapshotRole::Key => {
+                dreamvm_term::RegionSetPersistentMapSnapshotRole::Key
+            }
+            dreamvm_error::YieldingMapSnapshotRole::Value => {
+                dreamvm_term::RegionSetPersistentMapSnapshotRole::Value
+            }
+        };
+        let atom_table = self.resident.context.state.arc_atom_table();
+        let mut retained_zero_roots = None;
+        let step = self
+            .resident
+            .with_running_root_inventory(
+                self.task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    self.heap_scope.install_persistent_map_snapshot_step(
+                        term_lease,
+                        map,
+                        accumulator,
+                        prepared.checkpoint(),
+                        direction,
+                        role,
+                        |atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok(roots)
+                        },
+                    )
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let retained_zero_roots =
+            retained_zero_roots.ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
+        match step {
+            dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::End => {
+                drop(retained_zero_roots);
+                Ok(dreamvm_error::YieldingMapSnapshotStep::End)
+            }
+            dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::Advanced {
+                commit,
+                next_checkpoint,
+                has_more,
+            } => {
+                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                self.task
+                    .interp
+                    .resident_yielding_map_snapshot_result_partition(prepared, next_checkpoint)
+                    .publish(built);
+                drop(retained_zero_roots);
+                Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more })
+            }
+        }
+    }
+
+    fn install_term_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        target: dreamvm_error::YieldingBuildTarget,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(target)?;
+        let built = self.build_plan(plan, local_roots)?;
+        self.task
+            .interp
+            .resident_yielding_build_result_partition(target)
+            .publish(built);
+        Ok(())
+    }
+
+    fn install_return_root(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
+        self.task
+            .interp
+            .resident_yielding_root_category_ordinals(&[root])?;
+        self.task
+            .interp
+            .publish_resident_yielding_return_root(target, root);
+        Ok(())
+    }
+
+    fn install_badarg(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.task.interp.publish_resident_yielding_guard_failure()? {
+            return Ok(());
+        }
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+            let roles = builder.tuple(&[reason])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_exception_plan(
+            plan,
+            &[],
+            dreamvm_error::ResidentExceptionInstallMetadata::yielding_badarg(),
+        )
+    }
+
+    fn install_length_badarg(
+        &mut self,
+        original: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.task.interp.publish_resident_yielding_guard_failure()? {
+            return Ok(());
+        }
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let original = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let nil = builder.nil()?;
+            let args = builder.cons(original, nil)?;
+            let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+            let module = builder.atom(erly_symbols::Atom::known("erlang"))?;
+            let function = builder.atom(erly_symbols::Atom::known("length"))?;
+            let key = builder.atom(erly_symbols::Atom::known("module"))?;
+            let error_module = builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+            let error_info = builder.singleton_map(key, error_module)?;
+            let roles = builder.tuple(&[reason, module, function, args, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_exception_plan(
+            plan,
+            &[original],
+            dreamvm_error::ResidentExceptionInstallMetadata::bif_badarg_with_synthetic_frame(),
+        )
     }
 }
 

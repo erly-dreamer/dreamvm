@@ -1740,6 +1740,19 @@ pub enum YieldingResumeFailure {
     Build,
     /// A terminal operation was attempted more than once.
     AlreadyTerminal,
+    /// The object-safe backend violated a scoped callback law.
+    BackendInvariant,
+}
+
+/// Object-safe receiver for one destination-scoped resident binary window.
+///
+/// The destination may invoke this visitor exactly once when it reports an
+/// available window. The byte slice cannot escape the call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait YieldingBinaryWindowVisitor {
+    /// Observe one exact resident byte window.
+    fn visit(&mut self, bytes: &[u8]);
 }
 
 /// Scheduler-owned operations for one bounded yielding slice.
@@ -1801,6 +1814,18 @@ pub trait YieldingResumeDestination {
         start: usize,
         destination: &mut [u8],
     ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Lend one exact byte window without exposing resident backing.
+    fn visit_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        len: usize,
+        visitor: &mut dyn YieldingBinaryWindowVisitor,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (root, start, len, visitor);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
 
     /// Project one resident small integer into host scalar state.
     fn small_integer(&mut self, root: YieldingRootId)
@@ -2019,6 +2044,63 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .copy_binary_window(root, start, destination)
+    }
+
+    /// Lend one exact resident binary byte window for this callback.
+    ///
+    /// The callback runs exactly once when the window is available and does
+    /// not run for an unavailable window. A backend that violates either law
+    /// is rejected as [`YieldingResumeFailure::BackendInvariant`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// destination rejects the root projection, or the destination violates
+    /// the callback protocol.
+    pub fn with_binary_window<R>(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, YieldingResumeFailure> {
+        self.require_active()?;
+
+        struct Bridge<F, R> {
+            read: Option<F>,
+            result: Option<R>,
+            repeated: bool,
+        }
+
+        impl<F, R> YieldingBinaryWindowVisitor for Bridge<F, R>
+        where
+            F: for<'bytes> FnOnce(&'bytes [u8]) -> R,
+        {
+            fn visit(&mut self, bytes: &[u8]) {
+                let Some(read) = self.read.take() else {
+                    self.repeated = true;
+                    return;
+                };
+                self.result = Some(read(bytes));
+            }
+        }
+
+        let mut bridge = Bridge {
+            read: Some(read),
+            result: None,
+            repeated: false,
+        };
+        let available = self
+            .destination
+            .visit_binary_window(root, start, len, &mut bridge);
+        match available {
+            Ok(available) if !bridge.repeated && available == bridge.result.is_some() => {
+                Ok(bridge.result)
+            }
+            Ok(_) => Err(YieldingResumeFailure::BackendInvariant),
+            Err(error) if bridge.result.is_none() && !bridge.repeated => Err(error),
+            Err(_) => Err(YieldingResumeFailure::BackendInvariant),
+        }
     }
 
     /// Project one retained small integer into host scalar state.
@@ -3488,6 +3570,17 @@ mod selected_yielding_resume_tests {
         valid: YieldingRootId,
         length_badarg: Option<YieldingRootId>,
         reject_length_badarg: bool,
+        window_behavior: WindowBehavior,
+    }
+
+    #[derive(Clone, Copy)]
+    enum WindowBehavior {
+        Available,
+        Unavailable,
+        TrueWithoutVisit,
+        FalseAfterVisit,
+        ErrorAfterVisit,
+        Repeated,
     }
 
     impl ProjectionDestination {
@@ -3571,6 +3664,44 @@ mod selected_yielding_resume_tests {
             Ok(true)
         }
 
+        fn visit_binary_window(
+            &mut self,
+            candidate: YieldingRootId,
+            start: usize,
+            len: usize,
+            visitor: &mut dyn YieldingBinaryWindowVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            self.validate(candidate)?;
+            let bytes = [10_u8, 20, 30, 40];
+            let Some(end) = start.checked_add(len) else {
+                return Ok(false);
+            };
+            let Some(source) = bytes.get(start..end) else {
+                return Ok(false);
+            };
+            match self.window_behavior {
+                WindowBehavior::Available => {
+                    visitor.visit(source);
+                    Ok(true)
+                }
+                WindowBehavior::Unavailable => Ok(false),
+                WindowBehavior::TrueWithoutVisit => Ok(true),
+                WindowBehavior::FalseAfterVisit => {
+                    visitor.visit(source);
+                    Ok(false)
+                }
+                WindowBehavior::ErrorAfterVisit => {
+                    visitor.visit(source);
+                    Err(YieldingResumeFailure::Projection)
+                }
+                WindowBehavior::Repeated => {
+                    visitor.visit(source);
+                    visitor.visit(source);
+                    Ok(true)
+                }
+            }
+        }
+
         fn small_integer(
             &mut self,
             candidate: YieldingRootId,
@@ -3628,6 +3759,7 @@ mod selected_yielding_resume_tests {
             valid,
             length_badarg: None,
             reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
 
@@ -3651,12 +3783,79 @@ mod selected_yielding_resume_tests {
     }
 
     #[test]
+    fn scoped_binary_window_enforces_the_backend_callback_protocol() {
+        let valid = root(1, 0, 1);
+        for (behavior, expected) in [
+            (
+                WindowBehavior::TrueWithoutVisit,
+                YieldingResumeFailure::BackendInvariant,
+            ),
+            (
+                WindowBehavior::FalseAfterVisit,
+                YieldingResumeFailure::BackendInvariant,
+            ),
+            (
+                WindowBehavior::ErrorAfterVisit,
+                YieldingResumeFailure::BackendInvariant,
+            ),
+            (
+                WindowBehavior::Repeated,
+                YieldingResumeFailure::BackendInvariant,
+            ),
+        ] {
+            let mut destination = ProjectionDestination {
+                valid,
+                length_badarg: None,
+                reject_length_badarg: false,
+                window_behavior: behavior,
+            };
+            let mut context = YieldingResumeContext::new(&mut destination);
+            let mut callbacks = 0;
+            assert_eq!(
+                context.with_binary_window(valid, 1, 2, |bytes| {
+                    callbacks += 1;
+                    assert_eq!(bytes, [20, 30]);
+                }),
+                Err(expected)
+            );
+            assert!(callbacks <= 1, "the HRTB callback remains one-shot");
+            assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        }
+
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Unavailable,
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        let mut callbacks = 0;
+        assert_eq!(
+            context
+                .with_binary_window(valid, 0, 4, |_| callbacks += 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(callbacks, 0);
+
+        destination.window_behavior = WindowBehavior::Available;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context
+                .with_binary_window(valid, 0, 0, |bytes| bytes.len())
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn length_badarg_is_terminal_and_destination_failure_is_atomic() {
         let original = root(1, 0, 1);
         let mut destination = ProjectionDestination {
             valid: original,
             length_badarg: None,
             reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         context.raise_length_badarg(original).unwrap();
@@ -3667,6 +3866,7 @@ mod selected_yielding_resume_tests {
             valid: original,
             length_badarg: None,
             reject_length_badarg: true,
+            window_behavior: WindowBehavior::Available,
         };
         let mut context = YieldingResumeContext::new(&mut rejecting);
         assert_eq!(

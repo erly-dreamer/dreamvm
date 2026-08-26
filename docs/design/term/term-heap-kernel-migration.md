@@ -1412,7 +1412,13 @@ non-`Send` resident state, but their root contracts differ. A selected yielding
 continuation retains only scalar or host-owned state and opaque
 `YieldingRootId` values. Its interpreter-owned generational slab stores the
 execution words and exposes only occupied slots to `RootInventory`; the
-continuation has no selected word visitor. A selected deferred builder retains
+continuation has no selected word visitor. While the process is withdrawn, the
+scheduler constructs one destination-scoped resume context and runs one slice.
+Binary windows are lent through an HRTB callback from the installed slab root,
+and map or term builds join the slab's local ordinals to the complete running
+inventory before publication. Yield restores the continuation, completion
+retires it before dispatcher replay, and the reported slice charge is applied
+once. A selected deferred builder retains
 its exact `ExecutionWord` fields and supplies the immutable count and complete
 mutable enumeration. Neither protocol is converted to a Fragment or hidden
 behind an uncounted root exemption.

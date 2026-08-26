@@ -1,0 +1,93 @@
+//! Source guards for selected yielding-BIF destination resume.
+
+fn section<'source>(source: &'source str, start: &str, end: &str) -> &'source str {
+    source
+        .split(start)
+        .nth(1)
+        .and_then(|tail| tail.split(end).next())
+        .expect("the guarded production section remains present")
+}
+
+#[test]
+fn production_constructs_one_destination_scoped_resume_context() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let run_loop = include_str!("../src/run_loop/mod.rs");
+    let resume = section(
+        kernel,
+        "pub(crate) fn resume_running_yielding_bif",
+        "pub(crate) fn identity_domain",
+    );
+
+    assert!(kernel.contains("impl dreamvm_error::YieldingResumeDestination for"));
+    assert_eq!(resume.matches("YieldingResumeContext::new").count(), 1);
+    assert_eq!(resume.matches("continuation.resume(").count(), 1);
+    assert_eq!(
+        resume
+            .matches("charge_resident_yielding_reductions")
+            .count(),
+        2,
+        "yield and completion each charge their one returned slice"
+    );
+    assert!(resume.contains("restore_resident_yielding_continuation"));
+    assert!(resume.contains("retire_resident_yielding_bif"));
+    assert!(run_loop.contains("has_resident_yielding_bif"));
+    assert!(run_loop.contains("resume_running_yielding_bif"));
+}
+
+#[test]
+fn scoped_binary_bridge_reaches_the_installed_resident_root() {
+    let error = include_str!("../../dreamvm-error/src/lib.rs");
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+
+    assert!(error.contains("pub trait YieldingBinaryWindowVisitor"));
+    let bridge = section(
+        error,
+        "pub fn with_binary_window<R>",
+        "pub fn small_integer",
+    );
+    assert!(bridge.contains("impl for<'bytes> FnOnce(&'bytes [u8]) -> R"));
+    assert!(bridge.contains("YieldingResumeFailure::BackendInvariant"));
+
+    let projection = section(
+        interp,
+        "pub fn visit_resident_yielding_binary_window",
+        "pub fn resident_yielding_small_integer",
+    );
+    assert!(projection.contains("with_term_ref"));
+    assert!(projection.contains("with_binary_window(start, len"));
+    assert!(!projection.contains("Vec<u8>"));
+    assert!(!projection.contains("copy_binary_window"));
+}
+
+#[test]
+fn yielding_builds_join_the_complete_category_major_inventory() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let roots = include_str!("../src/root_inventory.rs");
+    let destination = section(
+        kernel,
+        "impl dreamvm_error::YieldingResumeDestination for",
+        "struct PreparedBeamTerminal",
+    );
+
+    assert!(roots.contains("yielding_bif_term_build_root_map"));
+    assert!(roots.contains("yielding_bif_complete_ordinal"));
+    assert!(destination.contains("with_running_root_inventory"));
+    assert!(destination.contains("resident_yielding_map_snapshot_result_partition"));
+    assert!(destination.contains("resident_yielding_build_result_partition"));
+    assert!(destination.contains("publish_resident_yielding_guard_failure"));
+}
+
+#[test]
+fn selected_crc_lends_each_window_without_copy_scratch() {
+    let checksum = include_str!("../../dreamvm-bif-erlang/src/checksum.rs");
+    let selected = section(
+        checksum,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for Crc32Continuation",
+        "crc32_combine(CRC1",
+    );
+
+    assert!(selected.contains(".with_binary_window("));
+    assert!(!selected.contains("copy_binary_window"));
+    assert!(!selected.contains("Vec::new()"));
+    assert!(checksum.contains("scoped_crc32_hashes_otp_slice_boundary_without_copying"));
+}

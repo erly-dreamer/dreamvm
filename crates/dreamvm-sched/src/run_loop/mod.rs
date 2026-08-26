@@ -2427,6 +2427,32 @@ impl Scheduler {
                 mut deleted_modules,
                 slot_elapsed,
             ) = loop {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if task.interp.has_resident_yielding_bif() {
+                    let resume_start = slot_timing_on.then(std::time::Instant::now);
+                    match active_kernel.resume_running_yielding_bif(task, &mut heap_scope) {
+                        Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
+                            let elapsed = resume_start.map(|start| start.elapsed());
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                std::mem::take(slot.wakeups_scratch),
+                                std::mem::take(slot.signal_wakeups_scratch),
+                                std::mem::take(slot.loaded_modules_scratch),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                elapsed,
+                            );
+                        }
+                        Ok(crate::process_kernel::RunningYieldingSlice::Complete) => {}
+                        Err(_) => {
+                            active_kernel.install_running_resident_transaction_failure(
+                                task,
+                                &mut heap_scope,
+                            );
+                        }
+                    }
+                }
                 let (
                     iteration_result,
                     iteration_wakeups,

@@ -793,15 +793,14 @@ impl YieldingBifContinuation for Crc32Continuation {
             if let Some(mut cursor) = self.binary.take() {
                 self.flush_staged(&staged, &mut staged_len);
                 let take = (cursor.len - cursor.offset).min(CRC32_BYTES_PER_SLICE - processed);
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(take)
-                    .map_err(|_| YieldingResumeFailure::Allocation)?;
-                bytes.resize(take, 0);
-                if !context.copy_binary_window(cursor.root, cursor.offset, &mut bytes)? {
+                if context
+                    .with_binary_window(cursor.root, cursor.offset, take, |bytes| {
+                        self.hasher.update(bytes);
+                    })?
+                    .is_none()
+                {
                     return Err(YieldingResumeFailure::Projection);
                 }
-                self.hasher.update(&bytes);
                 cursor.offset += take;
                 processed += take;
                 if cursor.offset < cursor.len {
@@ -1130,7 +1129,7 @@ fn term_to_u32(t: &Term) -> Result<u32, Exception> {
 // Sanity check: verify DREAM's MD5 matches md-5 crate
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprOwned;
@@ -1458,5 +1457,209 @@ mod tests {
             result.unwrap(),
             Term::int(crc32fast::hash(&[1, 2, 3, 4, 5]) as i64)
         );
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_crc32_tests {
+    use core::num::NonZeroU64;
+
+    use super::{CRC32_BYTES_PER_SLICE, Crc32BinaryCursor, Crc32Continuation};
+    use dreamvm_error::{
+        YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowVisitor, YieldingBuildTarget,
+        YieldingEquality, YieldingListCell, YieldingMapSnapshotId, YieldingMapSnapshotStep,
+        YieldingResumeContext, YieldingResumeDestination, YieldingResumeFailure,
+        YieldingResumeTerminal, YieldingRootId,
+    };
+
+    fn root() -> YieldingRootId {
+        YieldingRootId::from_resident_parts(NonZeroU64::MIN, 0, NonZeroU64::MIN)
+    }
+
+    struct Destination {
+        bytes: Vec<u8>,
+        released: bool,
+        returned: bool,
+        visits: usize,
+    }
+
+    impl YieldingResumeDestination for Destination {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn release_root(&mut self, candidate: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(candidate, root());
+            assert!(!self.released);
+            self.released = true;
+            Ok(())
+        }
+
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn binary_len(
+            &mut self,
+            candidate: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            assert_eq!(candidate, root());
+            Ok(Some(self.bytes.len()))
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            panic!("selected CRC must use the scoped binary visitor")
+        }
+
+        fn visit_binary_window(
+            &mut self,
+            candidate: YieldingRootId,
+            start: usize,
+            len: usize,
+            visitor: &mut dyn YieldingBinaryWindowVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            assert_eq!(candidate, root());
+            let end = start
+                .checked_add(len)
+                .ok_or(YieldingResumeFailure::Projection)?;
+            let Some(bytes) = self.bytes.get(start..end) else {
+                return Ok(false);
+            };
+            self.visits += 1;
+            visitor.visit(bytes);
+            Ok(true)
+        }
+
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            local_roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            assert!(local_roots.is_empty());
+            assert_eq!(target, YieldingBuildTarget::Return);
+            assert!(!self.returned);
+            self.returned = true;
+            Ok(())
+        }
+
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn scoped_crc32_hashes_otp_slice_boundary_without_copying() {
+        let bytes = vec![b'x'; CRC32_BYTES_PER_SLICE + 1];
+        let expected = crc32fast::hash(&bytes);
+        let mut destination = Destination {
+            bytes,
+            released: false,
+            returned: false,
+            visits: 0,
+        };
+        let mut continuation = Crc32Continuation {
+            hasher: crc32fast::Hasher::new(),
+            work: vec![root()],
+            binary: None,
+        };
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(
+            continuation.hasher.clone().finalize(),
+            crc32fast::hash(&vec![b'x'; 40_000])
+        );
+        assert!(matches!(
+            continuation.binary.as_ref(),
+            Some(Crc32BinaryCursor {
+                offset: 40_000,
+                len: 40_001,
+                ..
+            })
+        ));
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 0 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.hasher.clone().finalize(), expected);
+        assert!(destination.released);
+        assert!(destination.returned);
+        assert_eq!(destination.visits, 2);
     }
 }

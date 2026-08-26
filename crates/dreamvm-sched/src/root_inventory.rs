@@ -1028,6 +1028,19 @@ pub(crate) enum TerminalTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why continuation-local yielding roots could not join the complete
+/// category-major inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum YieldingBifRootMapRejection {
+    /// A local ordinal is outside the occupied yielding-root category.
+    OrdinalOutOfRange { ordinal: usize, available: usize },
+    /// Complete-inventory ordinal arithmetic overflowed.
+    Allocation,
+    /// The term owner rejected the derived local-root map.
+    Map(TermBuildRootMapRejection),
+}
+
 /// Fail-closed rejection from exact execution-word admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, PartialEq, Eq)]
@@ -1221,6 +1234,47 @@ impl RootCountPlan {
     ) -> Result<TermBuildRootMap, TerminalTermBuildRootMapRejection> {
         TermBuildRootMap::from_complete_inventory_ordinals(self.capacity(), Box::new([]))
             .map_err(TerminalTermBuildRootMapRejection::Map)
+    }
+
+    /// Translate continuation-local yielding-root ordinals into one exact
+    /// term-build cohort inside the complete category-major inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn yielding_bif_term_build_root_map(
+        self,
+        mut ordinals: Box<[usize]>,
+    ) -> Result<TermBuildRootMap, YieldingBifRootMapRejection> {
+        let start = self
+            .category_start(RootCategory::YieldingBif)
+            .ok_or(YieldingBifRootMapRejection::Allocation)?;
+        let available = self.counts.get(RootCategory::YieldingBif);
+        for ordinal in &mut ordinals {
+            if *ordinal >= available {
+                return Err(YieldingBifRootMapRejection::OrdinalOutOfRange {
+                    ordinal: *ordinal,
+                    available,
+                });
+            }
+            *ordinal = start
+                .checked_add(*ordinal)
+                .ok_or(YieldingBifRootMapRejection::Allocation)?;
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(self.capacity(), ordinals)
+            .map_err(YieldingBifRootMapRejection::Map)
+    }
+
+    /// Translate one yielding-root category ordinal into its complete ordinal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn yielding_bif_complete_ordinal(
+        self,
+        ordinal: usize,
+    ) -> Result<usize, YieldingBifRootMapRejection> {
+        let available = self.counts.get(RootCategory::YieldingBif);
+        if ordinal >= available {
+            return Err(YieldingBifRootMapRejection::OrdinalOutOfRange { ordinal, available });
+        }
+        self.category_start(RootCategory::YieldingBif)
+            .and_then(|start| start.checked_add(ordinal))
+            .ok_or(YieldingBifRootMapRejection::Allocation)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3955,6 +4009,50 @@ mod selected_tests {
             empty_map,
         );
         assert!(empty.is_ok());
+    }
+
+    #[test]
+    fn selected_yielding_map_translates_local_ordinals_exactly() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 2, 1);
+        plan.counts.set_slot_count(RootCategory::XRegister, 2);
+        plan.counts.set_slot_count(RootCategory::YStack, 1);
+        plan.counts.set_slot_count(RootCategory::Exception, 3);
+        plan.counts.set_slot_count(RootCategory::PendingApply, 1);
+        plan.counts.set_slot_count(RootCategory::YieldingBif, 3);
+        plan.counts.set_slot_count(RootCategory::ResidentOperand, 2);
+
+        assert_eq!(plan.yielding_bif_complete_ordinal(0).unwrap(), 7);
+        assert_eq!(plan.yielding_bif_complete_ordinal(2).unwrap(), 9);
+        assert_eq!(
+            plan.yielding_bif_complete_ordinal(3),
+            Err(YieldingBifRootMapRejection::OrdinalOutOfRange {
+                ordinal: 3,
+                available: 3,
+            })
+        );
+
+        let root_map = plan
+            .yielding_bif_term_build_root_map(vec![2, 0].into_boxed_slice())
+            .unwrap();
+        let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let last = builder.existing(roots.get(0).unwrap())?;
+            let first = builder.existing(roots.get(1).unwrap())?;
+            let tuple = builder.tuple(&[last, first])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            root_map,
+        );
+        assert!(prepared.is_ok());
+        assert!(matches!(
+            plan.yielding_bif_term_build_root_map(vec![3].into_boxed_slice()),
+            Err(YieldingBifRootMapRejection::OrdinalOutOfRange {
+                ordinal: 3,
+                available: 3,
+            })
+        ));
     }
 
     #[test]

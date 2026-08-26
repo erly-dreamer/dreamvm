@@ -5411,6 +5411,62 @@ impl ResidentYieldingRootSlab {
     }
 }
 
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_resident_yielding_root_tests {
+    use core::num::NonZeroU64;
+
+    use super::{ResidentYieldingRootSlab, ResidentYieldingRootSlot};
+    use dreamvm_error::{YieldingResumeFailure, YieldingRootId};
+
+    fn root(wrapper: u64, slot: usize, generation: u64) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(
+            NonZeroU64::new(wrapper).unwrap(),
+            slot,
+            NonZeroU64::new(generation).unwrap(),
+        )
+    }
+
+    #[test]
+    fn installed_roots_reject_foreign_released_and_stale_ids() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(17).unwrap();
+        let wrapper = NonZeroU64::new(7).unwrap();
+        let mut slab = ResidentYieldingRootSlab {
+            wrapper_generation: wrapper,
+            slots: vec![
+                ResidentYieldingRootSlot {
+                    generation: NonZeroU64::MIN,
+                    value: Some(value),
+                },
+                ResidentYieldingRootSlot {
+                    generation: NonZeroU64::MIN,
+                    value: None,
+                },
+            ],
+            occupied: 1,
+        };
+        let original = root(7, 0, 1);
+        let released = root(7, 1, 1);
+        let foreign = root(8, 0, 1);
+
+        assert_eq!(slab.word(original).unwrap(), value);
+        assert_eq!(slab.word(foreign), Err(YieldingResumeFailure::InvalidRoot));
+        assert_eq!(slab.word(released), Err(YieldingResumeFailure::InvalidRoot));
+
+        let retained = slab.retain(original).unwrap();
+        assert_eq!(retained, root(7, 1, 2));
+        assert_eq!(slab.root_count(), 2);
+        slab.release(retained).unwrap();
+        assert_eq!(slab.root_count(), 1);
+        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
+
+        let reused = slab.retain(original).unwrap();
+        assert_eq!(reused, root(7, 1, 3));
+        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
+        assert_eq!(slab.word(reused).unwrap(), value);
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentYieldingMapSnapshotSlot {
     generation: core::num::NonZeroU64,
@@ -15050,6 +15106,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Lend one exact retained binary window to an object-safe visitor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn visit_resident_yielding_binary_window(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        start: usize,
+        len: usize,
+        visitor: &mut dyn dreamvm_error::YieldingBinaryWindowVisitor,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| {
+                term.with_binary_window(start, len, |bytes| visitor.visit(bytes))
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map(|window| window.is_some())
+    }
+
     /// Project one retained small integer into host scalar state.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -15066,6 +15148,52 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .word(root)?;
         scope
             .with_term_ref(word, |term| term.as_small())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Compare two retained yielding roots under the requested BEAM relation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_roots_equal(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        relation: dreamvm_error::YieldingEquality,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        let roots = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        let left = roots.word(left)?;
+        let right = roots.word(right)?;
+        scope
+            .with_term_ref_pair(left, right, |left, right| match relation {
+                dreamvm_error::YieldingEquality::Exact => left.exact_equal(&right),
+                dreamvm_error::YieldingEquality::Equivalent => left.equivalent_equal(&right),
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Hash one retained yielding root under exact BEAM semantics.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_root_hash(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<u64, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.exact_hash())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
@@ -15369,6 +15497,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .word(source)
             .expect("the destination validated the return root before publication");
         *self.resident_yielding_target_slot(target) = word;
+    }
+
+    /// Charge one completed yielding slice exactly once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn charge_resident_yielding_reductions(&mut self, reductions: u32) {
+        self.charge_raw_reductions(reductions);
+    }
+
+    /// Resolve a yielding guard failure without allocating an exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_resident_yielding_guard_failure(
+        &mut self,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        if self.yielding_bif_fail == Label::NO_FAIL {
+            return Ok(false);
+        }
+        let fail = self.yielding_bif_fail;
+        let target = self
+            .current_dispatch_module()
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)
+            .and_then(|module| {
+                resolve_label(module, fail)
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::BackendInvariant)
+            })?;
+        self.ip = target;
+        self.yielding_bif_fail = Label::NO_FAIL;
+        Ok(true)
+    }
+
+    /// Retire a terminal or failed resident yielding holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_resident_yielding_bif(&mut self) {
+        self.finish_resident_yielding_bif();
+        self.yielding_bif_dst = Register::X(0);
+        self.yielding_bif_fail = Label::NO_FAIL;
     }
 
     /// Load argument terms into `X[0..args.len()]`.

@@ -134,7 +134,11 @@ execution-word visitor. It operates through one nonescaping
 `YieldingResumeContext`, which provides purpose-bound projection, comparison,
 retention, release, build, return, and raise operations without revealing a
 resident word. Its bounded scalar projections expose only whole-byte binary
-lengths and windows or small integers. `length/1` has a dedicated terminal
+lengths and windows or small integers. A binary window is lent through an
+HRTB callback. The object-safe destination must invoke that callback exactly
+once when it reports success and not at all when it reports absence; the
+context rejects every contradictory result as `BackendInvariant`.
+`length/1` has a dedicated terminal
 that installs the original argument and `erl_erts_errors` metadata in the late
 improper-list exception without reconstructing a detached argument list.
 

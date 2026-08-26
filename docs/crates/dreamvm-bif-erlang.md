@@ -806,7 +806,10 @@ checksum-specific continuation retains the unvisited iodata terms and any
 partially consumed binary as GC roots without copying the binary. Runs of byte
 list elements are staged in a small fixed buffer and flushed before binary
 segments or scheduler boundaries, preserving iodata order without a hasher
-call per byte. A malformed tail is reported only when traversal reaches it,
+call per byte. Under the selected heap, each binary cursor lends its next
+bounded window directly to `crc32fast` through the destination scope. The
+continuation retains only an opaque root ID and scalar cursor state, with no
+temporary byte vector. A malformed tail is reported only when traversal reaches it,
 including after an earlier slice has yielded. The source keeps the existing
 explicit descriptor baseline of 10 while the continuation owns byte-work
 charges; whether that baseline should change is a separate policy review.

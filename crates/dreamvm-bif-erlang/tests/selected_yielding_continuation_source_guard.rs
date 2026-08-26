@@ -22,13 +22,20 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
         "work: Vec<YieldingRootId>",
         "root: YieldingRootId",
         "context.small_integer(root)?",
-        "context.copy_binary_window(",
+        ".with_binary_window(",
     ] {
         assert!(
             checksum.contains(required),
             "missing selected checksum law: {required}"
         );
     }
+    let selected_crc = checksum
+        .split("#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl YieldingBifContinuation for Crc32Continuation")
+        .nth(1)
+        .and_then(|tail| tail.split("crc32_combine(CRC1").next())
+        .expect("selected CRC continuation remains delimited");
+    assert!(!selected_crc.contains("copy_binary_window"));
+    assert!(!selected_crc.contains("Vec::new()"));
     for required in [
         "original: YieldingRootId",
         "cursor: YieldingRootId",

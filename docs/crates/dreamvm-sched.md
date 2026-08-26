@@ -870,6 +870,15 @@ hibernate, abort, and replay laws. Exception metadata is resolved from the
 target's own table row, so the synthetic MFA and argument frame remain exact.
 No callback receives the run lease, process heap, or a legacy term slice.
 
+Selected yielding BIFs resume before ordinary dispatcher replay while the same
+process remains withdrawn under its active resident lease. The scheduler binds
+one `YieldingResumeContext` to a destination that validates the interpreter's
+generational root slab, admits the complete running `RootInventory`, and
+publishes map steps, builds, returns, guard branches, or exceptions through the
+existing resident partitions. One continuation slice runs per entry. Its
+reported reductions are charged once, a yielded continuation is restored and
+requeued, and a completed continuation is retired before dispatcher replay.
+
 The global lock order is:
 
 ```text
