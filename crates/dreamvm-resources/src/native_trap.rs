@@ -10,10 +10,11 @@
 //! observes the stored value. A task or thread that ends without filling the
 //! slot resolves through the caller-supplied `dead` result.
 //!
-//! [`trap_future_with`] and [`trap_blocking_with`] separate host work from BEAM
-//! term construction. The producer returns owned Rust data; the resumed process
-//! builds the final term while its region is installed. Callers own their
-//! operation-specific success and failure shapes.
+//! The default `trap_future_with` and `trap_blocking_with` helpers separate host
+//! work from BEAM term construction. The selected `trap_future_resume_with` and
+//! `trap_blocking_resume_with` helpers additionally defer the terminal through
+//! a destination-scoped recipe. Callers own their operation-specific success
+//! and failure shapes.
 //!
 //! ## Off-slot path
 //!
@@ -234,7 +235,7 @@ pub enum BlockingSubmitError {
 
 /// A bounded blocking job whose result contains no process-owned terms.
 ///
-/// This is the producer layer beneath [`trap_blocking_with`]. Runtime hosts
+/// This is the producer layer beneath `trap_blocking_with`. Runtime hosts
 /// use it when their own callback protocol, rather than a BIF trap, owns
 /// parking and completion. The caller owns the matching [`CancelOnDrop`]
 /// guard and must keep it for exactly as long as the operation's owner lives.
@@ -544,6 +545,88 @@ where
                     Ok(term) => Ok(NativeOutcome::Return(term)),
                     Err(exc) => Err(exc),
                 }
+            }
+        }
+    }
+}
+
+/// Drive one selected async operation into a destination-scoped recipe.
+///
+/// An attributed call spawns `io` on the current Tokio runtime and parks with
+/// only plain `T`, producer state, and the success and dead-worker recipe
+/// constructors. An off-slot call retains the default synchronous contract:
+/// a short-lived external thread drives the future, then `off_slot` constructs
+/// the ordinary result. `off_slot_dead` owns the synchronous driver-panic
+/// result because no destination context exists there.
+///
+/// # Errors
+///
+/// Returns `badarg` when no Tokio runtime is current, `system_limit` when the
+/// off-slot driver thread cannot be created, or the caller's synchronous
+/// result error.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn trap_future_resume_with<F, T, OffSlot, OffSlotDead, Build, Dead>(
+    io: F,
+    off_slot: OffSlot,
+    off_slot_dead: OffSlotDead,
+    build: Build,
+    dead: Dead,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    OffSlot: FnOnce(T) -> TrapResult,
+    OffSlotDead: FnOnce() -> TrapResult,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|_| Exception::badarg_no_interner())?;
+
+    if async_bif::owning_pid_attribution().is_some() {
+        let wake = socket_delivery::waker();
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&slot);
+        let join_handle = handle.spawn(async move {
+            let data = io.await;
+            store_and_wake(&store, &wake, data);
+        });
+        tracing::trace!(target: "dreamvm_resources::trap", "trap_future_resume_armed");
+        return Ok(finish_slot_resume_trap(
+            slot,
+            TrapProducer::Tokio(join_handle),
+            None,
+            build,
+            dead,
+        ));
+    }
+
+    assert_off_scheduler_slot();
+    let driver = std::thread::Builder::new()
+        .name("dream-native-trap".to_owned())
+        .spawn(move || handle.block_on(io))
+        .map_err(|error| {
+            tracing::warn!(
+                target: "dreamvm_resources::trap",
+                ?error,
+                "could not start the selected off-slot future driver"
+            );
+            Exception::system_limit()
+        })?;
+    match driver.join() {
+        Ok(data) => match off_slot(data) {
+            Ok(term) => Ok(NativeOutcome::Return(term)),
+            Err(error) => Err(error),
+        },
+        Err(_) => {
+            tracing::warn!(
+                target: "dreamvm_resources::trap",
+                "selected off-slot future driver ended without a result"
+            );
+            match off_slot_dead() {
+                Ok(term) => Ok(NativeOutcome::Return(term)),
+                Err(error) => Err(error),
             }
         }
     }
@@ -1163,6 +1246,7 @@ mod tests {
 mod resume_tests {
     use super::*;
     use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     struct ReturnOk;
@@ -1185,17 +1269,7 @@ mod resume_tests {
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
-    #[tokio::test]
-    async fn selected_blocking_trap_carries_only_a_resume_recipe() {
-        async_bif::set_current_pid(test_pid());
-        let outcome = trap_blocking_resume_with(
-            |_cancel| 42_u32,
-            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
-            |_value| Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
-            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
-        )
-        .unwrap();
-        async_bif::clear_current_pid();
+    async fn await_completion(outcome: NativeOutcome) -> TrapCompletion {
         let NativeOutcome::Trap(mut completion) = outcome else {
             panic!("an attributed blocking call must park")
         };
@@ -1204,15 +1278,185 @@ mod resume_tests {
             let waker = std::task::Waker::noop();
             let mut context = Context::from_waker(waker);
             match completion.as_mut().poll(&mut context) {
-                Poll::Ready(result) => {
-                    assert!(matches!(result, TrapCompletion::Resume(_)));
-                    break;
-                }
+                Poll::Ready(result) => return result,
                 Poll::Pending if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 Poll::Pending => panic!("destination-scoped blocking trap did not complete"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_blocking_trap_carries_only_a_resume_recipe() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let ready_builds = Arc::clone(&builds);
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_resume_with(
+            |_cancel| 42_u32,
+            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
+            move |_value| {
+                ready_builds.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+        assert!(matches!(
+            await_completion(outcome).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn selected_async_trap_carries_only_a_resume_recipe() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let ready_builds = Arc::clone(&builds);
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_future_resume_with(
+            async { 42_u32 },
+            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
+            || unreachable!("an attributed trap never uses the off-slot dead builder"),
+            move |_value| {
+                ready_builds.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+
+        assert!(matches!(
+            await_completion(outcome).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn selected_async_task_death_chooses_the_dead_recipe() {
+        let ready_builds = Arc::new(AtomicUsize::new(0));
+        let dead_builds = Arc::new(AtomicUsize::new(0));
+        let ready_witness = Arc::clone(&ready_builds);
+        let dead_witness = Arc::clone(&dead_builds);
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_future_resume_with(
+            async {
+                panic!("async producer dies before publishing");
+                #[allow(unreachable_code)]
+                42_u32
+            },
+            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
+            || unreachable!("an attributed trap never uses the off-slot dead builder"),
+            move |_value| {
+                ready_witness.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+            move || {
+                dead_witness.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+
+        assert!(matches!(
+            await_completion(outcome).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(ready_builds.load(Ordering::SeqCst), 0);
+        assert_eq!(dead_builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn selected_worker_death_chooses_the_dead_recipe() {
+        let ready_builds = Arc::new(AtomicUsize::new(0));
+        let dead_builds = Arc::new(AtomicUsize::new(0));
+        let ready_witness = Arc::clone(&ready_builds);
+        let dead_witness = Arc::clone(&dead_builds);
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_resume_with(
+            |_cancel| -> u32 { panic!("worker dies before publishing") },
+            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
+            move |_value| {
+                ready_witness.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+            move || {
+                dead_witness.fetch_add(1, Ordering::SeqCst);
+                Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>
+            },
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+
+        assert!(matches!(
+            await_completion(outcome).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(ready_builds.load(Ordering::SeqCst), 0);
+        assert_eq!(dead_builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_selected_trap_cancels_its_blocking_worker() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_resume_with(
+            move |cancel| {
+                started_tx.send(()).expect("observe worker start");
+                while !cancel.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                cancelled_tx.send(()).expect("observe cancellation");
+            },
+            |()| unreachable!("an attributed trap never uses the off-slot builder"),
+            |()| Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+        let NativeOutcome::Trap(completion) = outcome else {
+            panic!("an attributed blocking call must park")
+        };
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking worker must start");
+        drop(completion);
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping the holder must request cancellation");
+    }
+
+    #[test]
+    fn selected_completion_holder_has_no_legacy_payload_escape_hatch() {
+        let source = include_str!("native_trap.rs");
+        let selected = source
+            .split("fn finish_slot_resume_trap")
+            .nth(1)
+            .expect("selected completion holder")
+            .split("/// Drive an async future")
+            .next()
+            .expect("selected completion holder end");
+
+        assert!(selected.contains("TrapCompletion::Resume"));
+        assert!(selected.contains("Box<dyn ResumeRecipe + Send>"));
+        assert!(selected.contains("CancelOnDrop"));
+        for forbidden in [
+            "TrapResult",
+            "Result<Term",
+            "OffHeapTerm",
+            "ExecutionWord",
+            "block_on",
+        ] {
+            assert!(
+                !selected.contains(forbidden),
+                "selected completion holder must not contain {forbidden}"
+            );
         }
     }
 }

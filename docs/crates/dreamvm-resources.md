@@ -550,68 +550,62 @@ that procedural contract.
 
 ### Selected term-boundary migration
 
-V1a converts `CrossSchedSignal` and every associated reply-cell term field to
-move-only `DetachedTerm`, exactly a portable small integer, atom, or nil, or a
-unique sealed Fragment root. Message and alias payloads, exit and down reasons,
-system-task ids, sequence-trace labels, introspection results, dictionary keys
-and values, and request values all use that carrier. Identity-only pid, port,
-reference, and atom fields keep their typed identity forms. Construction is
-exhaustive before queue admission; there is no `OffHeapTerm` fallback or later
-procedural detach pass.
+Under `term-heap-kernel-migration`, the `Exit` and `MonitorDown` variants of
+`CrossSchedSignal` carry immutable `OwnedTerm` reasons. Selected message
+transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload, a typed
+preserve/reset/install sequence-token action, and the scalar EEP-76 priority
+intent. An install token retains its label as a separate `OwnedTerm` plus only
+scalar metadata and typed sender identity. `CrossSchedSignal::Send`, inbound
+distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered
+messages retain that envelope through their lower queues. Their default-build
+fields remain `OffHeapTerm` and preserve the existing ABI.
 
-`cross_sched::Channel` continues to carry the same typed records and preserve
-its publication edge. The one `InboxProducer` ordered queue remains the
-process delivery spine. The receiving scheduler consumes each detached owner
-through its `TermBuilder` into the Slice 5b heap-only resident
-`Heap(ExecutionWord)` value. This crate does not add a second Fragment queue,
-an attached arm, or an ownership Boolean. The same 5b cut converts every
-reachable distribution, timer, socket, native-inbox, resource-retained, and
-VM-setting payload to `DetachedTerm`, canonical Fragment, or its exact named
-owner before queue admission. No `OffHeapTerm` fallback or durable conversion
-remains. C2 may optimize sharing, integration, adoption, chunking, and
-placement over those already-correct carriers only. A later 5c attachment
-schema requires its own fresh selection and does not alter this 5b contract.
+The selected envelopes survive source heap retirement, queue cloning, FIFO
+delivery, cancellation, selective native draining, and drop without a legacy
+term conversion or a process root. They never contain an execution word,
+fragment coordinate, or process-heap pointer. Recipient import is deliberately
+absent from this crate: the scheduler consumes the owners through one prepared
+destination heap cohort, then uses the process inbox's already-reserved,
+allocation-free publication terminal. Other introspection, system-task, reply,
+and native protocol carriers keep their existing shapes until their complete
+producer and consumer boundaries change. The channel and single ordered
+`InboxProducer` spine are unchanged.
 
 Monitor transport carries semantic identity separately from residency. A
 registered-name setup carries its optional name to the target owner, and a
 monitor DOWN carries either `Pid` or `Name { name, node }`. Neither record can
 name a scheduler slot or resident generation.
 
-Under the selected term boundary, a `TrapFuture` publishes only
-`TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)`. There is no owned-term
-or owned-exception completion arm. A recipe retains typed `Send + 'static`
-plain data and exact detached resources, then consumes itself under one
-thread-bound `ResumeContext`. The context builds through the destination
-`TermBuilder` or installs one complete `OwnedException`; its independent
-terminal latch records failed, returned, or raised publication for the
-scheduler. Neither the future, result slot, nor recipe can capture, return, or
-retain an execution word, borrowed term, process heap, or root handle.
-
-`native_trap::trap_blocking_resume_with` is the selected typed blocking
-producer. Its worker closure publishes plain `T`, while separate success and
-dead constructors turn that value or terminal into one move-only recipe. The
-parked future owns cancellation, worker state, and those constructors only.
-Off-slot calls remain synchronous and use the caller's ordinary term builder;
-the recipe constructors are never captured or invoked on that path.
-
-The first file producer on this boundary is `prim_file:sync/1` and
-`prim_file:datasync/1`. Their workers publish only
-`Result<(), rustix::io::Errno>`, and their `SyncResumeRecipe` constructs `ok`,
-`{error, Reason}`, or the dead-worker `{error, closed}` result after scheduler
-re-entry. Remaining async helpers, generated dirty paths, deferred-message
-builders, and manual native producers keep their current explicit carriers.
-This section does not claim complete scheduler or producer cutover.
+The selected `native_trap` async and blocking paths publish plain
+`Send + 'static` worker data into one mutex-protected slot before firing the
+scheduler wake. `trap_future_resume_with` retains its async producer and typed
+recipe constructors. `trap_blocking_resume_with` additionally retains
+cooperative cancellation. A ready slot becomes exactly
+`TrapCompletion::Resume`; a producer that dies without publishing selects the
+caller's dead-worker recipe. Dropping a blocking holder requests cancellation.
+Neither terminal arm can carry `Term`, `OffHeapTerm`, `ExecutionWord`, or an
+exception with process-local words. The recipe is consumed later under an
+explicit `ResumeContext` and `TermBuilder`, which owns result or exception
+installation. The default build keeps its existing public ABI and completion
+protocol.
 
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing
 zero mutable process-word roots. Match, timeout, or interruption consumes it;
 cancellation or process exit drops it without invocation; await-install and
 builder failure leave no partial owner and release or roll back every resource
-once. Selected yielding continuations retain opaque `YieldingRootId` values,
-while the interpreter-owned generational slab owns and enumerates the resident
-words. They have no selected execution-word visitor. Deferred-message builders
-remain a separate non-`Send` resident protocol with an exact execution-word
-root visitor; neither protocol uses this detached trap substrate.
+once. Yielding continuations and deferred-message builders remain non-`Send`
+resident state with exact execution-word root counts and scans; they do not use
+this detached trap substrate.
+
+The selected HTTP charlist builder is not yet such a holder. Its common
+`DeferredMessageBuildStep::Complete` terminal still publishes `Vec<Term>` plus
+legacy off-heap state, while the destination process and scheduler still own
+the corresponding root scan and mailbox publication. The selected resources
+composition therefore leaves `DeferredHttpMessageBuilder` unavailable. Its
+cutover must land with that complete process and scheduler holder boundary; a
+resources-only `ExecutionWord` shadow or a `Term` bridge would not close the
+lifecycle.
 
 Empty-path costs matter because the scheduler polls several of these queues.
 Channels keep a pending count or equivalent fast check so an empty slot does

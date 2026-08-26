@@ -35,6 +35,7 @@
 use dreamvm_error::{DeferredMessageBuildStep, DeferredMessageBuilder};
 use dreamvm_term::Term;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::socket_delivery::SocketKind;
 
 /// Maximum HTTP charlist cells built by one owner-process continuation slice.
@@ -267,6 +268,7 @@ where
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
     match parsed {
         HttpParsed::Request { method, uri, .. } => {
@@ -317,6 +319,7 @@ fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
 /// the mailbox's configured residency: the young region for `on_heap`, or an
 /// independent fragment for `off_heap`. `http_bin` never uses this path because
 /// its string fields are binaries and have no unbounded cons spine.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct DeferredHttpMessageBuilder {
     parsed: HttpParsed,
     socket: Term,
@@ -329,6 +332,7 @@ pub struct DeferredHttpMessageBuilder {
     built: Vec<Term>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl DeferredHttpMessageBuilder {
     /// Create an owner-process builder for one active HTTP delivery.
     pub fn new(
@@ -511,6 +515,7 @@ mod tests {
         assert!(matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn deferred_http_charlist_is_bounded_and_emits_passive_adjacent() {
         let line = (0..(HTTP_CHARLIST_CELLS_PER_SLICE * 2 + 17))

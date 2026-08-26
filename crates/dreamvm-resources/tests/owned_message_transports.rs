@@ -1,0 +1,167 @@
+//! Selected transport-carrier ownership and ordering coverage.
+
+#![cfg(feature = "term-heap-kernel-migration")]
+
+use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};
+use dreamvm_resources::native_message_inbox::NativeMessageInbox;
+use dreamvm_resources::{OwnedMessageEnvelope, OwnedSeqTraceToken, StagedToken};
+use dreamvm_term::{OwnedTerm, Pid, Ref, VmIdentityDomain};
+use erly_symbols::{Atom, Ref as ErlRef};
+
+fn pid(id: u32) -> Pid {
+    Pid::external(erly_symbols::Pid::new(Atom::known("peer@host"), id, 0, 1))
+}
+
+fn reference(id: u32) -> Ref {
+    Ref::external(ErlRef::new(Atom::known("peer@host"), 1, &[id]).unwrap())
+}
+
+fn message(tag: &'static str, token: StagedToken, priority: bool) -> OwnedMessageEnvelope {
+    OwnedMessageEnvelope::new(OwnedTerm::portable_atom(Atom::known(tag)), token, priority)
+}
+
+#[test]
+fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
+    let target = pid(1);
+    let source = pid(2);
+    let token = OwnedSeqTraceToken::new(
+        OwnedTerm::portable_atom(Atom::known("label")),
+        11,
+        12,
+        true,
+        false,
+        true,
+        false,
+        true,
+        false,
+        Some(source.clone()),
+    );
+    let original = message("first", StagedToken::Install(token), true);
+    let retained = original.clone();
+    let (sender, receiver) = Channel::new();
+    sender.send(CrossSchedSignal::Send {
+        target: target.clone(),
+        message: original,
+    });
+    sender.send(CrossSchedSignal::Send {
+        target,
+        message: message("second", StagedToken::Reset, false),
+    });
+
+    let drained = receiver.drain();
+    let CrossSchedSignal::Send { message, .. } = &drained[0] else {
+        panic!("first carrier must remain a message")
+    };
+    assert_eq!(
+        message.payload().as_portable_atom().map(Atom::as_str),
+        Some("first")
+    );
+    assert!(message.priority());
+    let CrossSchedSignal::Send { message, .. } = &drained[1] else {
+        panic!("second carrier must remain a message")
+    };
+    assert_eq!(
+        message.payload().as_portable_atom().map(Atom::as_str),
+        Some("second")
+    );
+    assert!(matches!(message.token(), StagedToken::Reset));
+
+    drop(drained);
+    let (payload, token, priority) = retained.into_parts();
+    assert_eq!(payload.as_portable_atom().map(Atom::as_str), Some("first"));
+    assert!(priority);
+    let StagedToken::Install(token) = token else {
+        panic!("typed install token must survive the queue clone")
+    };
+    let (label, prev, curr, send, recv, print, timestamp, monotonic, strict, sender) =
+        token.into_parts();
+    assert_eq!(label.as_portable_atom().map(Atom::as_str), Some("label"));
+    assert_eq!((prev, curr), (11, 12));
+    assert_eq!((send, recv, print), (true, false, true));
+    assert_eq!((timestamp, monotonic, strict), (false, true, false));
+    assert_eq!(sender, Some(source));
+}
+
+#[test]
+fn distribution_message_variants_retain_destination_and_delivery_metadata() {
+    let destination = pid(3);
+    let registered = message("registered", StagedToken::Preserve, false);
+    let alias = message("alias", StagedToken::Reset, true);
+    let (sender, receiver) = DistInbox::new_in_domain(VmIdentityDomain::new());
+
+    sender.push(DistEvent::Send {
+        to: destination.clone(),
+        message: message("pid", StagedToken::Reset, false),
+    });
+    sender.push(DistEvent::RegSend {
+        to_name: "server".to_owned(),
+        message: registered,
+    });
+    sender.push(DistEvent::AliasSend {
+        alias: reference(9),
+        message: alias,
+    });
+
+    let drained = receiver.drain();
+    assert!(matches!(
+        &drained[0],
+        DistEvent::Send { to, message }
+            if to == &destination && !message.priority()
+    ));
+    assert!(matches!(
+        &drained[1],
+        DistEvent::RegSend { to_name, message }
+            if to_name == "server"
+                && matches!(message.token(), StagedToken::Preserve)
+    ));
+    assert!(matches!(
+        &drained[2],
+        DistEvent::AliasSend { message, .. }
+            if message.priority() && matches!(message.token(), StagedToken::Reset)
+    ));
+}
+
+#[test]
+fn native_inbox_cancellation_and_selective_drain_keep_exact_owners() {
+    let inbox = NativeMessageInbox::new();
+    let kept_owner = message("kept", StagedToken::Preserve, false);
+    let retained_clone = kept_owner.clone();
+    inbox.push(pid(4), kept_owner);
+    inbox.push(pid(5), message("cancelled", StagedToken::Reset, false));
+    inbox.push_registered(
+        Atom::known("server"),
+        message("registered", StagedToken::Preserve, false),
+    );
+
+    assert_eq!(inbox.remove_where(|entry| entry.to == pid(5)), 1);
+    let drained = inbox.drain_where(|to| to == &pid(4));
+    assert_eq!(drained.len(), 1);
+    assert_eq!(
+        drained[0]
+            .message
+            .payload()
+            .as_portable_atom()
+            .map(Atom::as_str),
+        Some("kept")
+    );
+    let registered = inbox.drain_registered_where(|name| name.as_str() == "server");
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        registered[0]
+            .message
+            .payload()
+            .as_portable_atom()
+            .map(Atom::as_str),
+        Some("registered")
+    );
+
+    drop(drained);
+    assert_eq!(
+        retained_clone
+            .payload()
+            .as_portable_atom()
+            .map(Atom::as_str),
+        Some("kept")
+    );
+}

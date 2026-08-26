@@ -45,6 +45,9 @@ use std::sync::{Arc, Mutex};
 use dreamvm_term::{OffHeapTerm, Pid, Port, Ref, VmIdentityDomain};
 use erly_symbols::NodeName;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::cross_sched::OwnedMessageEnvelope;
+
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
 /// counter.
 ///
@@ -202,13 +205,12 @@ impl DistInboxNodeDownCause {
 
 /// An inbound event queued by the dist coordinator for the scheduler to apply.
 ///
-/// ETF to DREAM term conversion and identity-domain classification happen on
-/// the dist side before push; the scheduler receives ready-to-apply values.
-///
-/// Term payloads are detached before enqueue and materialized by the receiving
-/// scheduler. Exit reasons are then converted to the process layer's
-/// `ExitReason`, keeping `DistEvent` free of any dependency on that higher
-/// crate.
+/// ETF conversion and identity-domain classification happen on the dist side
+/// before push; the scheduler receives ready-to-apply values. The default build
+/// detaches term payloads before enqueue. The selected message variants retain
+/// one [`OwnedMessageEnvelope`] until destination import. Exit reasons are then
+/// converted to the process layer's `ExitReason`, keeping `DistEvent` free of
+/// any dependency on that higher crate.
 #[derive(Debug, Clone)]
 pub enum DistEvent {
     /// A message sent to a local process from a remote peer.
@@ -232,9 +234,14 @@ pub enum DistEvent {
         /// The local destination pid.
         to: Pid,
         /// The message term, already converted from ETF.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
+        /// Complete immutable payload and typed token retained after decode.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message: OwnedMessageEnvelope,
     },
     /// An exit signal arriving from a remote peer, either a direct
     /// `EXIT` or a link propagation.
@@ -359,6 +366,7 @@ pub enum DistEvent {
         /// The registered name on the local node (e.g. `"pg"`).
         to_name: String,
         /// The message term, already converted from ETF.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
         ///
@@ -366,7 +374,11 @@ pub enum DistEvent {
         /// for plain `DOP_REG_SEND` (op 6). OTP reference: the `DOP_REG_SEND_TT`
         /// handler reads `token = tuple[5]`, then passes it to
         /// `erts_queue_dist_message`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
+        /// Complete immutable payload and typed token retained after decode.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message: OwnedMessageEnvelope,
     },
     /// A previously-down (or new) remote node became reachable.
     NodeUp {
@@ -560,6 +572,7 @@ pub enum DistEvent {
         /// The process alias reference on the local node.
         alias: Ref,
         /// The message payload, already converted from ETF.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
         /// EEP-76 priority flag. `true` only when the message arrived via
         /// `DOP_ALTACT_SIG_SEND` (op 37) with the `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
@@ -569,6 +582,7 @@ pub enum DistEvent {
         /// `prio & (flags & ERTS_ML_FLG_PRIO_ALIAS)` in `erl_proc_sig_queue`.
         /// Always `false` for the legacy `DOP_ALIAS_SEND` (op 33/34), which has
         /// no priority form on the wire.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         priority: bool,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
         ///
@@ -589,7 +603,11 @@ pub enum DistEvent {
         /// `token = tuple[5]` under the TOKEN flag; both hand it to
         /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag,
         /// token, prio)`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<OffHeapTerm>,
+        /// Complete immutable payload, typed token, and wire-priority intent.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message: OwnedMessageEnvelope,
     },
 
     /// A remote node requested a spawn on this node (`DOP_SPAWN_REQUEST`, op 29/30).
@@ -1051,6 +1069,7 @@ impl DistInboxRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_term::Term;
 
     fn pid(n: u32) -> Pid {
@@ -1058,6 +1077,7 @@ mod tests {
         Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn atom_term(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
     }
@@ -1065,8 +1085,16 @@ mod tests {
     fn send_event(to_n: u32) -> DistEvent {
         DistEvent::Send {
             to: pid(to_n),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msg: OffHeapTerm::detach(&atom_term("hello")),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             trace_token: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            message: OwnedMessageEnvelope::new(
+                dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("hello")),
+                crate::StagedToken::Preserve,
+                false,
+            ),
         }
     }
 

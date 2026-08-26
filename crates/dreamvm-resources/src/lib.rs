@@ -160,6 +160,9 @@ pub use cross_sched::{
     Channel, CrossSchedMonitorObject, CrossSchedSignal, CrossSchedSystemTask,
     CrossSchedulerActivity, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use cross_sched::{OwnedMessageEnvelope, OwnedSeqTraceToken};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,

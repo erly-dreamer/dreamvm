@@ -25,6 +25,8 @@
 //! `std::sync::Mutex` and `Arc` only under the normal build, loom's
 //! model-checked equivalents under `cfg(loom)`. No Tokio, no `.await`.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref, Term};
 
 #[cfg(not(loom))]
@@ -55,12 +57,12 @@ use loom::sync::{
 /// This enum is the transport projection of that three-state token, so the
 /// cross-scheduler envelope can carry it without depending on the process
 /// layer's `MsgToken`. It mirrors the established idiom where
-/// [`CrossSchedSignal::Exit`] carries a detached term reason and the drain
-/// converts it to the process layer's `ExitReason`: `dreamvm-process` converts
-/// `MsgToken` to and from `StagedToken` at the process boundary. The `Install`
-/// payload is the token's canonical 5-tuple wire term (the same form
-/// `DOP_SEND_TT` carries), off-heap-detached like every other cross-scheduler
-/// `Term`.
+/// [`CrossSchedSignal::Exit`] carries a detached reason and the drain converts
+/// it to the process layer's `ExitReason`: `dreamvm-process` converts
+/// `MsgToken` to and from `StagedToken` at the process boundary. In the default
+/// build, `Install` carries the canonical 5-tuple wire term used by
+/// `DOP_SEND_TT` in detached storage. The selected build carries the label as
+/// an immutable owner plus typed scalar token metadata.
 #[derive(Debug, Clone)]
 pub enum StagedToken {
     /// `am_undefined`: preserve the receiver's active token on receive. The
@@ -69,10 +71,15 @@ pub enum StagedToken {
     /// `NIL`: reset the receiver's active token to `[]` on receive. Used by a
     /// tokenless user send (`!` / `erlang:send`) crossing the scheduler seam.
     Reset,
-    /// A live 5-tuple wire token: install it (and emit the RECEIVE event) on
-    /// receive. Carried as its canonical `{Flags, Label, Serial, Sender, LastCnt}`
-    /// term, off-heap-detached for the thread hop.
-    Install(OffHeapTerm),
+    /// A live token: install it and emit the RECEIVE event on receive.
+    ///
+    /// The default payload is the detached canonical
+    /// `{Flags, Label, Serial, Sender, LastCnt}` wire term. The selected payload
+    /// is [`OwnedSeqTraceToken`].
+    Install(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] OwnedSeqTraceToken,
+    ),
 }
 
 impl StagedToken {
@@ -82,8 +89,192 @@ impl StagedToken {
         match self {
             Self::Preserve | Self::Reset => {}
             Self::Install(token) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &OffHeapTerm = token;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedSeqTraceToken = token;
             }
+        }
+    }
+}
+
+/// Typed selected sequence-trace token retained outside a process owner.
+///
+/// The arbitrary label owns its immutable term graph. Every other field is
+/// identity or scalar metadata from OTP's five-field token. This transport
+/// value exposes no `Term`, execution word, fragment coordinate, or raw owner
+/// projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct OwnedSeqTraceToken {
+    label: OwnedTerm,
+    serial_prev: i64,
+    serial_curr: i64,
+    send: bool,
+    recv: bool,
+    print: bool,
+    timestamp: bool,
+    monotonic_timestamp: bool,
+    strict_monotonic_timestamp: bool,
+    sender: Option<Pid>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedSeqTraceToken {
+    /// Construct one complete owned transport token.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn new(
+        label: OwnedTerm,
+        serial_prev: i64,
+        serial_curr: i64,
+        send: bool,
+        recv: bool,
+        print: bool,
+        timestamp: bool,
+        monotonic_timestamp: bool,
+        strict_monotonic_timestamp: bool,
+        sender: Option<Pid>,
+    ) -> Self {
+        Self {
+            label,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        }
+    }
+
+    /// Borrow the immutable owned label without projecting its representation.
+    #[doc(hidden)]
+    pub const fn label(&self) -> &OwnedTerm {
+        &self.label
+    }
+
+    /// Consume the token into its owned label and typed scalar metadata.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        OwnedTerm,
+        i64,
+        i64,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<Pid>,
+    ) {
+        (
+            self.label,
+            self.serial_prev,
+            self.serial_curr,
+            self.send,
+            self.recv,
+            self.print,
+            self.timestamp,
+            self.monotonic_timestamp,
+            self.strict_monotonic_timestamp,
+            self.sender,
+        )
+    }
+
+    fn assert_owned_root_contract(&self) {
+        let Self {
+            label,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        } = self;
+        let _: &OwnedTerm = label;
+        let _: &i64 = serial_prev;
+        let _: &i64 = serial_curr;
+        let _: &bool = send;
+        let _: &bool = recv;
+        let _: &bool = print;
+        let _: &bool = timestamp;
+        let _: &bool = monotonic_timestamp;
+        let _: &bool = strict_monotonic_timestamp;
+        let _: &Option<Pid> = sender;
+    }
+}
+
+/// Selected message graph and metadata retained between runtime owners.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct OwnedMessageEnvelope {
+    payload: OwnedTerm,
+    token: StagedToken,
+    priority: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedMessageEnvelope {
+    /// Retain one complete message until its destination owner imports it.
+    #[doc(hidden)]
+    pub fn new(payload: OwnedTerm, token: StagedToken, priority: bool) -> Self {
+        Self {
+            payload,
+            token,
+            priority,
+        }
+    }
+
+    /// Borrow the immutable payload owner without projecting its storage.
+    #[doc(hidden)]
+    pub const fn payload(&self) -> &OwnedTerm {
+        &self.payload
+    }
+
+    /// Borrow the typed token classification.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn token(&self) -> &StagedToken {
+        &self.token
+    }
+
+    /// Return the EEP-76 delivery intent.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn priority(&self) -> bool {
+        self.priority
+    }
+
+    /// Consume the carrier at the destination import boundary.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (OwnedTerm, StagedToken, bool) {
+        (self.payload, self.token, self.priority)
+    }
+
+    /// Compile-time ownership contract for the selected message carrier.
+    #[doc(hidden)]
+    pub fn assert_owned_root_contract(&self) {
+        let Self {
+            payload,
+            token,
+            priority,
+        } = self;
+        let _: &OwnedTerm = payload;
+        let _: &StagedToken = token;
+        let _: &bool = priority;
+        if let StagedToken::Install(token) = token {
+            token.assert_owned_root_contract();
         }
     }
 }
@@ -147,12 +338,14 @@ pub enum CrossSchedSignal {
         /// The owning-scheduler-local destination pid.
         target: Pid,
         /// The message term.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
         /// The three-state seq_trace message token (preserve, reset, or install)
         /// in its transport shape. `dreamvm-process` converts the sender's
         /// `MsgToken` into this at the routing site and back at the drain, so a
         /// tokenless user send resets (and an active one installs) across the
         /// scheduler seam exactly as the resident `N = 1` path does.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         token: StagedToken,
         /// EEP-76 priority flag: `true` when this is an
         /// `erlang:send(PrioAlias, Msg, [priority])` that resolved to a target
@@ -163,7 +356,11 @@ pub enum CrossSchedSignal {
         /// collapsing to an ordinary message. `false` for every ordinary send
         /// (the overwhelming common case; byte-identical to the pre-EEP-76
         /// envelope).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         priority: bool,
+        /// Complete immutable message owner and delivery metadata.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message: OwnedMessageEnvelope,
     },
     /// A link request from `from` to `target` (`erlang:link/1`). The target
     /// scheduler records the reverse link under its `&mut`.
@@ -229,7 +426,11 @@ pub enum CrossSchedSignal {
         /// The BEAM-visible monitor object captured at establishment.
         object: CrossSchedMonitorObject,
         /// The exit reason term (converted to `ExitReason` at the drain site).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Immutable reason carried without a process-heap or legacy owner.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: OwnedTerm,
     },
     /// An exit signal (`erlang:exit/2`, link propagation across schedulers).
     /// `target` is the recipient; `from` is the signalling process; `reason` is
@@ -240,7 +441,11 @@ pub enum CrossSchedSignal {
         /// The process sending the exit signal.
         from: Pid,
         /// The exit reason term.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OffHeapTerm,
+        /// Immutable exit reason carried between scheduler owners.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: OwnedTerm,
         /// Whether this exit is a *link-propagated* exit (a linked peer died)
         /// rather than a direct `erlang:exit/2`. The receiver's signal drain
         /// reads this to apply OTP's link-exit trap semantics: a `normal`
@@ -552,14 +757,24 @@ impl CrossSchedSignal {
         match self {
             Self::Send {
                 target,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 msg,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 token,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 priority,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                message,
             } => {
                 let _: &Pid = target;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &OffHeapTerm = msg;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &StagedToken = token;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &bool = priority;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedMessageEnvelope = message;
             }
             Self::Link { target, from } => {
                 let _: &Pid = target;
@@ -605,7 +820,10 @@ impl CrossSchedSignal {
                 let _: &Pid = target;
                 let _: &Ref = mref;
                 let _: &CrossSchedMonitorObject = object;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &OffHeapTerm = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedTerm = reason;
             }
             Self::Exit {
                 target,
@@ -616,7 +834,10 @@ impl CrossSchedSignal {
             } => {
                 let _: &Pid = target;
                 let _: &Pid = from;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &OffHeapTerm = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &OwnedTerm = reason;
                 let _: &bool = link_exit;
                 let _: &bool = priority;
             }
@@ -715,6 +936,8 @@ impl CrossSchedSignal {
             }
         }
         let _: fn(&StagedToken) = StagedToken::assert_detached_root_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&OwnedMessageEnvelope) = OwnedMessageEnvelope::assert_owned_root_contract;
         let _: fn(&CrossSchedMonitorObject) =
             CrossSchedMonitorObject::assert_detached_root_contract;
         let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
@@ -1736,11 +1959,20 @@ mod tests {
         let p = test_pid(7);
         let sig = CrossSchedSignal::Send {
             target: p.clone(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msg: off(Term::atom(
                 erly_symbols::Atom::from_utf8(b"hello").expect("valid"),
             )),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             token: StagedToken::Reset,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             priority: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            message: OwnedMessageEnvelope::new(
+                OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
+                StagedToken::Reset,
+                false,
+            ),
         };
         assert_eq!(sig.target(), &p);
     }

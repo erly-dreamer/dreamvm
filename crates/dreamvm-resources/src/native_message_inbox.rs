@@ -9,8 +9,9 @@
 //! name; the modern socket host uses that path for OTP's `socket_registry`
 //! add/delete protocol.
 //!
-//! The mechanism is shape-agnostic (a destination plus a term delivered
-//! verbatim), and `prim_tty`'s select watcher
+//! The mechanism is shape-agnostic. The default build carries a destination
+//! plus a detached term delivered verbatim; the selected build retains one
+//! owned message envelope for later destination import. `prim_tty`'s select watcher
 //! (`dreamvm-bif-erlang::prim_tty::arm_select_watcher`) rides the same channel
 //! for its `{select, TTY, Ref, ready_input}` notifications, the `enif_select`
 //! equivalent.
@@ -54,8 +55,13 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Pid;
 use erly_symbols::Atom;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::cross_sched::OwnedMessageEnvelope;
 
 /// Soft-cap depth at which the native-message inbox flags backlog on its
 /// `soft_cap_hits` counter.
@@ -75,7 +81,12 @@ pub struct PidMessage {
     /// The local destination process.
     pub to: Pid,
     /// The fully formed term ready for insertion into the process mailbox.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub msg: OffHeapTerm,
+    /// Complete immutable payload and delivery metadata.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub message: OwnedMessageEnvelope,
 }
 
 /// One native message pending delivery to a locally registered process.
@@ -85,7 +96,12 @@ pub struct RegisteredMessage {
     /// time. Resolution at the consumer preserves per-VM name isolation.
     pub to: Atom,
     /// The fully formed message term ready for insertion into the mailbox.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub msg: OffHeapTerm,
+    /// Complete immutable payload and delivery metadata.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub message: OwnedMessageEnvelope,
 }
 
 /// Per-VM native-message inbox backed by `Mutex<Vec>` queues.
@@ -124,13 +140,24 @@ impl NativeMessageInbox {
     /// [`NATIVE_MESSAGE_SOFT_CAP`] overflow counter). The completion is always
     /// enqueued -- never dropped -- because it is a reply owed to a specific
     /// waiting acceptor; see [`NATIVE_MESSAGE_SOFT_CAP`].
-    pub fn push(&self, to: Pid, msg: OffHeapTerm) {
+    pub fn push(
+        &self,
+        to: Pid,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
+    ) {
         let depth = {
             let mut buf = self
                 .buf
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(PidMessage { to, msg });
+            buf.push(PidMessage {
+                to,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                msg,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                message,
+            });
             buf.len()
         };
         self.queued.store(depth, Ordering::Relaxed);
@@ -145,13 +172,24 @@ impl NativeMessageInbox {
     /// The scheduler resolves `to` against its own VM's name authority. This is
     /// the native equivalent of an emulator service sending to a registered
     /// system process; it never consults another VM's name table.
-    pub fn push_registered(&self, to: Atom, msg: OffHeapTerm) {
+    pub fn push_registered(
+        &self,
+        to: Atom,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
+        #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
+    ) {
         let depth = {
             let mut buf = self
                 .registered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(RegisteredMessage { to, msg });
+            buf.push(RegisteredMessage {
+                to,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                msg,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                message,
+            });
             buf.len()
         };
         self.registered_queued.store(depth, Ordering::Relaxed);
@@ -339,13 +377,33 @@ pub fn current_or_fallback() -> Arc<NativeMessageInbox> {
 ///
 /// Called from a tokio worker task after the accept future resolves.
 /// See [`NativeMessageInbox::push`].
-pub fn push(to: Pid, msg: OffHeapTerm) {
-    current_or_fallback().push(to, msg);
+pub fn push(
+    to: Pid,
+    #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
+    #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
+) {
+    current_or_fallback().push(
+        to,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        msg,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message,
+    );
 }
 
 /// Push a native message to a local registered process on the current VM.
-pub fn push_registered(to: Atom, msg: OffHeapTerm) {
-    current_or_fallback().push_registered(to, msg);
+pub fn push_registered(
+    to: Atom,
+    #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
+    #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
+) {
+    current_or_fallback().push_registered(
+        to,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        msg,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        message,
+    );
 }
 
 /// Drain all pending completions on the current per-VM inbox.
@@ -382,7 +440,7 @@ pub fn drain_registered_where(keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMes
     current_or_fallback().drain_registered_where(keep)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 
