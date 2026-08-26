@@ -83,10 +83,13 @@ mod access;
 mod combination;
 mod construction;
 mod dispatch;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod erts_internal;
 mod helpers;
 mod higher_order;
 mod iteration;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod snapshot;
 
 pub use dispatch::{
     BIF_REGISTRY, BifEntry, BifFn, BifTable, HO_BIF_REGISTRY, HoBifEntry, HoBifTable,

@@ -27,9 +27,11 @@
 //! (literal) extended tags. The authoritative decoder for the `Code` chunk
 //! stays in `erly-beam-disasm`.
 //!
-//! Decoded defaults remain raw `erly_etf::Term` values. `dreamvm-ir` already
-//! owns conversion to runtime terms for the literal table and records.
+//! Inline defaults remain raw `erly_etf::Term` values. LitT-backed defaults
+//! retain their exact source index beside the resolved portable value so IR
+//! lowering cannot replace occurrence provenance with semantic equality.
 
+use erly_beam_disasm::LiteralIndex;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -71,7 +73,21 @@ pub struct RawRecordField {
     /// The field name.
     pub name: Atom,
     /// The field's default value literal, or `None` for a mandatory field.
-    pub default: Option<Term>,
+    pub default: Option<RawRecordDefault>,
+}
+
+/// One native-record default before runtime literal activation.
+#[derive(Debug, Clone)]
+pub enum RawRecordDefault {
+    /// Value carried directly by the Recs compact operand.
+    Inline(Term),
+    /// Exact LitT root selected by the Recs operand.
+    Literal {
+        /// Source table identity, independent of value equality.
+        index: LiteralIndex,
+        /// Resolved portable value used while validating and activating the image.
+        value: Term,
+    },
 }
 
 /// A malformed `"Recs"` chunk.
@@ -142,7 +158,7 @@ enum Op {
     /// An `i`-tag inline integer default value.
     Int(Term),
     /// A `z=4` literal-table default value (resolved).
-    Literal(Term),
+    Literal { index: LiteralIndex, value: Term },
     /// A `z=1` list of operands.
     List(Vec<Op>),
     /// A `u`-tag value -- the `Absent` (mandatory, no default) field marker.
@@ -384,7 +400,10 @@ impl<'a> Cursor<'a> {
                             .get(table_index)
                             .cloned()
                             .ok_or(RecordChunkError::LiteralOutOfRange(index))?;
-                        Ok(Op::Literal(term))
+                        let index = u32::try_from(index)
+                            .map(LiteralIndex::new)
+                            .map_err(|_| RecordChunkError::LiteralOutOfRange(index))?;
+                        Ok(Op::Literal { index, value: term })
                     }
                     other => Err(RecordChunkError::UnexpectedTag {
                         tag: other,
@@ -630,13 +649,13 @@ pub fn decode_recs_chunk(
             };
             let default = match val {
                 // A compound default spilled to the literal table.
-                Op::Literal(term) => Some(term),
+                Op::Literal { index, value } => Some(RawRecordDefault::Literal { index, value }),
                 // An inline integer default (`{literal, N}` with N a small int).
-                Op::Int(term) => Some(term),
+                Op::Int(term) => Some(RawRecordDefault::Inline(term)),
                 // An inline atom default (`{literal, some_atom}`).
-                Op::Atom(Some(a)) => Some(Term::Atom(a)),
+                Op::Atom(Some(a)) => Some(RawRecordDefault::Inline(Term::Atom(a))),
                 // The nil atom (a-tag 0) is the empty list `[]`.
-                Op::Atom(None) => Some(Term::Nil),
+                Op::Atom(None) => Some(RawRecordDefault::Inline(Term::Nil)),
                 // A bare `0` (`u`-tag) marks a mandatory field (no default).
                 Op::Absent => None,
                 Op::List(_) => return Err(RecordChunkError::Malformed(start)),
@@ -788,11 +807,45 @@ mod tests {
         let defs = decode_recs_chunk(&bytes, &atoms(), &[])
             .expect("large inline integer default must decode");
 
-        let Some(Term::BigInt(value)) = &defs[0].fields[0].default else {
+        let Some(RawRecordDefault::Inline(Term::BigInt(value))) = &defs[0].fields[0].default else {
             panic!("2^64 default must remain a BigInt");
         };
         assert_eq!(value.sign, erly_etf::Sign::Positive);
         assert_eq!(value.digits, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn retains_exact_literal_indices_for_equal_record_defaults() {
+        let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 2);
+        // call_last/3, sample, false,
+        // [field, {literal, LitT[0]}, field, {literal, LitT[1]}].
+        bytes.extend([
+            RECORD_DEFINITION_OPCODE,
+            0x12,
+            0x22,
+            0x17,
+            0x40,
+            0x42,
+            0x47,
+            0x00,
+            0x42,
+            0x47,
+            0x10,
+        ]);
+        let equal = Term::SmallInteger(41);
+        let defs = decode_recs_chunk(&bytes, &atoms(), &[equal.clone(), equal])
+            .expect("equal literal values at distinct indices must decode");
+
+        let Some(RawRecordDefault::Literal { index: first, .. }) = &defs[0].fields[0].default
+        else {
+            panic!("first default must retain its literal index");
+        };
+        let Some(RawRecordDefault::Literal { index: second, .. }) = &defs[0].fields[1].default
+        else {
+            panic!("second default must retain its literal index");
+        };
+        assert_eq!(first.get(), 0);
+        assert_eq!(second.get(), 1);
     }
 
     #[test]

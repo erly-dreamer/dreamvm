@@ -24,7 +24,7 @@ use dreamvm_host_runtime::{
     TypedCallReply, TypedGenServer, calls, spawn_registered_typed_gen_server,
     spawn_typed_gen_server,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, OwnedTerm, TermBuilder, TermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
@@ -55,19 +55,10 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn load_get_state_probe(sched: &mut Scheduler) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("native_get_state_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe fixture");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower probe");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe");
     sched.register_module(Arc::new(module));
 }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::ReprView;
@@ -23,13 +23,6 @@ fn erlc_path() -> Option<PathBuf> {
         .executable("erlc")
         .ok()?;
     erlc.is_file().then_some(erlc)
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
 }
 
 const SRC: &str = include_str!("fixtures_src/sched_stop_order.erl");
@@ -57,8 +50,7 @@ fn stop_reply_vs_linked_exit_order_matches_otp() {
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("sched_stop_order.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module.clone()));
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let entry = sched.spawn(

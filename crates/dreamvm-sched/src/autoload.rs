@@ -5,23 +5,43 @@
 //! `on_load` hook, or taking the code-server and dispatch locks.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
-use dreamvm_code_server::{LoadedFilename, StagedModuleToken};
+use dreamvm_code_server::LoadedFilename;
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
+
+use crate::SchedulerId;
 
 type LocalPidKey = (u32, u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlightId(u64);
 
+/// Opaque identity for one scheduler-owned operation waiting on a module
+/// flight. The operation itself remains in that scheduler's private slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ModuleLoadIntentId {
+    owner: SchedulerId,
+    sequence: u64,
+}
+
+impl ModuleLoadIntentId {
+    pub(crate) fn new(owner: SchedulerId, sequence: u64) -> Self {
+        Self { owner, sequence }
+    }
+
+    pub(crate) fn owner(self) -> SchedulerId {
+        self.owner
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum BeginFlight {
     Leader(FlightId),
     Waiting,
-    Deadlock,
 }
 
 #[derive(Debug, Clone)]
@@ -49,26 +69,25 @@ pub(crate) struct AutoloadPrepared {
 #[derive(Debug)]
 enum FlightPhase {
     Loading,
-    Hook {
-        token: StagedModuleToken,
-        candidate: Arc<DreamModule>,
+    ActivationRetry {
+        retry: crate::code_service::ModuleActivationRetryFuture,
+        prepared: PreparedModule,
     },
-    Finalizing,
+    CoordinatorAdmission,
+    CoordinatorRunning,
 }
 
 #[derive(Debug)]
 struct Flight {
     id: FlightId,
     waiters: HashMap<LocalPidKey, DreamPid>,
-    hook_runner: Option<DreamPid>,
+    intent_waiters: HashMap<ModuleLoadIntentId, DreamPid>,
     phase: FlightPhase,
 }
 
-pub(crate) struct HookFinalization {
-    pub(crate) module: AtomIndex,
-    pub(crate) flight: FlightId,
-    pub(crate) token: StagedModuleToken,
-    pub(crate) candidate: Arc<DreamModule>,
+pub(crate) struct AutoloadWakeBatch {
+    pub(crate) processes: Vec<DreamPid>,
+    pub(crate) intent_owners: Vec<DreamPid>,
 }
 
 /// One single-flight table for every scheduler belonging to a VM.
@@ -77,8 +96,9 @@ pub(crate) struct AutoloadCoordinator {
     next_flight: u64,
     flights: HashMap<AtomIndex, Flight>,
     waiter_flights: HashMap<LocalPidKey, AtomIndex>,
-    runners: HashMap<LocalPidKey, (AtomIndex, FlightId)>,
     completions: HashMap<LocalPidKey, (AtomIndex, AutoloadCompletion)>,
+    intent_flights: HashMap<ModuleLoadIntentId, AtomIndex>,
+    intent_completions: HashMap<ModuleLoadIntentId, AutoloadCompletion>,
 }
 
 impl AutoloadCoordinator {
@@ -88,8 +108,9 @@ impl AutoloadCoordinator {
             next_flight: 1,
             flights: HashMap::new(),
             waiter_flights: HashMap::new(),
-            runners: HashMap::new(),
             completions: HashMap::new(),
+            intent_flights: HashMap::new(),
+            intent_completions: HashMap::new(),
         }
     }
 
@@ -102,9 +123,6 @@ impl AutoloadCoordinator {
     pub(crate) fn begin(&mut self, module: &AtomIndex, caller: &DreamPid) -> BeginFlight {
         let caller_key = self.pid_key(caller);
         if let Some(flight) = self.flights.get_mut(module) {
-            if flight.hook_runner.as_ref() == Some(caller) {
-                return BeginFlight::Deadlock;
-            }
             let inserted = flight.waiters.insert(caller_key, caller.clone()).is_none();
             if let Some(existing) = self.waiter_flights.insert(caller_key, module.clone()) {
                 assert_eq!(
@@ -133,7 +151,7 @@ impl AutoloadCoordinator {
             Flight {
                 id,
                 waiters: HashMap::from([(caller_key, caller.clone())]),
-                hook_runner: None,
+                intent_waiters: HashMap::new(),
                 phase: FlightPhase::Loading,
             },
         );
@@ -141,26 +159,132 @@ impl AutoloadCoordinator {
         BeginFlight::Leader(id)
     }
 
-    /// Transfer the staged-candidate capability to an ordinary scheduled hook.
-    pub(crate) fn install_hook(
+    /// Join a scheduler-owned operation to the exact module flight without
+    /// moving its payload or reply route into VM-wide coordination.
+    pub(crate) fn begin_intent(
+        &mut self,
+        module: &AtomIndex,
+        intent: ModuleLoadIntentId,
+        owner_wake: &DreamPid,
+    ) -> BeginFlight {
+        assert!(
+            !self.intent_flights.contains_key(&intent),
+            "a scheduler module-load intent cannot await two flights"
+        );
+        if let Some(flight) = self.flights.get_mut(module) {
+            assert!(
+                flight
+                    .intent_waiters
+                    .insert(intent, owner_wake.clone())
+                    .is_none(),
+                "module-load intent identity is unique"
+            );
+            self.intent_flights.insert(intent, module.clone());
+            return BeginFlight::Waiting;
+        }
+
+        let id = FlightId(self.next_flight);
+        self.next_flight = self
+            .next_flight
+            .checked_add(1)
+            .expect("autoload flight identity space exhausted");
+        self.flights.insert(
+            module.clone(),
+            Flight {
+                id,
+                waiters: HashMap::new(),
+                intent_waiters: HashMap::from([(intent, owner_wake.clone())]),
+                phase: FlightPhase::Loading,
+            },
+        );
+        self.intent_flights.insert(intent, module.clone());
+        BeginFlight::Leader(id)
+    }
+
+    /// Mark an exact flight as owned by its typed ordinary-process coordinator.
+    pub(crate) fn install_coordinator(&mut self, module: &AtomIndex, flight_id: FlightId) -> bool {
+        let Some(flight) = self.flights.get_mut(module) else {
+            return false;
+        };
+        if flight.id != flight_id || !matches!(flight.phase, FlightPhase::Loading) {
+            return false;
+        }
+        flight.phase = FlightPhase::CoordinatorAdmission;
+        true
+    }
+
+    pub(crate) fn claim_coordinator_admission(&mut self) -> Option<(AtomIndex, FlightId)> {
+        let (module, flight) = self
+            .flights
+            .iter_mut()
+            .find(|(_, flight)| matches!(flight.phase, FlightPhase::CoordinatorAdmission))?;
+        flight.phase = FlightPhase::CoordinatorRunning;
+        Some((module.clone(), flight.id))
+    }
+
+    pub(crate) fn restore_coordinator_admission(
         &mut self,
         module: &AtomIndex,
         flight_id: FlightId,
-        runner: DreamPid,
-        token: StagedModuleToken,
-        candidate: Arc<DreamModule>,
-    ) -> Result<(), (StagedModuleToken, Arc<DreamModule>)> {
-        let runner_key = self.pid_key(&runner);
+    ) {
         let Some(flight) = self.flights.get_mut(module) else {
-            return Err((token, candidate));
+            return;
+        };
+        if flight.id == flight_id && matches!(flight.phase, FlightPhase::CoordinatorRunning) {
+            flight.phase = FlightPhase::CoordinatorAdmission;
+        }
+    }
+
+    pub(crate) fn install_activation_retry(
+        &mut self,
+        module: &AtomIndex,
+        flight_id: FlightId,
+        retry: crate::code_service::ModuleActivationRetryFuture,
+        prepared: PreparedModule,
+    ) -> bool {
+        let Some(flight) = self.flights.get_mut(module) else {
+            return false;
         };
         if flight.id != flight_id || !matches!(flight.phase, FlightPhase::Loading) {
-            return Err((token, candidate));
+            return false;
         }
-        self.runners.insert(runner_key, (module.clone(), flight_id));
-        flight.hook_runner = Some(runner);
-        flight.phase = FlightPhase::Hook { token, candidate };
-        Ok(())
+        flight.phase = FlightPhase::ActivationRetry { retry, prepared };
+        true
+    }
+
+    pub(crate) fn poll_activation_retries(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> Vec<(AtomIndex, FlightId, PreparedModule)> {
+        let ready = self
+            .flights
+            .iter_mut()
+            .filter_map(|(module, flight)| match &mut flight.phase {
+                FlightPhase::ActivationRetry { retry, .. }
+                    if retry.as_mut().poll(context).is_ready() =>
+                {
+                    Some(module.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut prepared = Vec::with_capacity(ready.len());
+        for module in ready {
+            let flight = self
+                .flights
+                .get_mut(&module)
+                .expect("ready autoload retry flight remains indexed");
+            let phase = std::mem::replace(&mut flight.phase, FlightPhase::Loading);
+            let FlightPhase::ActivationRetry {
+                prepared: candidate,
+                ..
+            } = phase
+            else {
+                unreachable!("ready activation retry retains its prepared candidate")
+            };
+            prepared.push((module, flight.id, candidate));
+        }
+        prepared
     }
 
     /// Whether an off-thread preparation still belongs to the active flight.
@@ -179,40 +303,13 @@ impl AutoloadCoordinator {
         !self.flights.is_empty()
     }
 
-    /// Claim a hook's exact flight and staged token for finalization.
-    pub(crate) fn begin_hook_finalization(
-        &mut self,
-        runner: &DreamPid,
-    ) -> Option<HookFinalization> {
-        let runner_key = self.pid_key(runner);
-        let (module, flight_id) = self.runners.remove(&runner_key)?;
-        let flight = self.flights.get_mut(&module)?;
-        if flight.id != flight_id {
-            return None;
-        }
-        let expected = flight.hook_runner.take()?;
-        if expected != *runner {
-            return None;
-        }
-        let phase = std::mem::replace(&mut flight.phase, FlightPhase::Finalizing);
-        let FlightPhase::Hook { token, candidate } = phase else {
-            return None;
-        };
-        Some(HookFinalization {
-            module,
-            flight: flight_id,
-            token,
-            candidate,
-        })
-    }
-
     /// Finish the exact flight and make its result available before waking callers.
     pub(crate) fn complete(
         &mut self,
         module: &AtomIndex,
         flight_id: FlightId,
         result: AutoloadCompletion,
-    ) -> Vec<DreamPid> {
+    ) -> AutoloadWakeBatch {
         self.complete_except(module, flight_id, result, None)
     }
 
@@ -225,18 +322,24 @@ impl AutoloadCoordinator {
         flight_id: FlightId,
         result: AutoloadCompletion,
         excluded: Option<&DreamPid>,
-    ) -> Vec<DreamPid> {
+    ) -> AutoloadWakeBatch {
         let Some(flight) = self.flights.get(module) else {
-            return Vec::new();
+            return AutoloadWakeBatch {
+                processes: Vec::new(),
+                intent_owners: Vec::new(),
+            };
         };
         if flight.id != flight_id {
-            return Vec::new();
+            return AutoloadWakeBatch {
+                processes: Vec::new(),
+                intent_owners: Vec::new(),
+            };
         }
         let flight = self
             .flights
             .remove(module)
             .expect("flight was just matched");
-        let mut wake = Vec::with_capacity(flight.waiters.len());
+        let mut process_wakes = Vec::with_capacity(flight.waiters.len());
         for (waiter_key, waiter) in flight.waiters {
             let indexed_module = self.waiter_flights.remove(&waiter_key);
             assert_eq!(indexed_module.as_ref(), Some(module));
@@ -245,9 +348,19 @@ impl AutoloadCoordinator {
             }
             self.completions
                 .insert(waiter_key, (module.clone(), result.clone()));
-            wake.push(waiter);
+            process_wakes.push(waiter);
         }
-        wake
+        let mut intent_wakes = Vec::with_capacity(flight.intent_waiters.len());
+        for (intent, owner_wake) in flight.intent_waiters {
+            let indexed_module = self.intent_flights.remove(&intent);
+            assert_eq!(indexed_module.as_ref(), Some(module));
+            self.intent_completions.insert(intent, result.clone());
+            intent_wakes.push(owner_wake);
+        }
+        AutoloadWakeBatch {
+            processes: process_wakes,
+            intent_owners: intent_wakes,
+        }
     }
 
     pub(crate) fn take_completion(
@@ -258,8 +371,31 @@ impl AutoloadCoordinator {
         self.completions.remove(&key)
     }
 
-    /// Remove a process that exited while waiting. Hook runners remain mapped
-    /// until their terminal `RunResult` finalizes the candidate.
+    pub(crate) fn take_intent_completion(
+        &mut self,
+        intent: ModuleLoadIntentId,
+    ) -> Option<AutoloadCompletion> {
+        self.intent_completions.remove(&intent)
+    }
+
+    /// Remove one abandoned scheduler operation while leaving the module
+    /// transaction itself responsible for reaching its publication or purge
+    /// terminal.
+    pub(crate) fn discard_intent(&mut self, intent: ModuleLoadIntentId) {
+        self.intent_completions.remove(&intent);
+        if let Some(module) = self.intent_flights.remove(&intent) {
+            let flight = self
+                .flights
+                .get_mut(&module)
+                .expect("indexed autoload intent flight must exist");
+            assert!(
+                flight.intent_waiters.remove(&intent).is_some(),
+                "autoload intent waiter index out of sync"
+            );
+        }
+    }
+
+    /// Remove a process that exited while waiting.
     pub(crate) fn discard_waiter(&mut self, pid: &DreamPid) {
         let key = self.pid_key(pid);
         self.completions.remove(&key);
@@ -315,14 +451,41 @@ mod tests {
             ));
         }
         let waiters = coordinator.complete(&module, flight, AutoloadCompletion::Loaded);
-        assert_eq!(waiters.len(), 19);
+        assert_eq!(waiters.processes.len(), 19);
+        assert!(waiters.intent_owners.is_empty());
         assert!(coordinator.waiter_flights.is_empty());
-        for waiter in waiters {
+        for waiter in waiters.processes {
             assert!(matches!(
                 coordinator.take_completion(&waiter),
                 Some((_, AutoloadCompletion::Loaded))
             ));
         }
+    }
+
+    #[test]
+    fn scheduler_intent_joins_flight_without_moving_its_operation() {
+        let mut coordinator = coordinator();
+        let module = module("intent_shared");
+        let process = pid(1);
+        let owner_wake = pid(2);
+        let flight = match coordinator.begin(&module, &process) {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected first result: {other:?}"),
+        };
+        let intent = ModuleLoadIntentId::new(SchedulerId(2), 7);
+        assert!(matches!(
+            coordinator.begin_intent(&module, intent, &owner_wake),
+            BeginFlight::Waiting
+        ));
+
+        let wakes = coordinator.complete(&module, flight, AutoloadCompletion::Loaded);
+
+        assert_eq!(wakes.processes, vec![process]);
+        assert_eq!(wakes.intent_owners, vec![owner_wake]);
+        assert!(matches!(
+            coordinator.take_intent_completion(intent),
+            Some(AutoloadCompletion::Loaded)
+        ));
     }
 
     #[test]
@@ -341,6 +504,7 @@ mod tests {
         assert!(
             coordinator
                 .complete(&module, first, AutoloadCompletion::Loaded)
+                .processes
                 .is_empty()
         );
         assert!(matches!(
@@ -350,29 +514,10 @@ mod tests {
         assert_eq!(
             coordinator
                 .complete(&module, second, AutoloadCompletion::Loaded)
+                .processes
                 .len(),
             2
         );
-    }
-
-    #[test]
-    fn hook_cannot_join_the_load_it_is_responsible_for_finishing() {
-        let mut coordinator = coordinator();
-        let module = module("self_load");
-        let runner = pid(1);
-        assert!(matches!(
-            coordinator.begin(&module, &pid(2)),
-            BeginFlight::Leader(_)
-        ));
-        coordinator
-            .flights
-            .get_mut(&module)
-            .expect("flight exists")
-            .hook_runner = Some(runner.clone());
-        assert!(matches!(
-            coordinator.begin(&module, &runner),
-            BeginFlight::Deadlock
-        ));
     }
 
     #[test]
@@ -397,7 +542,8 @@ mod tests {
             Some(&leader),
         );
 
-        assert_eq!(wake, vec![sibling.clone()]);
+        assert_eq!(wake.processes, vec![sibling.clone()]);
+        assert!(wake.intent_owners.is_empty());
         assert!(coordinator.take_completion(&leader).is_none());
         assert!(matches!(
             coordinator.take_completion(&sibling),
@@ -450,12 +596,14 @@ mod tests {
         assert_eq!(
             coordinator
                 .complete(&first_module, first_flight, AutoloadCompletion::Loaded)
+                .processes
                 .len(),
             1
         );
         assert_eq!(
             coordinator
                 .complete(&second_module, second_flight, AutoloadCompletion::Loaded)
+                .processes
                 .len(),
             1
         );

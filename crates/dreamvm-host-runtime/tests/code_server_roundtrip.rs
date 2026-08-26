@@ -16,7 +16,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedCodeHost};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
@@ -26,13 +26,6 @@ use tokio::runtime::Runtime;
 
 const CODE_CALL_NODE: &str = "code-call@127.0.0.1";
 const GEN_CALL_NODE: &str = "gen-call@127.0.0.1";
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -167,8 +160,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // Parse, lower, and register the bytes the host served, then run
     // arith:add(20, 22). This proves the binary is runnable bytecode.
     let repr = dreamvm_loader::parse_beam(&served_bytes).expect("parse served bytes");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower served");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower served");
     sched.register_module(Arc::new(module.clone()));
     let add_fn = sched.atom_table().intern("add").expect("intern add");
     let runner = sched.spawn(

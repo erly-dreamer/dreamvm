@@ -16,6 +16,12 @@ unsafe-arena = [
 # sees the selected family boundary and safe ProcessHeap through one additive
 # build feature; it does not branch per opcode or process.
 term-heap-kernel-migration = [
+    "dreamvm-bif-file/term-heap-kernel-migration",
+    "dreamvm-bif-crypto/term-heap-kernel-migration",
+    "dreamvm-bif-lists/term-heap-kernel-migration",
+    "dreamvm-bif-maps/term-heap-kernel-migration",
+    "dreamvm-bif-password/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
@@ -40,6 +46,7 @@ test-observability = [
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 # Embedded archive metadata is rendered through the same `#file_info{}`
 # marshalling and option semantics as the on-disk prim_file surface.
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }

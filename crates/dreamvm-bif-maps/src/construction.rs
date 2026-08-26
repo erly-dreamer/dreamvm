@@ -1,13 +1,19 @@
 //! Construction and sizing BIFs: `new/0`, `from_list/1`, `to_list/1`,
 //! `from_keys/2`, `size/1`, `is_key/2`.
 
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifStep};
+use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{NativeOutcome, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{NativeOutcome, YieldingMapSnapshotRole};
 use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
-    badarg, badmap, enumeration_pairs, list_to_vec, make_map_from_unsorted, make_map_sorted,
-    map_repr, map_repr_contains, map_repr_len, vec_to_list,
+    badarg, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_repr,
+    map_repr_contains, map_repr_len,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::helpers::{enumeration_pairs, vec_to_list};
 
 // ---------------------------------------------------------------------------
 // maps:new/0
@@ -65,6 +71,7 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:{badmap, MapOrIterator}` when the argument is neither a map
 /// nor a valid iterator.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "to_list", arity = 1, cost = 2)]
 pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     // Fast path: a direct map term.
@@ -84,8 +91,29 @@ pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     to_list_from_iterator(&map).map_err(|_| badmap(map.clone()))
 }
 
+/// Selected direct-map form of `maps:to_list/1`.
+///
+/// Iterator inputs remain behind the separate typed `map_next` boundary. A
+/// direct map yields to the resident Store snapshot transaction and retains no
+/// pair, chunk, Store, or execution word in its continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "to_list",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn maps_to_list(map: Term) -> Result<NativeOutcome, Exception> {
+    map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
+    Ok(crate::snapshot::start_map_snapshot(
+        YieldingMapSnapshotRole::Association,
+    ))
+}
+
 /// Drain an iterator into a list of `{K, V}` tuples by repeatedly calling
 /// `maps:next/1`, mirroring OTP's `to_list_from_iterator/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
     let mut tuples: Vec<Term> = Vec::new();
     let mut cur = iter.clone();
@@ -114,6 +142,7 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
 /// accepts an already-created iterator. The loaded OTP `maps` module normally
 /// lowers map traversal through `erts_internal:map_next/3`, where the
 /// interpreter resumes the continuation cooperatively.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn complete_native_outcome(mut outcome: NativeOutcome) -> Result<Term, Exception> {
     loop {
         match outcome {
@@ -211,7 +240,7 @@ pub(crate) fn bool_term(b: bool) -> Term {
 // Tests -- HamtMap path for size/1 and is_key/2 (F1 regression)
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

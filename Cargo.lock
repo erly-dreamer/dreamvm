@@ -1266,7 +1266,6 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
- "dreamvm-test-harness",
  "erly-symbols",
  "inventory",
  "proptest",
@@ -1918,7 +1917,9 @@ name = "dreamvm-gc"
 version = "0.8.0-dev"
 dependencies = [
  "criterion",
+ "dreamvm-error",
  "dreamvm-term",
+ "erly-etf",
  "rustc-hash",
 ]
 
@@ -1980,6 +1981,7 @@ dependencies = [
  "criterion",
  "dreamvm",
  "dreamvm-atom-table",
+ "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
@@ -2430,6 +2432,7 @@ dependencies = [
 name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
+ "arc-swap",
  "core_affinity",
  "criterion",
  "crossbeam-deque",
@@ -2494,6 +2497,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "criterion",
+ "erly-etf",
  "erly-symbols",
  "erly-term-hash",
  "imbl",
@@ -2502,6 +2506,7 @@ dependencies = [
  "proptest",
  "smallvec",
  "stats_alloc",
+ "triomphe",
  "trybuild",
  "yoke",
 ]
@@ -6580,6 +6585,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "triomphe"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b40688ea6389c8171614b25491f71d4a27946e0c7ce2da1c6de27e25abf1a0ae"
 
 [[package]]
 name = "trybuild"

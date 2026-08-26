@@ -17,18 +17,11 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CompileError, EvalError, Node, SchedulerRuntime, ThreadTierPool, runtime_assembly,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::ReprView;
 use erly_symbols::{AtomError, Mfa};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Build a scheduler with the committed probe loaded and boot it persistently
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
@@ -36,8 +29,7 @@ fn scheduler() -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
     sched

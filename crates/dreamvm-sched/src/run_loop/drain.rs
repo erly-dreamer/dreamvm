@@ -4,12 +4,16 @@
 use std::sync::Arc;
 
 use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeDisposition, ResumeFailure,
+    ResumeRecipe, TrapCompletion,
+};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
 use dreamvm_interp::{
     InterpError, LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
     scan_process_code,
 };
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 #[cfg(test)]
 use dreamvm_node_substrate::ResidentHostOp;
 use dreamvm_node_substrate::{
@@ -124,50 +128,6 @@ fn pending_spawn_activation_failpoint(
     });
 }
 
-/// Build the one-frame bytecode entry used by a process spawned directly into
-/// a native MFA.
-///
-/// Spawn intents otherwise jump directly to an exported bytecode label. A
-/// native target has no such label: its loaded module usually contains only a
-/// `nif_error` stub, and a higher-order target needs a real interpreter caller
-/// frame to retain its callback continuation. This tiny unregistered module
-/// executes an ordinary non-tail `CallExt` followed by `Return`, giving every
-/// native target the same dispatch, trap, exception, and continuation path as
-/// a call from BEAM code. Naming its sole function after the requested MFA also
-/// keeps process introspection on the user-visible entry rather than exposing a
-/// DREAM helper name.
-fn spawn_target_trampoline(
-    module: &AtomIndex,
-    function: &AtomIndex,
-    arity: u32,
-) -> Arc<DreamModule> {
-    let entry = Label(1);
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(entry, 0);
-    Arc::new(DreamModule::with_defaults(
-        module.clone(),
-        vec![FunctionIr {
-            name: function.clone(),
-            arity,
-            entry,
-        }],
-        vec![
-            Instruction::Label { n: 1 },
-            Instruction::CallExt {
-                arity,
-                dest: ExtFunc {
-                    module: module.clone(),
-                    function: function.clone(),
-                    arity,
-                    bif_slot: None,
-                },
-            },
-            Instruction::Return,
-        ],
-        label_offsets,
-    ))
-}
-
 /// Build the BEAM atom used for a validated node identity at the scheduler
 /// term/transport boundary.
 fn node_name_atom(node: &NodeName) -> Atom {
@@ -190,6 +150,91 @@ enum ParkedFoldOutcome {
     /// A fatal signal terminated the resident through the auxiliary teardown
     /// path. It is no longer resident in the Store.
     Terminated,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn module_activation_wake_requires_cancel(
+    pending_module_activation_retry: bool,
+    terminal: ResumeContextTerminal,
+) -> bool {
+    pending_module_activation_retry && !matches!(terminal, ResumeContextTerminal::Returned)
+}
+
+/// Exact parked-resident destination for one consumed native resume recipe.
+///
+/// The capability owns no process, heap, root, atom, or register handle. Each
+/// terminal delegates immediately to the ProcessKernel transaction that joins
+/// the exact resident and its complete mutable RootInventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ParkedTrapResumeDestination<'kernel> {
+    kernel: &'kernel mut crate::process_kernel::ProcessKernel,
+    pid: &'kernel DreamPid,
+}
+
+/// Typed direct-exit cancellation result for one still-pending native trap.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct InterruptedTrapClosed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for InterruptedTrapClosed {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let error = builder.atom(erly_symbols::Atom::known("error"))?;
+            let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
+            let result = builder.tuple(&[error, closed])?;
+            builder.select_result(result)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeDestination for ParkedTrapResumeDestination<'_> {
+    fn install_return_term(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel.install_parked_trap_return(self.pid, plan)
+    }
+
+    fn install_raise_term(
+        &mut self,
+        class: ExceptionClass,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_fresh_exception(self.pid, class, plan)
+    }
+
+    fn install_raise_owned_exception(
+        &mut self,
+        exception: dreamvm_error::OwnedException,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_exception(self.pid, exception)
+    }
+}
+
+/// Retire one consumed native-resume owner without letting its destructor
+/// unwind the scheduler thread.
+///
+/// A panic payload may itself have a hostile destructor. Catch that second
+/// unwind and forget its replacement payload so the terminal remains final.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_native_resume_owner<T>(owner: T) -> bool {
+    let Err(panic_payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
+    else {
+        return false;
+    };
+    if let Err(second_payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(panic_payload)))
+    {
+        core::mem::forget(second_payload);
+    }
+    true
 }
 
 impl Scheduler {
@@ -3617,31 +3662,16 @@ impl Scheduler {
             .state_mut()
             .insert_channel_alias(alias.clone(), sender);
 
-        // Spawn the runner. On an unresolvable target `spawn_apply_trampoline`
-        // delivers `{raise, error, undef, Stacktrace}` synchronously through the
-        // just-registered EvalAlias route (taking the alias), and returns `None`
-        // -- so there is no runner to track. Otherwise record the runner pid so
-        // cancellation can kill it by alias.
-        if let Some(runner) = self.spawn_apply_trampoline(
+        // Spawn or park the runner operation. The shared trampoline records
+        // the runner when immediate resolution succeeds or autoload resumes it.
+        self.spawn_apply_trampoline(
             module,
             function,
             args,
             crate::io::ApplyResultRoute::EvalAlias {
                 alias: alias.clone(),
             },
-        ) {
-            let runner_key = self
-                .apply_result_route_key(&runner)
-                .expect("an eval runner belongs to this VM");
-            debug_assert!(
-                self.io.apply_result_routes.contains_key(&runner_key),
-                "every eval runner must retain its scheduler-local result route"
-            );
-            let alias_key = self
-                .local_ref_registry_key(&alias)
-                .expect("an eval alias belongs to this VM");
-            self.io.eval_runners.insert(alias_key, runner);
-        }
+        );
     }
 
     /// Dispatch a [`HostOp::CancelChannelAlias`].
@@ -3658,6 +3688,7 @@ impl Scheduler {
         }
         let _ = self.kernel.state_mut().take_channel_alias(&alias);
         self.kernel.cancel_pending_eval(&alias);
+        self.cancel_pending_eval_autoload(&alias);
         let alias_key = self
             .local_ref_registry_key(&alias)
             .expect("a cancellable eval alias belongs to this VM");
@@ -3784,34 +3815,65 @@ impl Scheduler {
             // the drain (or a duplicate token). Nothing to resume.
             return;
         };
-        let route = crate::io::ApplyResultRoute::Native { reply };
+        self.spawn_apply_fun_trampoline(fun, args, crate::io::ApplyResultRoute::Native { reply });
+    }
 
+    fn spawn_apply_fun_trampoline(
+        &mut self,
+        fun: Term,
+        args: Vec<Term>,
+        route: crate::io::ApplyResultRoute,
+    ) -> Option<DreamPid> {
         let ReprView::Fun(closure) = fun.view() else {
             // Not a closure: the native consumer handed a non-fun through the fun
             // path. Deliver `{'EXIT', undef}` (the unresolvable-target shape) so
             // the caller stops rather than hanging.
             let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
             self.deliver_apply_outcome(route, undef);
-            return;
+            return None;
         };
-        // Autoload the defining module before resolving the wire-decoded fun:
-        // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
-        // mode keeps the no-autoload contract (caller pre-loads).
+        let defining_module = closure.module.clone();
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self
-                .env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&closure.module)
+            && !self.env.modules.contains(&defining_module)
         {
-            let _ = self.ensure_module_loaded(&closure.module);
+            let operation = crate::io::PendingHostApply::Fun {
+                fun: OffHeapTerm::detach(&fun),
+                args: args.iter().map(OffHeapTerm::detach).collect(),
+                route,
+            };
+            let Some(operation) = self.park_host_apply_for_autoload(&defining_module, operation)
+            else {
+                return None;
+            };
+            let crate::io::PendingHostApply::Fun { fun, args, route } = operation else {
+                unreachable!("ready fun apply retains its typed operation")
+            };
+            return self.spawn_apply_fun_trampoline_ready(
+                fun.into_term(),
+                args.into_iter().map(OffHeapTerm::into_term).collect(),
+                route,
+            );
         }
+
+        self.spawn_apply_fun_trampoline_ready(fun, args, route)
+    }
+
+    fn spawn_apply_fun_trampoline_ready(
+        &mut self,
+        fun: Term,
+        args: Vec<Term>,
+        route: crate::io::ApplyResultRoute,
+    ) -> Option<DreamPid> {
+        let ReprView::Fun(closure) = fun.view() else {
+            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+            self.deliver_apply_outcome(route, undef);
+            return None;
+        };
 
         // Recover the real `(function, fun_label)` for a wire-decoded fun (no-op
         // for a locally-minted closure that already carries a real label). The
         // applier has no home module, so resolution consults the module table.
-        let module_table = self.module_table();
+        let module_table = self.acquire_current_dispatch_snapshot();
         let closure =
             dreamvm_interp::resolve_wire_decoded_local_fun(closure, None, Some(&module_table));
 
@@ -3825,12 +3887,12 @@ impl Scheduler {
         // `spawn_apply_trampoline` re-packs the bare atoms into `AtomIndex`
         // (module/function pack bits 0); hand it the atoms the closure's indices
         // wrap (ADR 0004).
-        self.spawn_apply_trampoline(
+        self.spawn_apply_trampoline_ready(
             closure.module.atom().clone(),
             closure.function.atom().clone(),
             combined,
             route,
-        );
+        )
     }
 
     /// Shared core of the VM-apply trampoline (KA-3 file device +
@@ -3854,46 +3916,77 @@ impl Scheduler {
         // Host-originated evaluation is still an Erlang apply. A registered
         // native BIF therefore wins over a loaded module's `nif_error` stub in
         // exactly the same way it does at every interpreter call site. The
-        // one-frame trampoline enters the ordinary CallExt dispatcher, keeping
-        // native traps, reductions, and exception routing on the shared path.
-        let native_target = self.env.bifs.is_native_target(
-            module_idx.atom().as_str(),
-            function_idx.atom().as_str(),
-            arity,
-        );
+        // immutable catalog returns the already-activated grouped entry module;
+        // no raw or per-call trampoline exists.
+        let native_entry = self
+            .env
+            .native_entry(module_idx.atom(), function_idx.atom(), arity);
 
-        // Autoload the target module if absent (mirrors `drain_spawn_intents`:
-        // OTP's spawn path triggers `code:ensure_loaded` for an unloaded target).
-        // Embedded mode keeps the no-autoload semantics (caller pre-loads).
-        if !native_target
+        if native_entry.is_none()
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self
-                .env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&module_idx)
+            && !self.env.modules.contains(&module_idx)
         {
-            let _ = self.ensure_module_loaded(&module_idx);
+            let operation = crate::io::PendingHostApply::Mfa {
+                module: module_idx.atom().clone(),
+                function: function_idx.atom().clone(),
+                args: args.iter().map(OffHeapTerm::detach).collect(),
+                route,
+            };
+            let Some(operation) = self.park_host_apply_for_autoload(&module_idx, operation) else {
+                return None;
+            };
+            let crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route,
+            } = operation
+            else {
+                unreachable!("ready MFA apply retains its typed operation")
+            };
+            return self.spawn_apply_trampoline_ready(
+                module,
+                function,
+                args.into_iter().map(OffHeapTerm::into_term).collect(),
+                route,
+            );
         }
 
-        let module_arc = if native_target {
-            spawn_target_trampoline(&module_idx, &function_idx, arity)
+        self.spawn_apply_trampoline_ready(
+            module_idx.atom().clone(),
+            function_idx.atom().clone(),
+            args,
+            route,
+        )
+    }
+
+    fn spawn_apply_trampoline_ready(
+        &mut self,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+        route: crate::io::ApplyResultRoute,
+    ) -> Option<DreamPid> {
+        let arity = args.len() as u32;
+        let module_idx = AtomIndex::pack(module, 0, 0);
+        let function_idx = AtomIndex::pack(function, 0, 0);
+        let native_entry = self
+            .env
+            .native_entry(module_idx.atom(), function_idx.atom(), arity);
+
+        let module_arc = if let Some((module, _entry_ip)) = native_entry {
+            module
         } else {
             // Resolve the module + confirm the function exists. If either is
             // missing the apply is `undef`: deliver `{'EXIT', undef}` so the
             // caller stops rather than hanging (see the fn doc).
-            let module_arc = self
-                .env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&module_idx)
-                .map(Arc::clone);
+            let module_arc = self.acquire_current_dispatch_module(&module_idx);
             let resolvable = module_arc.as_ref().is_some_and(|m| {
-                m.functions
-                    .iter()
-                    .any(|f| f.name == function_idx && f.arity == arity)
+                m.module().functions.iter().any(|f| {
+                    m.module()
+                        .atom(f.name)
+                        .is_some_and(|name| name == function_idx.atom() && f.arity == arity)
+                })
             });
             let Some(module_arc) = module_arc.filter(|_| resolvable) else {
                 // OTP's apply of an absent M:F/arity raises `{undef, [{M, F,
@@ -3939,8 +4032,76 @@ impl Scheduler {
         let applier_key = self
             .apply_result_route_key(&applier_pid)
             .expect("a transient applier belongs to this VM");
+        self.register_apply_runner_for_route(&route, &applier_pid);
         self.io.apply_result_routes.insert(applier_key, route);
         Some(applier_pid)
+    }
+
+    fn register_apply_runner_for_route(
+        &mut self,
+        route: &crate::io::ApplyResultRoute,
+        runner: &DreamPid,
+    ) {
+        match route {
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                let alias_key = self
+                    .local_ref_registry_key(alias)
+                    .expect("an eval alias belongs to this VM");
+                self.io.eval_runners.insert(alias_key, runner.clone());
+            }
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                self.kernel.with_resident_mut(fiber, |process| {
+                    if let Some(FiberPark::EvalPending { deadline_ms, .. }) = process.fiber_park() {
+                        process.set_fiber_park(FiberPark::EvalPending {
+                            runner: Some(runner.clone()),
+                            deadline_ms: *deadline_ms,
+                        });
+                    }
+                });
+            }
+            crate::io::ApplyResultRoute::FiberResolver(payload) => {
+                self.kernel.with_resident_mut(&payload.fiber, |process| {
+                    if matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::ResolverPending { .. })
+                    ) {
+                        process.set_fiber_park(FiberPark::ResolverPending {
+                            runner: Some(runner.clone()),
+                        });
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn resume_host_apply_after_autoload(
+        &mut self,
+        operation: crate::io::PendingHostApply,
+        _completion: crate::autoload::AutoloadCompletion,
+    ) {
+        match operation {
+            crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route,
+            } => {
+                self.spawn_apply_trampoline_ready(
+                    module,
+                    function,
+                    args.into_iter().map(OffHeapTerm::into_term).collect(),
+                    route,
+                );
+            }
+            crate::io::PendingHostApply::Fun { fun, args, route } => {
+                self.spawn_apply_fun_trampoline_ready(
+                    fun.into_term(),
+                    args.into_iter().map(OffHeapTerm::into_term).collect(),
+                    route,
+                );
+            }
+        }
     }
 
     /// Spawn the `enabled/3` stage of a custom `erl_tracer` module trace event.
@@ -6594,18 +6755,82 @@ impl Scheduler {
             let Some(Some((poll_result, resume_sends, result_residency))) = polled else {
                 continue;
             };
-            for send in resume_sends {
-                let _ = self.kernel.with_resident_ops(|residents| {
-                    residents.deliver_send(&send.from, &send.to, &send.message, true)
-                });
-            }
             match poll_result {
                 std::task::Poll::Pending => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if !resume_sends.is_empty() {
+                        let pending = self
+                            .kernel
+                            .with_resident_mut(&pid, |process| process.pending_trap.take())
+                            .flatten();
+                        let retirement_incident = retire_native_resume_owner(resume_sends)
+                            | pending.is_some_and(retire_native_resume_owner);
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::trap_resume",
+                                "raw resume-effect rejection contained an owner panic"
+                            );
+                        }
+                        self.finish_consumed_trap_terminal(&pid, ResumeContextTerminal::Failed);
+                        continue;
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    for send in resume_sends {
+                        let _ = self.kernel.with_resident_ops(|residents| {
+                            residents.deliver_send(&send.from, &send.to, &send.message, true)
+                        });
+                    }
                     self.kernel
                         .with_resident_ops(|residents| residents.publish_pending_trap(&pid));
                     continue;
                 }
                 std::task::Poll::Ready(outcome) => {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        for send in resume_sends {
+                            let _ = self.kernel.with_resident_ops(|residents| {
+                                residents.deliver_send(&send.from, &send.to, &send.message, true)
+                            });
+                        }
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let _ = result_residency;
+                        // A Ready future is removed before any destination
+                        // mutation. Pending reinstalls the exact future above;
+                        // Ready consumes it into one terminal and never stores
+                        // recipe-owned state on the process again.
+                        let can_take = self
+                            .kernel
+                            .with_resident_mut(&pid, |process| {
+                                process.status == ProcessStatus::TrapWaiting
+                                    && process.pending_trap.is_some()
+                            })
+                            .unwrap_or(false);
+                        if !can_take || !self.take_pending_trap_for_terminal(&pid) {
+                            continue;
+                        }
+                        if !resume_sends.is_empty() {
+                            // Raw Term-bearing resume effects are a distinct
+                            // holder cut. The selected typed recipe producer
+                            // never stages one; contain any premature producer
+                            // as a resident exception instead of applying a
+                            // shadow result authority.
+                            let retirement_incident = retire_native_resume_owner(resume_sends)
+                                | retire_native_resume_owner(outcome);
+                            if retirement_incident {
+                                tracing::error!(
+                                    target: "dreamvm_sched::trap_resume",
+                                    "raw ready resume-effect rejection contained an owner panic"
+                                );
+                            }
+                            self.finish_consumed_trap_terminal(&pid, ResumeContextTerminal::Failed);
+                            continue;
+                        }
+                        self.resolve_ready_trap_completion(&pid, outcome);
+                        continue;
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     self.resolve_ready_trap(&pid, outcome, result_residency);
                 }
             }
@@ -6686,14 +6911,20 @@ impl Scheduler {
                     // doc-hidden raw test coroutine can violate that protocol;
                     // contain the malformed body as a native-process fault
                     // instead of unwinding the scheduler thread.
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let reason = dreamvm_resources::rust_panic_reason(
                         "fiber yielded without recording a park desire",
                     );
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     self.resolve_ready_trap(
                         pid,
                         Err(Exception::exit(reason)),
                         dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy,
                     );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self.take_pending_trap_for_terminal(pid) {
+                        self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
+                    }
                 }
             }
             std::task::Poll::Ready(outcome) => {
@@ -6701,11 +6932,16 @@ impl Scheduler {
                 // {rust_panic, Msg} exit): `resolve_ready_trap` injects
                 // `X[0]`/the exception, the ip is the synthetic `Return`, and
                 // the process exits through the existing normal/abnormal paths.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.resolve_ready_trap(
                     pid,
                     outcome,
                     dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy,
                 );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if self.take_pending_trap_for_terminal(pid) {
+                    self.resolve_ready_trap_completion(pid, outcome);
+                }
             }
         }
     }
@@ -7735,6 +7971,127 @@ impl Scheduler {
         }
     }
 
+    /// Publish the terminal for a trap whose future and recipe are consumed.
+    ///
+    /// A vanished resident is already terminal. A still-live resident must
+    /// settle; restoring TrapWaiting would strand it without the future that
+    /// justified that state, so rejection is an invariant failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_consumed_trap_terminal(&mut self, pid: &DreamPid, terminal: ResumeContextTerminal) {
+        if self.kernel.finish_parked_trap_resume(pid, terminal) {
+            return;
+        }
+        assert!(
+            self.kernel.resident_pid(pid).is_none(),
+            "a live resident cannot retain TrapWaiting after its trap owner is consumed"
+        );
+    }
+
+    /// Remove and retire the exact pending future before a typed terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_pending_trap_for_terminal(&mut self, pid: &DreamPid) -> bool {
+        let pending = self
+            .kernel
+            .with_resident_mut(pid, |process| process.pending_trap.take())
+            .flatten();
+        let Some(pending) = pending else {
+            return false;
+        };
+        if retire_native_resume_owner(pending) {
+            tracing::error!(
+                target: "dreamvm_sched::trap_resume",
+                "pending trap future retirement panicked"
+            );
+        }
+        true
+    }
+
+    /// Consume one typed Ready completion through the exact parked resident.
+    ///
+    /// The pending future has already been removed. Arbitrary recipe code runs
+    /// behind a one-shot ResumeContext and may return an error or unwind after
+    /// committing. The context latch is the publication truth in every case;
+    /// the scheduler inspects it after the guarded call and then settles the
+    /// resident exactly once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resolve_ready_trap_completion(&mut self, pid: &DreamPid, completion: TrapCompletion) {
+        let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
+        if extra_reductions != 0 {
+            let scaled = extra_reductions
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0) as u64;
+            self.env
+                .vm_registries
+                .runtime_metrics
+                .add_reductions(scaled);
+            self.kernel.with_resident_mut(pid, |process| {
+                process.reductions = process.reductions.saturating_add(scaled);
+            });
+        }
+
+        let module_activation_wake = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.interp.has_pending_module_activation_retry()
+            })
+            .unwrap_or(false);
+        let TrapCompletion::Resume(recipe) = completion;
+        let mut destination = ParkedTrapResumeDestination {
+            kernel: &mut self.kernel,
+            pid,
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.resume(&mut context)));
+        let terminal = context.into_terminal();
+
+        match outcome {
+            Ok(Ok(disposition)) => {
+                let consistent = match terminal {
+                    ResumeContextTerminal::Returned => disposition.returned(),
+                    ResumeContextTerminal::Raised => disposition.raised(),
+                    ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => false,
+                };
+                if !consistent {
+                    tracing::error!(
+                        target: "dreamvm_sched::trap_resume",
+                        ?terminal,
+                        "native resume returned a disposition inconsistent with its terminal latch"
+                    );
+                }
+            }
+            Ok(Err(failure)) => {
+                tracing::warn!(
+                    target: "dreamvm_sched::trap_resume",
+                    kind = ?failure.kind(),
+                    retirement_incident = failure.retirement_incident(),
+                    ?terminal,
+                    "native resume recipe reached a typed failure terminal"
+                );
+            }
+            Err(panic_payload) => {
+                // Contain both the recipe panic and a hostile panic-payload
+                // destructor. The context latch still records whether a
+                // destination commit happened before the unwind.
+                let retirement_incident = retire_native_resume_owner(panic_payload);
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    ?terminal,
+                    retirement_incident,
+                    "native resume recipe panicked"
+                );
+            }
+        }
+
+        if module_activation_wake_requires_cancel(module_activation_wake, terminal) {
+            let _ = self.kernel.with_beam_task_mut(pid, |task| {
+                task.interp.cancel_module_activation_retry();
+            });
+        }
+        self.finish_consumed_trap_terminal(pid, terminal);
+    }
+
     /// Consume a completed trap poll for `pid`,
     /// clearing the trap, homing the result (or detaching the exception), and
     /// re-enqueuing the process.
@@ -7743,6 +8100,7 @@ impl Scheduler {
     /// [`Self::interrupt_trap_with_exit_signal`] use this path. The latter
     /// polls once during an exit interrupt and delivers an already-completed operation's real
     /// outcome instead of clobbering it with `{error, closed}`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_ready_trap(
         &mut self,
@@ -7906,9 +8264,14 @@ impl Scheduler {
     /// to the resuming process without an arena copy.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &DreamPid) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let Some(pid_term) = self.kernel.resident_pid(pid) else {
             return;
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.kernel.resident_pid(pid).is_none() {
+            return;
+        }
         // OTP's `erts_code_purger` owns hard-purge progress independently of
         // the process that made the request. DREAM retains that progress on the
         // trapped caller, so an exit must not cancel its trap and drop unsent
@@ -7954,11 +8317,16 @@ impl Scheduler {
             // Drop the parked op: the process is dying and a result has no one
             // left to receive it. Do not resume it: that would re-enter the
             // interpreter after the trapping call and run the continuation.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.kernel.with_resident_mut(pid, |proc| {
                 proc.pending_trap = None;
                 proc.mailbox_await = None;
                 proc.trap_wants_mailbox = false;
             });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let _ = self.take_pending_trap_for_terminal(pid);
+            }
             // Apply the queued signals HERE, from the signals themselves, so no
             // bytecode can execute between the fatal one and the death. The
             // arrival-ordered PREFIX ahead of it is applied, not discarded:
@@ -7992,11 +8360,37 @@ impl Scheduler {
                 // it; resuming would run the continuation this arm exists to
                 // prevent.
                 ParkedFoldOutcome::Yielded => return,
-                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Drained => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        self.resolve_ready_trap_completion(
+                            pid,
+                            TrapCompletion::Resume(Box::new(InterruptedTrapClosed)),
+                        );
+                        return;
+                    }
+                }
             }
             // Unreachable in practice (`has_pending_fatal_exit` just said one is
             // queued), but if the queue changed under us, fall through to the
             // ordinary resume path rather than stranding the process.
+        }
+
+        // An activation reservation is an internal replay barrier, not an I/O
+        // operation whose cancellation is observable as `{error, closed}`.
+        // A trappable direct exit leaves that signal queued and republishes
+        // the exact wait. Closing the server or completing the activation
+        // claim wakes the same receiver; the process then restores X0 and
+        // replays before it can observe the queued exit.
+        let module_activation_wait = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.interp.has_pending_module_activation_retry()
+            })
+            .unwrap_or(false);
+        if module_activation_wait {
+            self.kernel.publish_pending_trap(pid);
+            return;
         }
 
         // A fiber has no interpreter loop to turn a trapped exit signal into an
@@ -8044,6 +8438,7 @@ impl Scheduler {
         // resumes, hits its next receive, and drains the exit signal there.
         // A resolvable await delivers its real
         // result; only an unresolved one is abandoned for signal promptness.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let Some(mailbox_resolution) = self.kernel.with_resident_mut(pid, |proc| {
             proc.mailbox_await.as_ref()?;
             #[cfg(feature = "unsafe-arena")]
@@ -8057,6 +8452,7 @@ impl Scheduler {
         }) else {
             return;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mailbox_result = mailbox_resolution.map(|resolution| {
             let atom =
                 |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"));
@@ -8111,6 +8507,7 @@ impl Scheduler {
             });
             result
         });
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(result) = mailbox_result {
             let _ = self
                 .kernel
@@ -8153,10 +8550,29 @@ impl Scheduler {
         else {
             return;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         for send in resume_sends {
             let _ = self.kernel.with_resident_ops(|residents| {
                 residents.deliver_send(&send.from, &send.to, &send.message, true)
             });
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if !resume_sends.is_empty() {
+            let retirement_incident = retire_native_resume_owner(resume_sends)
+                | self
+                    .kernel
+                    .with_resident_mut(pid, |process| process.pending_trap.take())
+                    .flatten()
+                    .is_some_and(retire_native_resume_owner);
+            if retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    "interrupted raw resume-effect rejection contained an owner panic"
+                );
+            }
+            self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
+            return;
         }
 
         if let std::task::Poll::Ready(outcome) = poll_result {
@@ -8164,11 +8580,20 @@ impl Scheduler {
                 target: "dreamvm_sched::trap_resume",
                 "trap_exit_interrupt_delivers_completed_result",
             );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.resolve_ready_trap(pid, outcome, result_residency);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let _ = result_residency;
+                if self.take_pending_trap_for_terminal(pid) {
+                    self.resolve_ready_trap_completion(pid, outcome);
+                }
+            }
             return;
         }
 
         // Still pending: abandon the op and resume with `{error, closed}`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self
             .kernel
             .with_rescheduled_resident_mut(pid, |proc| {
@@ -8180,12 +8605,25 @@ impl Scheduler {
             return;
         }
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let atom =
             |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = Term::tuple(vec![atom(b"error"), atom(b"closed")]);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = self.kernel.with_beam_task_mut(&pid_term, |task| {
             task.interp.x_regs[0] = result;
         });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let _ = result_residency;
+            if self.take_pending_trap_for_terminal(pid) {
+                self.resolve_ready_trap_completion(
+                    pid,
+                    TrapCompletion::Resume(Box::new(InterruptedTrapClosed)),
+                );
+            }
+        }
         tracing::trace!(
             target: "dreamvm_sched::trap_resume",
             "trap_interrupted_by_exit_signal",
@@ -8375,22 +8813,17 @@ impl Scheduler {
                         .map(dreamvm_term::OffHeapTerm::into_term)
                         .collect();
                     // The shared module table is authoritative. Same-slot loads
-                    // enter it before this drain. A task-local lookup remains as
-                    // a fallback for low-level schedulers whose callers supplied
-                    // a module directly without registering it; that lookup must
-                    // match the requested module name.
+                    // enter it before this drain.
                     let arity = intent_args.len() as u32;
 
-                    // Native targets enter through a one-frame interpreter
-                    // trampoline. OTP's spawn_init applies the MFA rather than
-                    // entering its loaded module's `nif_error` stub. Keeping the
-                    // call in the interpreter also gives higher-order BIFs the
-                    // caller frame their callback continuation resumes into.
-                    let native_target = self.env.bifs.is_native_target(
-                        intent_module.atom().as_str(),
-                        intent_function.atom().as_str(),
-                        arity,
-                    );
+                    // Native targets enter through the immutable hidden catalog.
+                    // OTP's spawn_init applies the MFA rather than entering its
+                    // loaded module's `nif_error` stub. The catalog module keeps
+                    // that call in the interpreter and gives higher-order BIFs
+                    // the caller frame their callback continuation resumes into.
+                    let native_entry =
+                        self.env
+                            .native_entry(intent_module.atom(), intent_function.atom(), arity);
 
                     // Autoload the target module from the code path if it is not
                     // yet in the dispatch table. OTP runs the child through
@@ -8405,33 +8838,28 @@ impl Scheduler {
                     // keeps the no-autoload semantics (caller must pre-load),
                     // mirroring `code:ensure_loaded/1` returning `{error, embedded}`
                     // (same gate as the `ModuleNotLoaded` dispatch handler).
-                    if !native_target
+                    let intent_key = pid
+                        .local_parts(self.kernel.state().identity_domain())
+                        .expect("a pending spawn belongs to this VM");
+                    let awaiting_autoload =
+                        self.io.spawn_module_load_intents.contains_key(&intent_key);
+                    if native_entry.is_none()
                         && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-                        && !self
-                            .env
-                            .modules
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .contains(&intent_module)
+                        && (awaiting_autoload || !self.env.modules.contains(&intent_module))
                     {
-                        let _ = self.ensure_module_loaded(&intent_module);
+                        if matches!(
+                            self.poll_spawn_intent_autoload(&pid, &intent_module),
+                            super::module_load::SpawnIntentAutoload::Parked
+                        ) {
+                            continue;
+                        }
                     }
-                    // Read lock: held only for the Arc::clone, released before
-                    // any subsequent module-registry access (Chunk 5 snapshot
-                    // discipline).
-                    let module_arc_opt = self
-                        .env
-                        .modules
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&intent_module)
-                        .map(Arc::clone);
-                    let module: Arc<DreamModule> = if native_target {
-                        spawn_target_trampoline(&intent_module, &intent_function, arity)
-                    } else if let Some(module) = module_arc_opt {
-                        module
-                    } else if let Some(module) = self.kernel.beam_module_named(&intent_module) {
-                        module
+                    let (module, native_entry_ip) = if let Some((module, entry_ip)) = native_entry {
+                        (module, Some(entry_ip))
+                    } else if let Some(module) =
+                        self.acquire_current_dispatch_module(&intent_module)
+                    {
+                        (module, None)
                     } else {
                         let undef_reason =
                             self.build_undef_reason(&intent_module, &intent_function, &intent_args);
@@ -8443,16 +8871,19 @@ impl Scheduler {
                     };
 
                     // Resolve the entry IP by function name + arity.
-                    let entry_ip = if native_target {
-                        // The synthetic trampoline's only function starts at
-                        // label 1 (offset zero).
-                        Some(0)
+                    let entry_ip = if let Some(entry_ip) = native_entry_ip {
+                        Some(entry_ip)
                     } else {
                         module
+                            .module()
                             .functions
                             .iter()
-                            .find(|f| f.name == intent_function && f.arity == arity)
-                            .and_then(|f| module.label_offsets.get(&f.entry).copied())
+                            .find(|f| {
+                                module.module().atom(f.name).is_some_and(|name| {
+                                    name == intent_function.atom() && f.arity == arity
+                                })
+                            })
+                            .and_then(|f| module.module().label_offsets.get(&f.entry).copied())
                     };
 
                     let entry_ip = match entry_ip {
@@ -8987,6 +9418,26 @@ mod resident_locality_tests {
         domain
             .mint_ref([id, 0, 0])
             .expect("active test domain mints a valid ref")
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn caught_activation_wake_failure_cancels_only_nonreturned_sidecars() {
+        assert!(!module_activation_wake_requires_cancel(
+            true,
+            ResumeContextTerminal::Returned,
+        ));
+        for terminal in [
+            ResumeContextTerminal::Unattempted,
+            ResumeContextTerminal::Failed,
+            ResumeContextTerminal::Raised,
+        ] {
+            assert!(module_activation_wake_requires_cancel(true, terminal));
+        }
+        assert!(!module_activation_wake_requires_cancel(
+            false,
+            ResumeContextTerminal::Failed,
+        ));
     }
 
     #[test]

@@ -10603,6 +10603,18 @@ impl ProcessBifTable {
             .copied()
     }
 
+    /// Iterate the exact process-aware MFA surface admitted by this table.
+    ///
+    /// Every inspection row is installed into `by_mfa` by the same
+    /// construction pass. The iterator therefore has the same availability
+    /// semantics as [`Self::lookup`] without exposing slot indices or bodies.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.inspection
+            .iter()
+            .map(|entry| (entry.module, entry.function, entry.arity))
+    }
+
     /// Evaluate the reduction cost for a process BIF against its live
     /// arguments. Dynamic registrations use their callback; flat registrations
     /// return the stored constant. `None` indicates an out-of-range index.

@@ -19,6 +19,7 @@ pub mod fiber;
 pub mod gc_root_observation;
 mod io;
 mod module_registry;
+mod on_load;
 mod root_inventory;
 pub mod routing;
 mod run_loop;
@@ -55,7 +56,6 @@ pub use dreamvm_node_substrate::{
 };
 pub use environment::{BifDispatch, Environment, HaltKind};
 pub use io::SchedulerIo;
-pub use module_registry::ModuleRegistry;
 // The native callback handle is implemented in `dreamvm-node-substrate` so
 // lower-layer consumers can use it without depending on the scheduler crate.
 // Re-export it here as part of the scheduler's public surface.
@@ -84,17 +84,19 @@ pub use task::Task;
 /// use a release build or choose a larger stack explicitly.
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::dirty_rustler_vm::{
     RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
 };
-use dreamvm_bif_erlang::{BifTable, ExportRegistry};
-use dreamvm_code_server::{CodePath, CodeServer, LoadResult};
+use dreamvm_code_server::{
+    ActivatedExecutionModule, CodePath, CodeServer, LoadResult, StagedModuleToken,
+};
 use dreamvm_config::BootMode;
 use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
@@ -109,6 +111,8 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+use erly_symbols::Mfa;
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 
@@ -478,34 +482,6 @@ pub use dreamvm_interp::InitArgs;
 pub use dreamvm_process::SpawnOpts;
 
 // ---------------------------------------------------------------------------
-// OnLoadOutcome
-// ---------------------------------------------------------------------------
-
-/// Outcome of running an `-on_load` function for a freshly-loaded module.
-///
-/// OTP reference: `code_server.erl:schedule_on_load` + `on_load_down/3` +
-/// `handle_loader({finish_on_load, ...})`. The on_load process exits with
-/// the return value of the on_load function as its exit reason; `code_server`
-/// interprets `ok` as success and anything else as failure.
-#[derive(Debug)]
-enum OnLoadOutcome {
-    /// The on_load function returned `ok`; the module should be committed.
-    ///
-    /// OTP: `Keep = true` in `handle_loader({finish_on_load, _, ok}, ...)`.
-    Ok,
-    /// The on_load function returned a non-`ok` value; the load should be
-    /// rolled back.
-    ///
-    /// The string is a debug rendering of the non-ok return value, for diagnostics.
-    ///
-    /// OTP: `Keep = false` in `handle_loader({finish_on_load, _, NonOk}, ...)`.
-    Fail(String),
-    /// The on_load process crashed (uncaught exception, killed, or scheduler
-    /// error). The string is a diagnostic message. Treated as a failed load.
-    Crashed(String),
-}
-
-// ---------------------------------------------------------------------------
 // EntryPoint
 // ---------------------------------------------------------------------------
 
@@ -528,6 +504,11 @@ pub struct EntryPoint {
 /// asynchronous `undef` semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectSpawnError {
+    /// The activated execution owner belongs to another VM.
+    ForeignModule {
+        /// Canonical module identity carried by the foreign owner.
+        module: erly_symbols::Atom,
+    },
     /// The argument vector cannot be represented by BEAM's `u32` arity.
     ArityOverflow {
         /// Host-side argument count that overflowed the BEAM arity field.
@@ -549,22 +530,21 @@ pub enum DirectSpawnError {
 /// Failure to publish one joined callable and dispatch generation.
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerModuleRegistrationError {
+    /// The activated execution owner belongs to another VM.
+    #[error(transparent)]
+    ForeignVm(#[from] crate::module_registry::ForeignDispatchModule),
     /// Strict linked-import validation rejected the candidate before either
     /// module authority changed.
     #[error(transparent)]
     StrictImport(#[from] dreamvm_nif::imports::StrictImportViolation),
-    /// The code server retained both callable slots, so a third generation
-    /// could not publish.
-    #[error("old callable generation for {module} was not purged")]
-    NotPurged {
-        /// Module whose occupied old slot rejected the candidate.
-        module: erly_symbols::Atom,
-    },
 }
 
 impl std::fmt::Display for DirectSpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ForeignModule { module } => {
+                write!(f, "direct entry module {module} belongs to another VM")
+            }
             Self::ArityOverflow { arity } => {
                 write!(f, "direct entry arity {arity} exceeds BEAM's u32 arity")
             }
@@ -609,6 +589,14 @@ pub enum RunResult {
     /// production drive loops (`Scheduler::run`, `Scheduler::run_entry`) do
     /// exactly this before treating a drain as terminal.
     Drained,
+    /// A retained scheduler operation needs one process-admission seat and
+    /// cannot make progress until the shared capacity epoch advances.
+    ///
+    /// Unlike [`Self::Drained`], this is an explicit one-slot wait contract.
+    /// Runtime owners must park through
+    /// [`Scheduler::park_for_process_capacity`] before retrying so a release
+    /// between observation and notification arming cannot be lost.
+    ProcessCapacityWait(ProcessCapacityWait),
     /// The given process used its full reduction budget and was re-enqueued.
     ///
     /// The scheduler returned control to the caller; the process will run
@@ -650,6 +638,22 @@ pub enum RunResult {
     /// OS `exit()`. Application teardown is left to the teardown sweep
     /// already in place for `NodeTerminated`.
     HaltRequested(i32),
+}
+
+/// Scalar observation carried by [`RunResult::ProcessCapacityWait`].
+///
+/// It contains no process or coordinator authority. The owning scheduler uses
+/// it only to arm its existing notifier and recheck the shared admission epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessCapacityWait {
+    epoch: u64,
+}
+
+impl ProcessCapacityWait {
+    #[must_use]
+    pub const fn epoch(self) -> u64 {
+        self.epoch
+    }
 }
 
 /// A pending `DOP_MONITOR_P_EXIT` reply with reason `noproc`.
@@ -711,27 +715,16 @@ impl SchedulerId {
 // Scheduler
 // ---------------------------------------------------------------------------
 
-type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<DreamModule>>>;
+type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
 type PlacementHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
 
 struct SlotContextCache {
-    module_generation: u64,
-    module_table: ModuleDispatchSnapshot,
     init_args_generation: u64,
     init_args: Arc<dreamvm_interp::InitArgs>,
 }
 
 impl SlotContextCache {
     fn new(env: &Environment) -> Self {
-        let module_generation = env
-            .module_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        let module_table = Arc::clone(
-            env.modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dispatch_table(),
-        );
         let init_args_generation = env
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -742,27 +735,16 @@ impl SlotContextCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         Self {
-            module_generation,
-            module_table,
             init_args_generation,
             init_args,
         }
     }
 
-    fn module_table(&mut self, env: &Environment) -> ModuleDispatchSnapshot {
-        let generation = env
-            .module_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        if self.module_generation != generation {
-            self.module_table = Arc::clone(
-                env.modules
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .dispatch_table(),
-            );
-            self.module_generation = generation;
-        }
-        Arc::clone(&self.module_table)
+    fn acquire_current_dispatch_snapshot(
+        &self,
+        env: &Environment,
+    ) -> crate::module_registry::CurrentDispatchSnapshot {
+        env.modules.acquire_current_dispatch_snapshot()
     }
 
     fn init_args(&mut self, env: &Environment) -> Arc<dreamvm_interp::InitArgs> {
@@ -828,6 +810,16 @@ pub struct Scheduler {
     /// operations that may perform filesystem work.
     code_service: dreamvm_interp::CodeServiceHandle,
     code_operations: crate::code_service::CodeOperationState,
+    /// Root-free coordinator terminals waiting for settlement or recovery
+    /// process admission.
+    on_load_terminal_effects: VecDeque<crate::task::OnLoadCoordinatorTerminalEffect>,
+    /// Existing scheduler wake signals fanned out after a shared `+P` seat is
+    /// released. The process-capacity epoch decides whether a poke is relevant.
+    process_capacity_notifies: Arc<[Arc<tokio::sync::Notify>]>,
+    /// Last shared capacity epoch whose release was fanned out to every
+    /// scheduler notifier. All siblings share this scalar so one RAII release
+    /// observer produces one wake fanout even when terminal cleanup unwinds.
+    process_capacity_notified_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Per-scheduler identity and the source of
     /// `erlang:system_info(scheduler_id)`.
     id: SchedulerId,
@@ -870,15 +862,8 @@ pub struct Scheduler {
     /// versa). Empty in slots with no signal traffic (e.g. plain pingpong).
     signal_wakeups_scratch: Vec<DreamPid>,
 
-    /// Per-scheduler scratch backing `ProcessBifCtx.loaded_modules`.
-    /// Code-loading BIFs populate it only on rare load paths; ordinary slots
-    /// keep the buffer empty and reuse any capacity from a prior load-heavy
-    /// slot.
-    loaded_modules_scratch: Vec<Arc<DreamModule>>,
-
     /// Per-scheduler scratch backing `ProcessBifCtx.deleted_modules`.
-    /// Symmetric with `loaded_modules_scratch`, but carries module atoms queued
-    /// by `code:delete/1`.
+    /// Carries module atoms queued by `code:delete/1`.
     deleted_modules_scratch: Vec<AtomIndex>,
 
     /// Whether this scheduler thread currently counts as *active* for
@@ -986,22 +971,101 @@ pub struct Scheduler {
     /// `dreamvm:native_info`.
     drive_ledger: crate::drive_ledger::DriveLedger,
 
-    /// Non-cloneable retention for this scheduler's complete term-storage
-    /// lifetime.
-    ///
-    /// Declared immediately before the identity runtime owner so every earlier
-    /// scheduler-owned process, I/O, environment, and local term store drops
-    /// before this lease. The final lease terminalizes the term domain before
-    /// the final identity owner can terminalize VM identity.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    _term_domain_lease: dreamvm_term::SchedulerTermLease,
-
     /// Shared active-runtime ownership for the VM identity domain.
     ///
     /// Declared last so the last scheduler drops its process, I/O,
     /// environment, and native-resource state before retained identity
     /// projections freeze at Terminal.
     _identity_runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        fn retain_first_panic(
+            result: std::thread::Result<()>,
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+        ) {
+            if let Err(payload) = result
+                && first.is_none()
+            {
+                *first = Some(payload);
+            }
+        }
+
+        let already_panicking = std::thread::panicking();
+        let mut first_panic = None;
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
+        // Queued effects are already root-free. Move them into the shutdown
+        // journal before consuming the embedded kernel authority so no later
+        // cleanup unwind can make their typed destinations unreachable.
+        let mut effects = std::mem::take(&mut self.on_load_terminal_effects);
+
+        {
+            let mut shutdown = self.kernel.consume_embedded_shutdown_authority();
+            let recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shutdown
+                    .settle_resident_recovery()
+                    .expect("scheduler shutdown restores resident recovery")
+            }));
+            retain_first_panic(recovery, &mut first_panic);
+
+            let pids = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shutdown.resident_pids()
+            })) {
+                Ok(pids) => pids,
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut first_panic);
+                    Vec::new()
+                }
+            };
+            // All destination journaling capacity exists before the first
+            // resident is detached or terminal cleanup begins.
+            let reserved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                effects.reserve(pids.len());
+            }));
+            retain_first_panic(reserved, &mut first_panic);
+
+            for pid in pids {
+                let terminal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(effect) = shutdown.take_on_load_terminal_effect(&pid) {
+                        effects.push_back(effect);
+                    }
+                    shutdown.halt_resident(&pid);
+                }));
+                retain_first_panic(terminal, &mut first_panic);
+            }
+
+            let empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(
+                    shutdown.is_empty(),
+                    "embedded scheduler shutdown leaves an empty resident graph"
+                );
+            }));
+            retain_first_panic(empty, &mut first_panic);
+        }
+
+        // Code admission closes only after every execution owner above has
+        // reached its exact terminal. A close panic cannot prevent typed route
+        // settlement below.
+        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.env.begin_vm_shutdown();
+        }));
+        retain_first_panic(close, &mut first_panic);
+
+        for mut effect in effects {
+            effect.phase = dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal;
+            effect.retry_after_capacity_epoch = None;
+            let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.settle_on_load_terminal_effect(effect);
+            }));
+            retain_first_panic(settled, &mut first_panic);
+        }
+
+        assert!(self.on_load_terminal_effects.is_empty());
+        if !already_panicking && let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 // SAFETY: `Scheduler` is the narrow ownership boundary certified for thread
@@ -1302,7 +1366,25 @@ impl Scheduler {
         // module is installed after construction, once the atom table and
         // module registry exist.
         crate::fiber::register_fiber_bif(&mut bif_table);
-        let export_registry = Arc::new(ExportRegistry::new());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_runtime_owner =
+            dreamvm_term::VmIdentityRuntimeOwner::new(identity_domain.clone());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (term_domain_owner, term_domain_lease) = identity_runtime_owner
+            .claim_term_domain_owner()
+            .expect("a fresh VM runtime-owner group claims its term domain once");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut state = dreamvm_process::ProcessState::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atom_table),
+            Arc::clone(&spawn_defaults),
+            pending_work_defaults,
+            process_limit,
+            identity_domain,
+            term_domain_lease,
+        );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
             Arc::clone(&atom_table),
             Arc::clone(&spawn_defaults),
@@ -1310,10 +1392,15 @@ impl Scheduler {
             process_limit,
         );
         state.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
+        let module_registry = crate::module_registry::ModuleRegistry::new(
+            state.identity_domain().clone(),
+            Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
+        );
+        let export_lookup = module_registry.export_lookup();
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
-        state.set_export_lookup(Arc::clone(&export_registry) as _);
+        state.set_export_lookup(Arc::clone(&export_lookup));
         state.set_trace_match_spec_validator(dreamvm_ets::validate_trace_match_spec);
         // OTP ordinary `receive` tracing fires when a message becomes visible
         // in the receiver's mailbox. The resident owner owns that visibility
@@ -1321,7 +1408,7 @@ impl Scheduler {
         state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         bif_table.bind_rustler_dirty_vm(
             Arc::clone(&atom_table),
-            Arc::clone(&export_registry),
+            export_lookup,
             state.identity_domain().clone(),
         );
 
@@ -1329,7 +1416,9 @@ impl Scheduler {
         let mut kernel = ProcessKernel::from_state(Arc::clone(&atom_table), state, 0);
         let runtime_helper_pid = kernel.admit_runtime_helper();
 
-        // Pre-register the DREAM-shipped support modules:
+        // Lower the DREAM-shipped support modules before VM construction, but
+        // do not activate or publish them until the primary Scheduler and its
+        // exact term lease have been joined below:
         //
         // - `dreamvm_boot_driver.beam`: the boot-script driver
         //   (`BootExecutor::run` spawns this on a stable long-lived process
@@ -1346,11 +1435,8 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        let dispatch_table = controllers::fixtures::preload_dream_fixtures(
-            &atom_table,
-            &bif_table,
-            &export_registry,
-        );
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        let support_modules = controllers::fixtures::preload_dream_fixtures(&bif_table);
 
         // `ac_tab` is not pre-created by `Scheduler::new`. The real OTP
         // `application_controller.beam`
@@ -1403,18 +1489,14 @@ impl Scheduler {
         // Claim before publishing Environment so there is never a shared
         // environment without its owner, and retain the atomically returned
         // first lease for this primary scheduler.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let identity_runtime_owner =
             dreamvm_term::VmIdentityRuntimeOwner::new(kernel.state().identity_domain().clone());
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let (term_domain_owner, term_domain_lease) = identity_runtime_owner
-            .claim_term_domain_owner()
-            .expect("a fresh VM runtime-owner group claims its term domain once");
         let env = Arc::new(Environment::new(
             native_code_service,
             Arc::clone(&atom_table),
             bif_table,
-            dispatch_table,
-            export_registry,
+            module_registry,
             EtsRegistry::new(kernel.state().identity_domain().clone()),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
@@ -1460,6 +1542,11 @@ impl Scheduler {
             SchedulerId::FIRST,
             Arc::clone(&io.sched_inbox_notify),
         );
+        let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
+        let process_capacity_notified_epoch = Arc::new(std::sync::atomic::AtomicU64::new(
+            kernel.state().process_capacity_epoch(),
+        ));
+        kernel.activate_embedded_shutdown_authority();
         let mut sched = Self {
             kernel,
             env,
@@ -1472,6 +1559,9 @@ impl Scheduler {
             crashdump,
             code_service,
             code_operations: crate::code_service::CodeOperationState::new(),
+            on_load_terminal_effects: VecDeque::new(),
+            process_capacity_notifies,
+            process_capacity_notified_epoch,
             // The primary scheduler is 1; SchedulerSet assigns the remaining
             // one-based ids when it builds siblings.
             id: SchedulerId::FIRST,
@@ -1480,7 +1570,6 @@ impl Scheduler {
             // retains its capacity across slots (clear-don't-realloc).
             wakeups_scratch: Vec::new(),
             signal_wakeups_scratch: Vec::new(),
-            loaded_modules_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
@@ -1503,14 +1592,20 @@ impl Scheduler {
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
-            #[cfg(feature = "term-heap-kernel-migration")]
-            _term_domain_lease: term_domain_lease,
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        sched.install_native_entry_catalog();
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        sched.install_initial_support_modules(support_modules);
         // Install the synthetic fiber module now that the atom table and module
-        // registry exist. Siblings share the environment and inherit it.
+        // registry exist and ordinary support generations are current.
+        // Siblings share the environment and inherit it.
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         crate::fiber::install_fiber_module(&mut sched);
+        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        crate::on_load::install_on_load_coordinator_module(&mut sched);
         sched
     }
 
@@ -1552,12 +1647,18 @@ impl Scheduler {
         let pid_directory = self.kernel.state().pid_directory_handle();
         let atom_table = Arc::clone(&env.atom_table);
         let identity_domain = self.kernel.state().identity_domain().clone();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let term_domain_lease = env
+            .acquire_scheduler_term_lease()
+            .expect("scheduler siblings are constructed only while the VM domain is open");
         let mut state = dreamvm_process::ProcessState::with_pid_directory_and_defaults_in_domain(
             pid_directory,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.state().pending_work_defaults_store(),
             identity_domain.clone(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_domain_lease,
         );
         state.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.state().export_lookup() {
@@ -1615,10 +1716,6 @@ impl Scheduler {
         // order releases the lease before this runtime-owner clone. Successful
         // construction preserves the same order in Scheduler's final fields.
         let identity_runtime_owner = self._identity_runtime_owner.clone();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let term_domain_lease = env
-            .acquire_scheduler_term_lease()
-            .expect("scheduler siblings are constructed only while the VM domain is open");
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
             id,
             Arc::clone(&env.code_operations),
@@ -1632,6 +1729,10 @@ impl Scheduler {
             id,
             Arc::clone(&io.sched_inbox_notify),
         );
+        let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
+        let process_capacity_notified_epoch =
+            Arc::clone(&self.process_capacity_notified_epoch);
+        kernel.activate_embedded_shutdown_authority();
         let sched = Self {
             kernel,
             env,
@@ -1644,6 +1745,9 @@ impl Scheduler {
             crashdump,
             code_service,
             code_operations: crate::code_service::CodeOperationState::new(),
+            on_load_terminal_effects: VecDeque::new(),
+            process_capacity_notifies,
+            process_capacity_notified_epoch,
             id,
             logical_slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary
@@ -1652,7 +1756,6 @@ impl Scheduler {
             // never crosses a sibling's table.
             wakeups_scratch: Vec::new(),
             signal_wakeups_scratch: Vec::new(),
-            loaded_modules_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
@@ -1677,8 +1780,6 @@ impl Scheduler {
             // therefore all occur on that final owner thread.
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
-            #[cfg(feature = "term-heap-kernel-migration")]
-            _term_domain_lease: term_domain_lease,
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
@@ -2098,7 +2199,8 @@ impl Scheduler {
     /// domain and before any BEAM code runs, reflecting
     /// `VmConfig::boot.boot_mode`.
     ///
-    /// - `Interactive` (the default): on-demand loading via `ensure_module_loaded`.
+    /// - `Interactive` (the default): on-demand loading through the shared
+    ///   module-keyed autoload transaction.
     /// - `Embedded`: autoload is skipped; `ModuleNotLoaded` arms `failed_autoload`
     ///   directly so the re-run raises a catchable `undef`. OTP reference:
     ///   `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
@@ -2309,11 +2411,7 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register_preloaded(module.name.clone());
-        self.env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_preloaded_metadata(module);
+        self.env.modules.register_preloaded_metadata(module);
     }
 
     /// This scheduler's one-based identity.
@@ -2344,7 +2442,7 @@ impl Scheduler {
     ///
     /// The public view of the Store's run-lane membership.
     pub fn has_runnable_work(&self) -> bool {
-        self.kernel.has_runnable_resident()
+        self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect()
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.
@@ -2357,6 +2455,100 @@ impl Scheduler {
         (self.id.get() as usize) <= self.online_scheduler_count()
     }
 
+    /// Activate the complete hidden native-entry inventory for this VM.
+    ///
+    /// Grouping by canonical module gives every native MFA one stable function
+    /// entry while retaining no per-call raw module. Each portable image passes
+    /// through the exact CodeServer reservation, term-lease preparation, and
+    /// private direct completion sequence before the immutable Environment
+    /// catalog becomes visible.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn install_native_entry_catalog(&mut self) {
+        let inventory = self.env.bifs.native_mfa_inventory();
+        let mut grouped = std::collections::BTreeMap::<erly_symbols::Atom, Vec<Mfa>>::new();
+        for mfa in inventory {
+            grouped.entry(mfa.module.clone()).or_default().push(mfa);
+        }
+
+        let entry_count = grouped.values().map(Vec::len).sum();
+        let mut activated_entries = Vec::with_capacity(entry_count);
+        for (module_name, mfas) in grouped {
+            let portable = Arc::new(
+                DreamModule::native_entry_module(&module_name, mfas.clone())
+                    .expect("the canonical native inventory builds one portable module"),
+            );
+            let activated = self.activate_hidden_module(portable);
+            for mfa in mfas {
+                let entry_ip = activated
+                    .module()
+                    .resolve_function(&mfa.function, mfa.arity)
+                    .expect("the grouped native module contains every inventory entry");
+                activated_entries.push((mfa, Arc::clone(&activated), entry_ip));
+            }
+        }
+
+        self.env.install_native_entries(activated_entries);
+    }
+
+    /// Reserve, activate, and privately complete one hidden portable module.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn activate_hidden_module(
+        &mut self,
+        module: Arc<DreamModule>,
+    ) -> Arc<ActivatedExecutionModule> {
+        let info = module.loaded_info();
+        let mut claim = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server
+                .reserve_module_activation(module, info, None)
+                .unwrap_or_else(|error| {
+                    panic!("hidden module activation reservation failed: {error}")
+                })
+        };
+
+        if let Err(prepare_error) =
+            claim.prepare_activation(self.kernel.state().term_domain_lease())
+        {
+            let abort = {
+                let mut code_server = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                code_server.abort_module_activation(&mut claim)
+            };
+            drop(claim);
+            if let Err(abort_error) = abort {
+                panic!(
+                    "hidden module activation failed ({prepare_error}) and its exact abort was rejected: {abort_error}"
+                );
+            }
+            panic!("hidden module activation failed: {prepare_error}");
+        }
+
+        let candidate = claim
+            .into_prepared()
+            .expect("a prepared hidden module claim is allocation-complete");
+        let completed = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.complete_activated_direct(candidate)
+        };
+        completed.unwrap_or_else(|rejection| {
+            panic!(
+                "the exact hidden module activation must complete: {}",
+                rejection.error()
+            )
+        })
+    }
+
     /// Access the port table for opening ports.
     ///
     /// Callers that open ports (e.g. `erlang:open_port/2` BIF) receive a
@@ -2366,26 +2558,222 @@ impl Scheduler {
         &mut self.io.port_table
     }
 
-    /// Register a loaded module as one joined callable and dispatch generation.
+    /// Reserve, activate, and stage one portable module through this
+    /// scheduler's exact CodeServer and term lease.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn stage_module_activation(&mut self, module: Arc<DreamModule>) -> StagedModuleToken {
+        let info = module.loaded_info();
+        let mut claim = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server
+                .reserve_module_activation(module, info, None)
+                .unwrap_or_else(|error| panic!("module activation reservation failed: {error}"))
+        };
+
+        if let Err(prepare_error) =
+            claim.prepare_activation(self.kernel.state().term_domain_lease())
+        {
+            let abort = {
+                let mut code_server = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                code_server.abort_module_activation(&mut claim)
+            };
+            drop(claim);
+            if let Err(abort_error) = abort {
+                panic!(
+                    "module activation failed ({prepare_error}) and its exact abort was rejected: {abort_error}"
+                );
+            }
+            panic!("module activation failed: {prepare_error}");
+        }
+
+        let candidate = claim
+            .into_prepared()
+            .expect("a successfully activated module claim is allocation-complete");
+        let stage = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.stage_activated(candidate)
+        };
+        stage.unwrap_or_else(|rejection| {
+            panic!(
+                "the exact prepared module activation must stage: {}",
+                rejection.error()
+            )
+        })
+    }
+
+    /// Reserve, activate, and atomically stage one complete portable batch.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn stage_module_activation_batch(
+        &mut self,
+        mut modules: Vec<Arc<DreamModule>>,
+    ) -> Vec<StagedModuleToken> {
+        if modules.len() == 1 {
+            return vec![
+                self.stage_module_activation(
+                    modules
+                        .pop()
+                        .expect("the single-member activation batch retains its module"),
+                ),
+            ];
+        }
+        let candidates = modules
+            .into_iter()
+            .map(|module| {
+                let info = module.loaded_info();
+                (module, info, None)
+            })
+            .collect();
+        let mut claim = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server
+                .reserve_module_activation_batch(candidates)
+                .unwrap_or_else(|error| panic!("module batch reservation failed: {error}"))
+        };
+
+        if let Err(prepare_error) = claim.prepare_all(self.kernel.state().term_domain_lease()) {
+            let abort = {
+                let mut code_server = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                code_server.abort_module_activation_batch(&mut claim)
+            };
+            drop(claim);
+            if let Err(abort_error) = abort {
+                panic!(
+                    "module batch activation failed ({prepare_error}) and its exact abort was rejected: {abort_error}"
+                );
+            }
+            panic!("module batch activation failed: {prepare_error}");
+        }
+
+        let candidate = claim
+            .into_prepared()
+            .expect("a successfully activated module batch is allocation-complete");
+        let stage = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.stage_activated_batch(candidate)
+        };
+        stage.unwrap_or_else(|rejection| {
+            panic!(
+                "the exact prepared module activation batch must stage: {}",
+                rejection.error()
+            )
+        })
+    }
+
+    /// Activate, commit, and publish the complete embedded support batch.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn install_initial_support_modules(&mut self, modules: Vec<Arc<DreamModule>>) {
+        let names: Vec<_> = modules
+            .iter()
+            .map(|module| module.module_name().clone())
+            .collect();
+        let tokens = self.stage_module_activation_batch(modules);
+        let pending: Vec<_> = {
+            let code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tokens
+                .iter()
+                .map(|token| {
+                    code_server
+                        .acquire_pending_for_on_load(token)
+                        .expect("the staged support token retains its exact pending owner")
+                })
+                .collect()
+        };
+        let committed = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.commit_staged_modules_for_publication(tokens)
+        };
+        let (results, receipt) = committed.unwrap_or_else(|error| {
+            panic!("the embedded support batch must commit atomically: {error}")
+        });
+        assert!(
+            results.iter().all(|result| *result == LoadResult::Loaded),
+            "a fresh CodeServer publishes every embedded support module as its first generation"
+        );
+        let current: Vec<_> = {
+            let code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            names
+                .iter()
+                .map(|name| {
+                    code_server
+                        .acquire_current_for_dispatch(name)
+                        .expect("the committed support generation is current")
+                })
+                .collect()
+        };
+        assert!(
+            pending
+                .iter()
+                .zip(&current)
+                .all(|(pending, current)| Arc::ptr_eq(pending, current)),
+            "support publication preserves each exact activated pending owner as current"
+        );
+        self.publish_module_registration_batch(current)
+            .unwrap_or_else(|error| panic!("embedded support publication rejected: {error}"));
+        let sealed = {
+            let mut code_server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            code_server.finish_generation_publication(receipt)
+        };
+        sealed.unwrap_or_else(|error| {
+            panic!("embedded support generation sealing rejected: {error}")
+        });
+    }
+
+    /// Publish one already activated callable generation into dispatch.
     ///
-    /// Must be called after `Scheduler::new` for every directly assembled
-    /// module that should be reachable through cross-module dispatch or local
-    /// fun invocation. Transactional runtime loading uses the private mirror
-    /// path after the code server commits its candidate.
+    /// The CodeServer activation transaction must already own and commit this
+    /// exact generation. Transactional runtime loading uses the private mirror
+    /// path when the successful code-index flip already published ETF state.
     ///
-    /// Strict native-import validation runs before either authority changes.
-    /// The code server then accepts or rejects the generation before the
-    /// dispatch and ETF mirrors publish it. An occupied old slot therefore
-    /// leaves all three authorities unchanged.
-    pub fn register_module(&mut self, module: Arc<DreamModule>) {
+    /// Strict native-import validation runs before the dispatch and ETF
+    /// mirrors publish it.
+    pub fn register_module(&mut self, module: Arc<ActivatedExecutionModule>) {
         if let Err(error) = self.try_register_module(module) {
             tracing::error!(error = %error, "module registration rejected");
         }
     }
 
-    /// Register a loaded module after revalidating this VM's linked imports.
-    /// Strict mode returns structured context and leaves both the code-server
-    /// and dispatch generations unchanged.
+    /// Register an activated module after revalidating this VM's linked imports.
+    /// Strict mode returns structured context and leaves dispatch unchanged.
     ///
     /// # Errors
     ///
@@ -2393,77 +2781,69 @@ impl Scheduler {
     /// [`dreamvm_nif::imports::StrictImportViolation`], when this VM runs with
     /// strict native-import validation on (the default) and `module`'s exports
     /// leave one or more Rust-native imports linked against it without a
-    /// matching `module:function/arity`; the previous module generation stays
-    /// active and the dispatch table is not swapped.
+    /// matching `module:function/arity`; the dispatch table is not swapped.
     /// With strict validation off, a native-import violation is logged rather
-    /// than returned. An occupied old callable slot returns
-    /// [`SchedulerModuleRegistrationError::NotPurged`] before any dispatch or
-    /// ETF mirror changes. [`Self::register_module`] logs either kind of
-    /// rejection for its compatibility caller.
+    /// than returned. [`Self::register_module`] logs a rejection for its
+    /// infallible caller.
     pub fn try_register_module(
         &mut self,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
     ) -> Result<(), SchedulerModuleRegistrationError> {
+        self.validate_module_vm(&module)?;
         self.validate_module_registration(&module)?;
-        let loaded = module.loaded_info();
-        {
-            // Preserve the environment-wide code_server -> modules order and
-            // prevent a sibling scheduler from replacing the accepted record
-            // before its exact dispatch mirror is published.
-            let mut code_server = self.code_server();
-            let result = code_server.load_module(Arc::clone(&module), loaded);
-            match result {
-                LoadResult::Loaded | LoadResult::Upgraded => {
-                    self.publish_module_registration(module, true);
-                }
-                LoadResult::NotPurged => {
-                    return Err(SchedulerModuleRegistrationError::NotPurged {
-                        module: module.name.atom().clone(),
-                    });
-                }
-            }
-        }
+        self.publish_module_registration(module, true)?;
         Ok(())
     }
 
     /// Mirror a generation whose producer already committed its ETF table
     /// flip. Slot-end registration must not promote stubs staged afterward.
     #[cfg(test)]
-    pub(crate) fn register_module_mirror(&mut self, module: Arc<DreamModule>) {
+    pub(crate) fn register_module_mirror(&mut self, module: Arc<ActivatedExecutionModule>) {
         if let Err(error) = self.try_register_module_inner(module, false) {
             tracing::error!(error = %error, "module rejected by strict native import validation");
         }
     }
 
-    /// Publish a dispatch-only module for the two exhaustive internal cases.
+    /// Publish a loader-committed generation without repeating its ETF flip.
     ///
-    /// A transactional loader calls this after CodeServer already committed
-    /// the exact generation. The synthetic `dreamvm_fiber` bootstrap calls it
-    /// because that internal trampoline is deliberately absent from BEAM's
-    /// loaded-code census. Every ordinary producer uses joined public
-    /// registration instead.
+    /// The transactional loader is the sole caller. Hidden noncallable runtime
+    /// modules do not enter this dispatch registry.
     pub(crate) fn try_register_dispatch_only_module(
         &mut self,
-        module: Arc<DreamModule>,
-    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        module: Arc<ActivatedExecutionModule>,
+    ) -> Result<(), SchedulerModuleRegistrationError> {
         self.try_register_module_inner(module, false)
     }
 
     fn try_register_module_inner(
         &mut self,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
         publish_etf_entries: bool,
-    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+    ) -> Result<(), SchedulerModuleRegistrationError> {
+        self.validate_module_vm(&module)?;
         self.validate_module_registration(&module)?;
-        self.publish_module_registration(module, publish_etf_entries);
+        self.publish_module_registration(module, publish_etf_entries)?;
         Ok(())
+    }
+
+    fn validate_module_vm(
+        &self,
+        activated: &ActivatedExecutionModule,
+    ) -> Result<(), crate::module_registry::ForeignDispatchModule> {
+        activated
+            .belongs_to_vm(self.vm_identity_domain())
+            .then_some(())
+            .ok_or_else(|| crate::module_registry::ForeignDispatchModule {
+                module: activated.module().module_name().clone(),
+            })
     }
 
     fn validate_module_registration(
         &self,
-        module: &DreamModule,
+        activated: &ActivatedExecutionModule,
     ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
-        let module_name = module.name.atom().as_str();
+        let module = activated.module();
+        let module_name = module.module_name().as_str();
         let missing =
             self.env
                 .native_imports
@@ -2473,7 +2853,12 @@ impl Scheduler {
                         .exports
                         .iter()
                         .any(|(export, export_arity)| {
-                            export.atom().as_str() == function && *export_arity == arity
+                            module
+                                .atom(*export)
+                                .expect("an export belongs to its module atom image")
+                                .as_str()
+                                == function
+                                && *export_arity == arity
                         })
                     {
                         dreamvm_nif::imports::ImportTargetStatus::Ok
@@ -2498,36 +2883,23 @@ impl Scheduler {
 
     fn publish_module_registration(
         &self,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
         publish_etf_entries: bool,
-    ) {
-        let mut guard = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if publish_etf_entries {
-            // Public registration owns this successful ETF flip after the
-            // code server accepted the exact same Arc and metadata.
-            guard.commit_etf_entries_for(&module);
-        }
-        guard.register(module);
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.env.code_load_epoch.bump();
+    ) -> Result<(), crate::module_registry::ForeignDispatchModule> {
+        self.env.modules.register(module, publish_etf_entries)?;
+        Ok(())
     }
 
-    /// Look up a registered module by name in the dispatch registry, cloning the
-    /// `Arc`. The fiber tier's spawn path uses it to retrieve the synthetic
-    /// `dreamvm_fiber:boot/1` module installed at construction.
-    pub(crate) fn registered_module(&self, module: &AtomIndex) -> Option<Arc<DreamModule>> {
-        self.env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(module)
-            .cloned()
+    fn publish_module_registration_batch(
+        &self,
+        modules: Vec<Arc<ActivatedExecutionModule>>,
+    ) -> Result<(), SchedulerModuleRegistrationError> {
+        for module in &modules {
+            self.validate_module_vm(module)?;
+            self.validate_module_registration(module)?;
+        }
+        self.env.modules.register_batch(modules, true)?;
+        Ok(())
     }
 
     /// Drop `module` from the cross-module dispatch table (mirror of
@@ -2542,39 +2914,37 @@ impl Scheduler {
     /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
     /// argument.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
-        let mut guard = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = guard.contains(module);
-        guard.remove(module);
-        if changed {
-            self.env
-                .module_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.env.code_load_epoch.bump();
-        }
+        self.env.modules.remove(module);
     }
 
-    /// Snapshot of the current cross-module dispatch table.
-    ///
-    /// Takes a read lock on `modules`, clones the `Arc<HashMap>` (a cheap
-    /// reference-count bump), then releases the lock immediately. The returned
-    /// `Arc` is the caller's private snapshot: a concurrent `register_module`
-    /// that swaps the inner `Arc` does not affect it.
-    ///
-    /// The [`BootExecutor`] uses this to look up its embedded
-    /// `dreamvm_boot_driver` fixture, which `Scheduler::new` registers
-    /// directly into the dispatch table (bypassing the code server).
-    pub fn module_table(&self) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        Arc::clone(
-            self.env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dispatch_table(),
-        )
+    /// Acquire the exact current execution owner for one dispatchable module.
+    #[doc(hidden)]
+    pub fn acquire_current_dispatch_module(
+        &self,
+        module: &AtomIndex,
+    ) -> Option<Arc<ActivatedExecutionModule>> {
+        self.env.modules.acquire_current_dispatch(module)
+    }
+
+    fn acquire_current_dispatch_snapshot(&self) -> ModuleDispatchSnapshot {
+        self.env
+            .modules
+            .acquire_current_dispatch_snapshot()
+            .dispatch
+    }
+
+    /// Whether the named module is currently dispatchable.
+    pub fn is_module_dispatchable(&self, module: &AtomIndex) -> bool {
+        self.env.modules.contains(module)
+    }
+
+    /// Observe one current module without acquiring execution authority.
+    pub fn observe_current_module<R>(
+        &self,
+        module: &AtomIndex,
+        observe: impl FnOnce(Option<&DreamModule>) -> R,
+    ) -> R {
+        self.env.modules.observe_current(module, observe)
     }
 
     /// Report whether `module:function/arity` is currently callable.
@@ -2589,29 +2959,36 @@ impl Scheduler {
     /// of `erlang:self/0`, `ets:lookup/2`, or another native target is callable
     /// even though no ordinary `DreamModule` owns that implementation.
     pub fn export_status(&self, module: &str, function: &str, arity: u32) -> Option<bool> {
-        let bifs = &self.env.bifs;
-        let is_native = bifs.is_native_target(module, function, arity);
-        if is_native {
+        let module_atom = erly_symbols::Atom::from_utf8(module.as_bytes()).ok()?;
+        let function_atom = erly_symbols::Atom::from_utf8(function.as_bytes()).ok()?;
+        if self
+            .env
+            .native_entry(&module_atom, &function_atom, arity)
+            .is_some()
+        {
             return Some(true);
         }
 
-        let modules = self.module_table();
-        if let Some(loaded) = modules
-            .values()
-            .find(|loaded| loaded.name.atom().as_str() == module)
-        {
-            let exported = if loaded.metadata.exports.is_empty() {
-                loaded
-                    .functions
-                    .iter()
-                    .any(|f| f.name.atom().as_str() == function && f.arity == arity)
-            } else {
-                loaded
-                    .metadata
-                    .exports
-                    .iter()
-                    .any(|(f, a)| f.atom().as_str() == function && *a == arity)
-            };
+        let module_index = self.env.atom_table.existing(module);
+        if let Some(exported) = module_index.and_then(|module_index| {
+            self.observe_current_module(&module_index, |image| {
+                image.map(|image| {
+                    if image.metadata.exports.is_empty() {
+                        image.functions.iter().any(|f| {
+                            image
+                                .atom(f.name)
+                                .is_some_and(|name| name.as_str() == function && f.arity == arity)
+                        })
+                    } else {
+                        image.metadata.exports.iter().any(|(f, a)| {
+                            image
+                                .atom(*f)
+                                .is_some_and(|name| name.as_str() == function && *a == arity)
+                        })
+                    }
+                })
+            })
+        }) {
             return Some(exported);
         }
 
@@ -3495,6 +3872,7 @@ impl Scheduler {
     /// launched after its pid was installed.
     #[doc(hidden)]
     pub fn reap_failed_process_home_spawn(&mut self, pid: &DreamPid) {
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         self.kernel.reap_failed_process_home_spawn(pid);
     }
 
@@ -3523,15 +3901,15 @@ impl Scheduler {
         {
             return;
         }
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         // A native child can be seated on a non-default static home before
         // its drive task starts. Terminal prevalidation must succeed before
         // its routing row disappears; the kernel then removes that optional
         // row before the common halt walk and composite close.
-        self.kernel
-            .reap_failed_hosted_service_start_with_placement(
-                pid,
-                Some(&self.env.migration_override),
-            );
+        self.kernel.reap_failed_hosted_service_start_with_placement(
+            pid,
+            Some(&self.env.migration_override),
+        );
     }
 
     /// Set this VM's process-admission limit.
@@ -3539,7 +3917,9 @@ impl Scheduler {
     /// Runtime configuration uses this state operation rather than borrowing
     /// the current resident-storage backend.
     pub fn set_max_processes(&self, limit: u32) {
-        self.kernel.state().set_max_processes(limit);
+        if self.kernel.state().set_max_processes(limit) {
+            self.notify_process_capacity_epoch();
+        }
     }
 
     /// Return this VM's process-admission limit.
@@ -4003,6 +4383,16 @@ impl Scheduler {
     /// independent of the async runtime.
     pub fn scheduler_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.io.sched_inbox_notify)
+    }
+
+    /// Install the existing per-scheduler wake signals as the VM-wide process
+    /// capacity release fanout.
+    pub(crate) fn install_process_capacity_notifies(
+        &mut self,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+    ) {
+        debug_assert!(!notifies.is_empty());
+        self.process_capacity_notifies = Arc::from(notifies);
     }
 
     /// Enable this VM's pillar-3 virtual-clock test capability and hand back the
@@ -4781,20 +5171,14 @@ impl Scheduler {
 
             // Supplement from the interpreter dispatch table: modules loaded
             // via `register_module` that did not go through `code_server`.
-            // Snapshot the dispatch table (read lock, then release) rather than
-            // holding the lock across the loop body -- the body only reads the
-            // cloned Arc and does no further module-registry access.
-            let modules_snapshot = Arc::clone(
-                self.env
-                    .modules
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .dispatch_table(),
-            );
-            for (_, dm) in modules_snapshot.iter() {
-                let name = dm.name.atom().as_str().to_owned();
+            // Crashdump assembly observes detached metadata from one immutable
+            // publication snapshot and never acquires executable owners.
+            let observations = self.env.modules.metadata_observations();
+            for observation in observations {
+                let name = observation.name.as_str().to_owned();
                 if !covered.contains(&name) {
-                    let size_bytes = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
+                    let size_bytes =
+                        (observation.instruction_count * std::mem::size_of::<usize>()) as u64;
                     modules.push(ModuleInfo {
                         name,
                         current_size_bytes: Some(size_bytes),
@@ -5161,16 +5545,8 @@ impl Scheduler {
         // Resolve the module from the dispatch table.  If it is not loaded we
         // skip the call (mirrors OTP `catch` semantics on an undefined module:
         // the error is swallowed, shutdown proceeds normally).
-        // Read lock: released after the Option<Arc> is cloned out.
-        let dm_opt = self
-            .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&mod_idx)
-            .map(Arc::clone);
-        let dm = match dm_opt {
-            Some(m) => (*m).clone(),
+        let dm = match self.acquire_current_dispatch_module(&mod_idx) {
+            Some(module) => module,
             None => {
                 tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
                 return true;
@@ -5183,8 +5559,7 @@ impl Scheduler {
             Err(_) => return true,
         });
 
-        // Spawn Mod:Fun(shutdown).  Uses the same pattern as
-        // `run_on_load_for_module`.
+        // Spawn Mod:Fun(shutdown) as an ordinary transient process.
         let hook_pid = self.spawn(
             dm,
             EntryPoint {
@@ -5206,6 +5581,9 @@ impl Scheduler {
                     return true;
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return true,
+                RunResult::ProcessCapacityWait(wait) => {
+                    self.park_for_process_capacity(wait);
+                }
                 _ => {}
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -5945,6 +6323,151 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_drop_closes_retained_on_load_effect_after_resident_sweep() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let environment = scheduler.arc_environment();
+        scheduler.on_load_terminal_effects.push_back(
+            crate::task::OnLoadCoordinatorTerminalEffect {
+                destination: crate::task::OnLoadCoordinatorDestination::CodeService {
+                    operation: 7,
+                },
+                module: erly_symbols::Atom::from_utf8(b"shutdown_on_load")
+                    .expect("test module atom"),
+                phase: dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                outcome: crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                retry_after_capacity_epoch: Some(0),
+            },
+        );
+
+        drop(scheduler);
+
+        assert!(
+            environment
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_closed(),
+            "retained shutdown work fails closed instead of losing its route"
+        );
+    }
+
+    #[test]
+    fn retained_on_load_recovery_reports_and_wakes_one_capacity_wait() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let full = scheduler.test_resident_count() as u32;
+        scheduler.set_max_processes(full);
+        scheduler.on_load_terminal_effects.push_back(
+            crate::task::OnLoadCoordinatorTerminalEffect {
+                destination: crate::task::OnLoadCoordinatorDestination::CodeService {
+                    operation: 11,
+                },
+                module: erly_symbols::Atom::from_utf8(b"capacity_on_load")
+                    .expect("test module atom"),
+                phase: dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                outcome: crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                retry_after_capacity_epoch: None,
+            },
+        );
+
+        let wait = match scheduler.run_one() {
+            RunResult::ProcessCapacityWait(wait) => wait,
+            other => panic!("retained recovery must report capacity wait, got {other:?}"),
+        };
+        assert_eq!(scheduler.on_load_terminal_effects.len(), 1);
+        assert_eq!(
+            scheduler.on_load_terminal_effects[0].retry_after_capacity_epoch,
+            Some(wait.epoch())
+        );
+
+        let notified = scheduler.scheduler_inbox_notify().notified_owned();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        scheduler.set_max_processes(full + 1);
+        assert_ne!(
+            scheduler.kernel.state().process_capacity_epoch(),
+            wait.epoch(),
+            "a full admission gaining one seat advances the exact epoch"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("capacity wake test runtime")
+            .block_on(notified);
+        scheduler.park_for_process_capacity(wait);
+    }
+
+    #[test]
+    fn failed_host_reaper_wakes_sibling_capacity_wait_for_one_recovery() {
+        struct IdleHost;
+
+        impl dreamvm_rust_process::RustProcess for IdleHost {
+            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+                Vec::new()
+            }
+        }
+
+        let set = SchedulerSet::build(
+            make_scheduler_with_atom_table(AtomTable::default()),
+            2,
+        );
+        let mut schedulers = set.into_schedulers();
+        let mut waiter = schedulers.remove(0);
+        let mut reaper = schedulers.remove(0);
+        let failed_host = reaper
+            .admit_root_rust_host(
+                IdleHost,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "capacity_reap_host"),
+            )
+            .expect("the failed-host fixture reserves one process seat");
+        let full = (waiter.test_resident_count() + reaper.test_resident_count()) as u32;
+        waiter.set_max_processes(full);
+        waiter.on_load_terminal_effects.push_back(
+            crate::task::OnLoadCoordinatorTerminalEffect {
+                destination: crate::task::OnLoadCoordinatorDestination::CodeService {
+                    operation: 13,
+                },
+                module: erly_symbols::Atom::from_utf8(b"capacity_reap_on_load")
+                    .expect("test module atom"),
+                phase: dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                outcome: crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                retry_after_capacity_epoch: None,
+            },
+        );
+
+        let wait = match waiter.run_one() {
+            RunResult::ProcessCapacityWait(wait) => wait,
+            other => panic!("full sibling must report capacity wait, got {other:?}"),
+        };
+        let notified = waiter.scheduler_inbox_notify().notified_owned();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        reaper.reap_failed_hosted_service_start(&failed_host);
+        assert_eq!(
+            waiter.kernel.state().process_capacity_epoch(),
+            wait.epoch() + 1,
+            "the exact failed-host close releases one shared process seat"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("cross-scheduler capacity wake runtime")
+            .block_on(notified);
+        waiter.park_for_process_capacity(wait);
+
+        let _ = waiter.run_one();
+        assert!(
+            waiter.on_load_terminal_effects.is_empty(),
+            "one epoch movement consumes the sole retained recovery effect"
+        );
+        let settled_epoch = waiter.kernel.state().process_capacity_epoch();
+        reaper.reap_failed_hosted_service_start(&failed_host);
+        assert_eq!(
+            waiter.kernel.state().process_capacity_epoch(),
+            settled_epoch,
+            "reaping the same failed host again cannot release or wake twice"
+        );
+    }
+
+    #[test]
     fn joined_registration_rejects_third_generation_without_mirror_drift() {
         let atom_table = AtomTable::default();
         let (first, _) = trivial_module(&atom_table, "joined_register_limit", 1);
@@ -6214,8 +6737,8 @@ mod tests {
 
         // Every reader still answers rather than re-raising the panic.
         let missing = sched.atom_table().intern("nope").expect("atom capacity");
-        assert!(sched.registered_module(&missing).is_none());
-        let _dispatch = sched.module_table();
+        let dispatch = sched.module_table();
+        assert!(!dispatch.contains_key(&missing));
         let _path = sched.code_path();
         let _server = sched.code_server();
     }
@@ -6798,6 +7321,9 @@ mod tests {
         loop {
             match sched.run_one() {
                 RunResult::Drained => break,
+                RunResult::ProcessCapacityWait(wait) => {
+                    panic!("unexpected process-capacity wait: {wait:?}")
+                }
                 RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),

@@ -10,27 +10,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn lower_fixture(scheduler: &Scheduler, name: &str) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .unwrap_or_else(|error| panic!("parse {name}: {error}"));
-    lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .unwrap_or_else(|error| panic!("lower {name}: {error}"))
+    lower(&repr, &dreamvm::build_bif_table())
+        .unwrap_or_else(|error| panic!("lower {name}: {error}"))
 }
 
 fn int_value(term: &Term) -> i64 {

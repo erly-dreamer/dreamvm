@@ -39,24 +39,17 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, BsMatchCommand, DreamModule, Instruction, Operand, Register, lower};
+use dreamvm_ir::{BsMatchCommand, DreamModule, Instruction, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, execute_jit, run_or_interpret};
 use dreamvm_loader::parse_beam;
 #[cfg(all(feature = "unsafe-arena", feature = "test-observability"))]
 use dreamvm_term::BinaryMatchContext;
 use dreamvm_term::{AtomIndex, Pid, Term};
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
 fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch")).expect("parse_beam");
-    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+    lower(&repr, bif).expect("lower")
 }
 
 /// Run `func(args)` through both `call_function` (interpreter) and

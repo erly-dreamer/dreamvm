@@ -31,24 +31,16 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
-    lower,
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
 fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let repr = parse_beam(bytes).expect("parse arith.beam");
-    let module = lower(&repr, &TableLowerer(atom_table), bif_table).expect("lower arith");
+    let module = lower(&repr, bif_table).expect("lower arith");
     for instr in &module.instructions {
         if let Instruction::GcBif2 { bif, .. } = instr {
             return *bif;

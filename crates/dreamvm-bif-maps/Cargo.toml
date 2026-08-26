@@ -6,6 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Native Erlang map and map-iterator BIFs for DREAM"
 
+[features]
+default = []
+term-heap-kernel-migration = [
+    "dreamvm-bif-lists/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+
 [dependencies]
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
@@ -19,7 +27,7 @@ num-traits = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

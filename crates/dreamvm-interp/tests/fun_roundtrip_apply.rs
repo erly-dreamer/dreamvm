@@ -22,24 +22,13 @@
 use std::process::Command;
 
 use dreamvm::Vm;
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_ir::lower;
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
 use dreamvm_test_toolchain::OtpInstallation;
 
 const FIXTURE: &str = "fun_roundtrip_apply_test";
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("patched fixture atom table must have capacity")
-    }
-}
 
 fn run(function: &str) -> Term {
     let mut harness = Harness::new();
@@ -154,13 +143,8 @@ fn duplicate_funt_rows_match_otp_across_local_and_wire_execution() {
     assert_eq!(representation.lambdas[4].arity, 1);
     assert_eq!(representation.lambdas[4].num_free, 1);
     assert_eq!(representation.lambdas[4].old_uniq, 0x1234_5678);
-    let atom_table = AtomTable::default();
-    let lowered = lower(
-        &representation,
-        &TableLowerer(&atom_table),
-        &BifTable::new(),
-    )
-    .expect("the patched complete FunT table must lower");
+    let lowered = lower(&representation, &BifTable::new())
+        .expect("the patched complete FunT table must lower");
     let unused = lowered
         .resolve_wire_lambda(91, 0, representation.md5)
         .expect("the unreferenced source row must remain wire-resolvable");

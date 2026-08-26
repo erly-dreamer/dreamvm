@@ -658,6 +658,17 @@ impl SslHoBifTable {
         self.by_mfa.get(&key).copied()
     }
 
+    /// Iterate the exact higher-order MFA surface admitted by this table.
+    ///
+    /// The order follows the table's private hash index and is unspecified.
+    /// Consumers assigning persistent positions must sort canonical identities.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_mfa
+            .keys()
+            .map(|(module, function, arity)| (module.as_str(), function.as_str(), *arity))
+    }
+
     /// Dispatch `ssl:filter_cipher_suites/2`.
     ///
     /// `process` provides `apply_fun` for calling user-supplied filter

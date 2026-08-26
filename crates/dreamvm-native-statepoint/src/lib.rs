@@ -3572,28 +3572,20 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
-        AtomLowerer, BsMatchProofGap, DreamModule, FrameTransfer, Instruction,
-        InternalSiteProofGap, Operand, lower,
+        BsMatchProofGap, DreamModule, FrameTransfer, Instruction, InternalSiteProofGap, Operand,
+        lower,
     };
     use dreamvm_loader::parse_beam;
     use dreamvm_term::AtomIndex;
 
     use super::*;
 
-    struct TableLowerer<'a>(&'a AtomTable);
-
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0.intern(atom.as_str()).expect("intern fixture atom")
-        }
-    }
-
     fn fixture_module(name: &str) -> DreamModule {
         let atoms = AtomTable::default();
         let bifs = BifTable::new();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse committed fixture BEAM");
-        lower(&repr, &TableLowerer(&atoms), &bifs).expect("lower committed fixture")
+        lower(&repr, &bifs).expect("lower committed fixture")
     }
 
     fn fixture_execution(

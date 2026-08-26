@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -120,13 +120,6 @@ collect(N, Acc) ->
     end.
 ";
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid atom")
 }
@@ -145,8 +138,7 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = std::fs::read(dir.join("erl_tracer_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
     sched
 }

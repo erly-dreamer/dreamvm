@@ -95,6 +95,15 @@ anchor. It deliberately does not contain a second `Process`. Each
 `ResidentBody` owns the Task beside the one `Process`; mailbox, heap, links,
 monitors, signals, flags, and lifecycle status live only in that Process.
 
+Under `term-heap-kernel-migration`, `ProcessAdmission` carries the `Process`
+and its `ProcessHeap` together until resident publication. Once resident, the
+heap remains a disjoint field of the same fixed-home body. An active or parked
+BEAM scope splits the Task, Process, resident Store roots, and one exact
+`ProcessTermScope` without moving the heap into `Environment`, `ProcessState`,
+the resident table, or a second root owner. This is the selected destination
+authority for direct builds and imported term cohorts. It does not by itself
+claim that every scheduler publisher or process holder has converted.
+
 ADR 0043 selects this ownership contract. Typed pending-BEAM-spawn admission
 publishes a `Created` resident with its detached intent already installed, and
 the scheduler consumes that intent to install a Task before making the child
@@ -769,11 +778,11 @@ sole `CodeServer`. No-store construction still creates an interpreter-only
 code server. The grant is move-only and creates no second service handle,
 semantic VM identity, lookup path, or equality surface.
 
-The current C1 proof precursor adds one `TermDomainState` to this same
+The selected migration composition adds one `TermDomainState` to this same
 `Environment`. It owns open, closing, and terminal state, nonwrapping
 generation coordination, and terminal-state coordination. Every scheduler
-holds one non-cloneable term-domain lease. The selected 5b contract retains
-the state and leases without a publication guard or guard accounting; the
+holds one non-cloneable term-domain lease. The selected contract retains the
+state and leases without a publication guard or guard accounting; the
 historical Slice-4 guard is deleted.
 `TermDomainState` never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
@@ -1262,7 +1271,8 @@ arranging exact Store membership.
 term for Rust callers. Process-local outcomes carry the VM-domain pid rather
 than a projected wire identity, so a retained result remains valid across
 distribution activation. That return value is an additive host surface; pure
-BEAM code does not observe it.
+BEAM code does not observe it. The selected heap migration has not yet
+replaced this raw host-result term surface.
 
 An MFA spawn whose target is native still enters through the interpreter. The
 scheduler gives the child a one-frame `CallExt` + `Return` trampoline instead
@@ -1412,15 +1422,26 @@ every signal it reaches and stops at the one that starts the exit;
 `erts_proc_sig_handle_exit` then drains the remainder, answering a queued
 monitor or link with `noproc` and acknowledging a queued unlink.
 
-Ready results carry an explicit ownership disposition. The default path deep
-copies the complete value into the resuming process, which remains mandatory
-for cross-process replies such as `process_info` and `io:get_line`. A native
-completion builder that runs under the scheduler-installed resuming arena may
-certify the complete result as already young-resident; only that certified path
-installs the value directly in X0. Normal completion and the exit-interrupt poll
-carry the same disposition. In both cases X0 becomes a GC root before the
-process can run or collect, and the physical young occupancy remains subject to
-the ordinary collection and `max_heap_size` checks.
+Under `term-heap-kernel-migration`, a ready native completion contains only a
+move-only `ResumeRecipe`. The scheduler removes the pending future, binds the
+recipe to one parked-resident `ResumeContext`, and records exactly one
+`Unattempted`, `Failed`, `Returned`, or `Raised` terminal. A return prepares a
+`PreparedTermBuildPlan` against the resident's complete mutable
+`RootInventory`, builds through its exact `ProcessTermScope`, and publishes the
+one unpublished output through the interpreter's X0 partition. A raise imports
+one-backing `OwnedException` roles through the same heap and inventory before
+installing `ResidentException`. Recipe code receives no Process, heap, root
+slice, register, atom-table, or resident Store handle.
+
+The terminal latch remains authoritative if a recipe reports an error or
+unwinds after a destination attempt. A consumed recipe that committed neither
+result nor exception becomes an owner-minted `system_limit` exception. If atom
+resolution is unavailable, the scheduler installs its allocation-free
+`error:nil` emergency exception instead, so a live parked process never resumes
+without a result. The saved parked-ready and direct-close interruption arms use
+this recipe terminal. Other ready-interrupt variants, the remaining native
+producers, and every root-bearing publisher remain open; the legacy/default
+completion disposition is not a selected migration adapter.
 
 Trap futures are manually polled with a noop waker. Constructors must observe
 completion through repeated direct polls without relying on a runtime wake or
@@ -1607,6 +1628,18 @@ must be detached or included in the producer's GC root set until ownership is
 transferred. The `dist_send_gc_rootset` and `inbox_signal_gc_rootset` tests
 exist because violating this rule is a use-after-free, not merely bad output.
 
+The selected migration boundary makes that rule typed. Cross-owner message
+and signal inputs arrive as `DetachedTerm`, `OwnedTerm`, or one exact owned
+cohort. Destination preparation uses the complete root inventory before an
+infallible publication tail. A resident inbox entry then owns one
+`ExecutionWord` payload and, when sequence tracing is live, one
+`ExecutionWord` label. Signal preparation preserves the complete scalar kind
+and flags beside a zero-root scalar form or one exact one-root or two-root
+cohort. A two-root cohort keeps the reason or payload before its trace label.
+Its publication recipe reserves the boxed signal, queue slot, and counters
+before installation. These types are prerequisites, not a claim that every
+scheduler ingress and signal publisher has switched to the selected path.
+
 ## Garbage collection and limits
 
 GC runs at a scheduler boundary through one `RootInventory` schema with the
@@ -1634,63 +1667,44 @@ borrows of both registries until the typed scope consumes it, while ProcessState
 and the exact leased body remain disjoint mutable borrows. A native
 owner therefore cannot appear between the absence check and root traversal.
 
-The arena collector decides from physical young occupancy before splitting
-those owners or enumerating roots. A non-collecting slot therefore performs no
-root scan or native-owner registry proof. After the physical gate, an immutable
+The heap policy decides from physical young occupancy before splitting those
+owners or enumerating roots. A non-collecting slot therefore performs no root
+scan or native-owner registry proof. After the physical gate, an immutable
 `RootCountPlan` counts every exact typed segment, including dynamic provider
-declarations, before one mutable enumeration. The safe compatibility collector
-uses the same nonmutating plan to predict its snapshot occupancy. A GC trace
-event can deliver a message between prediction and collection, so the safe path
-refreshes the plan after trace delivery. Collection verifies category counts
-against that plan in every build and fails closed before moving if a provider's
-declared count disagrees. Immediate X and Y words are excluded by the shared
-admission rule in the arena build, while their full examined extents remain
-diagnostic metadata.
+declarations, before one mutable enumeration. A GC trace event can add a root
+between prediction and collection, so the scheduler refreshes the plan after
+trace delivery. Every build verifies the category counts against the single
+enumeration and fails closed before moving or installing if a provider's
+declaration disagrees.
 
-Slice 5a routes that one mutable enumeration through a generic category seal.
-It reserves one flat allocation, places mutable roots into category-major
-ranges, and exposes the allocation only after exact counts, complete filling,
-and every typed zero disposition agree with the plan. Interleaved process
-dictionary key and value providers are normalized without a second traversal.
+Under `term-heap-kernel-migration`, the selected `RootInventory` word is
+`ExecutionWord`. Interpreter and Process owners expose opaque per-role counts
+and higher-ranked mutable visitors rather than fields or root vectors. The
+inventory reserves one category-major allocation, fills it once, and exposes
+it only after exact counts, complete filling, and every typed-zero disposition
+agree. Its lifecycle schemas cover running, `hibernate/0`, `hibernate/3`, and
+taskless owners. They include the exact live X and Y extents, dictionary,
+caught trace, resident exception, yielding slab, pending apply, resident inbox
+payload and label slots, active sequence-trace label, and selected rare process
+holders. Immediate words remain examined metadata but do not enter the moving
+root set.
 
-The second packet adds a migration-only owner-bound instantiation. Only the
-scheduler's exclusive process, task, and heap split can enter the HRTB scan
-mint. The resulting invariant `CompatibilityRootScanGrant` is move-only,
-`!Send`, and `!Sync`. `RegionRootAdmission` simultaneously holds the exclusive
-borrow of the exact RegionSet owner and shallow-validates every
-`ExecutionWord` against its term domain, owner generation, unchanged lexical
-scope epoch, and exact starting locus. The one-shot
-`VerifiedRootInventoryV1` retains both authorities and the typed zero bundle
-through its final slot visit. It cannot escape, trace interiors, or grant
-quiescence.
+The same complete inventory is retained through the selected destination
+transactions. `ProcessTermScope` consumes it for direct
+`PreparedTermBuildPlan` output, one-backing owned cohorts, Fragment imports,
+and resident exception installation. Typed-zero owners remain live beside the
+installer until commit or rollback. No selected caller can replace this with a
+raw Term root list, an aggregate mailbox root list, or a second RegionSet scan.
+The default collector transition, dynamic native statepoints, remaining
+root-bearing publishers, and final all-holder closure are still open.
 
-Native statepoints reserve three explicit internal subkinds:
-`ActiveStatepoint`, `SuspendedActivation`, and
-`ParkedParentContinuation`. The first two consume the current owner-minted
-zero proof. The parked-parent arm consumes a separate interpreter-minted proof
-that the current `NativeRecursionContinuation` contains no process-heap term
-words even though it retains module and site `Arc`s and a `Vec<usize>`
-continuation stack. The separate transient `UnwoundFrame` path owns rooted
-`Vec<Term>` Y frames and is not covered by that zero proof. The dynamic arm is
-unconstructible in production and is rejected explicitly. A future dynamic
-parked parent may expose only an exact compact process-owned `ExecutionWord`
-spill, never a Rust stack, future, TLS, raw native frame, or opaque scanner.
-
-The current `Term`-specific `LegacyRootsetAdapter` still consumes the verified
-seal and keeps production holder behavior unchanged. The retained zero bundle
-stays beside the mutable slots through collection; native-owner absence is
-therefore a live borrow, not an earlier Boolean observation. Slice 5b owns the
-atomic holder and heap replacement.
-
-The inbox maintains an exact O(1) count of on-heap message and sequence-token
-slots in the same packed word as its message count. Arena collections reserve
-that mailbox portion once, so a large default on-heap mailbox does not
-repeatedly grow the root vector and no extra word taxes every process. Off-heap
-messages do not inflate the reservation because their fragment terms are not
-process-heap roots. The seal fills messages from the front of that aggregate
-range and labels from the back, then reverses only the label subrange. This
-preserves each category's provider order without a second inbox scan or
-separate message and label pre-counts.
+The selected inbox maintains O(1) counts for resident message payloads and
+live sequence-trace labels. Its single process-owned visitor yields those
+`ExecutionWord` slots in provider order and also visits admitted resident
+signal roots. Detached staged inputs and owned cohorts are not process-heap
+roots until the destination transaction installs them. They therefore do not
+create a parallel off-heap mailbox arm or inflate the resident root count
+before publication.
 
 With `test-observability`, stopped-scheduler root snapshots also expose seal
 enumerations, placed slots, retained zero categories, and inbox front and back
@@ -1885,8 +1899,9 @@ dictionary, caught stacktrace, mailbox, active sequence-trace labels,
 exception and continuation state, and deferred process state that is present
 for a given collection. `ProcessStateRootAuthorities::outbound_distribution`
 owns detached copies and contributes zero process-heap roots. The category is
-a measured remainder of the completed rootset rather than a separately
-inferred inventory.
+a measured remainder of the selected lifecycle's verified inventory rather
+than a separately inferred total. It does not certify that root-bearing
+publishers outside the selected schema have completed their cutover.
 
 This observation domain intentionally reports only ordinary running-process
 collections. Taskless system-task collection and hibernate compaction select

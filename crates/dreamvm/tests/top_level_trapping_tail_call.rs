@@ -52,7 +52,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
@@ -82,14 +82,6 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
         .status()
         .expect("spawn erlc");
     assert!(status.success(), "erlc compilation of {name}.erl failed");
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
@@ -177,12 +169,7 @@ fn inner() {
 
     let bytes = std::fs::read(dir.join("trap_tail_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

@@ -2058,25 +2058,13 @@ fn materialize_static_application_artifacts(
                     ))
                 })?;
                 let module_name = repr.name.as_str().to_owned();
-                let atoms = dreamvm_atom_table::AtomTable::default();
-                for atom in &repr.atoms {
-                    atoms.intern(atom.as_str()).map_err(|error| {
-                        BuildError::AotArtifact(format!(
-                            "cannot admit atom {:?} from {} in {}: {error}",
-                            atom.as_str(),
-                            entry_path.display(),
-                            archive_path.display()
-                        ))
-                    })?;
-                }
-                let module = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table)
-                    .map_err(|error| {
-                        BuildError::AotArtifact(format!(
-                            "cannot lower {} from {}: {error}",
-                            module_name,
-                            archive_path.display()
-                        ))
-                    })?;
+                let module = dreamvm_ir::lower(&repr, &bif_table).map_err(|error| {
+                    BuildError::AotArtifact(format!(
+                        "cannot lower {} from {}: {error}",
+                        module_name,
+                        archive_path.display()
+                    ))
+                })?;
                 let key = dreamvm_jit_cranelift::static_artifact_key(
                     module.metadata.source_identity,
                     runtime.clone(),
@@ -5260,12 +5248,8 @@ mod tests {
         }
         let repr =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(case.fixture)).unwrap();
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        for atom in &repr.atoms {
-            atoms.intern(atom.as_str()).unwrap();
-        }
         let bif_table = crate::build_bif_table();
-        let lowered = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table).unwrap();
+        let lowered = dreamvm_ir::lower(&repr, &bif_table).unwrap();
         let invocation_arity =
             u32::try_from(case.args.len()).expect("static execution case arity fits u32");
         let retained_candidates = lowered
@@ -6252,16 +6236,7 @@ mod tests {
             old_repr.source_identity, current_repr.source_identity,
             "committed generations must carry distinct exact source identities"
         );
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        for atom in &old_repr.atoms {
-            atoms.intern(atom.as_str()).unwrap();
-        }
-        let lowered = dreamvm_ir::lower(
-            &old_repr,
-            &crate::IrAtomLowerer(&atoms),
-            &crate::build_bif_table(),
-        )
-        .unwrap();
+        let lowered = dreamvm_ir::lower(&old_repr, &crate::build_bif_table()).unwrap();
         let retained = lowered
             .functions
             .iter()

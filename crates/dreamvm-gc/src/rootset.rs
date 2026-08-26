@@ -36,7 +36,10 @@
 //! therefore a collectable root while the token is active or owned by an inbox
 //! entry.
 
-use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::ExecutionWord as RootWord;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term as RootWord;
 
 /// The complete set of in-place-rewritable term-slot roots for one collection.
 ///
@@ -49,11 +52,11 @@ use dreamvm_term::Term;
 /// The snapshot collector reads these slots; the arena collector rewrites each
 /// tagged pointer in place after relocating its cell.
 pub struct Rootset<'a> {
-    // `Option<&mut Term>` has the same pointer-sized representation as
-    // `&mut Term`. The complete-slot constructor lets the scheduler's typed
+    // `Option<&mut RootWord>` has the same pointer-sized representation as
+    // `&mut RootWord`. The complete-slot constructor lets the scheduler's typed
     // category seal place one mutable enumeration directly into its final
-    // allocation before handing this legacy collector view over.
-    slots: Vec<Option<&'a mut Term>>,
+    // allocation before handing the view to the selected collector.
+    slots: Vec<Option<&'a mut RootWord>>,
 }
 
 impl<'a> Rootset<'a> {
@@ -71,19 +74,19 @@ impl<'a> Rootset<'a> {
     /// filled, so a count mismatch cannot reach the collector as a shortened
     /// root set. The allocation is retained without copying the slot list.
     #[doc(hidden)]
-    pub fn from_complete_slots(slots: Vec<Option<&'a mut Term>>) -> Option<Self> {
+    pub fn from_complete_slots(slots: Vec<Option<&'a mut RootWord>>) -> Option<Self> {
         slots.iter().all(Option::is_some).then_some(Self { slots })
     }
 
     /// Append a single root slot.
-    pub fn push(&mut self, slot: &'a mut Term) {
+    pub fn push(&mut self, slot: &'a mut RootWord) {
         self.slots.push(Some(slot));
     }
 
     /// Append every slot yielded by an iterator of `&mut Term`.
     pub fn extend<I>(&mut self, slots: I)
     where
-        I: IntoIterator<Item = &'a mut Term>,
+        I: IntoIterator<Item = &'a mut RootWord>,
     {
         self.slots.extend(slots.into_iter().map(Some));
     }
@@ -96,9 +99,10 @@ impl<'a> Rootset<'a> {
     /// slots without weakening root completeness. Boxed terms remain roots
     /// because their stable outer allocation can contain process-heap terms.
     /// Returns the number of slots appended.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn extend_heap_bearing<I>(&mut self, slots: I) -> usize
     where
-        I: IntoIterator<Item = &'a mut Term>,
+        I: IntoIterator<Item = &'a mut RootWord>,
     {
         slots
             .into_iter()
@@ -131,7 +135,7 @@ impl<'a> Rootset<'a> {
     /// Panics if the rootset's internal complete-slot invariant is violated.
     /// Public constructors either append a present slot or reject an incomplete
     /// sealed allocation.
-    pub fn iter(&self) -> impl Iterator<Item = &Term> {
+    pub fn iter(&self) -> impl Iterator<Item = &RootWord> {
         self.slots.iter().map(|slot| {
             &**slot
                 .as_ref()
@@ -151,7 +155,7 @@ impl<'a> Rootset<'a> {
     /// Panics if the rootset's internal complete-slot invariant is violated.
     /// Public constructors either append a present slot or reject an incomplete
     /// sealed allocation.
-    pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut &'a mut Term> {
+    pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut &'a mut RootWord> {
         self.slots.iter_mut().map(|slot| {
             slot.as_mut()
                 .expect("a collector rootset contains only complete slots")
@@ -159,10 +163,10 @@ impl<'a> Rootset<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
-    use dreamvm_term::ReprView;
+    use dreamvm_term::{ReprView, Term};
 
     #[test]
     fn heap_bearing_extension_omits_only_immediate_words() {

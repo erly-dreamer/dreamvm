@@ -11,7 +11,7 @@
 //! until VM teardown.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_term::Ref;
 use erly_symbols::Atom;
@@ -23,6 +23,64 @@ pub type Prepared = (Atom, Vec<u8>);
 #[derive(Debug, Default)]
 pub struct PreparedCodeRegistry {
     entries: Mutex<HashMap<Ref, Prepared>>,
+}
+
+/// Exclusive ownership of one validated `finish_loading/1` input batch.
+///
+/// A claim removes each distinct handle from the registry while the scheduler
+/// runs the serialized code-load transaction. Dropping an uncommitted claim
+/// restores every handle. Committing it invalidates the handles after the
+/// exact batch has either published or entered OTP's pending-on-load state.
+/// Repeated handles retain repeated prepared inputs while owning the one
+/// underlying registry entry exactly once.
+pub struct PreparedCodeBatchClaim {
+    registry: Arc<PreparedCodeRegistry>,
+    owned: Vec<(Ref, Prepared)>,
+    prepared: Vec<Prepared>,
+    committed: bool,
+}
+
+impl std::fmt::Debug for PreparedCodeBatchClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedCodeBatchClaim")
+            .field("prepared", &self.prepared.len())
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedCodeBatchClaim {
+    /// Borrow the complete input list in caller order.
+    pub fn prepared(&self) -> &[Prepared] {
+        &self.prepared
+    }
+
+    /// Consume the prepared handles after the exact batch reaches a durable
+    /// success or pending-on-load terminal.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PreparedCodeBatchClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .expect("prepared-code registry is not poisoned");
+        for (handle, prepared) in self.owned.drain(..) {
+            let replaced = entries.insert(handle, prepared);
+            assert!(
+                replaced.is_none(),
+                "an exclusively claimed prepared handle cannot be replaced"
+            );
+        }
+    }
 }
 
 impl PreparedCodeRegistry {
@@ -71,11 +129,13 @@ impl PreparedCodeRegistry {
             .remove(handle)
     }
 
-    /// Consume a complete handle batch atomically.
+    /// Claim a complete handle batch atomically.
     ///
-    /// Missing or duplicate handles leave the registry unchanged. This lets
-    /// `finish_loading/1` validate its full opaque-handle list before handing
-    /// the owned byte images to an off-thread code service.
+    /// Missing handles or a handle already owned by another transaction leave
+    /// the registry unchanged. Repeated handles are valid input and yield
+    /// repeated prepared images, allowing `finish_loading/1` to report OTP's
+    /// `{duplicated, Modules}` result. The claim restores all distinct handles
+    /// unless its exact transaction commits.
     ///
     /// # Panics
     ///
@@ -84,28 +144,42 @@ impl PreparedCodeRegistry {
     /// violation, not a reachable input error) if a handle already confirmed
     /// present via `contains_key` disappears before the subsequent `remove`
     /// -- impossible under the single `entries` lock held for the whole call.
-    pub fn take_many(&self, handles: &[Ref]) -> Option<Vec<Prepared>> {
+    pub fn claim_many(self: &Arc<Self>, handles: &[Ref]) -> Option<PreparedCodeBatchClaim> {
         let mut entries = self
             .entries
             .lock()
             .expect("prepared-code registry is not poisoned");
-        let has_duplicates = handles
-            .iter()
-            .enumerate()
-            .any(|(index, handle)| handles[..index].contains(handle));
-        if has_duplicates || handles.iter().any(|handle| !entries.contains_key(handle)) {
+        if handles.iter().any(|handle| !entries.contains_key(handle)) {
             return None;
         }
-        Some(
-            handles
-                .iter()
-                .map(|handle| {
-                    entries
-                        .remove(handle)
-                        .expect("validated prepared handle disappeared while locked")
-                })
-                .collect(),
-        )
+        let prepared = handles
+            .iter()
+            .map(|handle| {
+                entries
+                    .get(handle)
+                    .expect("validated prepared handle disappeared while locked")
+                    .clone()
+            })
+            .collect();
+        let mut owned = Vec::new();
+        for handle in handles {
+            if owned.iter().any(|(owned_handle, _)| owned_handle == handle) {
+                continue;
+            }
+            owned.push((
+                handle.clone(),
+                entries
+                    .remove(handle)
+                    .expect("validated prepared handle disappeared while locked"),
+            ));
+        }
+        drop(entries);
+        Some(PreparedCodeBatchClaim {
+            registry: Arc::clone(self),
+            owned,
+            prepared,
+            committed: false,
+        })
     }
 
     /// Number of prepared images retained by this VM.
@@ -175,24 +249,30 @@ mod tests {
     }
 
     #[test]
-    fn take_many_is_atomic_for_missing_and_duplicate_handles() {
-        let registry = PreparedCodeRegistry::new();
+    fn claim_many_is_atomic_and_repeats_inputs_without_splitting_ownership() {
+        let registry = Arc::new(PreparedCodeRegistry::new());
         let first = handle(11);
         let second = handle(12);
         registry.stash(first.clone(), atom("first"), vec![1]);
         registry.stash(second.clone(), atom("second"), vec![2]);
 
-        assert!(
-            registry
-                .take_many(&[first.clone(), first.clone()])
-                .is_none()
-        );
-        assert!(registry.take_many(&[first.clone(), handle(13)]).is_none());
+        assert!(registry.claim_many(&[first.clone(), handle(13)]).is_none());
         assert_eq!(registry.len(), 2);
 
-        let batch = registry.take_many(&[first, second]).expect("valid batch");
-        assert_eq!(batch[0].0.as_str(), "first");
-        assert_eq!(batch[1].0.as_str(), "second");
+        let repeated = registry
+            .claim_many(&[first.clone(), first.clone()])
+            .expect("repeated live handles are valid input");
+        assert_eq!(repeated.prepared().len(), 2);
+        assert_eq!(repeated.prepared()[0].0.as_str(), "first");
+        assert_eq!(repeated.prepared()[1].0.as_str(), "first");
+        assert_eq!(registry.len(), 1);
+        drop(repeated);
+        assert_eq!(registry.len(), 2);
+
+        let batch = registry.claim_many(&[first, second]).expect("valid batch");
+        assert_eq!(batch.prepared()[0].0.as_str(), "first");
+        assert_eq!(batch.prepared()[1].0.as_str(), "second");
+        batch.commit();
         assert!(registry.is_empty());
     }
 

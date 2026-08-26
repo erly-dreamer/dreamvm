@@ -42,13 +42,19 @@
 //! stays `kill`; the trap-exit bypass and the kill-to-killed rewrite are both
 //! guarded by `op == EXIT`. See `deliver_exit_signal` for the full table.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::signal_queue::ResidentSignalRoot;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
-use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
+use dreamvm_term::{AtomIndex, Ref};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{Pid, ReprView, Term};
 
-use crate::process::{
-    ExitStatusReason, MsgToken, OutgoingMonitorTarget, Process, ProcessStatus, SeqTraceToken,
-};
+use crate::process::{ExitStatusReason, OutgoingMonitorTarget, Process};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::process::{MsgToken, ProcessStatus, SeqTraceToken};
 
 // ---------------------------------------------------------------------------
 // ExitReason
@@ -56,10 +62,12 @@ use crate::process::{
 
 /// The reason a process exited or is being signalled to exit.
 ///
-/// Wraps a `Term` but adds the sentinel cases needed for BEAM signal routing.
-/// The `Kill` variant bypasses `trap_exit` and converts to `killed` in the
-/// receiving process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Adds sentinel cases to the arbitrary abnormal reason needed for BEAM signal
+/// routing. The legacy build owns a `Term`; the migration build retains one
+/// opaque resident signal root. The `Kill` variant bypasses `trap_exit` and
+/// converts to `killed` in the receiving process.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum ExitReason {
     /// Normal exit (`reason = normal`).
     ///
@@ -71,7 +79,10 @@ pub enum ExitReason {
     /// Abnormal exit with an arbitrary reason term.
     ///
     /// Propagates to linked processes; bypassed by `trap_exit`.
-    Abnormal(Term),
+    Abnormal(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] ResidentSignalRoot,
+    ),
 
     /// The `kill` signal.
     ///
@@ -89,12 +100,16 @@ pub enum ExitReason {
 
 impl ExitReason {
     /// Compile-time ownership contract for an exit reason retained in a
-    /// process inbox. The enclosing signal boundary detaches `Abnormal`.
+    /// process inbox. Legacy ingress detaches `Abnormal`; migration ingress
+    /// installs it in the receiver heap before publication.
     pub(crate) fn assert_gc_field_contract(&self) {
         match self {
             Self::Normal | Self::Kill => {}
             Self::Abnormal(reason) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentSignalRoot = reason;
             }
         }
     }
@@ -128,6 +143,7 @@ impl ExitReason {
     /// stays a trappable abnormal `kill`) is applied at the drain call site,
     /// gated on `link_exit` -- not here -- exactly as [`Self::term_clone`]
     /// documents.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn from_exit_term(reason: Term) -> Self {
         match reason.view() {
             ReprView::Atom(idx) => match idx.atom().as_str() {
@@ -154,6 +170,7 @@ impl ExitReason {
     /// own doc says DREAM is meant to report this bound to the runtime
     /// caller as `system_limit` rather than abort; this call site does not
     /// yet do that (see the inline comment at the `intern` calls).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_term(self, atom_table: &AtomTable) -> Term {
         match self {
             ExitReason::Normal => {
@@ -184,6 +201,7 @@ impl ExitReason {
     /// Panics under the same atom-table-exhaustion condition documented on
     /// [`Self::into_term`] (see that method's `# Panics` for the full
     /// explanation, which applies here unchanged).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn term_clone(&self, atom_table: &AtomTable) -> Term {
         match self {
             ExitReason::Normal => {
@@ -239,6 +257,7 @@ impl MonitorRef {
 ///
 /// OTP builds the EXIT message as
 /// `s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
     let exit_atom_idx = atom_table.intern("EXIT").expect("atom table cap exceeded");
     Term::tuple(vec![
@@ -267,6 +286,7 @@ fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
 ///   `priority_links` and has to be read (and removed) there alongside the
 ///   link itself. OTP reads the same two in the alias-exit and link-exit
 ///   branches of `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Default, Clone)]
 pub struct ExitEnvelope {
     /// Seq-trace token to attach to the converted message, if any.
@@ -288,6 +308,7 @@ pub struct ExitEnvelope {
 /// [`SignalDispatch::classify_exit_signal`]; only the placement differs. A
 /// priority [`ExitEnvelope`] changes the placement to the priority prefix on
 /// either path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub enum ExitDelivery {
     /// The target is now terminating: its status has been set to `Exiting` and
     /// any pending trap future dropped. No mailbox message.
@@ -431,6 +452,7 @@ impl SignalDispatch {
     /// OTP: the `demonitor/1,2` BIF, which removes the monitor from both
     /// sides' tables. With `flush`, scans the mailbox for any already-queued
     /// monitor message and removes it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn demonitor(observer: &mut Process, target: &mut Process, mref: &MonitorRef, flush: bool) {
         let monitor_ref = &mref.0;
         // Remove from observer's out-table.
@@ -475,6 +497,7 @@ impl SignalDispatch {
     ///
     /// This has the same mailbox and signal flush behavior as [`Self::demonitor`]
     /// and exposes no registry or resident storage authority.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn demonitor_observer(observer: &mut Process, mref: &MonitorRef, flush: bool) {
         let monitor_ref = &mref.0;
         let rare = observer.rare_mut();
@@ -489,6 +512,7 @@ impl SignalDispatch {
 
     /// Remove pending DOWN message and signal forms without changing monitor
     /// relationship ownership.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn flush_down(observer: &mut Process, monitor_ref: &Ref) {
         flush_down_message(observer, monitor_ref);
         observer.inbox.flush_down_signal(monitor_ref);
@@ -509,6 +533,7 @@ impl SignalDispatch {
     ///
     /// The caller transfers an owned term. Routing paths that cross process-heap
     /// or scheduler ownership must detach it before calling the resident helper.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send(target: &mut Process, msg: Term) {
         target.push_with_token(msg, None);
     }
@@ -553,6 +578,7 @@ impl SignalDispatch {
     ///
     /// Returns `true` if the process is now dying (status set to `Exiting`);
     /// `false` if the signal was absorbed (normal/silenced or mailbox delivery).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_exit_signal(
         target: &mut Process,
         from_pid: &Pid,
@@ -582,6 +608,7 @@ impl SignalDispatch {
     /// OTP op 13 wire shape: `{13, FromPid, ToPid, TraceToken, Reason}`
     /// (5-tuple); `token = tuple[4]`, `reason = tuple[5]` (op 13 =
     /// `DOP_EXIT_TT`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_exit_signal_with_token(
         target: &mut Process,
         from_pid: &Pid,
@@ -655,6 +682,7 @@ impl SignalDispatch {
     /// under the same atom-table-exhaustion condition documented on
     /// [`ExitReason::into_term`] (see that method's `# Panics` for the full
     /// explanation, which applies here unchanged).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn classify_exit_signal(
         target: &mut Process,
         from_pid: &Pid,
@@ -817,6 +845,7 @@ impl SignalDispatch {
     ///
     /// DREAM: we run `ProcessHeap::hibernate` (which is the full-GC +
     /// shrink path) and set status to `Hibernated`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn hibernate(process: &mut Process, resume_args: &[Term], accounting: &GcAccounting) {
         // Pass resume_args as GC roots so the three argument terms
         // (Module, Function, Args) allocated on the heap survive the
@@ -852,6 +881,7 @@ impl SignalDispatch {
 /// Used by `demonitor(Ref, [flush])` on both the live-target and dead-target
 /// paths. OTP matches `{_, Ref, _, _, _}` because `monitor/3` may replace the
 /// ordinary `'DOWN'` first element with a custom `{tag, Tag}` value.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &Ref) {
     // Remove the first matching monitor message in arrival order. The token
     // rides the message entry, so it is excised with the message -- no parallel
@@ -863,6 +893,7 @@ pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &Ref) {
 
 /// Check OTP's `erts_internal:flush_monitor_messages/3` receive pattern:
 /// `{_, Ref, _, _, _}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn is_monitor_message_for_ref(term: &Term, target_ref: &Ref) -> bool {
     if let ReprView::Tuple(elems) = term.view()
         && elems.len() == 5
@@ -877,7 +908,7 @@ fn is_monitor_message_for_ref(term: &Term, target_ref: &Ref) -> bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::pid_gen::PidGenerator;

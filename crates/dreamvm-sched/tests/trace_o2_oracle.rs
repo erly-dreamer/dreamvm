@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
@@ -57,22 +57,13 @@ use dreamvm_trace::flags as trace_flags;
 // Harness
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// Build a scheduler with the `trace_o2_events` fixture loaded.
 fn build_sched() -> (Scheduler, DreamModule) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_o2_events");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower module");
+    let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(module.clone()));
     (sched, module)

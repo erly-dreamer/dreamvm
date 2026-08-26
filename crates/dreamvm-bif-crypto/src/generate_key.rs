@@ -146,7 +146,11 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedBinaryBytes;
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
@@ -658,6 +662,54 @@ enum RsaWorkError {
 
 type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct RsaResumeRecipe {
+    result: RsaWorkResult,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RsaResumeRecipe {
+    fn worker_dead() -> Self {
+        Self {
+            result: Err(RsaWorkError::Cancelled),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for RsaResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.result {
+            Ok(key) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let mut components = Vec::new();
+                components
+                    .try_reserve_exact(key.components.len())
+                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                for bytes in key.components {
+                    components.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
+                }
+                if components.len() != 8 {
+                    return Err(dreamvm_term::RegionSetTermBuildRejection::Capacity);
+                }
+                let public = crate::trap_resume::binary_list(builder, &components[..2])?;
+                let private = crate::trap_resume::binary_list(builder, &components)?;
+                let tuple = builder.tuple(&[public, private])?;
+                builder.select_result(tuple)
+            }),
+            Err(RsaWorkError::LowLevel) => {
+                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("error"))
+            }
+            Err(RsaWorkError::Cancelled) => {
+                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("rust_panic"))
+            }
+        }
+    }
+}
+
 fn bare_error_exception() -> Exception {
     let atom = erly_symbols::Atom::from_utf8(b"error").expect("static atom");
     Exception::error(Term::atom(atom))
@@ -668,6 +720,7 @@ fn rust_panic_exception() -> Exception {
     Exception::error(Term::atom(atom))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rsa_dead_worker() -> Result<Term, Exception> {
     Err(rust_panic_exception())
 }
@@ -795,11 +848,20 @@ fn finish_rsa_work(result: RsaWorkResult) -> Result<Term, Exception> {
 
 fn rsa_generate(params: &Term, priv_in: &Term) -> Result<NativeOutcome, Exception> {
     let request = parse_rsa_request(params, priv_in)?;
-    dreamvm_resources::native_trap::trap_blocking_with(
-        move |cancel| rsa_generate_work(request, cancel),
-        finish_rsa_work,
-        rsa_dead_worker,
-    )
+    let work = move |cancel| rsa_generate_work(request, cancel);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        dreamvm_resources::native_trap::trap_blocking_with(work, finish_rsa_work, rsa_dead_worker)
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_resources::native_trap::trap_blocking_resume_with(
+            work,
+            finish_rsa_work,
+            |result| Box::new(RsaResumeRecipe { result }),
+            || Box::new(RsaResumeRecipe::worker_dead()),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,23 +1355,29 @@ pub fn bif_compute_key_4(
 
 #[cfg(test)]
 mod scheduler_tests {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use std::task::{Context, Poll};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use std::time::{Duration, Instant};
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_resources::{async_bif, blocking_pool};
 
     use super::*;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn atom(name: &[u8]) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn test_pid() -> dreamvm_term::Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn attributed_rsa_traps_while_direct_curve_generation_stays_in_slot() {
         let accounting = std::sync::Arc::new(
             blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
@@ -1357,5 +1425,39 @@ mod scheduler_tests {
             0,
             "blocking-pool accounting must drain after completion"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_rsa_recipe_exhausts_success_failure_cancel_and_death() {
+        use dreamvm_error::ResumeContextTerminal;
+
+        let success = RsaResumeRecipe {
+            result: Ok(RsaKeyBytes {
+                components: (0_u8..8).map(|byte| vec![byte; 80]).collect(),
+            }),
+        };
+        let rows = [
+            (success, true),
+            (
+                RsaResumeRecipe {
+                    result: Err(RsaWorkError::LowLevel),
+                },
+                false,
+            ),
+            (
+                RsaResumeRecipe {
+                    result: Err(RsaWorkError::Cancelled),
+                },
+                false,
+            ),
+            (RsaResumeRecipe::worker_dead(), false),
+        ];
+        for (recipe, returns) in rows {
+            let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);
+            assert_eq!(terminal == ResumeContextTerminal::Returned, returns);
+            assert_eq!(return_count, usize::from(returns));
+            assert_eq!(raise_count, usize::from(!returns));
+        }
     }
 }

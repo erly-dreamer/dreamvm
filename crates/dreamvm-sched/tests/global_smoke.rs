@@ -82,7 +82,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -118,12 +118,6 @@ fn erlc_path() -> Option<PathBuf> {
 }
 
 /// Atom-lowering adapter for the scheduler's own atom table.
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Create a unique tmp dir tagged with `tag`.
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -197,8 +191,7 @@ fn drive(
     let bytes =
         std::fs::read(&beam_path).unwrap_or_else(|e| panic!("read {}: {e}", beam_path.display()));
     let repr = parse_beam(&bytes).expect("parse smoke beam");
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("lower smoke beam");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke beam");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -258,9 +251,8 @@ fn global_beam_loads_and_lowers_to_ir() {
 
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let lowerer = TableLowerer(&atom_table);
 
-    let result = lower(&repr, &lowerer, &bif_table);
+    let result = lower(&repr, &bif_table);
     assert!(
         result.is_ok(),
         "global.beam must lower to IR without error; got: {:?}",

@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -186,14 +186,6 @@ const REFERENCE: &[(&str, &str)] = &[
 // ---------------------------------------------------------------------------
 // Harness helpers (same shape as beam_lib_chunks_probe.rs).
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -393,12 +385,8 @@ fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
     // Load the driver module onto DREAM.
     let probe_bytes = std::fs::read(dir.join("eldap_enc_probe.beam")).expect("read driver .beam");
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse driver .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower driver module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower driver module");
     sched.register_module(Arc::new(module.clone()));
 
     let mut failures = Vec::new();
@@ -531,12 +519,8 @@ fn eldap_open_to_closed_port_matches_otp() {
     let probe_bytes =
         std::fs::read(dir.join("eldap_open_probe.beam")).expect("read open driver .beam");
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse open driver .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower open driver module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower open driver module");
     sched.register_module(Arc::new(module.clone()));
 
     let port = closed_loopback_port();
@@ -694,12 +678,8 @@ fn eldap_simple_bind_roundtrip_over_gen_tcp() {
     let probe_bytes =
         std::fs::read(dir.join("eldap_bind_probe.beam")).expect("read bind driver .beam");
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse bind driver .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower bind driver module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower bind driver module");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

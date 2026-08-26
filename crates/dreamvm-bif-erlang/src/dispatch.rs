@@ -694,7 +694,7 @@ impl BifTable {
     pub fn bind_rustler_dirty_vm(
         &mut self,
         atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
-        export_registry: std::sync::Arc<crate::ExportRegistry>,
+        export_lookup: std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>,
         identity_domain: VmIdentityDomain,
     ) {
         let Some(state) = self.rustler_dirty.as_mut() else {
@@ -705,7 +705,7 @@ impl BifTable {
         // state. Retaining the old binding would cross VM authority.
         state.vm = Some(crate::dirty_rustler_vm::bind(
             atom_table,
-            export_registry,
+            export_lookup,
             identity_domain,
         ));
     }
@@ -1054,6 +1054,25 @@ impl BifTable {
     #[inline]
     pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
         mfa_index_get(&self.by_mfa, module, function, arity)
+    }
+
+    /// Iterate the exact MFA surface admitted for ordinary native dispatch.
+    ///
+    /// This walks `by_mfa`, not the underlying registration vectors, so rows
+    /// excluded by capability policy or marked `PrivateNif` remain absent in
+    /// exactly the same way they are absent from [`Self::lookup`]. The order is
+    /// deliberately unspecified; a persistent consumer must sort canonical
+    /// identities before assigning positions.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_mfa.iter().flat_map(|(&module, functions)| {
+            functions.iter().flat_map(move |(&function, arities)| {
+                arities
+                    .keys()
+                    .copied()
+                    .map(move |arity| (module, function, arity))
+            })
+        })
     }
 
     /// Resolve a native body for the containing loaded module's NIF stub.
@@ -1659,6 +1678,54 @@ mod tests {
             descriptors.windows(2).all(|pair| pair[0] <= pair[1]),
             "BifRef assignment must not depend on linker inventory order"
         );
+    }
+
+    #[test]
+    fn native_mfa_inventory_matches_ordinary_lookup_admission() {
+        let mut table = BifTable::new();
+        table.extend_entries([
+            BifRegistration {
+                module: "inventory_parity",
+                function: "public",
+                arity: 1,
+                cost_model: dreamvm_error::BifCostModel::Constant(1),
+                func: dummy_bif,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                capability: None,
+                visibility: BifVisibility::Public,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            },
+            BifRegistration {
+                module: "inventory_parity",
+                function: "private_nif",
+                arity: 2,
+                cost_model: dreamvm_error::BifCostModel::Constant(1),
+                func: dummy_bif,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                capability: None,
+                visibility: BifVisibility::PrivateNif,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            },
+        ]);
+
+        let actual: std::collections::BTreeSet<_> = table.iter_native_mfas().collect();
+        let expected: std::collections::BTreeSet<_> = table
+            .entries
+            .iter()
+            .chain(&table.ext)
+            .filter(|entry| {
+                table
+                    .lookup(entry.module, entry.function, entry.arity)
+                    .is_some()
+            })
+            .map(|entry| (entry.module, entry.function, entry.arity))
+            .collect();
+
+        assert_eq!(actual, expected);
+        assert!(actual.contains(&("inventory_parity", "public", 1)));
+        assert!(!actual.contains(&("inventory_parity", "private_nif", 2)));
     }
 
     #[test]

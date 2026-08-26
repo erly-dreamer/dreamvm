@@ -10,7 +10,12 @@
 
 use std::sync::Arc;
 
+#[cfg(all(feature = "term-heap-kernel-migration", test))]
+use std::cell::Cell;
+
 use bytes::Bytes;
+#[cfg(feature = "term-heap-kernel-migration")]
+use triomphe::ThinArc;
 
 use crate::NativeResourceBinaryLease;
 
@@ -413,8 +418,14 @@ pub(crate) struct BinaryOwnerLeaseFailure {
 /// shell exposes no continuation or storage recovery on success.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct BinaryOwnerLease {
-    storage: BinaryStorage,
+    storage: BinaryOwnerLeaseStorage,
     retained_byte_charge: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum BinaryOwnerLeaseStorage {
+    Existing(BinaryStorage),
+    Prepared(ThinArc<(), u8>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -470,7 +481,27 @@ impl BinaryOwnerLease {
             Err(rejection) => return Err(BinaryOwnerLeaseFailure { storage, rejection }),
         };
         Ok(Self {
-            storage,
+            storage: BinaryOwnerLeaseStorage::Existing(storage),
+            retained_byte_charge,
+        })
+    }
+
+    /// Fallibly copy one consuming host buffer into a shared leased owner.
+    pub(crate) fn try_from_prepared_bytes(bytes: Vec<u8>) -> Result<Self, triomphe::AllocError> {
+        #[cfg(test)]
+        if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
+            return Err(triomphe::AllocError);
+        }
+        Self::try_from_prepared_iter(bytes.into_iter())
+    }
+
+    fn try_from_prepared_iter(
+        bytes: impl Iterator<Item = u8> + ExactSizeIterator,
+    ) -> Result<Self, triomphe::AllocError> {
+        let owner = ThinArc::try_from_header_and_iter((), bytes)?;
+        let retained_byte_charge = owner.slice.len();
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::Prepared(owner),
             retained_byte_charge,
         })
     }
@@ -478,16 +509,26 @@ impl BinaryOwnerLease {
     #[inline]
     pub(crate) fn accessible_bytes(&self) -> &[u8] {
         match &self.storage {
-            BinaryStorage::Ordinary(bytes) => bytes,
-            BinaryStorage::Retained(storage) => storage.accessible_bytes(),
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Ordinary(bytes)) => bytes,
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) => {
+                storage.accessible_bytes()
+            }
+            BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.slice,
         }
     }
 
     #[inline]
     pub(crate) fn accessible_bit_len(&self) -> Option<u64> {
         match &self.storage {
-            BinaryStorage::Ordinary(bytes) => u64::try_from(bytes.len()).ok()?.checked_mul(8),
-            BinaryStorage::Retained(storage) => storage.accessible_bit_len(),
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Ordinary(bytes)) => {
+                u64::try_from(bytes.len()).ok()?.checked_mul(8)
+            }
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) => {
+                storage.accessible_bit_len()
+            }
+            BinaryOwnerLeaseStorage::Prepared(bytes) => {
+                u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
+            }
         }
     }
 
@@ -497,7 +538,7 @@ impl BinaryOwnerLease {
     pub(crate) fn is_forced_retained(&self) -> bool {
         matches!(
             &self.storage,
-            BinaryStorage::Retained(storage)
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
                 if matches!(
                     &**storage,
                     RetainedBinaryStorage::NativeResource(_)
@@ -508,7 +549,10 @@ impl BinaryOwnerLease {
 
     #[inline]
     pub(crate) fn validate(&self) -> Result<(), BinaryOwnerLeaseRejection> {
-        let (_, _, retained_byte_charge) = Self::profile(&self.storage)?;
+        let retained_byte_charge = match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => Self::profile(storage)?.2,
+            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.slice.len(),
+        };
         if retained_byte_charge != self.retained_byte_charge {
             return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
         }
@@ -523,27 +567,57 @@ impl BinaryOwnerLease {
     #[inline]
     pub(crate) fn clone_exact(&self) -> Self {
         Self {
-            storage: self.storage.clone(),
+            storage: match &self.storage {
+                BinaryOwnerLeaseStorage::Existing(storage) => {
+                    BinaryOwnerLeaseStorage::Existing(storage.clone())
+                }
+                BinaryOwnerLeaseStorage::Prepared(bytes) => {
+                    BinaryOwnerLeaseStorage::Prepared(bytes.clone())
+                }
+            },
             retained_byte_charge: self.retained_byte_charge,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn into_fragment_source_storage(self) -> BinaryStorage {
-        self.storage
+        match self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage,
+            BinaryOwnerLeaseStorage::Prepared(_) => {
+                panic!("a prepared binary lease has no legacy BinaryStorage projection")
+            }
+        }
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn storage(&self) -> &BinaryStorage {
-        &self.storage
+        match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage,
+            BinaryOwnerLeaseStorage::Prepared(_) => {
+                panic!("a prepared binary lease has no legacy BinaryStorage projection")
+            }
+        }
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn root_identity(&self) -> usize {
-        self.storage.refc_info().id
+        match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info().id,
+            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.ptr() as usize,
+        }
     }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", test))]
+thread_local! {
+    static PREPARED_OWNER_ALLOCATION_FAULT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", test))]
+pub(crate) fn arm_prepared_owner_allocation_fault() {
+    PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.set(true));
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -552,7 +626,7 @@ const _: () = {
     assert!(std::mem::size_of::<WritableBinaryAlloc>() == 24);
     assert!(std::mem::size_of::<RetainedBinaryRoot>() == 32);
     assert!(std::mem::size_of::<RetainedBinaryStorage>() == 64);
-    assert!(std::mem::size_of::<BinaryOwnerLease>() == 24);
+    assert!(std::mem::size_of::<BinaryOwnerLease>() == 32);
 };
 
 impl BinaryStorage {
@@ -777,6 +851,26 @@ impl std::fmt::Debug for BinaryStorage {
 mod tests {
     use super::*;
 
+    struct ImpossibleByteExtent;
+
+    impl Iterator for ImpossibleByteExtent {
+        type Item = u8;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, Some(usize::MAX))
+        }
+    }
+
+    impl ExactSizeIterator for ImpossibleByteExtent {
+        fn len(&self) -> usize {
+            usize::MAX
+        }
+    }
+
     fn writable_with_bits(capacity: usize, bit_len: u64) -> BinaryStorage {
         let bytes = vec![0xa5; bit_len.div_ceil(8) as usize];
         BinaryStorage::writable(capacity)
@@ -911,5 +1005,18 @@ mod tests {
         );
         assert_eq!(failure.storage.refc_info().id, root_id);
         assert_eq!(failure.storage.as_slice(), &[0x7d; 64]);
+    }
+
+    #[test]
+    fn prepared_owner_allocation_fails_before_any_shared_owner_exists() {
+        assert!(BinaryOwnerLease::try_from_prepared_iter(ImpossibleByteExtent).is_err());
+
+        let owner = BinaryOwnerLease::try_from_prepared_bytes(vec![0x39; 65]).unwrap();
+        let identity = owner.root_identity();
+        let relocated = owner.clone_exact();
+        assert_eq!(owner.accessible_bytes(), &[0x39; 65]);
+        assert_eq!(owner.retained_byte_charge(), 65);
+        assert_eq!(relocated.root_identity(), identity);
+        assert_eq!(relocated.accessible_bytes(), owner.accessible_bytes());
     }
 }

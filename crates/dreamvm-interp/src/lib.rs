@@ -107,8 +107,11 @@ use dreamvm_bif_maps::{
 };
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{
-    CallableGenerationAdmission, CallableGenerationLease, CallablePurgeToken, PrepareCallablePurge,
+    ActivatedExecutionModule, CallableGenerationAdmission, CallableGenerationLease,
+    CallablePurgeToken, PendingOnLoadExecutionLease, PrepareCallablePurge,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::ResidentException;
 use dreamvm_error::{
     AppEnvLookupError, ApplyFunContinuation, ApplyFunExecution, EtsFoldKind, Exception,
     NativeOutcome,
@@ -117,8 +120,10 @@ use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, ExtFunc, FReg,
-    Instruction, Label, Operand, Register,
+    Instruction, Label, ModuleAtomIndex, Operand, Register,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_ir::{ModuleTermIndex, ModuleValue};
 use dreamvm_mailbox::SweepAction;
 #[cfg(feature = "test-observability")]
 use dreamvm_native_code::{
@@ -130,14 +135,22 @@ use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Signal};
 #[cfg(test)]
 use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::ExecutionWord;
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
+use erly_symbols::Atom;
 use thiserror::Error;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type ProcessWord = ExecutionWord;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type ProcessWord = Term;
 
 #[cfg(feature = "test-observability")]
 fn enter_interpreter_external_callsite(
-    module: &DreamModule,
+    module: &ExecutionModuleDispatchBorrow,
     ip: usize,
     dest: &ExtFunc,
 ) -> Option<NativeBoundaryScope> {
@@ -150,8 +163,8 @@ fn enter_interpreter_external_callsite(
     Some(enter_native_boundary_callsite(
         definition,
         NativeSourceLocation::BeamInstruction { offset },
-        dest.module.atom().as_str(),
-        dest.function.atom().as_str(),
+        module.atom(dest.module).atom().as_str(),
+        module.atom(dest.function).atom().as_str(),
         dest.arity,
     ))
 }
@@ -295,28 +308,33 @@ pub fn build_created_record(
     rec_name: &AtomIndex,
     def: &dreamvm_ir::RecordDef,
     supplied: &[(AtomIndex, Term)],
+    activation: &ActivatedExecutionModule,
 ) -> RecordBuild {
     let mut fields: Vec<(AtomIndex, Term)> = Vec::with_capacity(def.fields.len());
     let mut novalue_field: Option<AtomIndex> = None;
     for field_def in &def.fields {
-        if let Some((_, v)) = supplied.iter().find(|(k, _)| *k == field_def.name) {
-            fields.push((field_def.name.clone(), v.clone()));
+        let field_name = activation
+            .atom(field_def.name)
+            .expect("an executable record field name was activated");
+        if let Some((_, v)) = supplied.iter().find(|(k, _)| k == field_name) {
+            fields.push((field_name.clone(), v.clone()));
         } else if let Some(default) = &field_def.default {
-            fields.push((field_def.name.clone(), default.as_term().clone()));
+            fields.push((field_name.clone(), default.as_term().clone()));
         } else {
             // Mandatory field left unset; record the first, keep going so a
             // later badfield can still take priority.
             if novalue_field.is_none() {
-                novalue_field = Some(field_def.name.clone());
+                novalue_field = Some(field_name.clone());
             }
-            fields.push((field_def.name.clone(), Term::nil()));
+            fields.push((field_name.clone(), Term::nil()));
         }
     }
     // badfield (a supplied field name absent from the definition) beats novalue.
-    if let Some((bad, _)) = supplied
-        .iter()
-        .find(|(k, _)| !def.fields.iter().any(|d| d.name == *k))
-    {
+    if let Some((bad, _)) = supplied.iter().find(|(k, _)| {
+        !def.fields
+            .iter()
+            .any(|field| activation.atom(field.name).is_some_and(|name| name == k))
+    }) {
         return RecordBuild::Badfield(bad.clone());
     }
     if let Some(missing) = novalue_field {
@@ -413,7 +431,7 @@ struct InterceptCallEntry {
 /// both off the running process's own stack (`erl_db_util.c`).
 struct TraceCallerContext<'a> {
     /// The module of the frame making the traced call (OTP's running `c_p` PC).
-    cur_module: &'a DreamModule,
+    cur_module: ExecutionModuleDispatchBorrow,
     /// The instruction pointer of the call site within `cur_module`.
     cur_ip: usize,
     /// The return-frame call stack below the caller frame (most-recent last).
@@ -474,7 +492,7 @@ impl TraceCallerContext<'_> {
         let resolved = if self.tail_call {
             self.surviving_caller_frame_mfa()
         } else {
-            Self::mfa_at(self.cur_module, self.cur_ip)
+            Self::mfa_at(&self.cur_module, self.cur_ip)
         };
         resolved.unwrap_or_else(|| {
             Term::atom(
@@ -487,11 +505,11 @@ impl TraceCallerContext<'_> {
     /// `{M, F, Arity}` for the function owning `ip` in `module`, or `None` when
     /// the offset names no function (a sentinel `return_ip`, or a position
     /// outside the module's function table).
-    fn mfa_at(module: &DreamModule, ip: usize) -> Option<Term> {
+    fn mfa_at(module: &ExecutionModuleDispatchBorrow, ip: usize) -> Option<Term> {
         let func = module.function_at_ip(ip)?;
         Some(Term::tuple(vec![
-            Term::atom_indexed(module.name.clone()),
-            Term::atom_indexed(func.name.clone()),
+            Term::atom_indexed(module.atom(module.name).clone()),
+            Term::atom_indexed(module.atom(func.name).clone()),
             Term::int(func.arity as i64),
         ]))
     }
@@ -506,14 +524,14 @@ impl TraceCallerContext<'_> {
     /// exact because a cross-module TAIL call stamps the pre-call module onto
     /// the top frame first (`stamp_caller_return_module`).
     fn surviving_caller_frame_mfa(&self) -> Option<Term> {
-        let mut active: Option<&DreamModule> = None;
+        let mut active: Option<ExecutionModuleDispatchBorrow> = None;
         for frame in self.call_stack.iter().rev() {
-            let module: &DreamModule = match &frame.return_module {
+            let module = match &frame.return_module {
                 Some(owner) => {
-                    active = Some(owner.module());
-                    owner.module()
+                    active = Some(owner.dispatch_borrow());
+                    active.as_ref().expect("the return owner was installed")
                 }
-                None => active.unwrap_or(self.cur_module),
+                None => active.as_ref().unwrap_or(&self.cur_module),
             };
             if let Some(mfa) = Self::mfa_at(module, frame.return_ip) {
                 return Some(mfa);
@@ -526,7 +544,7 @@ impl TraceCallerContext<'_> {
     /// via the same builder `process_info(P, backtrace)` uses. One
     /// builder, two callers.
     fn backtrace(&self) -> Term {
-        build_backtrace_text(self.cur_module, self.cur_ip, self.call_stack)
+        build_backtrace_text(&self.cur_module, self.cur_ip, self.call_stack)
     }
 }
 
@@ -1115,70 +1133,96 @@ impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
     }
 }
 
-/// Every native dispatch table an MFA can be implemented by, borrowed together
-/// so one predicate can answer "does Rust serve this MFA?".
+/// Interpreter-owned native entries that exist only in the ordered intercept
+/// chain rather than in one of the BIF dispatch tables.
 ///
-/// Call sites that ENTER an MFA without first executing a bytecode call
-/// instruction -- a spawn target, a hibernate resume point -- have to preserve
-/// the same native-before-bytecode-stub precedence that `dispatch_resolved_mfa`
-/// applies to an ordinary `call_ext`. Without it they resolve `erlang:error/1`
-/// to the loaded `erlang.beam`'s `nif_error` stub and answer `{undefined, ...}`
-/// where OTP runs the BIF.
-///
-/// Keeping the inventory in one type is what stops the interpreter's copy and
-/// the scheduler's copy from drifting apart: both build this and ask
-/// [`Self::implements`].
-#[derive(Default, Clone, Copy)]
-pub struct NativeMfaTables<'a> {
-    /// Static (`#[bif]`) dispatch table.
-    pub bif_table: Option<&'a dreamvm_bif_erlang::BifTable>,
-    /// Process-aware BIF dispatch table.
-    pub process_bif_table: Option<&'a ProcessBifTable>,
-    /// Higher-order `lists:*` BIF dispatch table.
-    pub lists_ho_bif_table: Option<&'a ListsHoBifTable>,
-    /// Higher-order `maps:*` BIF dispatch table.
-    pub maps_ho_bif_table: Option<&'a MapsHoBifTable>,
-    /// ETS BIF dispatch table.
-    pub ets_bif_table: Option<&'a EtsBifTable>,
-    /// Higher-order ETS BIF dispatch table.
-    pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
-    /// Higher-order `ssl:*` BIF dispatch table.
-    pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
+/// This descriptor list is both the admission authority used by
+/// [`Dispatcher::run_intercept_chain`] and the enumerable inventory used to
+/// construct a VM's hidden native-entry catalog. Keeping those two consumers
+/// on the same rows prevents direct process entry from drifting away from the
+/// ordinary `CallExt` intercept surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeEntryInterceptKind {
+    Apply2,
+    Apply3,
 }
 
-impl NativeMfaTables<'_> {
-    /// Whether any borrowed table implements `Module:Function/Arity`.
-    ///
-    /// A `None` table is one this call site was not given, and contributes no
-    /// match -- the same "that dispatch route is disabled for this slot"
-    /// meaning the individual `Option` fields already carry on
-    /// [`ProcessBifCtx`].
-    #[must_use]
-    pub fn implements(&self, module: &str, function: &str, arity: u32) -> bool {
-        self.process_bif_table
-            .is_some_and(|table| table.lookup(module, function, arity).is_some())
-            || self.bif_table.is_some_and(|table| {
-                table
-                    .lookup(module, function, arity)
-                    .is_some_and(|bif_ref| table.entry_view(bif_ref).is_some())
-            })
-            || self
-                .lists_ho_bif_table
-                .is_some_and(|table| table.lookup(module, function, arity).is_some())
-            || self
-                .maps_ho_bif_table
-                .is_some_and(|table| table.lookup(module, function, arity).is_some())
-            || (module == "ets"
-                && (self
-                    .ets_bif_table
-                    .is_some_and(|table| table.lookup(function, arity).is_some())
-                    || self
-                        .ets_ho_bif_table
-                        .is_some_and(|table| table.lookup(function, arity).is_some())))
-            || self
-                .ssl_ho_bif_table
-                .is_some_and(|table| table.lookup(module, function, arity).is_some())
+#[derive(Debug, Clone, Copy)]
+struct NativeEntryIntercept {
+    module: &'static str,
+    function: &'static str,
+    arity: u32,
+    kind: NativeEntryInterceptKind,
+}
+
+const NATIVE_ENTRY_INTERCEPTS: [NativeEntryIntercept; 2] = [
+    NativeEntryIntercept {
+        module: "erlang",
+        function: "apply",
+        arity: 2,
+        kind: NativeEntryInterceptKind::Apply2,
+    },
+    NativeEntryIntercept {
+        module: "erlang",
+        function: "apply",
+        arity: 3,
+        kind: NativeEntryInterceptKind::Apply3,
+    },
+];
+
+fn native_entry_intercept_kind(
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> Option<NativeEntryInterceptKind> {
+    NATIVE_ENTRY_INTERCEPTS
+        .iter()
+        .find(|entry| entry.module == module && entry.function == function && entry.arity == arity)
+        .map(|entry| entry.kind)
+}
+
+/// Iterate the exact intercept-only MFA surface admitted by the interpreter.
+///
+/// Rows retain their ordinary intercept-chain precedence. Catalog construction
+/// uses only their identities; execution re-enters the same `CallExt` funnel,
+/// where this authority selects the body in the declared order.
+#[doc(hidden)]
+pub fn iter_native_entry_intercept_mfas() -> impl Iterator<Item = (&'static str, &'static str, u32)>
+{
+    NATIVE_ENTRY_INTERCEPTS
+        .iter()
+        .map(|entry| (entry.module, entry.function, entry.arity))
+}
+
+#[cfg(test)]
+mod native_entry_intercept_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn enumerable_rows_are_the_dispatch_selector_authority() {
+        let rows: Vec<_> = iter_native_entry_intercept_mfas().collect();
+        assert_eq!(rows, vec![("erlang", "apply", 2), ("erlang", "apply", 3)]);
+        for (module, function, arity) in rows {
+            assert!(native_entry_intercept_kind(module, function, arity).is_some());
+        }
+        assert_eq!(native_entry_intercept_kind("erlang", "apply", 1), None);
     }
+}
+
+/// Read-only lookup into one VM's hidden activated native-entry catalog.
+///
+/// The scheduler owns the immutable catalog. The interpreter receives only
+/// this canonical MFA query, never table enumeration, raw portable modules, or
+/// loaded-code registry authority.
+#[doc(hidden)]
+pub trait NativeEntryLookup: Send + Sync {
+    /// Resolve an exact canonical MFA to its activated module and entry IP.
+    fn lookup_native_entry(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Option<(Arc<ActivatedExecutionModule>, usize)>;
 }
 
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
@@ -1206,6 +1250,13 @@ pub struct ProcessBifCtx<'a> {
     pub running_slot: Option<RunningSlotContext>,
     /// Table of process-aware BIF bodies.
     pub process_bif_table: &'a ProcessBifTable,
+    /// VM-private activated native-entry lookup for direct MFA re-entry.
+    ///
+    /// Production scheduler slots always provide this. Constructed contexts
+    /// may omit it, in which case hibernate resolution can enter only ordinary
+    /// loaded bytecode.
+    #[doc(hidden)]
+    pub native_entry_lookup: Option<&'a dyn NativeEntryLookup>,
     /// Atom table shared between the scheduler and ProcessState.
     ///
     /// Required by the signal drain loop to construct EXIT and DOWN message
@@ -1331,7 +1382,8 @@ pub struct ProcessBifCtx<'a> {
     /// OTP: the BEAM emulator has `code_ix` (current/old generation) plus
     /// a per-module export table. DREAM's `Arc<HashMap>` is the single-
     /// generation equivalent for v0.4.
-    pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    pub module_table:
+        Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
     /// The node's runtime code server + search path (D1b).
     ///
     /// When `Some`, the dispatch loop intercepts `code:*` external calls
@@ -1421,32 +1473,14 @@ pub struct ProcessBifCtx<'a> {
     /// intercept therefore never consults process-wide or thread-local state,
     /// and sibling schedulers observe the same boot status.
     pub init_started_gate: Arc<InitStartedGate>,
-    /// Modules loaded *during* the current slot via the `code:ensure_loaded`
-    /// / `code:load_file` intercepts. Drained by the scheduler at slot end
-    /// into `Scheduler::module_table` so the next process's `ctx` snapshot
-    /// observes the load without going through the auto-load hook.
-    ///
-    /// `splice_module_table` updates THIS slot's `ctx.module_table`
-    /// snapshot eagerly (so same-slot dispatch sees the new module); this
-    /// list propagates the same updates to the scheduler's authoritative
-    /// table at the slot boundary. Without it, a cross-slot first-touch of
-    /// the freshly-loaded module would miss `Scheduler::module_table`,
-    /// trigger the auto-load hook, observe the code server already has the
-    /// module, splice it -- an extra roundtrip per cross-slot first
-    /// reference. Same drain pattern `wakeups` uses.
-    pub loaded_modules: Vec<Arc<DreamModule>>,
     /// Modules whose *current* code generation was removed this slot by
     /// `code:delete/1` (the `curr` -> `old` promotion that empties `curr`).
     /// Drained by the scheduler at slot end into `Scheduler::unregister_module`
     /// so the authoritative dispatch table drops them too.
     ///
-    /// Symmetric with [`Self::loaded_modules`]: `code:delete` despliches the
-    /// module from THIS slot's `ctx.module_table` snapshot eagerly (so a
-    /// same-slot follow-up call misses and re-triggers the auto-load hook), and
+    /// `code:delete` despliches the module from this slot's snapshot eagerly and
     /// this list propagates the same removal to the scheduler's table at the
-    /// slot boundary. A module that is BOTH deleted and (re)loaded in one slot
-    /// keeps the load -- the scheduler drains `loaded_modules` first, then
-    /// removes only the deleted names that were not reloaded.
+    /// slot boundary.
     ///
     /// Only `code:delete` populates this: it is the sole operation that empties
     /// `curr`. `code:purge`/`soft_purge` free only the OLD generation; the
@@ -1925,6 +1959,7 @@ impl<'a> ProcessBifCtx<'a> {
             current_process: None,
             running_slot: None,
             process_bif_table,
+            native_entry_lookup: None,
             atom_table,
             prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
             code_load_epoch: Arc::new(CodeLoadEpoch::new()),
@@ -1942,7 +1977,6 @@ impl<'a> ProcessBifCtx<'a> {
             code_path: None,
             code_service: None,
             code_service_observation: None,
-            loaded_modules: Vec::new(),
             deleted_modules: Vec::new(),
             init_args: None,
             init_started_gate: Arc::new(InitStartedGate::new()),
@@ -2402,6 +2436,25 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// A module operand requires scheduler-owned resident materialization.
+    ///
+    /// The instruction has performed no semantic side effect and must be
+    /// retried at the request's exact IP after the scheduler publishes its
+    /// private resident cohort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("module operand requires resident materialization")]
+    OperandMaterializationRequested {
+        /// Move-only exact-owner request consumed by the scheduler.
+        request: OperandMaterializationRequest,
+    },
+
+    /// The private operand request or holder contract was violated.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("operand materialization failed: {0}")]
+    OperandMaterializationFailed(#[source] OperandMaterializationFailure),
+
     /// Internal owner-resident mailbox construction yielded after one bounded
     /// slice. [`Dispatcher::run`] charges the work, preserves the current
     /// module, and translates this to [`Self::Yielded`] before returning to the
@@ -2485,6 +2538,22 @@ pub enum InterpError {
         /// Instruction to re-execute after the purge attempt resolves.
         resume_ip: usize,
     },
+
+    /// A direct code mutation reached an exact module activation reservation.
+    /// The scheduler parks on that reservation and replays this instruction
+    /// without charging it twice.
+    #[doc(hidden)]
+    #[error("module activation reservation pending (resume ip: {resume_ip})")]
+    ModuleActivationPending {
+        /// Instruction to replay after the reservation resolves.
+        resume_ip: usize,
+    },
+
+    /// The scheduler could not publish the exact activation wait into the
+    /// process trap slot. The interpreter sidecar has already been consumed.
+    #[doc(hidden)]
+    #[error("module activation retry trap installation failed")]
+    ModuleActivationRetryInstallFailed,
 
     /// The process requested either hibernate lifecycle.
     ///
@@ -2625,6 +2694,13 @@ pub enum InterpError {
     /// `exit_process` call that would fan out signals to monitors and links.
     #[error("halt-caller terminated at erlang:halt site")]
     HaltCalled,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<OperandMaterializationFailure> for InterpError {
+    fn from(failure: OperandMaterializationFailure) -> Self {
+        Self::OperandMaterializationFailed(failure)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2799,8 +2875,11 @@ struct ExecutionModuleOwnerRecord {
 impl ExecutionModuleOwnerRecord {
     fn matches_old_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
         match &self.kind {
-            ExecutionModuleOwnerKind::Direct(module) => old.matches_direct_module(module),
+            ExecutionModuleOwnerKind::Activated(module) => old.matches_direct_module(module),
             ExecutionModuleOwnerKind::Callable(lease) => old.matches_callable_lease(lease),
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => {
+                old.matches_pending_on_load_lease(lease)
+            }
         }
     }
 }
@@ -2834,13 +2913,36 @@ struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
 impl ExecutionModuleDispatchBorrow {
     fn module(&self) -> &DreamModule {
         match &self.0.kind {
-            ExecutionModuleOwnerKind::Direct(module) => module,
-            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+            ExecutionModuleOwnerKind::Activated(module) => module.module(),
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module().module(),
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module().module(),
         }
+    }
+
+    fn activated_module(&self) -> &ActivatedExecutionModule {
+        match &self.0.kind {
+            ExecutionModuleOwnerKind::Activated(module) => module,
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),
+        }
+    }
+
+    fn atom(&self, index: dreamvm_ir::ModuleAtomIndex) -> &AtomIndex {
+        self.activated_module()
+            .atom(index)
+            .expect("an executable atom locus was activated with its module")
     }
 
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
         Arc::ptr_eq(&self.0, &owner.record)
+    }
+
+    fn same_dispatch_owner(&self, owner: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &owner.0)
+    }
+
+    fn shared(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
 }
 
@@ -2880,6 +2982,14 @@ impl ActiveExecutionModule {
     fn as_ref(&self) -> &DreamModule {
         self.owner().module()
     }
+
+    fn activated_module(&self) -> &ActivatedExecutionModule {
+        self.owner().activated_module()
+    }
+
+    fn atom(&self, index: dreamvm_ir::ModuleAtomIndex) -> &AtomIndex {
+        self.owner().atom(index)
+    }
 }
 
 impl std::ops::Deref for ActiveExecutionModule {
@@ -2891,15 +3001,16 @@ impl std::ops::Deref for ActiveExecutionModule {
 }
 
 enum ExecutionModuleOwnerKind {
-    Direct(Arc<DreamModule>),
+    Activated(Arc<ActivatedExecutionModule>),
     Callable(CallableGenerationLease),
+    PendingOnLoad(PendingOnLoadExecutionLease),
 }
 
 impl ExecutionModuleOwner {
-    fn direct(module: Arc<DreamModule>) -> Self {
+    fn activated(module: Arc<ActivatedExecutionModule>) -> Self {
         Self {
             record: Arc::new(ExecutionModuleOwnerRecord {
-                kind: ExecutionModuleOwnerKind::Direct(module),
+                kind: ExecutionModuleOwnerKind::Activated(module),
             }),
         }
     }
@@ -2912,26 +3023,54 @@ impl ExecutionModuleOwner {
         }
     }
 
+    fn pending_on_load(lease: PendingOnLoadExecutionLease) -> Self {
+        Self {
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::PendingOnLoad(lease),
+            }),
+        }
+    }
+
     /// Borrow the executing module without exposing an owner clone.
     fn module(&self) -> &DreamModule {
         match &self.record.kind {
-            ExecutionModuleOwnerKind::Direct(module) => module,
-            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+            ExecutionModuleOwnerKind::Activated(module) => module.module(),
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module().module(),
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module().module(),
         }
     }
 
     fn is_callable(&self) -> bool {
-        matches!(self.record.kind, ExecutionModuleOwnerKind::Callable(_))
+        matches!(
+            self.record.kind,
+            ExecutionModuleOwnerKind::Callable(_) | ExecutionModuleOwnerKind::PendingOnLoad(_)
+        )
     }
 
     fn references_scan_identity(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
         self.record.matches_old_code(old)
     }
 
-    fn direct_module(&self) -> Option<&Arc<DreamModule>> {
+    fn activated_module(&self) -> &ActivatedExecutionModule {
         match &self.record.kind {
-            ExecutionModuleOwnerKind::Direct(module) => Some(module),
-            ExecutionModuleOwnerKind::Callable(_) => None,
+            ExecutionModuleOwnerKind::Activated(module) => module,
+            ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),
+        }
+    }
+
+    fn atom(&self, index: dreamvm_ir::ModuleAtomIndex) -> &AtomIndex {
+        self.activated_module()
+            .atom(index)
+            .expect("an executable atom locus was activated with its module")
+    }
+
+    fn activated_arc_if_unleased(&self) -> Option<&Arc<ActivatedExecutionModule>> {
+        match &self.record.kind {
+            ExecutionModuleOwnerKind::Activated(module) => Some(module),
+            ExecutionModuleOwnerKind::Callable(_) | ExecutionModuleOwnerKind::PendingOnLoad(_) => {
+                None
+            }
         }
     }
 
@@ -2954,7 +3093,7 @@ impl std::fmt::Debug for ExecutionModuleOwner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ExecutionModuleOwner")
-            .field("module", &self.module().name)
+            .field("module", &self.module().module_name())
             .field("callable", &self.is_callable())
             .finish()
     }
@@ -3115,7 +3254,8 @@ pub struct ReturnTraceMark {
 /// `raise_exception` call sites flush them through `emit_exception_from_event`.
 /// OTP fires these from `handle_error` while it still holds `c_p`; DREAM defers
 /// by one step to keep the resident borrow off the unwind path.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub struct PendingExceptionFrom {
     /// Callee module the exception is propagating out of.
     pub module: String,
@@ -3126,9 +3266,834 @@ pub struct PendingExceptionFrom {
     /// Tracer pid to deliver `exception_from` to.
     pub tracer: Pid,
     /// Exception class atom (`error` / `exit` / `throw`) at unwind time.
-    pub class: Term,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub class: ProcessWord,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    class: dreamvm_error::Class,
     /// Exception reason term.
-    pub value: Term,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub value: ProcessWord,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    value: ProcessWord,
+}
+
+/// Lifecycle admitted by the interpreter's complete execution-root visitor.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpreterExecutionRootLifecycle {
+    /// Ordinary runnable interpreter state.
+    Running {
+        /// Logical live X-register prefix.
+        x_extent: usize,
+        /// Logical live Y-stack prefix.
+        y_extent: usize,
+    },
+    /// `hibernate/0`, which retains X0 and the caller continuation.
+    Hibernate0,
+    /// `hibernate/3`, which retains only the replacement MFA arguments.
+    Hibernate3 {
+        /// Replacement MFA arity and live X-register prefix.
+        arity: usize,
+    },
+}
+
+/// Typed role of one interpreter-owned root admitted to the scheduler's
+/// complete root inventory.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum InterpreterExecutionRootRole {
+    /// Live X-register slot.
+    XRegister,
+    /// Live Y-stack slot.
+    YStack,
+    /// Process-dictionary key.
+    ProcessDictionaryKey,
+    /// Process-dictionary value.
+    ProcessDictionaryValue,
+    /// Most recently caught stacktrace.
+    CaughtStacktrace,
+    /// One live value in the resident exception holder.
+    Exception,
+    /// Legacy packed exception-class atom retained by a staged trace event.
+    PendingExceptionClass,
+    /// Exception value retained by a staged trace event.
+    PendingExceptionValue,
+    /// Value retained by a yielding native continuation.
+    YieldingBif,
+    /// Value retained by a higher-order apply continuation.
+    PendingApply,
+    /// Original X0 retained while a module activation reservation resolves.
+    ModuleActivationRetry,
+    /// One value awaiting or completing module-operand materialization.
+    ResidentOperand,
+}
+
+/// Failure to preserve the exact one-shot operand materialization contract.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum OperandMaterializationFailure {
+    /// The request no longer names the resident holder that reserved it.
+    #[error("stale operand materialization request")]
+    StaleRequest,
+    /// The process has consumed every nonwrapping request generation.
+    #[error("operand materialization generation exhausted")]
+    GenerationExhausted,
+    /// The portable operand does not belong to the retained execution owner.
+    #[error("operand locus does not belong to its activated execution owner")]
+    ForeignLocus,
+    /// The interpreter could not reserve the complete unpublished holder.
+    #[error("operand result holder allocation failed")]
+    HolderAllocation,
+    /// The Move destination could not be validated and reserved before import.
+    #[error("operand destination reservation failed")]
+    DestinationReservation,
+    /// An activated literal batch was required but could not be selected.
+    #[error("activated module literal is unavailable")]
+    ActivatedLiteralUnavailable,
+    /// The complete scheduler root inventory could not be admitted.
+    #[error("operand root inventory admission failed")]
+    RootInventory,
+    /// The prepared module-literal transaction could not commit.
+    #[error("operand module-literal install failed")]
+    HeapInstall,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidentOperandPlan {
+    Small(i64),
+    Atom(ModuleAtomIndex),
+    Nil,
+    Image(ModuleTermIndex),
+}
+
+/// Typed pre-side-effect request for one module operand.
+///
+/// The request retains the exact execution owner and a private qualified
+/// locus. It exposes neither the locus nor a representation selector. Every
+/// portable role has already become the same opaque activated value before
+/// this request can leave the interpreter.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an operand materialization request must publish or terminate the resident"]
+pub struct OperandMaterializationRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    plan: ResidentOperandPlan,
+    destination: ResidentOperandDestination,
+    activated: dreamvm_term::ActivatedModuleLiteralValue,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for OperandMaterializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("OperandMaterializationRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("module", &self.owner.module().module_name())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OperandMaterializationRequest {
+    /// Retain the one already owner-qualified value for lower batch prep.
+    #[must_use]
+    pub fn activated_value(&self) -> dreamvm_term::ActivatedModuleLiteralValue {
+        self.activated.clone()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentOperandCohort {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    plan: ResidentOperandPlan,
+    destination: ResidentOperandDestination,
+    values: Box<[ProcessWord]>,
+    ready: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidentOperandDestination {
+    X { index: usize, required_len: usize },
+    Y { physical_index: usize },
+}
+
+/// Allocation-free postcommit coordinate for the reserved operand holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared operand target must publish after commit"]
+pub struct PreparedResidentOperandTarget {
+    generation: core::num::NonZeroU64,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedOperand {
+    Register(Register),
+    UnwrittenX,
+    Resident { generation: core::num::NonZeroU64 },
+}
+
+/// One-shot publication partition for the private resident operand cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed operand cohort must publish before the resident resumes"]
+pub struct ResidentOperandResultPartition<'slot> {
+    holder: &'slot mut ResidentOperandCohort,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentOperandResultPartition<'_> {
+    /// Publish the exact ordered batch into its allocation-complete holder.
+    pub fn publish(self, results: dreamvm_gc::ProcessBuiltTermCohort) {
+        assert_eq!(
+            results.len(),
+            self.holder.values.len(),
+            "one selected module operand produces one resident result"
+        );
+        let mut values = results.into_values();
+        values
+            .next()
+            .expect("one selected module operand produces one resident result")
+            .publish_into(&mut self.holder.values[0]);
+        assert!(values.next().is_none());
+        self.holder.ready = true;
+    }
+}
+
+/// One-shot owner-minted publication partition for a resumed trap's X0.
+///
+/// The scheduler may request this only after the complete RootInventory borrow
+/// has ended. The old X0 therefore participates in any owner replacement, and
+/// the committed unpublished result overwrites it only in the infallible tail
+/// before the resident becomes runnable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a trap-resume result partition must publish or leave X0 unchanged"]
+pub struct TrapResumeResultPartition<'slot> {
+    x0: &'slot mut ProcessWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative capability proof"
+)]
+fn assert_trap_resume_result_partition_is_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfSync<_>>::check;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TrapResumeResultPartition<'_> {
+    /// Consume the partition and infallibly publish one already committed
+    /// process-owned result.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.x0);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedYieldingBuildTargetKind {
+    Retained {
+        wrapper_generation: core::num::NonZeroU64,
+        slot_index: usize,
+        slot_generation: core::num::NonZeroU64,
+    },
+    ReturnX {
+        index: usize,
+    },
+    ReturnY {
+        physical_index: usize,
+    },
+}
+
+/// Allocation-complete unpublished destination for one yielding build.
+///
+/// This move-only token contains only validated scalar coordinates. It owns no
+/// root word or register borrow and may cross the complete RootInventory
+/// transaction. The ProcessImpl that minted it is the sole type that can turn
+/// it into a postcommit publication partition.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedYieldingBuildTarget {
+    kind: PreparedYieldingBuildTargetKind,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// One-shot postcommit publication partition for a yielding result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed yielding result must publish into its reserved holder"]
+pub struct YieldingBuildResultPartition<'slot> {
+    slot: &'slot mut ProcessWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Allocation-complete validation for one resident map snapshot step.
+///
+/// The token owns only wrapper-qualified scalar coordinates and the term
+/// kernel's opaque physical checkpoint. It may be abandoned before heap
+/// commit. Its sole production consumer is the scheduler's complete-root map
+/// snapshot terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedYieldingMapSnapshotStep {
+    snapshot: dreamvm_error::YieldingMapSnapshotId,
+    map: dreamvm_error::YieldingRootId,
+    accumulator: dreamvm_error::YieldingRootId,
+    checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+    direction: dreamvm_error::YieldingMapSnapshotDirection,
+    role: dreamvm_error::YieldingMapSnapshotRole,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedYieldingMapSnapshotStep {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn map_root(&self) -> dreamvm_error::YieldingRootId {
+        self.map
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn accumulator_root(&self) -> dreamvm_error::YieldingRootId {
+        self.accumulator
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn checkpoint(&self) -> dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint {
+        self.checkpoint
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn direction(&self) -> dreamvm_error::YieldingMapSnapshotDirection {
+        self.direction
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn role(&self) -> dreamvm_error::YieldingMapSnapshotRole {
+        self.role
+    }
+}
+
+/// One-shot postcommit publication for an advanced map snapshot.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an advanced map snapshot must publish its result and checkpoint"]
+pub struct YieldingMapSnapshotResultPartition<'slot> {
+    result: &'slot mut ProcessWord,
+    checkpoint: &'slot mut dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+    next_checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+    published: bool,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingMapSnapshotResultPartition<'_> {
+    /// Atomically publish the committed result and its matching progress.
+    pub fn publish(mut self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.result);
+        *self.checkpoint = self.next_checkpoint;
+        self.published = true;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for YieldingMapSnapshotResultPartition<'_> {
+    fn drop(&mut self) {
+        assert!(
+            self.published,
+            "a committed map snapshot cannot abandon result publication"
+        );
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBuildResultPartition<'_> {
+    /// Infallibly publish one already committed process-owned result.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.slot);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative capability proof"
+)]
+fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <PreparedYieldingBuildTarget as AmbiguousIfClone<_>>::check;
+    let _ = <YieldingBuildResultPartition<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <PreparedYieldingMapSnapshotStep as AmbiguousIfClone<_>>::check;
+    let _ = <YieldingMapSnapshotResultPartition<'static> as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <PreparedYieldingBuildTarget as AmbiguousIfSend<_>>::check;
+    let _ = <YieldingBuildResultPartition<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <PreparedYieldingMapSnapshotStep as AmbiguousIfSend<_>>::check;
+    let _ = <YieldingMapSnapshotResultPartition<'static> as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <PreparedYieldingBuildTarget as AmbiguousIfSync<_>>::check;
+    let _ = <YieldingBuildResultPartition<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <PreparedYieldingMapSnapshotStep as AmbiguousIfSync<_>>::check;
+    let _ = <YieldingMapSnapshotResultPartition<'static> as AmbiguousIfSync<_>>::check;
+}
+
+impl InterpreterExecutionRootRole {
+    const COUNT: usize = 12;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingRootSlot {
+    generation: core::num::NonZeroU64,
+    value: Option<ProcessWord>,
+}
+
+/// Process-owned stable root storage for one selected yielding continuation.
+///
+/// Only occupied slots are resident roots. Releasing a slot never allocates;
+/// its generation advances only when a later operation successfully reuses
+/// it. A slot whose generation reached `u64::MAX` is permanently unavailable,
+/// so neither slot nor wrapper identity can wrap onto a stale ID.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingRootSlab {
+    wrapper_generation: core::num::NonZeroU64,
+    slots: Vec<ResidentYieldingRootSlot>,
+    occupied: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentYieldingRootSlab {
+    fn prepare(
+        wrapper_generation: core::num::NonZeroU64,
+        start: &dreamvm_error::YieldingBifStart,
+        arguments: &[ProcessWord],
+        nil: ProcessWord,
+    ) -> Result<(Self, Vec<dreamvm_error::YieldingRootId>), dreamvm_error::YieldingResumeFailure>
+    {
+        let root_count = start.root_seed_count();
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(root_count)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(root_count)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let initial_generation = core::num::NonZeroU64::MIN;
+
+        for index in 0..root_count {
+            let value = match start.root_seed(index) {
+                Some(dreamvm_error::YieldingRootSeed::Argument(argument)) => arguments
+                    .get(argument)
+                    .copied()
+                    .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
+                Some(dreamvm_error::YieldingRootSeed::Nil) => nil,
+                None => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+            };
+            slots.push(ResidentYieldingRootSlot {
+                generation: initial_generation,
+                value: Some(value),
+            });
+            ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
+                wrapper_generation,
+                index,
+                initial_generation,
+            ));
+        }
+        if start.root_seed(root_count).is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+
+        Ok((
+            Self {
+                wrapper_generation,
+                slots,
+                occupied: root_count,
+            },
+            ids,
+        ))
+    }
+
+    fn validate(
+        &self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let (wrapper_generation, index, slot_generation) = root.resident_parts();
+        if wrapper_generation != self.wrapper_generation {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let Some(slot) = self.slots.get(index) else {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        };
+        if slot.generation != slot_generation || slot.value.is_none() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(index)
+    }
+
+    fn word(
+        &self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<ProcessWord, dreamvm_error::YieldingResumeFailure> {
+        let index = self.validate(root)?;
+        self.slots[index]
+            .value
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
+    }
+
+    fn replace(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        value: ProcessWord,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let index = self.validate(root)?;
+        self.slots[index].value = Some(value);
+        Ok(())
+    }
+
+    fn slots_mut(
+        &mut self,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+    ) -> Result<(&mut ProcessWord, &mut ProcessWord), dreamvm_error::YieldingResumeFailure> {
+        let left_index = self.validate(left)?;
+        let right_index = self.validate(right)?;
+        if left_index == right_index {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let (left_slot, right_slot) = if left_index < right_index {
+            let (before_right, from_right) = self.slots.split_at_mut(right_index);
+            (&mut before_right[left_index], &mut from_right[0])
+        } else {
+            let (before_left, from_left) = self.slots.split_at_mut(left_index);
+            (&mut from_left[0], &mut before_left[right_index])
+        };
+        let left_value = left_slot
+            .value
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let right_value = right_slot
+            .value
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        Ok((left_value, right_value))
+    }
+
+    fn retain(
+        &mut self,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let value = self.word(source)?;
+        if let Some((index, generation)) =
+            self.slots.iter().enumerate().find_map(|(index, slot)| {
+                (slot.value.is_none())
+                    .then(|| slot.generation.get().checked_add(1))
+                    .flatten()
+                    .and_then(core::num::NonZeroU64::new)
+                    .map(|generation| (index, generation))
+            })
+        {
+            let slot = &mut self.slots[index];
+            slot.generation = generation;
+            slot.value = Some(value);
+            self.occupied = self
+                .occupied
+                .checked_add(1)
+                .expect("yielding root occupancy overflowed");
+            return Ok(dreamvm_error::YieldingRootId::from_resident_parts(
+                self.wrapper_generation,
+                index,
+                generation,
+            ));
+        }
+
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let index = self.slots.len();
+        let generation = core::num::NonZeroU64::MIN;
+        self.slots.push(ResidentYieldingRootSlot {
+            generation,
+            value: Some(value),
+        });
+        self.occupied = self
+            .occupied
+            .checked_add(1)
+            .expect("yielding root occupancy overflowed");
+        Ok(dreamvm_error::YieldingRootId::from_resident_parts(
+            self.wrapper_generation,
+            index,
+            generation,
+        ))
+    }
+
+    fn release(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let index = self.validate(root)?;
+        self.slots[index].value = None;
+        self.occupied = self
+            .occupied
+            .checked_sub(1)
+            .expect("validated yielding root occupancy underflowed");
+        Ok(())
+    }
+
+    fn root_count(&self) -> usize {
+        self.occupied
+    }
+
+    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
+        let mut observed = 0usize;
+        for slot in &mut self.slots {
+            if let Some(value) = slot.value.as_mut() {
+                observed = observed
+                    .checked_add(1)
+                    .expect("yielding root observation overflowed");
+                visit(value);
+            }
+        }
+        assert_eq!(
+            observed, self.occupied,
+            "yielding root declaration diverged from occupied slab slots"
+        );
+    }
+
+    fn category_ordinal(
+        &self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let index = self.validate(root)?;
+        Ok(self.slots[..index]
+            .iter()
+            .filter(|slot| slot.value.is_some())
+            .count())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingMapSnapshotSlot {
+    generation: core::num::NonZeroU64,
+    map: dreamvm_error::YieldingRootId,
+    direction: dreamvm_error::YieldingMapSnapshotDirection,
+    role: dreamvm_error::YieldingMapSnapshotRole,
+    checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+}
+
+/// Process-owned traversal state for selected immutable map snapshots.
+///
+/// A slot retains only the opaque ID of the exact map root already held by the
+/// root slab. Physical progress remains a fixed-size allocation-free token
+/// owned by `dreamvm-term`; no Store, HAMT node, execution word, or semantic
+/// comparator crosses this boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingMapSnapshotSlab {
+    wrapper_generation: core::num::NonZeroU64,
+    slots: Vec<ResidentYieldingMapSnapshotSlot>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentYieldingMapSnapshotSlab {
+    fn prepare(
+        wrapper_generation: core::num::NonZeroU64,
+        start: &dreamvm_error::YieldingBifStart,
+        roots: &ResidentYieldingRootSlab,
+        root_ids: &[dreamvm_error::YieldingRootId],
+    ) -> Result<
+        (Self, Vec<dreamvm_error::YieldingMapSnapshotId>),
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let snapshot_count = start.map_snapshot_seed_count();
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(snapshot_count)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(snapshot_count)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let initial_generation = core::num::NonZeroU64::MIN;
+
+        for index in 0..snapshot_count {
+            let seed = start
+                .map_snapshot_seed(index)
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+            let map = root_ids
+                .get(seed.map_root_index())
+                .copied()
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+            roots.validate(map)?;
+            slots.push(ResidentYieldingMapSnapshotSlot {
+                generation: initial_generation,
+                map,
+                direction: seed.direction(),
+                role: seed.role(),
+                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
+            });
+            ids.push(dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
+                wrapper_generation,
+                index,
+                initial_generation,
+            ));
+        }
+        if start.map_snapshot_seed(snapshot_count).is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+
+        Ok((
+            Self {
+                wrapper_generation,
+                slots,
+            },
+            ids,
+        ))
+    }
+
+    fn validate(
+        &self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let (wrapper_generation, index, slot_generation) = snapshot.resident_parts();
+        if wrapper_generation != self.wrapper_generation {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let Some(slot) = self.slots.get(index) else {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        };
+        if slot.generation != slot_generation {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(index)
+    }
+}
+
+/// Canonical process-resident owner of one selected yielding continuation and
+/// every value it retains across slices.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingBif {
+    continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
+    roots: ResidentYieldingRootSlab,
+    map_snapshots: ResidentYieldingMapSnapshotSlab,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentYieldingBif {
+    fn prepare(
+        wrapper_generation: core::num::NonZeroU64,
+        start: dreamvm_error::YieldingBifStart,
+        arguments: &[ProcessWord],
+        nil: ProcessWord,
+    ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
+        let (roots, ids) =
+            ResidentYieldingRootSlab::prepare(wrapper_generation, &start, arguments, nil)?;
+        let (map_snapshots, map_snapshot_ids) =
+            ResidentYieldingMapSnapshotSlab::prepare(wrapper_generation, &start, &roots, &ids)?;
+        let continuation = start.bind(&ids, &map_snapshot_ids)?;
+        Ok(Self {
+            continuation: Some(continuation),
+            roots,
+            map_snapshots,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    fn root_count(&self) -> usize {
+        self.roots.root_count()
+    }
+
+    fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ProcessWord)) {
+        self.roots.visit_roots_mut(visit);
+    }
+
+    fn take_continuation(
+        &mut self,
+    ) -> Result<Box<dyn dreamvm_error::YieldingBifContinuation>, dreamvm_error::YieldingResumeFailure>
+    {
+        self.continuation
+            .take()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)
+    }
+
+    fn restore_continuation(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.continuation.is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::AlreadyTerminal);
+        }
+        self.continuation = Some(continuation);
+        Ok(())
+    }
+}
+
+/// Immutable declaration paired with one later execution-root enumeration.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterpreterExecutionRootCounts {
+    counts: [usize; InterpreterExecutionRootRole::COUNT],
+}
+
+impl InterpreterExecutionRootCounts {
+    /// Exact number of slots declared for one typed role.
+    #[must_use]
+    pub const fn get(&self, role: InterpreterExecutionRootRole) -> usize {
+        self.counts[role as usize]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3186,16 +4151,38 @@ impl ParkedParentContinuationRootAuthority {
     pub fn retain(&self) {}
 }
 
+/// Owner-minted proof that pending exception classes are scalar metadata.
+///
+/// Under the execution-word migration [`PendingExceptionFrom`] stores its
+/// class as [`dreamvm_error::Class`], not as a process word. The exhaustive
+/// [`ProcessImpl::gc_root_authorities`] field proof mints this value and the
+/// scheduler retains it for the whole selected root transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PendingExceptionClassZeroRootAuthority {
+    _private: (),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingExceptionClassZeroRootAuthority {
+    /// Retain the scalar-class proof through the root transaction.
+    #[doc(hidden)]
+    pub fn retain(&self) {}
+}
+
 /// Zero-root authorities owned by one interpreter process.
 #[doc(hidden)]
 pub struct InterpreterRootAuthorities {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointRootAuthority,
     parked_parent: ParkedParentContinuationRootAuthority,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_exception_class: PendingExceptionClassZeroRootAuthority,
 }
 
 impl InterpreterRootAuthorities {
     /// Separate the sealed authorities for semantic inventory classification.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub fn into_parts(
         self,
@@ -3206,11 +4193,78 @@ impl InterpreterRootAuthorities {
     ) {
         (self.public_call, self.native_statepoint, self.parked_parent)
     }
+
+    /// Separate selected zero-root authorities for scheduler classification.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        PublicCallRootAuthority,
+        NativeStatepointRootAuthority,
+        ParkedParentContinuationRootAuthority,
+        PendingExceptionClassZeroRootAuthority,
+    ) {
+        (
+            self.public_call,
+            self.native_statepoint,
+            self.parked_parent,
+            self.pending_exception_class,
+        )
+    }
 }
 
 struct PendingCallableAdmissionRetry {
     retry: Option<dreamvm_code_server::CallableGenerationRetry>,
     direct: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModuleActivationRetryOperation {
+    OrdinaryPurge {
+        is_hard: bool,
+        return_shape: dreamvm_process::PurgeReturnShape,
+    },
+    FailedOnLoadPurge,
+    ErtsInternalPrepare {
+        failed_on_load: bool,
+    },
+    LoadNif,
+}
+
+/// Exact direct instruction retained while another module activation owns the
+/// mutation lane. The retry observation is moved into `pending_trap`; the
+/// operation metadata and original X0 stay process-owned until the same
+/// instruction replays.
+struct PendingModuleActivationRetry {
+    retry: Option<dreamvm_code_server::ModuleActivationRetry>,
+    operation: ModuleActivationRetryOperation,
+    module: Atom,
+    instruction_ip: usize,
+    original_x0: Option<ProcessWord>,
+}
+
+impl PendingModuleActivationRetry {
+    fn root_count(&self) -> usize {
+        usize::from(self.original_x0.is_some())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ModuleActivationRetryWake;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for ModuleActivationRetryWake {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let placeholder = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(placeholder)
+        })
+    }
 }
 
 /// Opaque process half of one retained `code:load_binary/3` purge handshake.
@@ -3230,8 +4284,49 @@ enum PendingLoadBinaryPurge {
 enum PurgeStart {
     NoOldGeneration,
     Busy,
+    FailedTerminal,
+    ActivationReserved(dreamvm_code_server::ModuleActivationRetry),
     ExistingPurge(dreamvm_code_server::CallableGenerationRetry),
     Trapped(dreamvm_process::TrapFuture),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PurgePreparation {
+    OldGeneration,
+    FailedOnLoad,
+}
+
+/// Scalar state proving that one ordinary process is the VM-private on-load
+/// coordinator for an exact canonical module.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnLoadCoordinatorPhase {
+    /// The process is executing the pending module's exact hook owner.
+    CallingHook,
+    /// The hook returned `ok`; the scheduler must publish through CodeService.
+    PublishReady,
+    /// The hook failed and the exact rejected candidate is in purge completion.
+    PurgingFailed,
+    /// CodeServer closure or stale candidate identity made purge unavailable.
+    FailedTerminal,
+}
+
+/// Root-free interpreter side of the scheduler's typed coordinator task.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnLoadCoordinatorState {
+    module: Atom,
+    phase: OnLoadCoordinatorPhase,
+}
+
+impl OnLoadCoordinatorState {
+    /// Borrow the canonical module identity retained by the coordinator.
+    pub fn module(&self) -> &Atom {
+        &self.module
+    }
+
+    /// Observe the scalar protocol phase.
+    pub fn phase(&self) -> OnLoadCoordinatorPhase {
+        self.phase
+    }
 }
 
 impl PendingLoadBinaryPurge {
@@ -3255,14 +4350,27 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// X-register file.
     ///
     /// Fixed 1024-slot allocation matching BEAM's register count.
-    pub x_regs: Vec<Term>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub x_regs: Vec<ProcessWord>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    x_regs: Vec<ProcessWord>,
     /// Y-register stack (stack-frame locals; Allocate pushes, Deallocate pops).
     ///
     /// `y_stack.len() >= y_top` always. Slots in `y_stack[y_top..]` are
     /// *latent*: they hold data preserved across an inner-catch shrink.
     /// Only `y_stack[..y_top]` is logically live; only that range is
     /// indexed by the Y(idx) read/write paths.
-    pub y_stack: Vec<Term>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub y_stack: Vec<ProcessWord>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    y_stack: Vec<ProcessWord>,
+    /// Owner-minted nil immediate used to clear latent register slots.
+    ///
+    /// This is an inert value, not a root or owner capability. The migration
+    /// constructor obtains it from the exact resident process scope before the
+    /// task publishes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    nil_word: ExecutionWord,
     /// Logical Y-stack depth (the watermark).
     ///
     /// Invariant: `y_stack.len() >= y_top` at all times.
@@ -3326,7 +4434,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// `None` at process creation. Must be `None` on every `set_exception` call
     /// (enforced by the `assert!` in `set_exception`): a stale unhandled exception
     /// signals that the dispatch loop forgot to drain the previous one.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub exception: Option<Exception>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    exception: Option<ResidentException>,
     /// Catch/try frame stack.
     ///
     /// Pushed by `catch` and `try` opcodes; popped by `catch_end`, `try_end`,
@@ -3364,7 +4475,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// `None` until the first `dispatch_loop` entry; set lazily at entry time.
     /// Reset to `None` in `ProcessImpl::new` so fresh processes start without a
     /// stale reference.
-    pub module: Option<Arc<DreamModule>>,
+    pub module: Option<Arc<ActivatedExecutionModule>>,
     /// Shared reference to the BIF dispatch table, set by `dispatch_loop` at entry.
     ///
     /// Required by `BifProcess::apply_fun` for the same reason as `module`:
@@ -3392,7 +4503,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: the C BEAM uses absolute code pointers so closure resolution is
     /// implicit; the closure's `ErlFunEntry` already points at the right
     /// instruction. DREAM's module-relative IP needs an explicit table lookup.
-    pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    pub module_table:
+        Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
     /// Code-generation epoch for this process's VM execution context.
     ///
     /// Scheduled processes receive the `Environment` handle at slot entry.
@@ -3410,7 +4522,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     ///
     /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
     /// `get_keys_0`, `get_keys_1`.
-    pub pdict: Vec<(Term, Term)>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub pdict: Vec<(ProcessWord, ProcessWord)>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pdict: Vec<(ProcessWord, ProcessWord)>,
     /// Current cross-module dispatch module.
     ///
     /// Tracks the module that `cur_module` was set to during cross-module
@@ -3446,13 +4561,20 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// leaves physical retirement to lease drain. It is installed before CPC
     /// fanout and consumed only by the matching abort or complete transition.
     callable_purge_token: Option<CallablePurgeToken>,
+    /// Root-free exact-module state for the hidden on-load coordinator.
+    on_load_coordinator: Option<OnLoadCoordinatorState>,
     /// Wakeable old-generation admission wait owned by this process.
     /// Higher-order call terms live in `PendingApplyFun`; direct opcodes retain
     /// only X0 because trap completion overwrites that register.
     pending_callable_admission: Option<PendingCallableAdmissionRetry>,
     /// Direct callable-admission term retained across the trap placeholder.
     #[doc(hidden)]
-    pub pending_callable_admission_root: Option<Term>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub pending_callable_admission_root: Option<ProcessWord>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_callable_admission_root: Option<ProcessWord>,
+    /// Exact direct runtime operation parked behind a module activation.
+    pending_module_activation_retry: Option<PendingModuleActivationRetry>,
     /// Nested-`apply_fun` recursion depth.
     ///
     /// `BifProcess::apply_fun` can re-enter `dispatch_loop` on the Rust/C
@@ -3571,7 +4693,22 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// async trap cell). The scheduler pins the task while this non-`Send`
     /// continuation is present; process teardown drops it with the interpreter
     /// task.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub yielding_bif: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    yielding_bif: Option<ResidentYieldingBif>,
+
+    /// Next nonwrapping wrapper generation for selected yielding admission.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_yielding_bif_generation: Option<core::num::NonZeroU64>,
+
+    /// Allocation-complete root holder for one retried module operand.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_operand: Option<ResidentOperandCohort>,
+
+    /// Next nonwrapping identity for an operand materialization request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_resident_operand_generation: Option<core::num::NonZeroU64>,
 
     /// Where the completed value of [`Self::yielding_bif`] must land.
     ///
@@ -3688,7 +4825,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Initialised to `Nil` (empty list).  Never cleared after being set, so
     /// `get_stacktrace/0` returns `[]` before the first exception is caught --
     /// the same as OTP's documented behaviour (`erlang.erl`).
-    pub caught_stacktrace: Term,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub caught_stacktrace: ProcessWord,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    caught_stacktrace: ProcessWord,
 
     /// Class of the most-recently-caught exception, mirroring OTP's
     /// `c_p->freason` as preserved by `handle_error` and re-read by the
@@ -4384,7 +5524,7 @@ enum HibernateSetup {
         /// Resolved `Module:Function/arity` entry offset.
         entry_ip: usize,
         /// Resume module (becomes `dispatch_module`).
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
         /// Expanded `Args` (laid into `x_regs[0..arity]`; also GC roots).
         args: Vec<Term>,
     },
@@ -4420,19 +5560,17 @@ enum HibernateSetup {
 ///
 /// OTP resumes a hibernated process at `beam_run_process` with `arity = 3`
 /// (`bif.c` `hibernate_3`), so the wake goes through `apply/3` and finds
-/// whatever `apply/3` finds -- BIFs included. DREAM resolves the resume point
-/// eagerly because parking needs a resume IP, so a native target is entered
-/// through the one-frame trampoline
-/// [`DreamModule::native_entry_trampoline`], which is the same shape a spawn
-/// into a native MFA uses. Resolving through the module table alone found the
+/// whatever `apply/3` finds, including BIFs. DREAM resolves the resume point
+/// eagerly because parking needs a resume IP. A native target is acquired from
+/// the VM's hidden activated native-entry catalog, the same owner used by a
+/// spawn into that MFA. Resolving through the module table alone found the
 /// `nif_error` stub in a loaded `erlang.beam` instead, and
-/// `erlang:hibernate(erlang, error, [dont_wake_me])` -- which
-/// `ets_SUITE:evil_rename` does 14 000 times -- crashed the process on the spot
+/// `erlang:hibernate(erlang, error, [dont_wake_me])`, which
+/// `ets_SUITE:evil_rename` does 14 000 times, crashed the process on the spot
 /// with `{undefined, [{erlang, nif_error, ...}]}` rather than parking it.
 fn resolve_hibernate3(
     x_regs: &[Term],
     proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
-    native: NativeMfaTables<'_>,
 ) -> HibernateSetup {
     let m = &x_regs[0];
     let f = &x_regs[1];
@@ -4476,36 +5614,32 @@ fn resolve_hibernate3(
         args: args.to_vec(),
     };
 
-    // Native-before-bytecode, exactly as `call_ext` dispatch orders them. A
-    // loaded BEAM file for a native module carries only a `nif_error` stub for
-    // the function, so consulting the module table first would resume into the
-    // stub and raise `undefined` instead of running the BIF.
-    if native.implements(m_idx.atom().as_str(), f_idx.atom().as_str(), arity) {
+    let Some(ctx) = proc_ctx.as_ref() else {
+        return undef_with(&args);
+    };
+
+    // Native-before-bytecode, exactly as `call_ext` dispatch orders it. The
+    // catalog contains the complete effective dispatch inventory and only
+    // activated execution owners. There is no raw-module construction or
+    // loaded-code fallback for an admitted native MFA.
+    if let Some((module, entry_ip)) = ctx
+        .native_entry_lookup
+        .and_then(|lookup| lookup.lookup_native_entry(m_idx.atom(), f_idx.atom(), arity))
+    {
         return HibernateSetup::Ready {
-            entry_ip: 0,
-            module: Arc::new(DreamModule::native_entry_trampoline(&m_idx, &f_idx, arity)),
+            entry_ip,
+            module,
             args,
         };
     }
 
-    let Some(ctx) = proc_ctx.as_ref() else {
-        return undef_with(&args);
-    };
     let Some(mt) = ctx.module_table.as_ref() else {
         return undef_with(&args);
     };
     let Some(target_mod) = mt.get(&m_idx) else {
         return undef_with(&args);
     };
-    let entry_lbl = target_mod
-        .functions
-        .iter()
-        .find(|fun| fun.name == f_idx && fun.arity == arity)
-        .map(|fun| fun.entry);
-    let Some(lbl) = entry_lbl else {
-        return undef_with(&args);
-    };
-    let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) else {
+    let Some(entry_ip) = target_mod.module().resolve_function(f_idx.atom(), arity) else {
         return undef_with(&args);
     };
 
@@ -4534,7 +5668,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     cur_module: &mut ActiveExecutionModule,
     entry_ip: usize,
-    target_mod: Arc<DreamModule>,
+    target_mod: Arc<ActivatedExecutionModule>,
     args: &[Term],
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
@@ -4571,7 +5705,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
 
     // Switch to the resume module and point at its entry. Persist
     // `dispatch_module` so the parked process resumes in the right module.
-    drop(cur_module.replace(ExecutionModuleOwner::direct(target_mod)));
+    drop(cur_module.replace(ExecutionModuleOwner::activated(target_mod)));
     process.dispatch_module = Some(cur_module.take());
     process.ip = entry_ip;
 
@@ -4592,6 +5726,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
 }
 
 /// Prepare `erlang:hibernate/0` without disturbing its caller continuation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn do_hibernate0<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     resume_ip: usize,
@@ -4601,6 +5736,21 @@ fn do_hibernate0<P: SchedulingPolicy>(
         Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
     let continuation = HibernateContinuation::ResumeCaller { resume_ip };
     process.assert_hibernate_handoff(continuation);
+    continuation
+}
+
+/// Prepare `erlang:hibernate/0` under the exact current process heap.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn do_hibernate0<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    residents: &mut ResidentOps<'_>,
+    ok: &AtomIndex,
+    resume_ip: usize,
+) -> HibernateContinuation {
+    process.assert_hibernate_entry_quiescent();
+    process.prepare_hibernate0_result(residents, ok);
+    let continuation = HibernateContinuation::ResumeCaller { resume_ip };
+    process.assert_hibernate_handoff_with_current_terms(continuation, residents, ok);
     continuation
 }
 
@@ -5128,9 +6278,9 @@ fn dispatch_init<P: SchedulingPolicy>(
         // DOWN reply.  The handler process runs any queued on_load functions
         // for modules that were loaded before code_server was up.
         //
-        // DREAM has no `init__boot__on_load_handler` process.  DREAM runs
-        // on_load handlers synchronously at load time via
-        // `run_on_load_for_module` in the scheduler -- there is nothing
+        // DREAM has no `init__boot__on_load_handler` process. Each staged hook
+        // instead reaches its publication or failed-purge terminal through the
+        // scheduler's ordinary-process on-load coordinator, so nothing remains
         // queued by the time `kernel:init(on_load)` calls this function.
         //
         // The intercept returns `ok` immediately.  Falling through to
@@ -6783,24 +7933,15 @@ fn is_bare_filename(term: &Term) -> bool {
 /// raises `undef` via the auto-load hook attempting and failing to find
 /// `code.beam`, the OTP "unknown function" outcome).
 ///
-/// OTP runs `code` as the `code_server` gen_server (`lib/kernel/src/code.erl`
-/// delegates to `code_server.erl`); DREAM serves the same API natively over the
-/// one registry the implicit auto-load hook also uses. Loads land in the
-/// `CodeServer` AND are spliced into the running slot's `ctx.module_table`
-/// snapshot eagerly (the `ensure_loaded` / `load_file` arms call
-/// [`splice_module_table`] on success so a same-slot `apply` / `CallExt`
-/// targeting the freshly-loaded module dispatches without an extra
-/// auto-load roundtrip). `Scheduler::module_table` is mirrored
-/// asynchronously by the auto-load hook on the *next* cross-slot first
-/// touch (or by `drain_spawn_intents`'s `CodeServer` fallback for a
-/// same-slot spawn intent); the `CodeServer` registry remains the
-/// authoritative store either way.
+/// OTP runs `code` as the `code_server` gen_server. DREAM submits every valid
+/// code mutation through [`CodeService`]. This fallback dispatcher owns only
+/// read-only queries and exact invalid-argument shaping.
 fn dispatch_code_bif<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
     func_name: &str,
     arity: u32,
-    bif_resolver: &impl dreamvm_ir::BifResolver,
+    _bif_resolver: &impl dreamvm_ir::BifResolver,
 ) -> Option<Result<Term, Exception>> {
     // Both halves must be present for any `code:*` interception.
     if ctx.code_server.is_none() || ctx.code_path.is_none() {
@@ -6823,17 +7964,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
     };
 
     match (func_name, arity) {
-        // code:ensure_loaded(Module) -> {module, Module} | {error, Reason}
-        // OTP: lib/kernel/src/code.erl ensure_loaded/1 -> code_server.
-        // code:ensure_loaded(Module) -> {module, Module} | {error, Reason}
-        //
-        // OTP: short-circuits to `{module, M}` when M is already loaded.
-        // Only reads the `.beam` file and installs a new generation when the
-        // module has no `curr` generation in the code server. Does NOT force
-        // a reload if the module is already present.
-        //
-        // OTP source: `lib/kernel/src/code.erl:ensure_loaded/1` ->
-        // `code_server.erl::handle_call({ensure_loaded, M})`.
+        // Valid mutation calls reach CodeService before this dispatcher. The
+        // native-module branch is the one read-only ensure_loaded short cut.
         ("ensure_loaded", 1) => {
             let Some(m) = module_atom(&args[0]) else {
                 // `code.erl:581` head-guards `is_atom(Mod)` -> function_clause.
@@ -6846,218 +7978,33 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if dreamvm_bif_erlang::native_module_present(m.as_str()) {
                 return Some(Ok(tuple(vec![atom("module"), args[0].clone()])));
             }
-            let atom_table = ctx.atom_table;
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            let path_arc = ctx.code_path.clone();
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-            let path = path_guard.as_deref().unwrap();
-            match server.ensure_loaded(&m, path, &AtomTableLowerer(atom_table), bif_resolver) {
-                Ok(load_result) => {
-                    // Mirror the freshly-loaded module into ctx.module_table and
-                    // ctx.loaded_modules so same-slot dispatch resolves without
-                    // waiting for the auto-load hook on the next slot.
-                    let loaded = server.lookup_current(&m);
-                    if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
-                        && let (Some(dm), Some(lookup)) =
-                            (loaded.as_ref(), ctx.resident_ops.export_lookup())
-                    {
-                        let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
-                        lookup.commit_etf_export_entries(&entries);
-                    }
-                    drop(server_guard);
-                    if let Some(dm) = loaded
-                        && let Err(error) = splice_and_track_loaded(ctx, dm)
-                    {
-                        return Some(Ok(native_import_load_error(&error)));
-                    }
-                    Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
-                }
-                Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
-                    Some(Ok(tuple(vec![atom("error"), atom("nofile")])))
-                }
-                Err(_) => Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            }
+            None
         }
 
-        // code:load_file(Module) -> {module, Module} | {error, Reason}
-        //
-        // OTP: ALWAYS forces a (re)load from the code path, even when the
-        // module is already loaded. This is the key behavioural difference
-        // from `ensure_loaded/1`. OTP's `code_server.erl::load_code/4` reads
-        // the `.beam` from disk on every call, installs the new generation
-        // (promoting `curr` -> `old`), and returns `{module, M}`. If the
-        // module is in a sticky directory the load is rejected with
-        // `{error, sticky_directory}` (same as `load_binary`). If the old
-        // generation slot is already occupied (`not_purged`), the reload is
-        // also rejected -- call `code:purge/1` first.
-        //
-        // OTP source: `lib/kernel/src/code.erl:load_file/1` ->
-        // `code_server.erl::do_load_binary/4` (after reading the file).
-        // Verified OTP 29.0.5: a second `code:load_file(M)` on an already-
-        // loaded module succeeds and installs the new bytes as current.
+        // Invalid load_file calls keep OTP's function_clause result.
         ("load_file", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
+            if module_atom(&args[0]).is_none() {
                 // `code.erl:559` head-guards `is_atom(Mod)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
-            // Sticky-directory guard: OTP rejects a reload of a sticky module.
-            // `is_sticky` is `module_loaded andalso flagged`; a first load of a
-            // sticky-flagged-but-unloaded module is still allowed
-            // (differential-verified OTP 29.0.5). Checked before the lock.
-            if module_is_sticky(ctx, &m) {
-                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
             }
-            // OTP's prim loader logs operational file failures but exposes both
-            // those failures and a clean miss as `{error,nofile}` here.
-            let resolved = {
-                let path_arc = ctx.code_path.clone();
-                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-                let path = path_guard.as_deref().unwrap();
-                path.resolve_module(&m).ok().flatten()
-            };
-            let Some(resolved) = resolved else {
-                return Some(Ok(tuple(vec![atom("error"), atom("nofile")])));
-            };
-            let atom_table = ctx.atom_table;
-            let prepared = match dreamvm_code_server::prepare_resolved_module(
-                &m,
-                &resolved,
-                &AtomTableLowerer(atom_table),
-                bif_resolver,
-            ) {
-                Ok(prepared) => prepared,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
-            let dream_module = prepared.module;
-            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
-                Ok(missing) => missing,
-                Err(error) => return Some(Ok(native_import_load_error(&error))),
-            };
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            if server.load_module(std::sync::Arc::new(dream_module), prepared.info)
-                == dreamvm_code_server::LoadResult::NotPurged
-            {
-                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
-            }
-            // Record the resolved path for is_loaded/1 and which/1.
-            server.set_source_path(&m, resolved.filename);
-            // Mirror into the dispatch table.
-            let loaded = server.lookup_current(&m);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
-                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
-                lookup.commit_etf_export_entries(&entries);
-            }
-            drop(server_guard);
-            if let Some(dm) = loaded {
-                splice_and_track_prevalidated(ctx, dm, &import_missing);
-            }
-            Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
+            None
         }
-        // code:ensure_modules_loaded([Module]) -> ok | {error, [{Module, What}]}
-        //
-        // OTP: lib/kernel/src/code.erl:1319-1347.
-        // Semantics: already-loaded modules are skipped; unloaded ones are
-        // loaded via the same ensure_loaded path. Returns `ok` when all
-        // succeed; `{error, [{Mod, nofile | badfile}]}` listing every failure.
-        // `What` is `nofile` when not found on the code path, `badfile` for
-        // any other load error (parse / format / on_load_failure, etc.).
-        //
-        // A non-list argument fails the `is_list(Modules)` head guard
-        // (`code.erl:1319`) and a non-atom list element trips `prepare_ensure/2`;
-        // both raise `function_clause` in OTP, not `badarg`.
-        //
-        // io_lib:format/2 calls this on every invocation (io_lib.erl:465) to
-        // check that io_lib_format, io_lib_pretty, string, and unicode are
-        // loaded.  Without this intercept those calls fall through to
-        // code.beam, which tries to contact the code_server gen_server (not
-        // running in DREAM's single-shot path) and raises `undef`.
+        // Invalid plural loads include improper lists and non-atom members.
         ("ensure_modules_loaded", 1) => {
-            // Validate: must be a proper list of atoms.  Walk the list once to
-            // collect module names; reject any non-atom element or improper tail.
-            let mut modules: Vec<erly_symbols::Atom> = Vec::new();
-            {
-                let mut cur = &args[0];
-                loop {
-                    match cur.view() {
-                        ReprView::Nil => break,
-                        ReprView::Cons(pair_h, pair_t) => {
-                            match pair_h.view() {
-                                ReprView::Atom(a) => modules.push(a.atom().clone()),
-                                // Non-atom element: OTP `prepare_ensure/2` raises
-                                // function_clause, not badarg.
-                                _ => return Some(Err(Exception::function_clause_no_interner())),
-                            }
-                            cur = pair_t;
+            let mut cursor = &args[0];
+            loop {
+                match cursor.view() {
+                    ReprView::Nil => return None,
+                    ReprView::Cons(head, tail) => {
+                        if !matches!(head.view(), ReprView::Atom(_)) {
+                            return Some(Err(Exception::function_clause_no_interner()));
                         }
-                        // Non-list arg / improper tail fails `is_list(Modules)`
-                        // (`code.erl:1319`) -> function_clause, not badarg.
-                        _ => return Some(Err(Exception::function_clause_no_interner())),
+                        cursor = tail;
+                    }
+                    _ => {
+                        return Some(Err(Exception::function_clause_no_interner()));
                     }
                 }
-            }
-
-            let atom_table = ctx.atom_table;
-
-            let mut errors: Vec<Term> = Vec::new();
-            let path_arc = ctx.code_path.clone();
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-            for m in &modules {
-                // Skip modules that are already in the code server -- same as
-                // OTP's `erlang:module_loaded(M)` check in `prepare_ensure/2`.
-                {
-                    let server = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                    if server.as_deref().map(|s| s.is_loaded(m)).unwrap_or(false) {
-                        continue;
-                    }
-                }
-                let server_arc = ctx.code_server.clone();
-                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-                let server = server_guard.as_deref_mut().unwrap();
-                let path = path_guard.as_deref().unwrap();
-                match server.ensure_loaded(m, path, &AtomTableLowerer(atom_table), bif_resolver) {
-                    Ok(load_result) => {
-                        let loaded = server.lookup_current(m);
-                        if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
-                            && let (Some(dm), Some(lookup)) =
-                                (loaded.as_ref(), ctx.resident_ops.export_lookup())
-                        {
-                            let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
-                            lookup.commit_etf_export_entries(&entries);
-                        }
-                        drop(server_guard);
-                        if let Some(dm) = loaded
-                            && let Err(error) = splice_and_track_loaded(ctx, dm)
-                        {
-                            errors.push(Term::tuple(vec![
-                                Term::atom(m.clone()),
-                                native_import_violation_reason(&error),
-                            ]));
-                        }
-                    }
-                    Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
-                        let mod_term = Term::atom(m.clone());
-                        errors.push(Term::tuple(vec![mod_term, atom("nofile")]));
-                    }
-                    Err(_) => {
-                        let mod_term = Term::atom(m.clone());
-                        errors.push(Term::tuple(vec![mod_term, atom("badfile")]));
-                    }
-                }
-            }
-
-            if errors.is_empty() {
-                Some(Ok(atom("ok")))
-            } else {
-                // Build the error list: [{Mod, What}] as a proper Erlang list.
-                let mut err_list = Term::nil();
-                for e in errors.into_iter().rev() {
-                    err_list = Term::cons(e, err_list);
-                }
-                Some(Ok(tuple(vec![atom("error"), err_list])))
             }
         }
         // code:which(Module) -> Filename | non_existing
@@ -7296,9 +8243,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         | ("add_pathz", 2)
         | ("add_patha", 1)
         | ("add_patha", 2) => {
-            let Some(dir) = term_to_charlist_string(&args[0]) else {
+            if term_to_charlist_string(&args[0]).is_none() {
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
+            }
             if arity == 2
                 && !matches!(
                     args[1].view(),
@@ -7308,21 +8255,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Err(Exception::function_clause_no_interner()));
             }
-            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
-            let mut path_guard = path_guard;
-            let path = path_guard.as_deref_mut().unwrap();
-            // `check_path/1` asks `erl_prim_loader:read_file_info/1`, which is
-            // archive-aware, so an `.ez` interior or an embedded virtual `ebin`
-            // is a directory to it. A bare `Path::is_dir` rejected both.
-            if !path.is_valid_path_entry(std::path::Path::new(&dir)) {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
-            if func_name == "add_patha" {
-                path.add_patha(dir);
-            } else {
-                path.add_pathz(dir);
-            }
-            Some(Ok(atom("true")))
+            None
         }
         // code:add_paths/1,2 / add_pathsz/1,2 / add_pathsa/1,2 -> ok.
         // The 2-arity forms carry OTP 26's cache flag, ignored here.
@@ -7339,9 +8272,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         | ("add_pathsz", 2)
         | ("add_pathsa", 1)
         | ("add_pathsa", 2) => {
-            if !matches!(args[0].view(), ReprView::Cons(_, _) | ReprView::Nil) {
-                return Some(Err(Exception::function_clause_no_interner()));
-            }
             if arity == 2
                 && !matches!(
                     args[1].view(),
@@ -7351,49 +8281,18 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Err(Exception::function_clause_no_interner()));
             }
-            let dirs: Vec<std::path::PathBuf> = proper_list_iter(&args[0])
-                .filter_map(|d| term_to_path_string(&d))
-                .map(std::path::PathBuf::from)
-                .collect();
-            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
-            let mut path_guard = path_guard;
-            let path = path_guard.as_deref_mut().unwrap();
-            let dirs: Vec<std::path::PathBuf> = dirs
-                .into_iter()
-                .filter(|dir| path.is_valid_path_entry(dir))
-                .collect();
-            if func_name == "add_pathsa" {
-                // Prepend each in list order, so the LAST element ends up
-                // first. `code_server:add_paths(first, [D1,D2], Path)` folds
-                // `add_path(first, ...)` left to right, giving `[D2,D1|Path]`
-                // (verified on OTP 29.0.5: `code:add_pathsa(["d1","d2"])` over
-                // `["."]` yields `["d2","d1","."]`). Inserting in reverse
-                // preserved the argument order instead, which is the opposite.
-                for d in dirs {
-                    path.add_patha(d);
+            let mut cursor = &args[0];
+            loop {
+                match cursor.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(_, tail) => cursor = tail,
+                    _ => return Some(Err(Exception::function_clause_no_interner())),
                 }
-            } else {
-                path.add_paths(dirs);
             }
-            Some(Ok(atom("ok")))
+            None
         }
-        // code:load_abs(Filename) -> {module, Module} | {error, Reason}
-        //
-        // OTP: loads a module from the given absolute (or relative-to-cwd)
-        // filename. `Filename` must NOT include the `.beam` suffix -- it is
-        // appended internally. The module name in the binary must match the
-        // basename of `Filename` (after stripping `.beam`).
-        //
-        // OTP source: `lib/kernel/src/code.erl::load_abs/1` ->
-        // `code_server.erl::do_load_binary` after reading the file with
-        // `erl_prim_loader`. Reasons: `nofile`, `badfile`, `not_purged`,
-        // `on_load_failure`, `sticky_directory`.
-        //
-        // DREAM: read the file from disk, parse the .beam, verify the module
-        // name matches the filename basename, then run the same lower-and-load
-        // path as `load_binary/3`. `on_load_failure` and `sticky_directory`
-        // are not yet relevant at v0.6 (no sticky dir tracking; on_load is
-        // executed by the scheduler hook on first dispatch, not at load time).
+        // Valid load_abs calls reach CodeService before this dispatcher. Keep
+        // only the exact argument shaping needed by the fallback path.
         ("load_abs", 1) => {
             let Some(filename) = term_to_path_string(&args[0]) else {
                 // `code.erl:627` head-guards `is_list(File); is_atom(File)`; a
@@ -7416,59 +8315,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Some(s) => s.to_string_lossy().to_string(),
                 None => return Some(Err(Exception::badarg_no_interner())),
             };
-            let module_atom_val = match erly_symbols::Atom::from_utf8(module_basename.as_bytes()) {
-                Ok(a) => a,
+            match erly_symbols::Atom::from_utf8(module_basename.as_bytes()) {
+                Ok(_) => {}
                 Err(_) => return Some(Err(Exception::badarg_no_interner())),
-            };
-            let beam_bytes = match std::fs::read(&beam_path) {
-                Ok(b) => b,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("nofile")]))),
-            };
-            let repr = match dreamvm_loader::parse_beam(&beam_bytes) {
-                Ok(r) => r,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
-            if repr.name.as_str() != module_atom_val.as_str() {
-                return Some(Ok(tuple(vec![atom("error"), atom("badfile")])));
             }
-            let atom_table = ctx.atom_table;
-            let lower = |r: &dreamvm_loader::ModuleRepr| {
-                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
-            };
-            let dream_module = match lower(&repr) {
-                Ok(dm) => dm,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
-            // Sticky-directory guard (see `load_binary/3`): OTP's `load_abs/1`
-            // funnels through the same `do_load_binary/4` sticky check and
-            // returns `{error, sticky_directory}` for a sticky, already-loaded
-            // module. Checked before the lock: `module_is_sticky` takes the same
-            // code-server lock internally.
-            if module_is_sticky(ctx, &module_atom_val) {
-                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
-            }
-            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
-                Ok(missing) => missing,
-                Err(error) => return Some(Ok(native_import_load_error(&error))),
-            };
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
-                == dreamvm_code_server::LoadResult::NotPurged
-            {
-                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
-            }
-            let loaded = server.lookup_current(&module_atom_val);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
-                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
-                lookup.commit_etf_export_entries(&entries);
-            }
-            drop(server_guard);
-            if let Some(dm) = loaded {
-                splice_and_track_prevalidated(ctx, dm, &import_missing);
-            }
-            Some(Ok(tuple(vec![atom("module"), Term::atom(module_atom_val)])))
+            None
         }
 
         // code:replace_path(Name, Dir) -> true | {error, bad_name | bad_directory | _}
@@ -7481,54 +8332,25 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: `lib/kernel/src/code_server.erl::replace_path/6` +
         // `check_pars/2` + `get_name/1`.
         ("replace_path", 2) => {
-            let name = match args[0].view() {
-                ReprView::Atom(name) => name.atom().as_str().to_owned(),
+            match args[0].view() {
+                ReprView::Atom(_) => {}
                 ReprView::Nil | ReprView::Cons(_, _) => {
-                    let Some(name) = term_to_charlist_string(&args[0]) else {
+                    if term_to_charlist_string(&args[0]).is_none() {
                         return Some(Err(Exception::function_clause_no_interner()));
-                    };
-                    name
+                    }
                 }
                 _ => return Some(Err(Exception::function_clause_no_interner())),
-            };
-            let dir_str = match args[1].view() {
-                ReprView::Atom(dir) => dir.atom().as_str().to_owned(),
+            }
+            match args[1].view() {
+                ReprView::Atom(_) => {}
                 ReprView::Nil | ReprView::Cons(_, _) => {
-                    let Some(dir) = term_to_charlist_string(&args[1]) else {
+                    if term_to_charlist_string(&args[1]).is_none() {
                         return Some(Err(Exception::function_clause_no_interner()));
-                    };
-                    dir
+                    }
                 }
                 _ => return Some(Err(Exception::function_clause_no_interner())),
-            };
-            let dir = std::path::PathBuf::from(&dir_str);
-            // OTP `check_pars`: the new dir's app-name (from its basename) must
-            // match `Name`.
-            let dir_app_name: String = {
-                let basename = dir.file_name().map(|s| s.to_string_lossy().to_string());
-                let raw = match basename.as_deref() {
-                    Some("ebin") => dir
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                };
-                raw.split_once('-')
-                    .map(|(prefix, _)| prefix.to_string())
-                    .unwrap_or(raw)
-            };
-            if dir_app_name != name {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
             }
-            if !dir.is_dir() {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
-            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
-            let mut path_guard = path_guard;
-            path_guard.as_deref_mut().unwrap().replace_path(&name, dir);
-            Some(Ok(atom("true")))
+            None
         }
 
         // code:lib_dir(App) -> Dir | {error, bad_name}
@@ -7614,245 +8436,70 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //   - curr exists, old free -> promote curr->old, curr=None; `true`
         //
         ("delete", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
+            if module_atom(&args[0]).is_none() {
                 // `code.erl:702` head-guards `is_atom(Mod)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            let result = matches!(
-                server.delete_current(&m),
-                dreamvm_code_server::DeleteResult::Deleted
-            );
-            if result && let Some(lookup) = ctx.resident_ops.export_lookup() {
-                lookup.commit_etf_export_entries(&[]);
             }
-            drop(server_guard);
-            // The module's current code is gone: drop it from the dispatch table
-            // too, so the next external call misses and the auto-load hook
-            // re-loads the fresh `.beam` (e.g. the consolidated protocol beam on
-            // a prepended path) into both the code server and dispatch -- OTP's
-            // delete-then-reload-on-next-call contract. Without this the stale
-            // pre-delete copy stays dispatch-resident and `Protocol.consolidated?`
-            // (a dispatch call) keeps reading the unconsolidated `false`.
-            if result && let Ok(idx) = ctx.atom_table.intern(m.as_str()) {
-                desplice_and_track_deleted(ctx, idx);
-            }
-            Some(Ok(if result { atom("true") } else { atom("false") }))
+            None
         }
 
-        // code:load_binary(Module, Filename, Binary) ->
-        //   {module, Module} | {error, What}
-        //
-        // OTP: loads a module from an in-memory binary (the `.beam` bytes).
-        // `Filename` is advisory (used for error reporting and recording the
-        // loaded-from path; DREAM records it in the `ModuleRepr` name field
-        // since we don't track a per-module path string separately yet).
-        //
-        // OTP source: `lib/kernel/src/code.erl:load_binary/3` ->
-        // `erlang:prepare_loading/2` -> `code_server` `load_module`.
-        //
-        // Argument constraints (per OTP `code.erl:667` guards):
-        //   - `Module` must be an atom. A non-atom raises `function_clause`
-        //     (NOT `{error, badarg}`): `code.erl:667` is `load_binary(Mod, File, Bin)
-        //     when is_atom(Mod), is_list(File), is_binary(Bin)`.
-        //   - `Filename` must be an atom or a charlist. A non-string Filename
-        //     also fails the `is_list(File)` guard -> `function_clause`.
-        //   - `Binary` must be a binary. A non-binary hits `is_binary(Bin)` guard
-        //     -> `function_clause`.
-        //
-        //   Differential-verified OTP 29.0.5:
-        //     `code:load_binary(123, "t", <<>>)` -> `function_clause`
-        //     `code:load_binary(foo, "t", not_a_binary)` -> `function_clause`
-        //
-        // Two-version registry: after successful load, old generation tracking
-        // applies (if `curr` existed, it is promoted to `old`).
+        // Valid load_binary calls reach CodeService before this dispatcher.
+        // This arm only preserves OTP's guarded function_clause cases.
         ("load_binary", 3) => {
-            let Some(m) = module_atom(&args[0]) else {
+            if module_atom(&args[0]).is_none() {
                 // OTP: `is_atom(Mod)` guard -> `function_clause` for a non-atom.
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
-            // Filename arg: atom or charlist -- we accept both, and OTP records
-            // it *verbatim* (term type preserved) so `code:is_loaded/1` and
-            // `code:which/1` report it unchanged; a `load_binary`'d module is
-            // therefore NOT `preloaded`. OTP source: `code_server.erl`
-            // `do_load_binary/4` stores `File` in the `?moddb` table. Verified on
-            // OTP 29.0.5: a charlist `File` => `code:which(M)` returns `"<File>"`;
-            // an atom `File` (the `cover` tool's `cover_compiled`) =>
-            // `code:which(M)` returns the atom `cover_compiled`.
-            let recorded_filename = match args[1].view() {
-                ReprView::Atom(a) => {
-                    dreamvm_code_server::LoadedFilename::Atom(a.atom().as_str().to_owned())
-                }
+            }
+            // Filename must retain the atom-or-charlist shape accepted by the
+            // operation normalizer.
+            match args[1].view() {
+                ReprView::Atom(_) => {}
                 _ => match term_to_path_string(&args[1]) {
-                    Some(s) => {
-                        dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(s))
-                    }
+                    Some(_) => {}
                     // OTP: `is_list(File)` guard -> `function_clause` when File
                     // is neither an atom nor a proper charlist.
                     None => return Some(Err(Exception::function_clause_no_interner())),
                 },
-            };
-            // Binary arg: must be a Repr::Binary carrying the .beam bytes.
+            }
+            // Binary arg must carry the BEAM bytes.
             // OTP: `is_binary(Bin)` guard -> `function_clause` for a non-binary.
-            let beam_bytes = match args[2].view() {
-                ReprView::Binary(b) => b,
-                _ => return Some(Err(Exception::function_clause_no_interner())),
-            };
-            // Parse the .beam bytes.
-            let repr = match dreamvm_loader::parse_beam(beam_bytes) {
-                Ok(r) => r,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
-            // Verify the module name in the binary matches the given `Module`.
-            //
-            // OTP returns `{error, badfile}` here, NOT `{error, badarg}`: the
-            // mismatch is detected by the loader itself (`beam_load.c:186`
-            // "module name in object code is <X>") which defaults its return
-            // value to `am_badfile` (`beam_load.c:129`). The `code.erl:333`
-            // doc spells it out: badfile means "incorrect format OR the module
-            // name in object code is different from the name of the requested
-            // module". Differential-verified on OTP 29.0.5.
-            if repr.name.as_str() != m.as_str() {
-                return Some(Ok(tuple(vec![atom("error"), atom("badfile")])));
+            if !matches!(args[2].view(), ReprView::Binary(_)) {
+                return Some(Err(Exception::function_clause_no_interner()));
             }
-            // Lower to IR.
-            let atom_table = ctx.atom_table;
-            let lower = |r: &dreamvm_loader::ModuleRepr| {
-                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
-            };
-            let dream_module = match lower(&repr) {
-                Ok(dm) => dm,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
-            // Register in the two-version model. A third load remains
-            // `not_purged` until the explicit purge protocol scans live code
-            // holders and consumes its prepared generation token. Loading must
-            // never bypass callable admission by deleting the old slot.
-            // Sticky-directory guard. OTP's `code_server.erl` `do_load_binary/4`
-            // checks `is_sticky(Mod, Db)` before the load and answers
-            // `{error, sticky_directory}` for a sticky-flagged, already-loaded
-            // module -- the mechanism that stops a runtime reload from clobbering
-            // a kernel/stdlib module (their ebins are stuck during code_server
-            // init) or any module a user stuck with `code:stick_dir/1` /
-            // `code:stick_mod/1`. `is_sticky` is `module_loaded andalso flagged`,
-            // so the FIRST load of a sticky-flagged-but-unloaded module is still
-            // allowed (differential-verified on OTP 29.0.5). Without this guard
-            // DREAM silently reloaded sticky modules (`{module, M}` where OTP
-            // returns `{error, sticky_directory}`). Checked before the lock:
-            // `module_is_sticky` takes the same code-server lock internally.
-            if module_is_sticky(ctx, &m) {
-                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
-            }
-            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
-                Ok(missing) => missing,
-                Err(error) => return Some(Ok(native_import_load_error(&error))),
-            };
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
-                == dreamvm_code_server::LoadResult::NotPurged
-            {
-                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
-            }
-            // Record the advisory filename (term type preserved) so that
-            // `code:is_loaded/1` reports `{file, File}` and `code:which/1`
-            // reports `File` (not `preloaded`). OTP stores this verbatim.
-            server.set_loaded_filename(&m, recorded_filename);
-            // Mirror into module_table snapshot so same-slot dispatch works.
-            let loaded = server.lookup_current(&m);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
-                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
-                lookup.commit_etf_export_entries(&entries);
-            }
-            drop(server_guard);
-            if let Some(dm) = loaded {
-                splice_and_track_prevalidated(ctx, dm, &import_missing);
-            }
-            Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
+            None
         }
 
-        // code:atomic_load(Modules) -> ok | {error, [{Module, What}]}
-        //
-        // OTP: atomically loads a list of modules from binary or filename
-        // entries. All-or-nothing: if any fails, none are committed.
-        //
-        // OTP source: `lib/kernel/src/code.erl:atomic_load/1` ->
-        // `do_prepare_loading/1` -> `erlang:finish_loading/1`. The error
-        // families are SHORT-CIRCUITING STAGES -- each stage's errors are
-        // reported alone, later stages never run (verified empirically on
-        // OTP 29; e.g. `[m, m, {bad, F, <<"garbage">>}]` reports only
-        // `duplicated`, `[onload_mod, {bad, F, G}]` reports only
-        // `badfile`):
-        //
-        //   0. Shape scan (`partition_load/3`): every entry must be an
-        //      atom or `{Atom, File :: list(), Bin :: binary()}`; any
-        //      malformed entry (or a non-list / improper argument) raises
-        //      `error:function_clause`.
-        //   1. Uniqueness (`prepare_check_uniq`, BEFORE any loading):
-        //      n occurrences of a module yield n-1 `duplicated` entries,
-        //      in descending module-name order (`lists:sort` + prepend).
-        //   2. Load pass (`load_bins` ++ `load_mods`): `nofile` (no file
-        //      on the code path, or a path hit that cannot be read),
-        //      `badfile` (unparseable / unlowerable bytes). Binary-form
-        //      errors precede atom-form errors (`Error0 ++ Error1`);
-        //      within a form OTP's `do_par` order is nondeterministic,
-        //      DREAM uses input order.
-        //   3. on_load pass (`prepare_loading_3`): every prepared module
-        //      with an `-on_load` hook -> `on_load_not_allowed`.
-        //   4. Finish (`erlang:finish_loading/1`): `not_purged` for
-        //      modules that still have old code.
-        //
-        // DREAM simplification: atomicity is advisory at v0.6
-        // (single-scheduler; no concurrent loaders), so the stage-4
-        // precheck is exhaustive -- nothing can grow old code between the
-        // check and the commit loop.
+        // Valid atomic_load calls reach CodeService before this dispatcher.
+        // Shape failures remain synchronous because they never form an
+        // operation.
         ("atomic_load", 1) => {
-            if ctx.code_server.is_none() {
-                return Some(Ok(atom("ok")));
-            }
-
-            // Stage 0: shape scan. Binary-form and atom-form entries are
-            // partitioned (bins load before mods in stage 2, per OTP's
-            // `prepare_loading_2`); any malformed entry raises
-            // function_clause before any other family is considered.
-            enum Entry {
-                Bin(erly_symbols::Atom, Vec<u8>),
-                Mod(erly_symbols::Atom),
-            }
-            let mut bins: Vec<(erly_symbols::Atom, Vec<u8>)> = Vec::new();
-            let mut mods: Vec<erly_symbols::Atom> = Vec::new();
+            // Any malformed entry raises function_clause before CodeService is
+            // reached.
             let mut cur = &args[0];
             loop {
                 match cur.view() {
-                    ReprView::Nil => break,
+                    ReprView::Nil => return None,
                     ReprView::Cons(head, tail) => {
-                        let entry = match head.view() {
-                            ReprView::Atom(a) => Some(Entry::Mod(a.atom().clone())),
+                        let valid = match head.view() {
+                            ReprView::Atom(_) => true,
                             ReprView::Tuple(elems) if elems.len() == 3 => {
                                 // {Module, File, Binary} with M atom,
                                 // File a list (OTP checks is_list(File)),
                                 // Bin a binary -- anything else is a shape
                                 // violation, not a per-module error.
-                                match (elems[0].view(), elems[1].view(), elems[2].view()) {
+                                matches!(
+                                    (elems[0].view(), elems[1].view(), elems[2].view()),
                                     (
-                                        ReprView::Atom(m),
+                                        ReprView::Atom(_),
                                         ReprView::Cons(_, _) | ReprView::Nil,
-                                        ReprView::Binary(b),
-                                    ) => Some(Entry::Bin(m.atom().clone(), b.to_vec())),
-                                    _ => None,
-                                }
+                                        ReprView::Binary(_),
+                                    )
+                                )
                             }
-                            _ => None,
+                            _ => false,
                         };
-                        match entry {
-                            Some(Entry::Bin(m, b)) => bins.push((m, b)),
-                            Some(Entry::Mod(m)) => mods.push(m),
-                            None => {
-                                return Some(Err(Exception::function_clause_no_interner()));
-                            }
+                        if !valid {
+                            return Some(Err(Exception::function_clause_no_interner()));
                         }
                         cur = tail;
                     }
@@ -7863,221 +8510,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }
                 }
             }
-
-            // Stage 1: uniqueness over the raw input names (both forms),
-            // before any file access. n-1 `duplicated` entries per module,
-            // descending name order (OTP: sort ascending, prepend each
-            // adjacent-equal pair).
-            {
-                let mut names: Vec<&erly_symbols::Atom> =
-                    bins.iter().map(|(m, _)| m).chain(mods.iter()).collect();
-                names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-                let mut dup_errors: Vec<Term> = Vec::new();
-                for pair in names.windows(2) {
-                    if pair[0] == pair[1] {
-                        let mod_t = Term::atom((*pair[0]).clone());
-                        dup_errors.insert(0, Term::tuple(vec![mod_t, atom("duplicated")]));
-                    }
-                }
-                if !dup_errors.is_empty() {
-                    let mut err_list = Term::nil();
-                    for e in dup_errors.into_iter().rev() {
-                        err_list = Term::cons(e, err_list);
-                    }
-                    return Some(Ok(tuple(vec![atom("error"), err_list])));
-                }
-            }
-
-            // Stage 2: load pass -- parse + lower every entry. Binary-form
-            // entries first, then atom-form (code-path resolution; a
-            // missing file OR an unreadable path hit is `nofile`, matching
-            // OTP's get_object_code error mapping; unparseable or
-            // unlowerable bytes are `badfile`).
-            type Prepared = (
-                erly_symbols::Atom,
-                dreamvm_ir::DreamModule,
-                dreamvm_loader::LoadedModuleInfo,
-            );
-            let mut prepared: Vec<Prepared> = Vec::new();
-            let mut errors: Vec<Term> = Vec::new();
-            let atom_table = ctx.atom_table;
-            let prepare_one = |mod_atom: erly_symbols::Atom,
-                               bytes: Vec<u8>,
-                               prepared: &mut Vec<Prepared>,
-                               errors: &mut Vec<Term>| {
-                let repr = match dreamvm_loader::parse_beam(&bytes) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        let mod_t = Term::atom(mod_atom);
-                        errors.push(Term::tuple(vec![mod_t, atom("badfile")]));
-                        return;
-                    }
-                };
-                match dreamvm_ir::lower(&repr, &AtomTableLowerer(atom_table), bif_resolver) {
-                    Ok(dm) => prepared.push((mod_atom, dm, repr.loaded_info())),
-                    Err(_) => {
-                        // A beam that parses but fails IR lowering is
-                        // still a bad object file from the caller's view;
-                        // OTP's closed reason set has no finer bucket.
-                        let mod_t = Term::atom(mod_atom);
-                        errors.push(Term::tuple(vec![mod_t, atom("badfile")]));
-                    }
-                }
-            };
-            for (m, b) in bins {
-                prepare_one(m, b, &mut prepared, &mut errors);
-            }
-            for m in mods {
-                let path_arc = ctx.code_path.clone();
-                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-                let path = path_guard.as_deref().unwrap();
-                let bytes = match path.which(&m).map(std::fs::read) {
-                    Some(Ok(b)) => b,
-                    // No path hit, or a hit that cannot be read: nofile.
-                    Some(Err(_)) | None => {
-                        let mod_t = Term::atom(m);
-                        errors.push(Term::tuple(vec![mod_t, atom("nofile")]));
-                        continue;
-                    }
-                };
-                prepare_one(m, bytes, &mut prepared, &mut errors);
-            }
-            if !errors.is_empty() {
-                let mut err_list = Term::nil();
-                for e in errors.into_iter().rev() {
-                    err_list = Term::cons(e, err_list);
-                }
-                return Some(Ok(tuple(vec![atom("error"), err_list])));
-            }
-
-            // Stage 3: on_load pass. Runs only when the load pass was
-            // clean (a badfile sibling suppresses on_load errors in OTP).
-            // The hook would need to run (and possibly fail) per module,
-            // which breaks the all-or-nothing contract.
-            {
-                let onload_errors: Vec<Term> = prepared
-                    .iter()
-                    .filter(|(_, _, info)| info.on_load.is_some())
-                    .map(|(m, _, _)| {
-                        let mod_t = Term::atom(m.clone());
-                        Term::tuple(vec![mod_t, atom("on_load_not_allowed")])
-                    })
-                    .collect();
-                if !onload_errors.is_empty() {
-                    let mut err_list = Term::nil();
-                    for e in onload_errors.into_iter().rev() {
-                        err_list = Term::cons(e, err_list);
-                    }
-                    return Some(Ok(tuple(vec![atom("error"), err_list])));
-                }
-            }
-
-            // Stage 4: finish-time sticky/not_purged check.
-            {
-                let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                let server = server_guard.as_deref().unwrap();
-                let release_errors: Vec<Term> = prepared
-                    .iter()
-                    .filter_map(|(m, _, _)| {
-                        let sticky = server.is_flagged_sticky(m)
-                            && (server.is_loaded(m)
-                                || ctx.module_table.as_ref().is_some_and(|table| {
-                                    ctx.atom_table
-                                        .by_name(m.as_str())
-                                        .is_some_and(|index| table.contains_key(&index))
-                                }));
-                        let reason = if sticky {
-                            Some("sticky_directory")
-                        } else if !server.can_load(m) {
-                            Some("not_purged")
-                        } else {
-                            None
-                        }?;
-                        let mod_t = Term::atom(m.clone());
-                        Some(Term::tuple(vec![mod_t, atom(reason)]))
-                    })
-                    .collect();
-                if !release_errors.is_empty() {
-                    let mut err_list = Term::nil();
-                    for e in release_errors.into_iter().rev() {
-                        err_list = Term::cons(e, err_list);
-                    }
-                    return Some(Ok(tuple(vec![atom("error"), err_list])));
-                }
-            }
-
-            // Strict native-import validation belongs to the atomic preflight:
-            // reject the entire batch before any generation becomes visible.
-            let mut import_diagnostics = Vec::with_capacity(prepared.len());
-            for (_, dm, _) in &prepared {
-                match check_ctx_native_imports(ctx, dm) {
-                    Ok(missing) => import_diagnostics.push(missing),
-                    Err(error) => return Some(Ok(native_import_load_error(&error))),
-                }
-            }
-
-            // Stage 5: commit under one final code-server guard. Recheck the
-            // release condition after every fallible preflight, then publish
-            // every generation before releasing the guard. This keeps the
-            // legacy interpreter path atomic even when a concurrent loader is
-            // present.
-            let atomic_etf_entries = prepared
-                .iter()
-                .flat_map(|(_, dm, _)| dispatch::runtime_code_loading::declared_etf_entries(dm))
-                .collect::<Vec<_>>();
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            let final_release_errors: Vec<Term> = prepared
-                .iter()
-                .filter_map(|(module, _, _)| {
-                    let sticky = server.is_flagged_sticky(module)
-                        && (server.is_loaded(module)
-                            || ctx.module_table.as_ref().is_some_and(|table| {
-                                ctx.atom_table
-                                    .by_name(module.as_str())
-                                    .is_some_and(|index| table.contains_key(&index))
-                            }));
-                    let reason = if sticky {
-                        Some("sticky_directory")
-                    } else if !server.can_load(module) {
-                        Some("not_purged")
-                    } else {
-                        None
-                    }?;
-                    Some(Term::tuple(vec![Term::atom(module.clone()), atom(reason)]))
-                })
-                .collect();
-            if !final_release_errors.is_empty() {
-                let mut err_list = Term::nil();
-                for error in final_release_errors.into_iter().rev() {
-                    err_list = Term::cons(error, err_list);
-                }
-                return Some(Ok(tuple(vec![atom("error"), err_list])));
-            }
-
-            let mut loaded_modules = Vec::with_capacity(prepared.len());
-            for ((m, dm, info), missing) in prepared.into_iter().zip(import_diagnostics) {
-                let result = server.load_module(std::sync::Arc::new(dm), info);
-                assert!(
-                    result != dreamvm_code_server::LoadResult::NotPurged,
-                    "atomic_load release invariant changed while holding the code-server lock"
-                );
-                let loaded = server.lookup_current(&m);
-                if let Some(dm) = loaded {
-                    loaded_modules.push((dm, missing));
-                }
-            }
-            if let Some(lookup) = ctx.resident_ops.export_lookup() {
-                lookup.commit_etf_export_entries(&atomic_etf_entries);
-            }
-            drop(server_guard);
-            // Mirror into the module_table snapshot only after the complete
-            // code-server batch and its single ETF-table flip are visible.
-            for (module, missing) in loaded_modules {
-                splice_and_track_prevalidated(ctx, module, &missing);
-            }
-            Some(Ok(atom("ok")))
         }
 
         // -----------------------------------------------------------------------
@@ -8214,7 +8646,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // contract of unspecified-but-stable-within-a-session.
             let mut pairs: Vec<Term> = server
                 .iter()
-                .filter(|(_, entry)| entry.curr.is_some())
+                .filter(|(name, _)| server.current_module(name).is_some())
                 .map(|(name, entry)| {
                     let mod_term = Term::atom(name.clone());
                     let loaded = match &entry.source_path {
@@ -8299,9 +8731,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let mut entries: Vec<(String, Term, bool)> = Vec::new();
             let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-            for (name, entry) in server.iter().filter(|(_, e)| e.curr.is_some()) {
+            for (name, _) in server
+                .iter()
+                .filter(|(name, _)| server.current_module(name).is_some())
+            {
                 let name_str = name.as_str().to_owned();
-                let filename = match &entry.source_path {
+                let filename = match server.source_path(name) {
                     Some(dreamvm_code_server::LoadedFilename::Path(p)) => {
                         charlist_from_str(&p.to_string_lossy())
                     }
@@ -8386,7 +8821,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // Collect every loaded module name then compute status for each.
             let modules: Vec<erly_symbols::Atom> = server
                 .iter()
-                .filter(|(_, entry)| entry.curr.is_some())
+                .filter(|(name, _)| server.current_module(name).is_some())
                 .map(|(name, _)| name.clone())
                 .collect();
             let pairs: Vec<Term> = modules
@@ -8448,19 +8883,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // an unstuck module. Routing both to `CodeServer::stick_module` /
         // `unstick_module` keeps the single Rust store authoritative.
         ("stick_mod", 1) | ("unstick_mod", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
+            if module_atom(&args[0]).is_none() {
                 // `is_atom(Mod)` guard in `code.erl` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            if func_name == "stick_mod" {
-                server.stick_module(m);
-            } else {
-                server.unstick_module(&m);
             }
-            Some(Ok(atom("true")))
+            None
         }
 
         // code:stick_dir(Dir) / code:unstick_dir(Dir) -> ok | error | {error, _}
@@ -8476,40 +8903,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: `lib/kernel/src/code_server.erl::stick_dir/3` +
         // `get_mods/2`.
         ("stick_dir", 1) | ("unstick_dir", 1) => {
-            let Some(dir_str) = term_to_path_string(&args[0]) else {
+            if term_to_path_string(&args[0]).is_none() {
                 // `is_list(Dir)` guard in `code.erl` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
-            };
-            // List the directory's `.beam` files. A `read_dir` failure (missing
-            // dir, not a dir, permission) maps to OTP's bare `error` atom.
-            let dir = std::path::PathBuf::from(&dir_str);
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(it) => it,
-                Err(_) => return Some(Ok(atom("error"))),
-            };
-            let mods: Vec<erly_symbols::Atom> = entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) != Some("beam") {
-                        return None;
-                    }
-                    let stem = p.file_stem()?.to_string_lossy().into_owned();
-                    erly_symbols::Atom::from_utf8(stem.as_bytes()).ok()
-                })
-                .collect();
-            let stick = func_name == "stick_dir";
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-            for m in mods {
-                if stick {
-                    server.stick_module(m);
-                } else {
-                    server.unstick_module(&m);
-                }
             }
-            Some(Ok(atom("ok")))
+            None
         }
 
         // code:del_path(NameOrDir) -> boolean() | {error, bad_name}
@@ -8527,20 +8925,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // a charlist reach `del_path1/5` in the same shape and both get the
             // same two-clause test per entry: app-name match, then exact-path
             // match. The routing below is only about how the term is read.
-            let target = match args[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            match args[0].view() {
+                ReprView::Atom(_) => {}
                 _ => match term_to_path_string(&args[0]) {
-                    Some(s) => s,
+                    Some(_) => {}
                     // Neither atom nor charlist fails `code.erl:1209`'s
                     // `is_list(Name); is_atom(Name)` head guard (the call never
                     // reaches code_server) -> function_clause, not badarg.
                     None => return Some(Err(Exception::function_clause_no_interner())),
                 },
-            };
-            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
-            let mut path_guard = path_guard;
-            let removed = path_guard.as_deref_mut().unwrap().del_path(&target);
-            Some(Ok(if removed { atom("true") } else { atom("false") }))
+            }
+            None
         }
 
         // code:set_path(PathList[, Cache]) -> true | {error, bad_directory}
@@ -8565,35 +8960,31 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             // Normalize each element: atom -> atom_to_list, charlist -> path.
             // Any element that is neither yields `{error, bad_directory}`.
-            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-            let mut bad = false;
-            for elem in proper_list_iter(&args[0]) {
-                match elem.view() {
-                    ReprView::Atom(a) => {
-                        dirs.push(std::path::PathBuf::from(a.atom().as_str()));
-                    }
-                    _ => match term_to_path_string(&elem) {
-                        Some(s) => dirs.push(std::path::PathBuf::from(s)),
-                        None => {
-                            bad = true;
-                            break;
+            if arity == 2
+                && !matches!(
+                    args[1].view(),
+                    ReprView::Atom(value)
+                        if matches!(value.atom().as_str(), "cache" | "nocache")
+                )
+            {
+                return Some(Err(Exception::function_clause_no_interner()));
+            }
+            let mut cursor = &args[0];
+            loop {
+                match cursor.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(head, tail) => {
+                        if !matches!(head.view(), ReprView::Atom(_))
+                            && term_to_path_string(head).is_none()
+                        {
+                            return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
                         }
-                    },
+                        cursor = tail;
+                    }
+                    _ => return Some(Err(Exception::function_clause_no_interner())),
                 }
             }
-            if bad {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
-            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
-            let mut path_guard = path_guard;
-            let path = path_guard.as_deref_mut().unwrap();
-            // `check_path/1` over the whole proposed path: one bad entry leaves
-            // the active path unchanged.
-            if !dirs.iter().all(|dir| path.is_valid_path_entry(dir)) {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
-            path.set_path(dirs);
-            Some(Ok(atom("true")))
+            None
         }
 
         // code:modified_modules/0 -> [Module]
@@ -8611,7 +9002,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path = path_guard.as_deref().unwrap();
             let modified: Vec<erly_symbols::Atom> = server
                 .iter()
-                .filter(|(_, entry)| entry.curr.is_some())
+                .filter(|(name, _)| server.current_module(name).is_some())
                 .filter(|(name, _)| code_module_status(name, server, path) == "modified")
                 .map(|(name, _)| name.clone())
                 .collect();
@@ -8990,6 +9381,7 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// always the scheduler's `BifTable`, threaded in from the call sites.
 fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> bool {
     match module_name {
+        "dreamvm_on_load_coordinator" => matches!((func_name, arity), ("finish", 2)),
         "erts_internal" => matches!(
             (func_name, arity),
             ("erase_persistent_terms", 0)
@@ -9049,7 +9441,7 @@ struct RuntimeBifCaller<'a> {
     /// `load_nif/2` needs code-object identity, not only the module name, to
     /// distinguish pending, current, and old generations. Dynamic apply paths
     /// deliberately pass `None`, matching OTP's rejecting BIF stub.
-    direct_module: Option<&'a DreamModule>,
+    direct_module: Option<&'a ActivatedExecutionModule>,
     /// Process-owned token slot for the direct purge prepare/terminal pair.
     callable_purge_token: Option<&'a mut Option<CallablePurgeToken>>,
     /// Live caller budget for a direct Rustler load callback.
@@ -9078,14 +9470,32 @@ impl dreamvm_resources::NativeLoadTimeslice for RuntimeLoadTimeslice<'_> {
 /// report the entries it actually visited so the caller applies the active
 /// scheduling policy exactly once, at the same seam as registry BIF costs.
 struct RuntimeBifDispatch {
-    result: Result<Term, Exception>,
+    result: RuntimeBifResult,
     extra_reductions: u32,
+}
+
+enum RuntimeBifResult {
+    Complete(Result<Term, Exception>),
+    ModuleNotLoaded {
+        module: AtomIndex,
+    },
+    ActivationReserved {
+        retry: dreamvm_code_server::ModuleActivationRetry,
+        operation: ModuleActivationRetryOperation,
+        module: Atom,
+    },
+}
+
+impl RuntimeBifResult {
+    fn complete(result: Result<Term, Exception>) -> Self {
+        Self::Complete(result)
+    }
 }
 
 impl RuntimeBifDispatch {
     fn baseline(result: Result<Term, Exception>) -> Self {
         Self {
-            result,
+            result: RuntimeBifResult::Complete(result),
             extra_reductions: 0,
         }
     }
@@ -9110,7 +9520,10 @@ fn dispatch_runtime_bif(
             caller.pid,
             caller.callable_purge_token,
         )
-        .map(RuntimeBifDispatch::baseline);
+        .map(|result| RuntimeBifDispatch {
+            result,
+            extra_reductions: 0,
+        });
     }
     // Route dreamvm:native_info/{0,1} to the layer-7 native-tier lens; every
     // other dreamvm:* name returns None here and falls through to the layer-6
@@ -9119,7 +9532,7 @@ fn dispatch_runtime_bif(
     if module_name == "dreamvm" {
         return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx).map(
             |outcome| RuntimeBifDispatch {
-                result: outcome.result,
+                result: RuntimeBifResult::complete(outcome.result),
                 extra_reductions: outcome.extra_reductions,
             },
         );
@@ -9144,7 +9557,7 @@ fn dispatch_runtime_bif(
                 caller.current_slot_reductions,
             ) {
                 Some(outcome) => RuntimeBifDispatch {
-                    result: Ok(outcome.term),
+                    result: RuntimeBifResult::complete(Ok(outcome.term)),
                     extra_reductions: outcome.extra_reductions,
                 },
                 None => RuntimeBifDispatch::baseline(Err(Exception::badarg_no_interner())),
@@ -9163,7 +9576,7 @@ fn dispatch_runtime_bif(
         };
         if let Some(outcome) = memory {
             return Some(RuntimeBifDispatch {
-                result: outcome.result,
+                result: RuntimeBifResult::complete(outcome.result),
                 extra_reductions: outcome.extra_reductions,
             });
         }
@@ -9203,7 +9616,7 @@ fn dispatch_erlang_runtime_bif(
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
     caller: RuntimeBifCaller<'_>,
-) -> Option<Result<Term, Exception>> {
+) -> Option<RuntimeBifResult> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
     // finish_loading, finish_after_on_load, load_nif, check_old_code)
@@ -9222,6 +9635,16 @@ fn dispatch_erlang_runtime_bif(
         return Some(r);
     }
 
+    dispatch_erlang_runtime_bif_complete(func_name, arity, args, ctx)
+        .map(RuntimeBifResult::complete)
+}
+
+fn dispatch_erlang_runtime_bif_complete(
+    func_name: &str,
+    arity: u32,
+    args: &[Term],
+    ctx: &mut ProcessBifCtx<'_>,
+) -> Option<Result<Term, Exception>> {
     // Remaining arms: atom conversion, system_info, memory, statistics.
     match (func_name, arity) {
         // Atom create/exists conversions. Routed here -- not via the `#[bif]`
@@ -9499,86 +9922,6 @@ fn maybe_arm_halt_drain(
 // module_info_answer, extract_prepared_code_bytes, and the code-loading BIF
 // arms live in dispatch::runtime_code_loading.
 
-/// A `dreamvm_ir::AtomLowerer` over a borrowed `AtomTable`, used by the `code:*`
-/// load BIFs to lower a freshly-resolved `.beam` to IR (the same lowering the
-/// scheduler's auto-load hook performs).
-pub(crate) struct AtomTableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
-
-impl dreamvm_ir::AtomLowerer for AtomTableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded in code:* IR lowering")
-    }
-
-    /// The fallible entry the IR-lowering pass uses on the `code:*` /
-    /// `apply_fun` inline-load path. A malformed `.beam` (atom table over the
-    /// cap, name past OTP's 255-codepoint limit) is user data on a format
-    /// boundary, so surface the table's interning failure as a typed
-    /// [`dreamvm_ir::IrError::AtomLowering`] instead of panicking the VM (see
-    /// `docs/stewardship/resilience.md`). The `code:load_binary` / interp
-    /// loader call sites already handle `lower()`'s `Result`.
-    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
-                atom: atom.as_str().to_string(),
-                reason: e.to_string(),
-            })
-    }
-}
-
-/// Synchronously load `module` from `path` into `server`, returning the loaded
-/// current-generation `DreamModule` (D1b inline-load).
-///
-/// This is the in-interpreter analogue of `Scheduler::ensure_module_loaded`: it
-/// is used by the `apply_fun` re-entry path, which runs a closure body in a
-/// non-preemptible recursive dispatch loop that CANNOT do a scheduler
-/// round-trip to satisfy an `InterpError::ModuleNotLoaded` signal. Instead, on
-/// a closure-body cross-module miss, `apply_fun_inner` loads the target module
-/// inline here and re-dispatches in place (the closure-body interpreter state is
-/// preserved on the process across the `dispatch_loop` return).
-///
-/// Returns:
-/// - `Ok(Some(dm))` -- loaded (or already present); `dm` is the current
-///   generation, ready to splice into the module tables.
-/// - `Ok(None)` -- `<module>.beam` not found on the code path (OTP `nofile`);
-///   the caller arms the `failed_autoload` hint so the re-dispatch raises undef.
-/// - `Err(())` -- found but failed to read/parse/lower; same undef treatment
-///   (a malformed `.beam` is user data -- degrade per resilience.md, not crash).
-fn inline_load_module(
-    server: &mut dreamvm_code_server::CodeServer,
-    path: &dreamvm_code_server::CodePath,
-    atom_table: &dreamvm_atom_table::AtomTable,
-    bif_resolver: &impl dreamvm_ir::BifResolver,
-    module: &erly_symbols::Atom,
-    export_lookup: Option<&dyn dreamvm_bif_traits::ExportLookup>,
-) -> Result<Option<Arc<DreamModule>>, ()> {
-    dispatch_trace::trace_autoload_entry(module.as_str());
-    match server.ensure_loaded(module, path, &AtomTableLowerer(atom_table), bif_resolver) {
-        Ok(load_result) => {
-            dispatch_trace::trace_autoload_exit(module.as_str(), "ok (inline)");
-            let loaded = server.lookup_current(module);
-            if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
-                && let (Some(module), Some(lookup)) = (loaded.as_ref(), export_lookup)
-            {
-                let entries = dispatch::runtime_code_loading::declared_etf_entries(module);
-                lookup.commit_etf_export_entries(&entries);
-            }
-            Ok(loaded)
-        }
-        Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
-            dispatch_trace::trace_autoload_exit(module.as_str(), "nofile (inline)");
-            Ok(None)
-        }
-        Err(e) => {
-            dispatch_trace::trace_autoload_exit(module.as_str(), "error (inline)");
-            dispatch_trace::trace_autoload_error(module.as_str(), &e.to_string());
-            Err(())
-        }
-    }
-}
-
 /// A `Term` rendered as a UTF-8 string when it is an atom, a binary, or a
 /// string-shaped charlist. Used for `.app` `vsn`/`description` values, which
 /// OTP carries as strings.
@@ -9802,6 +10145,104 @@ fn jit_rearm_slots() -> u16 {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn park_module_activation_retry(
+        &mut self,
+        retry: dreamvm_code_server::ModuleActivationRetry,
+        operation: ModuleActivationRetryOperation,
+        module: Atom,
+    ) {
+        assert!(
+            self.pending_module_activation_retry.is_none(),
+            "one process owns at most one module-activation retry"
+        );
+        self.pending_module_activation_retry = Some(PendingModuleActivationRetry {
+            retry: Some(retry),
+            operation,
+            module,
+            instruction_ip: self.ip,
+            original_x0: self.x_regs.first().cloned(),
+        });
+    }
+
+    /// Move the exact reservation observation into the scheduler trap slot.
+    #[doc(hidden)]
+    pub fn take_module_activation_retry_future(&mut self) -> Option<dreamvm_process::TrapFuture> {
+        let retry = self
+            .pending_module_activation_retry
+            .as_mut()?
+            .retry
+            .take()?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return Some(Box::pin(async move {
+            let _ = retry.wait().await;
+            Ok(Term::atom(erly_symbols::Atom::known("ok")))
+        }));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        return Some(Box::pin(async move {
+            let _ = retry.wait().await;
+            dreamvm_error::TrapCompletion::Resume(Box::new(ModuleActivationRetryWake))
+        }));
+    }
+
+    /// Consume a retry whose scheduler trap publication failed.
+    #[doc(hidden)]
+    pub fn cancel_module_activation_retry(&mut self) {
+        self.pending_module_activation_retry = None;
+    }
+
+    /// Whether a parked trap is an internal module-activation wait.
+    #[doc(hidden)]
+    pub fn has_pending_module_activation_retry(&self) -> bool {
+        self.pending_module_activation_retry.is_some()
+    }
+
+    fn restore_module_activation_retry_x0(&mut self) {
+        let Some(pending) = self.pending_module_activation_retry.as_mut() else {
+            return;
+        };
+        if pending.retry.is_some() {
+            return;
+        }
+        assert_eq!(
+            pending.instruction_ip, self.ip,
+            "module-activation retry must replay its exact instruction"
+        );
+        if let Some(x0) = pending.original_x0.take() {
+            self.ensure_x(0);
+            self.x_regs[0] = x0;
+        }
+    }
+
+    fn consume_module_activation_replay(
+        &mut self,
+        operation: ModuleActivationRetryOperation,
+        module: &Atom,
+    ) {
+        let Some(pending) = self.pending_module_activation_retry.as_ref() else {
+            return;
+        };
+        assert!(
+            pending.retry.is_none(),
+            "a module-activation operation cannot replay before its wait resolves"
+        );
+        assert!(
+            pending.original_x0.is_none(),
+            "module-activation replay restores X0 before redispatch"
+        );
+        assert_eq!(pending.instruction_ip, self.ip);
+        assert_eq!(pending.operation, operation);
+        assert_eq!(&pending.module, module);
+        self.pending_module_activation_retry = None;
+    }
+
+    /// Number of process words retained by the exact activation retry.
+    #[doc(hidden)]
+    pub fn pending_module_activation_retry_root_count(&self) -> usize {
+        self.pending_module_activation_retry
+            .as_ref()
+            .map_or(0, PendingModuleActivationRetry::root_count)
+    }
+
     fn park_direct_callable_admission(
         &mut self,
         retry: dreamvm_code_server::CallableGenerationRetry,
@@ -9885,18 +10326,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.dispatch_module
             .as_ref()
             .map(ExecutionModuleOwner::module)
-            .or(self.module.as_deref())
+            .or_else(|| self.module.as_deref().map(ActivatedExecutionModule::module))
     }
 
     /// Match the saved instruction-pointer owner against one exact old slot.
     ///
-    /// Callable owners use the code-server generation identity. The raw task
-    /// module is consulted only when no typed dispatch owner exists, which is
-    /// the explicit Direct/serverless seed case.
+    /// Callable owners use the code-server generation identity. The activated
+    /// task module is consulted only when no typed dispatch owner exists.
     #[doc(hidden)]
     pub fn current_dispatch_matches_old_code(
         &self,
-        direct_fallback: &DreamModule,
+        direct_fallback: &ActivatedExecutionModule,
         old: &dreamvm_code_server::OldCodeScanIdentity,
     ) -> bool {
         if let Some(owner) = self.dispatch_module.as_ref() {
@@ -9913,10 +10353,81 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Callable entry and resume paths install their move-only owner inside
     /// the interpreter and never call this scheduler-only direct boundary.
     #[doc(hidden)]
-    pub fn seed_direct_dispatch_module(&mut self, module: Arc<DreamModule>) {
-        if self.dispatch_module.is_none() {
-            self.dispatch_module = Some(ExecutionModuleOwner::direct(module));
+    pub fn seed_activated_dispatch_module(&mut self, module: Arc<ActivatedExecutionModule>) {
+        if self.module.is_none() {
+            self.module = Some(Arc::clone(&module));
         }
+        if self.dispatch_module.is_none() {
+            self.dispatch_module = Some(ExecutionModuleOwner::activated(module));
+        }
+    }
+
+    /// Mark this freshly reserved process as the coordinator for `module`.
+    ///
+    /// Scheduler admission calls this before the task becomes visible.
+    #[doc(hidden)]
+    pub fn install_on_load_coordinator(&mut self, module: Atom) {
+        assert!(
+            self.on_load_coordinator.is_none(),
+            "an ordinary process coordinates at most one on-load attempt"
+        );
+        self.on_load_coordinator = Some(OnLoadCoordinatorState {
+            module,
+            phase: OnLoadCoordinatorPhase::CallingHook,
+        });
+    }
+
+    /// Mark a fresh hidden process as a purge-only coordinator.
+    ///
+    /// Scheduler recovery uses this after the hook runner has already died and
+    /// CodeServer has recorded the failed pending candidate. The process never
+    /// re-enters the hook.
+    #[doc(hidden)]
+    pub fn install_failed_on_load_coordinator(&mut self, module: Atom) {
+        assert!(
+            self.on_load_coordinator.is_none(),
+            "an ordinary process coordinates at most one on-load attempt"
+        );
+        self.on_load_coordinator = Some(OnLoadCoordinatorState {
+            module,
+            phase: OnLoadCoordinatorPhase::PurgingFailed,
+        });
+    }
+
+    /// Borrow the root-free hidden coordinator state.
+    #[doc(hidden)]
+    pub fn on_load_coordinator(&self) -> Option<&OnLoadCoordinatorState> {
+        self.on_load_coordinator.as_ref()
+    }
+
+    fn classify_on_load_result(&mut self, module: &Atom, keep: bool) -> bool {
+        let Some(state) = self.on_load_coordinator.as_mut() else {
+            return false;
+        };
+        if state.module != *module || state.phase != OnLoadCoordinatorPhase::CallingHook {
+            return false;
+        }
+        state.phase = if keep {
+            OnLoadCoordinatorPhase::PublishReady
+        } else {
+            OnLoadCoordinatorPhase::PurgingFailed
+        };
+        true
+    }
+
+    fn resume_failed_on_load_purge(&self, module: &Atom) -> bool {
+        self.on_load_coordinator.as_ref().is_some_and(|state| {
+            state.module == *module && state.phase == OnLoadCoordinatorPhase::PurgingFailed
+        })
+    }
+
+    fn mark_on_load_failed_terminal(&mut self, module: &Atom) {
+        let state = self
+            .on_load_coordinator
+            .as_mut()
+            .expect("failed on-load purge retains coordinator state");
+        assert_eq!(state.module, *module);
+        state.phase = OnLoadCoordinatorPhase::FailedTerminal;
     }
 
     /// Install one structurally complete higher-order continuation fixture.
@@ -9929,11 +10440,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn install_pending_apply_fun_root_fixture(
         &mut self,
-        caller: Arc<DreamModule>,
+        caller: Arc<ActivatedExecutionModule>,
         pending: dreamvm_process::PendingApplyFun,
     ) {
         self.ho_caller_modules
-            .push(ExecutionModuleOwner::direct(caller));
+            .push(ExecutionModuleOwner::activated(caller));
         self.pending_apply_fun.push(pending);
     }
 
@@ -9952,6 +10463,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Self {
             x_regs: _x_regs,
             y_stack: _y_stack,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                nil_word: _nil_word,
             y_top: _y_top,
             stack_words: _stack_words,
             call_stack: _call_stack,
@@ -9969,8 +10482,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             dispatch_module: _dispatch_module,
             pending_load_binary_purge: _pending_load_binary_purge,
             callable_purge_token: _callable_purge_token,
+            on_load_coordinator: _on_load_coordinator,
             pending_callable_admission: _pending_callable_admission,
             pending_callable_admission_root: _pending_callable_admission_root,
+            pending_module_activation_retry: _pending_module_activation_retry,
             apply_fun_depth: _apply_fun_depth,
             fr_regs: _fr_regs,
             failed_autoload: _failed_autoload,
@@ -9978,6 +10493,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminate_on_resume: _terminate_on_resume,
             mailbox_await_parked: _mailbox_await_parked,
             yielding_bif: _yielding_bif,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_yielding_bif_generation: _next_yielding_bif_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                resident_operand: _resident_operand,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_resident_operand_generation: _next_resident_operand_generation,
             yielding_bif_dst: _yielding_bif_dst,
             yielding_bif_fail: _yielding_bif_fail,
             resume_via_sentinel_return: _resume_via_sentinel_return,
@@ -10005,12 +10526,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = self;
         let _ = _policy;
         let _: &Option<CallablePurgeToken> = _callable_purge_token;
+        let _: &Option<OnLoadCoordinatorState> = _on_load_coordinator;
         let _: &Option<PendingLoadBinaryPurge> = _pending_load_binary_purge;
         if let Some(purge) = _pending_load_binary_purge.as_ref() {
             purge.assert_detached_root_contract();
         }
         let _: &Option<PendingCallableAdmissionRetry> = _pending_callable_admission;
-        let _: &Option<Term> = _pending_callable_admission_root;
+        let _: &Option<ProcessWord> = _pending_callable_admission_root;
+        let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
         let _: fn(&NativeRecursionContinuation) =
             NativeRecursionContinuation::assert_detached_root_contract;
         #[cfg(feature = "unsafe-jit")]
@@ -10021,6 +10544,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             public_call: PublicCallRootAuthority { _private: () },
             native_statepoint: NativeStatepointRootAuthority { _private: () },
             parked_parent: ParkedParentContinuationRootAuthority { _private: () },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_exception_class: PendingExceptionClassZeroRootAuthority { _private: () },
         }
     }
 
@@ -10089,15 +10614,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[inline]
     fn open_y_frame(&mut self, need: usize) {
         let new_top = self.y_top.saturating_add(need);
+        let nil = self.nil_value();
         if self.y_stack.len() < new_top {
-            self.y_stack.resize(new_top, Term::nil());
+            self.y_stack.resize(new_top, nil.clone());
         } else {
             for slot in &mut self.y_stack[self.y_top..new_top] {
-                *slot = Term::nil();
+                *slot = nil.clone();
             }
         }
         self.y_top = new_top;
         self.grow_stack_words(need.saturating_add(1));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn nil_value(&self) -> ProcessWord {
+        Term::nil()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nil_value(&self) -> ProcessWord {
+        self.nil_word
     }
 
     fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
@@ -10109,7 +10645,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn splice_autoloaded_module(
         &mut self,
         ctx: Option<&mut ProcessBifCtx<'_>>,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
     ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
         let epoch = Arc::clone(self.code_load_epoch());
         splice_autoloaded_module(&mut self.module_table, ctx, &epoch, module)
@@ -10119,10 +10655,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// The initial `fcalls` value is taken from `P::SLOT_BUDGET`, so each pool
     /// starts processes with the correct budget for its policy.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn new(pid: Pid) -> Self {
+        Self::new_with_nil(pid, Term::nil())
+    }
+
+    /// Create interpreter state under the exact resident process term scope.
+    ///
+    /// The scope mints the nil immediate that initializes every resident word
+    /// slot. It does not escape into the returned process state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn new_in_term_scope(pid: Pid, scope: dreamvm_gc::ProcessTermScope<'_>) -> Self {
+        Self::new_with_nil(pid, scope.nil())
+    }
+
+    fn new_with_nil(pid: Pid, nil: ProcessWord) -> Self {
         Self {
-            x_regs: vec![Term::nil(); X_REG_INITIAL],
+            x_regs: vec![nil.clone(); X_REG_INITIAL],
             y_stack: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            nil_word: nil,
             y_top: 0,
             stack_words: 0,
             call_stack: Vec::new(),
@@ -10139,8 +10692,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             dispatch_module: None,
             pending_load_binary_purge: None,
             callable_purge_token: None,
+            on_load_coordinator: None,
             pending_callable_admission: None,
             pending_callable_admission_root: None,
+            pending_module_activation_retry: None,
             pdict: Vec::new(),
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
@@ -10149,13 +10704,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminate_on_resume: false,
             mailbox_await_parked: false,
             yielding_bif: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_yielding_bif_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_operand: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_resident_operand_generation: Some(core::num::NonZeroU64::MIN),
             yielding_bif_dst: Register::X(0),
             yielding_bif_fail: Label::NO_FAIL,
             resume_via_sentinel_return: false,
             hibernating: false,
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
-            caught_stacktrace: Term::nil(),
+            caught_stacktrace: nil.clone(),
             caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
             pending_exception_from: Vec::new(),
@@ -10199,6 +10760,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             !self.mailbox_await_parked,
             "hibernate cannot hand off while a mailbox await is parked"
         );
+        assert!(
+            self.pending_module_activation_retry.is_none(),
+            "hibernate cannot hand off while a module activation retry is parked"
+        );
         assert_eq!(
             self.apply_fun_depth, 0,
             "hibernate must occur outside recursive native apply_fun execution"
@@ -10224,6 +10789,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     !self.hibernating,
                     "hibernate/0 must not carry the hibernate/3 introspection marker"
                 );
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 assert!(
                     matches!(
                         self.x_regs[0].view(),
@@ -10251,6 +10817,66 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Assert the hibernate handoff against the exact current heap owner.
+    ///
+    /// The migration representation cannot inspect a direct X-register word
+    /// without its owning RegionSet. The scheduler therefore repeats the
+    /// structural handoff check and lends X0 through its exact current
+    /// [`ResidentOps`] facade immediately before hibernate collection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn assert_hibernate_handoff_with_current_terms(
+        &self,
+        continuation: HibernateContinuation,
+        residents: &mut ResidentOps<'_>,
+        ok: &AtomIndex,
+    ) {
+        self.assert_hibernate_handoff(continuation);
+        if let HibernateContinuation::ResumeCaller { .. } = continuation {
+            let registry_index = residents
+                .with_exact_current_term_ref(self.x_regs[0], |term| term.atom_registry_index())
+                .expect("hibernate/0 X0 must belong to the exact current process heap")
+                .expect("hibernate/0 must carry an atom in X0");
+            assert_eq!(
+                registry_index,
+                ok.index(),
+                "hibernate/0 must carry the VM atom registry's ok entry in X0"
+            );
+        }
+    }
+
+    /// Install the hibernate/0 result directly into private X0.
+    ///
+    /// The exact-current resident facade mints the scalar word and lends it
+    /// only to this assignment. No register word or construction authority is
+    /// returned to the scheduler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_hibernate0_result(&mut self, residents: &mut ResidentOps<'_>, ok: &AtomIndex) {
+        residents.with_exact_current_hibernate_ok(ok, |word| {
+            self.x_regs[0] = word;
+        });
+    }
+
+    /// Set the hibernate resume point and clear every dead X register.
+    ///
+    /// The interpreter owns both the private register bank and its inert nil
+    /// word. Keeping this transition here prevents the scheduler from
+    /// recovering a raw register surface during the heap authority switch.
+    #[doc(hidden)]
+    pub fn prepare_hibernate_collection(&mut self, continuation: HibernateContinuation) {
+        let live_x = continuation.live_x();
+        assert!(
+            live_x <= self.x_regs.len(),
+            "hibernate live X-register prefix exceeds the allocated bank"
+        );
+        self.ip = continuation.resume_ip();
+        let nil = self.nil_value();
+        for x in self.x_regs.iter_mut().skip(live_x) {
+            *x = nil.clone();
+        }
+    }
+
     /// Ensure the X-register bank is allocated up to (and including) index
     /// `idx`, growing it with nil-filled slots if needed.
     ///
@@ -10272,7 +10898,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if idx >= X_REG_COUNT {
             return false;
         }
-        self.x_regs.resize(idx + 1, Term::nil());
+        self.x_regs.resize(idx + 1, self.nil_value());
         true
     }
 
@@ -10474,6 +11100,767 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         list
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_operand_destination(
+        &mut self,
+        destination: Register,
+    ) -> Result<ResidentOperandDestination, InterpError> {
+        match destination {
+            Register::X(index) => {
+                let index = usize::from(index);
+                if index >= X_REG_COUNT {
+                    return Err(InterpError::RegisterOutOfBounds { reg: destination });
+                }
+                let required_len = index
+                    .checked_add(1)
+                    .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+                if self.x_regs.capacity() < required_len {
+                    self.x_regs
+                        .try_reserve_exact(required_len - self.x_regs.len())
+                        .map_err(|_| OperandMaterializationFailure::DestinationReservation)?;
+                }
+                if self.x_regs.capacity() < required_len {
+                    return Err(OperandMaterializationFailure::DestinationReservation.into());
+                }
+                Ok(ResidentOperandDestination::X {
+                    index,
+                    required_len,
+                })
+            }
+            Register::Y(index) => {
+                let index = usize::from(index);
+                if index >= self.y_top {
+                    return Err(InterpError::RegisterOutOfBounds { reg: destination });
+                }
+                Ok(ResidentOperandDestination::Y {
+                    physical_index: self.y_top - 1 - index,
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_operand(
+        &mut self,
+        operand: &Operand,
+        destination: Register,
+        owner: ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+    ) -> Result<PreparedOperand, InterpError> {
+        match operand {
+            Operand::Register(reg @ Register::X(index)) => {
+                let index = usize::from(*index);
+                if index < self.x_regs.len() {
+                    Ok(PreparedOperand::Register(*reg))
+                } else if index < X_REG_COUNT {
+                    Ok(PreparedOperand::UnwrittenX)
+                } else {
+                    Err(InterpError::RegisterOutOfBounds { reg: *reg })
+                }
+            }
+            Operand::Register(reg @ Register::Y(index)) => {
+                if usize::from(*index) < self.y_top {
+                    Ok(PreparedOperand::Register(*reg))
+                } else {
+                    Err(InterpError::RegisterOutOfBounds { reg: *reg })
+                }
+            }
+            Operand::Literal(value) => {
+                let destination = self.reserve_operand_destination(destination)?;
+                resume_ip
+                    .checked_add(1)
+                    .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+                let plan = match value.as_ref() {
+                    ModuleValue::Small(value) => ResidentOperandPlan::Small(*value),
+                    ModuleValue::Atom(atom) => {
+                        let index = owner
+                            .module()
+                            .atom_image
+                            .locus_of(atom)
+                            .ok_or(OperandMaterializationFailure::ForeignLocus)?;
+                        if owner.activated_module().atom(index).is_none() {
+                            return Err(OperandMaterializationFailure::ForeignLocus.into());
+                        }
+                        ResidentOperandPlan::Atom(index)
+                    }
+                    ModuleValue::Nil => ResidentOperandPlan::Nil,
+                    ModuleValue::Image(index) => {
+                        if owner.module().literal_image.get(*index).is_none() {
+                            return Err(OperandMaterializationFailure::ForeignLocus.into());
+                        }
+                        ResidentOperandPlan::Image(*index)
+                    }
+                };
+                if let Some(holder) = self.resident_operand.as_ref() {
+                    if holder.resume_ip == resume_ip
+                        && holder.plan == plan
+                        && holder.destination == destination
+                        && holder.owner.same_dispatch_owner(&owner)
+                        && holder.values.len() == 1
+                        && holder.ready
+                    {
+                        return Ok(PreparedOperand::Resident {
+                            generation: holder.generation,
+                        });
+                    }
+                    return Err(OperandMaterializationFailure::StaleRequest.into());
+                }
+                let activated = owner
+                    .activated_module()
+                    .operand(value.as_ref())
+                    .map_err(|_| OperandMaterializationFailure::ActivatedLiteralUnavailable)?;
+
+                let generation = self
+                    .next_resident_operand_generation
+                    .ok_or(OperandMaterializationFailure::GenerationExhausted)?;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(1)
+                    .map_err(|_| OperandMaterializationFailure::HolderAllocation)?;
+                values.push(self.nil_word);
+                let holder = ResidentOperandCohort {
+                    generation,
+                    resume_ip,
+                    owner: owner.shared(),
+                    plan,
+                    destination,
+                    values: values.into_boxed_slice(),
+                    ready: false,
+                };
+                self.next_resident_operand_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.resident_operand = Some(holder);
+                Err(InterpError::OperandMaterializationRequested {
+                    request: OperandMaterializationRequest {
+                        generation,
+                        resume_ip,
+                        owner,
+                        plan,
+                        destination,
+                        activated,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn write_process_word(
+        &mut self,
+        destination: Register,
+        value: ProcessWord,
+    ) -> Result<(), InterpError> {
+        match destination {
+            Register::X(index) => {
+                let index = usize::from(index);
+                if !self.ensure_x(index) {
+                    return Err(InterpError::RegisterOutOfBounds { reg: destination });
+                }
+                self.x_regs[index] = value;
+            }
+            Register::Y(index) => {
+                let index = usize::from(index);
+                if index >= self.y_top {
+                    return Err(InterpError::RegisterOutOfBounds { reg: destination });
+                }
+                self.y_stack[self.y_top - 1 - index] = value;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_prepared_operand(
+        &mut self,
+        source: PreparedOperand,
+        destination: Register,
+    ) -> Result<(), InterpError> {
+        match source {
+            PreparedOperand::Register(Register::X(index)) => {
+                let value = self.x_regs[usize::from(index)];
+                self.write_process_word(destination, value)?;
+            }
+            PreparedOperand::Register(Register::Y(index)) => {
+                let value = self.y_stack[self.y_top - 1 - usize::from(index)];
+                self.write_process_word(destination, value)?;
+            }
+            PreparedOperand::UnwrittenX => {
+                self.write_process_word(destination, self.nil_word)?;
+            }
+            PreparedOperand::Resident { generation } => {
+                let holder = self
+                    .resident_operand
+                    .take()
+                    .expect("a prepared resident operand retains its ready holder");
+                assert_eq!(holder.generation, generation);
+                assert!(holder.ready);
+                assert_eq!(holder.values.len(), 1);
+                let value = holder.values[0];
+                match holder.destination {
+                    ResidentOperandDestination::X {
+                        index,
+                        required_len,
+                    } => {
+                        assert!(
+                            matches!(destination, Register::X(candidate) if usize::from(candidate) == index)
+                        );
+                        assert_eq!(required_len, index + 1);
+                        assert!(self.x_regs.capacity() >= required_len);
+                        if self.x_regs.len() < required_len {
+                            self.x_regs.resize(required_len, self.nil_word);
+                        }
+                        self.x_regs[index] = value;
+                    }
+                    ResidentOperandDestination::Y { physical_index } => {
+                        assert!(
+                            matches!(destination, Register::Y(candidate) if self.y_top - 1 - usize::from(candidate) == physical_index)
+                        );
+                        self.y_stack[physical_index] = value;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_operand_request(
+        &self,
+        request: &OperandMaterializationRequest,
+    ) -> Result<(), OperandMaterializationFailure> {
+        let holder = self
+            .resident_operand
+            .as_ref()
+            .ok_or(OperandMaterializationFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.plan != request.plan
+            || holder.destination != request.destination
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.ready
+            || holder.values.len() != 1
+        {
+            return Err(OperandMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Validate one request and retain its allocation-free destination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_operand_target(
+        &self,
+        request: &OperandMaterializationRequest,
+    ) -> Result<PreparedResidentOperandTarget, OperandMaterializationFailure> {
+        self.validate_resident_operand_request(request)?;
+        Ok(PreparedResidentOperandTarget {
+            generation: request.generation,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Retire one exact unpublished request after any precommit failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_resident_operand(
+        &mut self,
+        request: OperandMaterializationRequest,
+    ) -> Result<(), OperandMaterializationFailure> {
+        self.validate_resident_operand_request(&request)?;
+        let retired = self
+            .resident_operand
+            .take()
+            .ok_or(OperandMaterializationFailure::StaleRequest)?;
+        if retired.generation != request.generation {
+            self.resident_operand = Some(retired);
+            return Err(OperandMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Mint the exact infallible postcommit partition for one prepared target.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_operand_result_partition(
+        &mut self,
+        target: PreparedResidentOperandTarget,
+    ) -> ResidentOperandResultPartition<'_> {
+        let holder = self
+            .resident_operand
+            .as_mut()
+            .expect("a prepared operand target retains its resident holder");
+        assert_eq!(holder.generation, target.generation);
+        assert!(!holder.ready);
+        assert_eq!(holder.values.len(), 1);
+        ResidentOperandResultPartition {
+            holder,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Mint the sole unpublished X0 partition after a complete trap-resume
+    /// root transaction has ended.
+    ///
+    /// The scheduler keeps the resident parked while this partition lives and
+    /// consumes it immediately before publishing Runnable. No raw register
+    /// word or mutable register slice escapes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn trap_resume_result_partition(&mut self) -> TrapResumeResultPartition<'_> {
+        let x0 = self
+            .x_regs
+            .first_mut()
+            .expect("a BEAM interpreter always allocates X0");
+        TrapResumeResultPartition {
+            x0,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Admit one selected yielding continuation from the exact live X-argument
+    /// prefix.
+    ///
+    /// Root slab growth, seed validation, and continuation binding all finish
+    /// before either the process holder or its nonwrapping wrapper generation
+    /// advances. Rejection therefore leaves registers, the prior holder, and
+    /// generation state unchanged.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn install_yielding_bif_from_x_prefix(
+        &mut self,
+        start: dreamvm_error::YieldingBifStart,
+        argument_count: usize,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.yielding_bif.is_some() || argument_count > self.x_regs.len() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let wrapper_generation = self
+            .next_yielding_bif_generation
+            .ok_or(dreamvm_error::YieldingResumeFailure::GenerationExhausted)?;
+        let candidate = ResidentYieldingBif::prepare(
+            wrapper_generation,
+            start,
+            &self.x_regs[..argument_count],
+            self.nil_word,
+        )?;
+        self.next_yielding_bif_generation = wrapper_generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.yielding_bif = Some(candidate);
+        Ok(())
+    }
+
+    /// Whether a selected yielding wrapper is resident on this interpreter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_resident_yielding_bif(&self) -> bool {
+        self.yielding_bif.is_some()
+    }
+
+    /// Move the continuation body out for one bounded resume while retaining
+    /// its canonical root slab in the complete resident inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_resident_yielding_continuation(
+        &mut self,
+    ) -> Result<Box<dyn dreamvm_error::YieldingBifContinuation>, dreamvm_error::YieldingResumeFailure>
+    {
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?
+            .take_continuation()
+    }
+
+    /// Restore one continuation after a nonterminal bounded slice.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_resident_yielding_continuation(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?
+            .restore_continuation(continuation)
+    }
+
+    /// Retire the complete selected yielding wrapper after its return or
+    /// exception has published.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_yielding_bif(&mut self) {
+        let wrapper = self
+            .yielding_bif
+            .take()
+            .expect("a yielding terminal retires one resident wrapper");
+        assert!(
+            wrapper.continuation.is_none(),
+            "a yielding terminal cannot retire an unconsumed continuation"
+        );
+    }
+
+    /// Classify and advance one retained list cursor under the exact heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pop_resident_yielding_list_root(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingListCell, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let head = wrapper.roots.retain(source)?;
+        let projected = {
+            let (source_slot, head_slot) = wrapper.roots.slots_mut(source, head)?;
+            scope.project_list_cell_into(source_slot, head_slot)
+        };
+        match projected {
+            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
+                Ok(dreamvm_error::YieldingListCell::Cons { head })
+            }
+            Ok(dreamvm_term::RegionSetResidentListCell::Nil) => {
+                wrapper.roots.release(head)?;
+                Ok(dreamvm_error::YieldingListCell::Nil)
+            }
+            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
+                wrapper.roots.release(head)?;
+                Ok(dreamvm_error::YieldingListCell::Improper)
+            }
+            Err(_) => {
+                wrapper.roots.release(head)?;
+                Err(dreamvm_error::YieldingResumeFailure::Projection)
+            }
+        }
+    }
+
+    /// Return the arity of one retained tuple under the exact heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_tuple_arity(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        tuple: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(tuple)?;
+        scope
+            .with_term_ref(word, |term| term.tuple_arity())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Retain one tuple element in a newly reserved slab slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_tuple_element(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        tuple: dreamvm_error::YieldingRootId,
+        index: usize,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let output = wrapper.roots.retain(tuple)?;
+        let tuple_word = wrapper.roots.word(tuple)?;
+        let projected = {
+            let output_index = wrapper.roots.validate(output)?;
+            let output_slot = wrapper.roots.slots[output_index]
+                .value
+                .as_mut()
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+            scope.project_tuple_element_into(tuple_word, index, output_slot)
+        };
+        match projected {
+            Ok(true) => Ok(output),
+            Ok(false) | Err(_) => {
+                wrapper.roots.release(output)?;
+                Err(dreamvm_error::YieldingResumeFailure::Projection)
+            }
+        }
+    }
+
+    /// Retain another slab slot containing one current resident value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_root(
+        &mut self,
+        source: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .retain(source)
+    }
+
+    /// Release one selected yielding root without allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn release_resident_yielding_root(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .release(root)
+    }
+
+    /// Translate continuation-local root IDs into their category ordinals.
+    ///
+    /// This is the sole bridge into the scheduler's verified category-major
+    /// RootInventory. It validates every ID before returning any mapping and
+    /// exact-boxes the transient ordinal cohort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_root_category_ordinals(
+        &self,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<Box<[usize]>, dreamvm_error::YieldingResumeFailure> {
+        let slab = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(roots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        for root in roots {
+            ordinals.push(slab.category_ordinal(*root)?);
+        }
+        if ordinals.capacity() != roots.len() {
+            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+        }
+        Ok(ordinals.into_boxed_slice())
+    }
+
+    /// Validate one opaque map snapshot and its exact accumulator before the
+    /// scheduler enters complete RootInventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_map_snapshot_step(
+        &self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+        accumulator: dreamvm_error::YieldingRootId,
+    ) -> Result<PreparedYieldingMapSnapshotStep, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
+        wrapper.roots.validate(accumulator)?;
+        let slot = &wrapper.map_snapshots.slots[snapshot_index];
+        wrapper.roots.validate(slot.map)?;
+        if slot.map == accumulator {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(PreparedYieldingMapSnapshotStep {
+            snapshot,
+            map: slot.map,
+            accumulator,
+            checkpoint: slot.checkpoint,
+            direction: slot.direction,
+            role: slot.role,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Revalidate one precommit snapshot token and mint the mandatory
+    /// allocation-free publication partition after the heap commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_map_snapshot_result_partition(
+        &mut self,
+        prepared: PreparedYieldingMapSnapshotStep,
+        next_checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
+    ) -> YieldingMapSnapshotResultPartition<'_> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .expect("a prepared map snapshot retains its resident wrapper");
+        let snapshot_index = wrapper
+            .map_snapshots
+            .validate(prepared.snapshot)
+            .expect("a prepared map snapshot retains its exact snapshot slot");
+        let accumulator_index = wrapper
+            .roots
+            .validate(prepared.accumulator)
+            .expect("a prepared map snapshot retains its exact accumulator");
+        let snapshot_slot = &mut wrapper.map_snapshots.slots[snapshot_index];
+        assert_eq!(snapshot_slot.map, prepared.map);
+        assert_eq!(snapshot_slot.direction, prepared.direction);
+        assert_eq!(snapshot_slot.role, prepared.role);
+        assert_eq!(snapshot_slot.checkpoint, prepared.checkpoint);
+        let result = wrapper.roots.slots[accumulator_index]
+            .value
+            .as_mut()
+            .expect("a prepared map accumulator remains occupied");
+        YieldingMapSnapshotResultPartition {
+            result,
+            checkpoint: &mut snapshot_slot.checkpoint,
+            next_checkpoint,
+            published: false,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Reserve and validate one unpublished yielding publication target.
+    ///
+    /// An X destination beyond the current live prefix reserves backing
+    /// capacity without extending the root set. The eventual postcommit
+    /// partition can therefore fill the owner-minted nil gap and result
+    /// without allocation. Every other branch is read-only.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_build_target(
+        &mut self,
+        target: dreamvm_error::YieldingBuildTarget,
+    ) -> Result<PreparedYieldingBuildTarget, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let kind = match target {
+            dreamvm_error::YieldingBuildTarget::Retained(root) => {
+                wrapper.roots.validate(root)?;
+                let (wrapper_generation, slot_index, slot_generation) = root.resident_parts();
+                PreparedYieldingBuildTargetKind::Retained {
+                    wrapper_generation,
+                    slot_index,
+                    slot_generation,
+                }
+            }
+            dreamvm_error::YieldingBuildTarget::Return => match self.yielding_bif_dst {
+                Register::X(index) => {
+                    let index = usize::from(index);
+                    if index >= X_REG_COUNT {
+                        return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+                    }
+                    if index >= self.x_regs.len() {
+                        self.x_regs
+                            .try_reserve(index + 1 - self.x_regs.len())
+                            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+                    }
+                    PreparedYieldingBuildTargetKind::ReturnX { index }
+                }
+                Register::Y(index) => {
+                    let index = usize::from(index);
+                    if index >= self.y_top {
+                        return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+                    }
+                    PreparedYieldingBuildTargetKind::ReturnY {
+                        physical_index: self.y_top - 1 - index,
+                    }
+                }
+            },
+        };
+        Ok(PreparedYieldingBuildTarget {
+            kind,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_yielding_target_slot(
+        &mut self,
+        target: PreparedYieldingBuildTarget,
+    ) -> &mut ProcessWord {
+        match target.kind {
+            PreparedYieldingBuildTargetKind::Retained {
+                wrapper_generation,
+                slot_index,
+                slot_generation,
+            } => {
+                let wrapper = self
+                    .yielding_bif
+                    .as_mut()
+                    .expect("a prepared yielding target retains its wrapper");
+                assert_eq!(
+                    wrapper.roots.wrapper_generation, wrapper_generation,
+                    "a prepared yielding target cannot cross wrapper generations"
+                );
+                let slot = wrapper
+                    .roots
+                    .slots
+                    .get_mut(slot_index)
+                    .expect("a prepared yielding target retains its slab slot");
+                assert_eq!(
+                    slot.generation, slot_generation,
+                    "a prepared yielding target cannot cross slot generations"
+                );
+                slot.value
+                    .as_mut()
+                    .expect("a prepared yielding target remains occupied")
+            }
+            PreparedYieldingBuildTargetKind::ReturnX { index } => {
+                if index >= self.x_regs.len() {
+                    assert!(
+                        self.x_regs.capacity() > index,
+                        "a prepared X result owns enough publication capacity"
+                    );
+                    self.x_regs.resize(index + 1, self.nil_word);
+                }
+                &mut self.x_regs[index]
+            }
+            PreparedYieldingBuildTargetKind::ReturnY { physical_index } => self
+                .y_stack
+                .get_mut(physical_index)
+                .expect("a prepared Y result retains its live physical slot"),
+        }
+    }
+
+    /// Mint the sole postcommit partition for one prepared yielding target.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_build_result_partition(
+        &mut self,
+        target: PreparedYieldingBuildTarget,
+    ) -> YieldingBuildResultPartition<'_> {
+        let slot = self.resident_yielding_target_slot(target);
+        YieldingBuildResultPartition {
+            slot,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Publish one already-resident root as the final yielding result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_resident_yielding_return_root(
+        &mut self,
+        target: PreparedYieldingBuildTarget,
+        source: dreamvm_error::YieldingRootId,
+    ) {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .expect("a yielding return retains its wrapper")
+            .roots
+            .word(source)
+            .expect("the destination validated the return root before publication");
+        *self.resident_yielding_target_slot(target) = word;
+    }
+
     /// Load argument terms into `X[0..args.len()]`.
     ///
     /// Called before `run()` to place the entry-point arguments where the
@@ -10540,6 +11927,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// for the same resume step (or before the dispatch loop has had a
     /// chance to consume the first exception) trips the assert rather than
     /// silently overwriting the earlier exception.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn set_exception(&mut self, exc: Exception) {
         assert!(
             self.exception.is_none(),
@@ -10547,6 +11935,339 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
              dispatch loop forgot to consume it",
         );
         self.exception = Some(exc);
+    }
+
+    /// Number of roots in the opaque resident exception holder.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_exception_root_count(&self) -> usize {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.exception
+                .as_ref()
+                .map_or(0, ResidentException::term_root_count)
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.exception
+                .as_ref()
+                .map_or(0, Exception::term_root_count)
+        }
+    }
+
+    /// Whether the selected resident currently owns an in-flight exception.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_resident_exception(&self) -> bool {
+        self.exception.is_some()
+    }
+
+    /// Lend every interpreter slot to the complete scheduler RootInventory.
+    ///
+    /// The visitor is the sole mutable projection of the private migration
+    /// holders. It validates the lifecycle before lending any slot and keeps
+    /// all disjoint field borrows inside this owner.
+    #[doc(hidden)]
+    pub fn visit_execution_roots_mut<'roots>(
+        &'roots mut self,
+        lifecycle: InterpreterExecutionRootLifecycle,
+        mut visit: impl FnMut(InterpreterExecutionRootRole, &'roots mut ProcessWord),
+    ) {
+        let (x_extent, y_extent) = match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { x_extent, y_extent } => {
+                (x_extent, y_extent)
+            }
+            InterpreterExecutionRootLifecycle::Hibernate0 => (1, self.y_stack.len()),
+            InterpreterExecutionRootLifecycle::Hibernate3 { arity } => (arity, 0),
+        };
+        assert!(
+            x_extent <= self.x_regs.len(),
+            "GC X-register extent exceeds allocated storage"
+        );
+        assert!(
+            y_extent <= self.y_stack.len(),
+            "GC Y-stack extent exceeds allocated storage"
+        );
+
+        for slot in &mut self.x_regs[..x_extent] {
+            visit(InterpreterExecutionRootRole::XRegister, slot);
+        }
+        for slot in &mut self.y_stack[..y_extent] {
+            visit(InterpreterExecutionRootRole::YStack, slot);
+        }
+        for (key, value) in &mut self.pdict {
+            visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
+            visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
+        }
+        visit(
+            InterpreterExecutionRootRole::CaughtStacktrace,
+            &mut self.caught_stacktrace,
+        );
+
+        match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { .. } => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(exception) = self.exception.as_mut() {
+                    exception.visit_term_roots_mut(|_role, slot| {
+                        visit(InterpreterExecutionRootRole::Exception, slot);
+                    });
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                if let Some(exception) = self.exception.as_mut() {
+                    for slot in exception.term_roots_mut() {
+                        visit(InterpreterExecutionRootRole::Exception, slot);
+                    }
+                }
+
+                for event in &mut self.pending_exception_from {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    visit(
+                        InterpreterExecutionRootRole::PendingExceptionClass,
+                        &mut event.class,
+                    );
+                    visit(
+                        InterpreterExecutionRootRole::PendingExceptionValue,
+                        &mut event.value,
+                    );
+                }
+                if let Some(continuation) = self.yielding_bif.as_mut() {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    for slot in continuation.term_roots_mut() {
+                        visit(InterpreterExecutionRootRole::YieldingBif, slot);
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    continuation.visit_roots_mut(|slot| {
+                        visit(InterpreterExecutionRootRole::YieldingBif, slot);
+                    });
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_operand.as_mut() {
+                    for slot in &mut holder.values {
+                        visit(InterpreterExecutionRootRole::ResidentOperand, slot);
+                    }
+                }
+            }
+            InterpreterExecutionRootLifecycle::Hibernate0
+            | InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
+                assert!(
+                    self.exception.is_none(),
+                    "hibernate root scope excludes an in-flight exception"
+                );
+                assert!(
+                    self.pending_exception_from.is_empty(),
+                    "hibernate root scope excludes pending exception trace events"
+                );
+                assert!(
+                    self.yielding_bif.is_none(),
+                    "hibernate root scope excludes yielding native work"
+                );
+                assert!(
+                    self.pending_module_activation_retry.is_none(),
+                    "hibernate root scope excludes module-activation retry state"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_operand.is_none(),
+                    "hibernate root scope excludes operand materialization"
+                );
+            }
+        }
+
+        match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { .. }
+            | InterpreterExecutionRootLifecycle::Hibernate0 => {
+                for pending in &mut self.pending_apply_fun {
+                    pending.visit_term_roots_mut(|slot| {
+                        visit(InterpreterExecutionRootRole::PendingApply, slot);
+                    });
+                }
+                if let Some(slot) = self.pending_callable_admission_root.as_mut() {
+                    visit(InterpreterExecutionRootRole::PendingApply, slot);
+                }
+                if let Some(slot) = self
+                    .pending_module_activation_retry
+                    .as_mut()
+                    .and_then(|pending| pending.original_x0.as_mut())
+                {
+                    visit(InterpreterExecutionRootRole::ModuleActivationRetry, slot);
+                }
+            }
+            InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
+                assert!(
+                    self.pending_apply_fun.is_empty(),
+                    "hibernate/3 root scope excludes the abandoned caller continuation"
+                );
+                assert!(
+                    self.pending_callable_admission_root.is_none(),
+                    "hibernate/3 root scope excludes callable-admission roots"
+                );
+                assert!(
+                    self.pending_module_activation_retry.is_none(),
+                    "hibernate/3 root scope excludes module-activation retry state"
+                );
+            }
+        }
+    }
+
+    /// Declare exact execution-root counts without invoking a mutable visitor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn execution_root_counts(
+        &self,
+        lifecycle: InterpreterExecutionRootLifecycle,
+        heap_bearing_only: bool,
+    ) -> InterpreterExecutionRootCounts {
+        let (x_extent, y_extent) = match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { x_extent, y_extent } => {
+                (x_extent, y_extent)
+            }
+            InterpreterExecutionRootLifecycle::Hibernate0 => (1, self.y_stack.len()),
+            InterpreterExecutionRootLifecycle::Hibernate3 { arity } => (arity, 0),
+        };
+        assert!(
+            x_extent <= self.x_regs.len(),
+            "GC X-register extent exceeds allocated storage"
+        );
+        assert!(
+            y_extent <= self.y_stack.len(),
+            "GC Y-stack extent exceeds allocated storage"
+        );
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let count_registers = |slots: &[ProcessWord]| {
+            if heap_bearing_only {
+                slots.iter().filter(|slot| !slot.is_immediate()).count()
+            } else {
+                slots.len()
+            }
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let count_registers = |slots: &[ProcessWord]| {
+            let _ = heap_bearing_only;
+            slots.len()
+        };
+
+        let mut counts = [0; InterpreterExecutionRootRole::COUNT];
+        counts[InterpreterExecutionRootRole::XRegister as usize] =
+            count_registers(&self.x_regs[..x_extent]);
+        counts[InterpreterExecutionRootRole::YStack as usize] =
+            count_registers(&self.y_stack[..y_extent]);
+        counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
+        counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
+        counts[InterpreterExecutionRootRole::CaughtStacktrace as usize] = 1;
+
+        match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { .. } => {
+                counts[InterpreterExecutionRootRole::Exception as usize] =
+                    self.resident_exception_root_count();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    counts[InterpreterExecutionRootRole::PendingExceptionClass as usize] =
+                        self.pending_exception_from.len();
+                }
+                counts[InterpreterExecutionRootRole::PendingExceptionValue as usize] =
+                    self.pending_exception_from.len();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    counts[InterpreterExecutionRootRole::YieldingBif as usize] = self
+                        .yielding_bif
+                        .as_ref()
+                        .map_or(0, |continuation| continuation.term_root_count());
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    counts[InterpreterExecutionRootRole::YieldingBif as usize] = self
+                        .yielding_bif
+                        .as_ref()
+                        .map_or(0, ResidentYieldingBif::root_count);
+                    counts[InterpreterExecutionRootRole::ResidentOperand as usize] = self
+                        .resident_operand
+                        .as_ref()
+                        .map_or(0, |holder| holder.values.len());
+                }
+            }
+            InterpreterExecutionRootLifecycle::Hibernate0
+            | InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
+                assert!(
+                    self.exception.is_none(),
+                    "hibernate root scope excludes an in-flight exception"
+                );
+                assert!(
+                    self.pending_exception_from.is_empty(),
+                    "hibernate root scope excludes pending exception trace events"
+                );
+                assert!(
+                    self.yielding_bif.is_none(),
+                    "hibernate root scope excludes yielding native work"
+                );
+                assert!(
+                    self.pending_module_activation_retry.is_none(),
+                    "hibernate root scope excludes module-activation retry state"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_operand.is_none(),
+                    "hibernate root scope excludes operand materialization"
+                );
+            }
+        }
+
+        match lifecycle {
+            InterpreterExecutionRootLifecycle::Running { .. }
+            | InterpreterExecutionRootLifecycle::Hibernate0 => {
+                let pending = self
+                    .pending_apply_fun
+                    .iter()
+                    .map(dreamvm_process::PendingApplyFun::term_root_count)
+                    .try_fold(0usize, usize::checked_add)
+                    .expect("pending apply root count overflowed")
+                    .checked_add(usize::from(self.pending_callable_admission_root.is_some()))
+                    .expect("callable admission root count overflowed");
+                counts[InterpreterExecutionRootRole::PendingApply as usize] = pending;
+                counts[InterpreterExecutionRootRole::ModuleActivationRetry as usize] =
+                    self.pending_module_activation_retry_root_count();
+            }
+            InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
+                assert!(
+                    self.pending_apply_fun.is_empty(),
+                    "hibernate/3 root scope excludes the abandoned caller continuation"
+                );
+                assert!(
+                    self.pending_callable_admission_root.is_none(),
+                    "hibernate/3 root scope excludes callable-admission roots"
+                );
+                assert!(
+                    self.pending_module_activation_retry.is_none(),
+                    "hibernate/3 root scope excludes module-activation retry state"
+                );
+            }
+        }
+        InterpreterExecutionRootCounts { counts }
+    }
+
+    /// Complete register and stack extents retained while a native trap waits.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn suspended_execution_root_extents(&self) -> (usize, usize) {
+        (self.x_regs.len(), self.y_stack.len())
+    }
+
+    /// Number of value roots retained by staged exception trace events.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_exception_trace_root_count(&self) -> usize {
+        self.pending_exception_from.len()
+    }
+
+    /// Publish one atomically installed exception into the empty resident slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_resident_exception(&mut self, exception: ResidentException) {
+        assert!(
+            self.exception.is_none(),
+            "resident exception publication cannot overwrite a live holder"
+        );
+        self.exception = Some(exception);
     }
 
     /// Decrement the reduction counter by `cost`.
@@ -11459,6 +13180,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // (so `fun lists:member/2` through a HO path dispatches the C-BIF, not
         // an autoloaded `nif_error(undef)` stub).
         if closure.fun_label == u32::MAX {
+            if closure.module.atom().as_str() == "erlang"
+                && closure.function.atom().as_str() == "call_on_load_function"
+                && closure.arity == 1
+            {
+                let module = match args[0].view() {
+                    ReprView::Atom(module) => module.atom().clone(),
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                let lease = ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.code_server.as_deref())
+                    .and_then(|server| {
+                        server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .acquire_pending_on_load(&module)
+                            .ok()
+                    })
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                let entry_ip = lease.entry_ip();
+                self.call_stack.push(ReturnFrame {
+                    return_ip: APPLY_FUN_RETURN_SENTINEL,
+                    return_module: None,
+                    caller_y_top: 0,
+                    caller_stack_words: 0,
+                    return_trace: None,
+                });
+                self.ip = entry_ip;
+                self.dispatch_module = Some(ExecutionModuleOwner::pending_on_load(lease));
+                return Ok(Some(ApplyFunExecution::Bytecode { entry_ip }));
+            }
             // Every static native BIF is staged for the next scheduler slot.
             // Arguments remain in the normal X-register roots, and the
             // sentinel makes every eventual native outcome return to the
@@ -11487,13 +13239,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
 
-            // Resolve the target user module (home / table / autoload). On any
+            // Resolve the target user module (home or published table). On any
             // failure, fall back to the synchronous path so its established
             // error semantics (badfun / undef) apply unchanged.
-            let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
-            let mut ctx = ctx;
-            let target_module = if let Some(home) = self.module.as_ref()
-                && home.name == closure.module
+            let ctx = ctx;
+            let _target_module = if let Some(home) = self.module.as_ref()
+                && home
+                    .atom(home.module().name)
+                    .is_some_and(|name| name == &closure.module)
             {
                 Arc::clone(home)
             } else {
@@ -11504,54 +13257,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .map(Arc::clone);
                 match from_table {
                     Some(m) => m,
-                    None => {
-                        let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
-                            (Some(c), Some(bt)) => {
-                                let mut server_guard =
-                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                                let path_guard =
-                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                    (Some(server), Some(path)) => inline_load_module(
-                                        server,
-                                        path,
-                                        c.atom_table,
-                                        bt.as_ref(),
-                                        closure.module.atom(),
-                                        c.resident_ops
-                                            .export_lookup()
-                                            .map(|lookup| lookup.as_ref()),
-                                    ),
-                                    _ => Ok(None),
-                                }
-                            }
-                            _ => Ok(None),
-                        };
-                        match loaded {
-                            Ok(Some(dm)) => {
-                                if let Err(error) = self
-                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                                {
-                                    tracing::error!(%error, "strict native import validation rejected autoload");
-                                    return Ok(None);
-                                }
-                                dm
-                            }
-                            // Module not loadable -- let the sync path raise.
-                            Ok(None) | Err(()) => return Ok(None),
-                        }
-                    }
+                    None => return Ok(None),
                 }
             };
 
-            // An external fun runs the LATEST current generation. The
-            // candidate above may be the home module a process was spawned in,
-            // which is never refreshed, so admission re-selects through the
-            // code server whenever the candidate is no longer current.
+            // An external fun runs the latest current generation. The loaded
+            // module check above only establishes visibility; execution is
+            // admitted through the code server's exact generation.
             let Some(target_owner) = acquire_external_fun_generation(
                 &closure.module,
-                target_module,
-                self.module_table.as_ref(),
                 ctx.as_deref().and_then(|c| c.code_server.as_deref()),
             ) else {
                 return Ok(None);
@@ -11565,7 +13279,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // via the lambda label, not here, so it stays reachable). A
             // missing export -> sync path (raises OTP `undef`).
             let Some(entry_ip) =
-                target_module.resolve_exported_function(&closure.function, closure.arity)
+                target_module.resolve_exported_function(closure.function.atom(), closure.arity)
             else {
                 return Ok(None);
             };
@@ -11581,7 +13295,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if self.trace_flags != 0
                 && let Some(c) = ctx
             {
-                let caller_module = self.module.as_deref().unwrap_or(target_module);
+                let caller_module = self
+                    .dispatch_module
+                    .as_ref()
+                    .expect("higher-order fun tracing retains its dispatch owner")
+                    .dispatch_borrow();
                 let cur_pid = self.pid.clone();
                 let trace_ctx = TraceCallerContext {
                     cur_module: caller_module,
@@ -11623,25 +13341,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
 
         // Regular closure: resolve its logical ErlFunEntry identity.
-        let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
-        let mut ctx = ctx;
-        let Some(home_module) = self.module.as_ref() else {
+        let ctx = ctx;
+        let Some(_home_module) = self.module.as_ref() else {
             return Err(dreamvm_error::Exception::badarg_no_interner());
-        };
-        let candidate: Option<Arc<DreamModule>> = if home_module.name == closure.module {
-            Some(Arc::clone(home_module))
-        } else {
-            self.module_table
-                .as_ref()
-                .and_then(|mt| mt.get(&closure.module))
-                .map(Arc::clone)
         };
         // Current wins when it owns this logical fun identity, including an
         // identical-byte reload. Old is considered only for a distinct current
         // generation that does not own it. See `acquire_local_fun_generation`.
         let generation = acquire_local_fun_generation(
             &closure,
-            candidate,
             ctx.as_deref().and_then(|c| c.code_server.as_deref()),
         );
         let owner = match generation {
@@ -11659,79 +13367,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ));
             }
             LocalFunGeneration::NoModule => {
-                // Try autoload, as OTP's `error_handler:undefined_lambda/3`
-                // does before it gives up.
-                let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
-                    (Some(c), Some(bt)) => {
-                        let mut server_guard =
-                            c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                        let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                        match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                            (Some(server), Some(path)) => inline_load_module(
-                                server,
-                                path,
-                                c.atom_table,
-                                bt.as_ref(),
-                                closure.module.atom(),
-                                c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
-                            ),
-                            _ => Ok(None),
-                        }
-                    }
-                    _ => Ok(None),
-                };
-                match loaded {
-                    Ok(Some(dm)) => {
-                        if let Err(error) =
-                            self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                        {
-                            tracing::error!(%error, "strict native import validation rejected autoload");
-                            return Err(dreamvm_error::Exception::badfun_no_interner(
-                                fun_term.clone(),
-                            ));
-                        }
-                        if !dm.owns_local_fun(closure.new_uniq.as_deref()) {
-                            return Err(dreamvm_error::Exception::badfun_no_interner(
-                                fun_term.clone(),
-                            ));
-                        }
-                        // The autoloaded generation was published by the code
-                        // server a moment ago, so it admits this invocation
-                        // exactly as the ordinary candidate path would.
-                        match acquire_local_fun_generation(
-                            &closure,
-                            Some(dm),
-                            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
-                        ) {
-                            LocalFunGeneration::Callable(owner) => owner,
-                            LocalFunGeneration::Pending(_) | LocalFunGeneration::Unloaded => {
-                                return Err(dreamvm_error::Exception::badfun_no_interner(
-                                    fun_term.clone(),
-                                ));
-                            }
-                            LocalFunGeneration::NoModule => {
-                                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
-                                    fun_term.clone(),
-                                    args.iter().rev().fold(Term::nil(), |acc, term| {
-                                        Term::cons(term.clone(), acc)
-                                    }),
-                                ));
-                            }
-                        }
-                    }
-                    // As above: no current generation means OTP's
-                    // `undefined_lambda/3` reaches `crash(Fun, Args)`.
-                    Ok(None) | Err(()) => {
-                        let args_list = args
-                            .iter()
-                            .rev()
-                            .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
-                        return Err(dreamvm_error::Exception::undef_with_lambda_frame(
-                            fun_term.clone(),
-                            args_list,
-                        ));
-                    }
-                }
+                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                    fun_term.clone(),
+                    args_list_from_slice(args),
+                ));
             }
         };
 
@@ -11817,6 +13456,86 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 fun_term.clone(),
                 args_list,
             ));
+        }
+
+        // The synchronous external-fun re-entry must not fall through to the
+        // Term-valued runtime-BIF dispatcher: call_on_load_function/1 enters
+        // bytecode and its exact pending lease is the execution authority.
+        // The ordinary preemptible higher-order path uses the matching arm in
+        // setup_closure_entry above.
+        if closure.fun_label == u32::MAX
+            && closure.module.atom().as_str() == "erlang"
+            && closure.function.atom().as_str() == "call_on_load_function"
+            && closure.arity == 1
+        {
+            let module_name = match args[0].view() {
+                ReprView::Atom(module) => module.atom().clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let lease = ctx
+                .as_deref()
+                .and_then(|ctx| ctx.code_server.as_deref())
+                .and_then(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .acquire_pending_on_load(&module_name)
+                        .ok()
+                })
+                .ok_or_else(Exception::badarg_no_interner)?;
+            let entry_ip = lease.entry_ip();
+            let owner = ExecutionModuleOwner::pending_on_load(lease);
+            let target_module = owner.dispatch_borrow();
+            let bif_table = self
+                .bif_table
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(Exception::badarg_no_interner)?;
+
+            let saved_ip = self.ip;
+            let saved_call_stack_len = self.call_stack.len();
+            let saved_catch_stack_len = self.catch_stack.len();
+            let saved_module_catch_stack_len = self.module_catch_stack.len();
+            let saved_pending_apply_fun_len = self.pending_apply_fun.len();
+            let saved_ho_caller_modules_len = self.ho_caller_modules.len();
+            let saved_y_top = self.y_top;
+            let saved_stack_words = self.stack_words;
+            let saved_dispatch_module = self.dispatch_module.take();
+            self.ip = entry_ip;
+            self.call_stack.push(ReturnFrame {
+                return_ip: APPLY_FUN_RETURN_SENTINEL,
+                return_module: None,
+                caller_y_top: 0,
+                caller_stack_words: 0,
+                return_trace: None,
+            });
+            self.dispatch_module = Some(owner);
+            let result = dispatch_loop::<P>(
+                self,
+                target_module.activated_module(),
+                &bif_table,
+                ctx.as_deref_mut(),
+                false,
+            );
+            self.ip = saved_ip;
+            drop(self.dispatch_module.take());
+            self.dispatch_module = saved_dispatch_module;
+            self.call_stack.truncate(saved_call_stack_len);
+            self.catch_stack.truncate(saved_catch_stack_len);
+            self.module_catch_stack
+                .truncate(saved_module_catch_stack_len);
+            self.pending_apply_fun.truncate(saved_pending_apply_fun_len);
+            self.ho_caller_modules.truncate(saved_ho_caller_modules_len);
+            self.y_top = saved_y_top;
+            self.restore_stack_words(saved_stack_words);
+            return result.map_err(|error| match error {
+                InterpError::Exception(exception) => exception,
+                _ => inline_apply_suspended_exception(
+                    &closure.module,
+                    &closure.function,
+                    closure.arity,
+                ),
+            });
         }
 
         // External fun (fun_label == u32::MAX) -- `fun M:F/A` reference.
@@ -11913,7 +13632,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             {
                 self.charge_raw_reductions(rt_dispatch.extra_reductions);
-                return rt_dispatch.result;
+                return match rt_dispatch.result {
+                    RuntimeBifResult::Complete(result) => result,
+                    RuntimeBifResult::ModuleNotLoaded { .. }
+                    | RuntimeBifResult::ActivationReserved { .. } => {
+                        debug_assert!(
+                            false,
+                            "dynamic runtime dispatch must reject before activation producers"
+                        );
+                        Err(dreamvm_error::Exception::badarg_no_interner())
+                    }
+                };
             }
             // 3. Synchronous non-runtime CallExt intercept families the direct
             //    `op_call_ext` path threads but the external-fun arm previously
@@ -12162,17 +13891,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // target module (closure.module) and find the export by name
             // + arity (no label is encoded in an external fun).
             //
-            // Phase 4 iter 51: if the target module isn't in the table yet,
-            // try to autoload it via the code server. Required for
-            // `&Module.fun/Arity` external funs that target Elixir modules
-            // not on the boot path's first-touch sweep (e.g.
-            // `&Logger.default_formatter/0` invoked by
-            // `Elixir.Logger.App:add_elixir_handler/1` via
-            // `Elixir.Keyword:put_new_lazy/3`). The regular dispatch path
-            // signals autoload through `signal_autoload`; the apply_fun path
-            // calls a helper synchronously and so must drive autoload inline.
-            let target_module = if let Some(home) = self.module.as_ref()
-                && home.name == closure.module
+            // Resolve only an already-published target module. A missing
+            // dynamic module remains scheduler-owned autoload work.
+            let _target_module = if let Some(home) = self.module.as_ref()
+                && home
+                    .atom(home.module().name)
+                    .is_some_and(|name| name == &closure.module)
             {
                 Arc::clone(home)
             } else {
@@ -12184,115 +13908,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 match from_table {
                     Some(m) => m,
                     None => {
-                        let loaded = match ctx.as_deref_mut() {
-                            Some(c) => {
-                                let mut server_guard =
-                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                                let path_guard =
-                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                    (Some(server), Some(path)) => inline_load_module(
-                                        server,
-                                        path,
-                                        c.atom_table,
-                                        bif_table.as_ref(),
-                                        closure.module.atom(),
-                                        c.resident_ops
-                                            .export_lookup()
-                                            .map(|lookup| lookup.as_ref()),
-                                    ),
-                                    _ => Ok(None),
-                                }
-                            }
-                            None => Ok(None),
-                        };
-                        match loaded {
-                            Ok(Some(dm)) => {
-                                if let Err(error) = self
-                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                                {
-                                    tracing::error!(%error, "strict native import validation rejected autoload");
-                                    return Err(dreamvm_error::Exception::badfun_no_interner(
-                                        fun_term.clone(),
-                                    ));
-                                }
-                                dm
-                            }
-                            Ok(None) | Err(()) => {
-                                return Err(dreamvm_error::Exception::badfun_no_interner(
-                                    fun_term.clone(),
-                                ));
-                            }
-                        }
+                        return Err(dreamvm_error::Exception::badfun_no_interner(
+                            fun_term.clone(),
+                        ));
                     }
                 }
             };
-            // An external fun runs the LATEST current generation, so a
-            // candidate that is no longer current, most often the
-            // never-refreshed home module after a reload, re-selects through
-            // the code server. A module with no current generation falls back
-            // to the established `undef` path below.
+            // An external fun runs the latest current generation. The loaded
+            // module check above only establishes visibility; the code server
+            // supplies execution authority. A module with no current
+            // generation falls back to the established `undef` path below.
             let admitted = acquire_external_fun_generation(
                 &closure.module,
-                target_module,
-                self.module_table.as_ref(),
                 ctx.as_deref().and_then(|c| c.code_server.as_deref()),
             );
             let external_owner = match admitted {
                 Some(owner) => owner,
                 None => {
-                    // No generation of the module is current, which is where
-                    // OTP's `undefined_lambda/3` calls `ensure_loaded` before
-                    // giving up. The `erlang:apply/2` route signals autoload
-                    // here, so this one must try the same reload rather than
-                    // raising `undef` on a module a disk copy could restore.
-                    let reloaded = match ctx.as_deref_mut() {
-                        Some(c) => {
-                            let mut server_guard =
-                                c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                            let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                            match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                (Some(server), Some(path)) => inline_load_module(
-                                    server,
-                                    path,
-                                    c.atom_table,
-                                    bif_table.as_ref(),
-                                    closure.module.atom(),
-                                    c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
-                                ),
-                                _ => Ok(None),
-                            }
-                        }
-                        None => Ok(None),
-                    };
-                    let restored = match reloaded {
-                        Ok(Some(dm)) => {
-                            if let Err(error) =
-                                self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                            {
-                                tracing::error!(%error, "strict native import validation rejected autoload");
-                                None
-                            } else {
-                                acquire_external_fun_generation(
-                                    &closure.module,
-                                    dm,
-                                    self.module_table.as_ref(),
-                                    ctx.as_deref().and_then(|c| c.code_server.as_deref()),
-                                )
-                            }
-                        }
-                        Ok(None) | Err(()) => None,
-                    };
-                    match restored {
-                        Some(owner) => owner,
-                        None => {
-                            return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(closure.module.clone()),
-                                Term::atom_indexed(closure.function.clone()),
-                                args_list_from_slice(args),
-                            ));
-                        }
-                    }
+                    return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                        Term::atom_indexed(closure.module.clone()),
+                        Term::atom_indexed(closure.function.clone()),
+                        args_list_from_slice(args),
+                    ));
                 }
             };
             let target_module = external_owner.module();
@@ -12301,10 +13938,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // remote call (a LOCAL `fun secret/1` capture resolves via the
             // lambda label, not here, so it stays reachable).
             let entry_ip =
-                target_module.resolve_exported_function(&closure.function, closure.arity);
+                target_module.resolve_exported_function(closure.function.atom(), closure.arity);
             let Some(entry_ip) = entry_ip else {
-                // OTP semantics: external fun `fun M:F/A` whose target M.F/A
-                // doesn't exist after autoload raises `undef`, not `badfun`.
+                // OTP semantics: external fun `fun M:F/A` whose admitted
+                // target does not export M.F/A raises `undef`, not `badfun`.
                 return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
                     Term::atom_indexed(closure.module.clone()),
                     Term::atom_indexed(closure.function.clone()),
@@ -12331,11 +13968,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // visible to `cprof` but invisible to `dbg` / `fprof`.
             if self.trace_flags != 0
                 && let Some(c) = ctx.as_deref_mut()
-                && let Some(home) = self.module.clone()
+                && self.dispatch_module.is_some()
             {
                 let cur_pid = self.pid.clone();
                 let trace_ctx = TraceCallerContext {
-                    cur_module: &home,
+                    cur_module: self
+                        .dispatch_module
+                        .as_ref()
+                        .expect("higher-order fun tracing retains its dispatch owner")
+                        .dispatch_borrow(),
                     cur_ip: self.ip,
                     call_stack: &self.call_stack,
                     // Same shape as the `call_fun` arm above: the frame that invoked
@@ -12360,9 +14001,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             for (i, arg) in args.iter().enumerate() {
                 self.x_regs[i] = arg.clone();
             }
-            // Drive the inner dispatch loop with the same shape the regular
-            // closure path uses (the auto-load retry mirrors the existing
-            // pattern below; kept local so the regular path stays untouched).
+            // Drive the admitted module once on the saved synchronous stack.
             let saved_ip = self.ip;
             let saved_call_stack_len = self.call_stack.len();
             let saved_catch_stack_len = self.catch_stack.len();
@@ -12384,59 +14023,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             });
             let target_module = external_owner.dispatch_borrow();
             self.dispatch_module = Some(external_owner);
-            let result = loop {
-                match dispatch_loop::<P>(
-                    self,
-                    &target_module,
-                    &bif_table,
-                    ctx.as_deref_mut(),
-                    false,
-                ) {
-                    Err(InterpError::ModuleNotLoaded {
-                        module: missing,
-                        resume_ip,
-                    }) => {
-                        let loaded = match ctx.as_deref_mut() {
-                            Some(c) => {
-                                let mut server_guard =
-                                    c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                                let path_guard =
-                                    c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                                match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                    (Some(server), Some(path)) => inline_load_module(
-                                        server,
-                                        path,
-                                        c.atom_table,
-                                        bif_table.as_ref(),
-                                        missing.atom(),
-                                        c.resident_ops
-                                            .export_lookup()
-                                            .map(|lookup| lookup.as_ref()),
-                                    ),
-                                    _ => Ok(None),
-                                }
-                            }
-                            None => Ok(None),
-                        };
-                        match loaded {
-                            Ok(Some(dm)) => {
-                                if let Err(error) = self
-                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                                {
-                                    tracing::error!(%error, "strict native import validation rejected autoload");
-                                    self.failed_autoload = Some(missing);
-                                }
-                            }
-                            Ok(None) | Err(()) => {
-                                self.failed_autoload = Some(missing);
-                            }
-                        }
-                        self.ip = resume_ip;
-                        continue;
-                    }
-                    other => break other,
-                }
-            };
+            let result = dispatch_loop::<P>(
+                self,
+                target_module.activated_module(),
+                &bif_table,
+                ctx.as_deref_mut(),
+                false,
+            );
             self.ip = saved_ip;
             drop(self.dispatch_module.take());
             self.dispatch_module = saved_dispatch_module;
@@ -12475,25 +14068,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         //   3. If neither resolves, fall back to `self.module` for
         //      backwards compatibility with the v0.3 same-module path.
         let mut ctx = ctx;
-        let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
-        let Some(home_module) = self.module.as_ref() else {
+        let Some(_home_module) = self.module.as_ref() else {
             // apply_fun called outside dispatch_loop context.
             return Err(dreamvm_error::Exception::badarg_no_interner());
-        };
-        let candidate: Option<Arc<DreamModule>> = if home_module.name == closure.module {
-            Some(Arc::clone(home_module))
-        } else {
-            self.module_table
-                .as_ref()
-                .and_then(|mt| mt.get(&closure.module))
-                .map(Arc::clone)
         };
         // Current wins when it owns this logical fun identity, including an
         // identical-byte reload. Old is considered only when current does not
         // own it. See `acquire_local_fun_generation`.
         let generation = acquire_local_fun_generation(
             &closure,
-            candidate,
             ctx.as_deref().and_then(|c| c.code_server.as_deref()),
         );
         let owner = match generation {
@@ -12513,86 +14096,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ));
             }
             LocalFunGeneration::NoModule => {
-                // Phase 4 iter 54: closure module not loaded yet -- try
-                // autoload first. Mirrors the external-fun arm above, and
-                // OTP's `error_handler:undefined_lambda/3` `ensure_loaded`.
-                // Required for closures (regular, label-bearing) whose
-                // defining module hasn't been first-touched by a regular
-                // CallExt before the closure is invoked from a HO BIF.
-                let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
-                    (Some(c), Some(bt)) => {
-                        let mut server_guard =
-                            c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                        let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                        match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                            (Some(server), Some(path)) => inline_load_module(
-                                server,
-                                path,
-                                c.atom_table,
-                                bt.as_ref(),
-                                closure.module.atom(),
-                                c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
-                            ),
-                            _ => Ok(None),
-                        }
-                    }
-                    _ => Ok(None),
-                };
-                match loaded {
-                    Ok(Some(dm)) => {
-                        if let Err(error) =
-                            self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                        {
-                            tracing::error!(%error, "strict native import validation rejected autoload");
-                            return Err(dreamvm_error::Exception::badfun_no_interner(
-                                fun_term.clone(),
-                            ));
-                        }
-                        // The freshly loaded current generation runs the fun
-                        // only when it owns the same logical identity. OTP's
-                        // `undefined_lambda/3` re-applies and lands back in
-                        // `call_fun`, which raises `badfun` otherwise.
-                        if !dm.owns_local_fun(closure.new_uniq.as_deref()) {
-                            return Err(dreamvm_error::Exception::badfun_no_interner(
-                                fun_term.clone(),
-                            ));
-                        }
-                        // The autoloaded generation was published by the code
-                        // server a moment ago, so it admits this invocation
-                        // exactly as the ordinary candidate path would.
-                        match acquire_local_fun_generation(
-                            &closure,
-                            Some(dm),
-                            ctx.as_deref().and_then(|c| c.code_server.as_deref()),
-                        ) {
-                            LocalFunGeneration::Callable(owner) => owner,
-                            LocalFunGeneration::Pending(_) | LocalFunGeneration::Unloaded => {
-                                return Err(dreamvm_error::Exception::badfun_no_interner(
-                                    fun_term.clone(),
-                                ));
-                            }
-                            LocalFunGeneration::NoModule => {
-                                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
-                                    fun_term.clone(),
-                                    args_list_from_slice(args),
-                                ));
-                            }
-                        }
-                    }
-                    // No generation of the module can be made current, so OTP
-                    // reaches `crash(Fun, Args)` and raises `undef` above a
-                    // `{Fun, Args, []}` frame.
-                    Ok(None) | Err(()) => {
-                        let args_list = args
-                            .iter()
-                            .rev()
-                            .fold(Term::nil(), |acc, t| Term::cons(t.clone(), acc));
-                        return Err(dreamvm_error::Exception::undef_with_lambda_frame(
-                            fun_term.clone(),
-                            args_list,
-                        ));
-                    }
-                }
+                return Err(dreamvm_error::Exception::undef_with_lambda_frame(
+                    fun_term.clone(),
+                    args_list_from_slice(args),
+                ));
             }
         };
 
@@ -12628,8 +14135,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if dreamvm_bif_erlang::trace::any_call_profile_active()
             && let Some(fi) = module.function_at_ip(entry_ip)
         {
-            let lambda_module = module.name.atom().as_str().to_string();
-            let lambda_function = fi.name.atom().as_str().to_string();
+            let lambda_module = module.module_name().as_str().to_string();
+            let lambda_function = module
+                .atom(fi.name)
+                .expect("a function name belongs to its module atom image")
+                .as_str()
+                .to_string();
             let lambda_arity = fi.arity;
             dreamvm_bif_erlang::trace::call_profile_enter(
                 &self.pid,
@@ -12712,81 +14223,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // interpreter fault. The fun runs to completion within the slot, then
         // the top-level loop honours the reduction boundary at the next op.
         //
-        // D1b inline auto-load retry (B1). A non-preemptible nested loop CANNOT
-        // do a scheduler round-trip to satisfy an `InterpError::ModuleNotLoaded`
-        // signal (the way the top-level slot does), so a cross-module miss in a
-        // closure body -- a supervisor child-start fun, a `proc_lib` spawn, a
-        // `lists:foreach`/`ets:foldl` fun that first-calls an unloaded module --
-        // would otherwise propagate up and be mis-promoted to a synthetic
-        // `apply_fun_interp_fault`. Instead, when the inner loop returns
-        // `ModuleNotLoaded`, load the module INLINE here (the same synchronous
-        // disk read the scheduler's `ensure_module_loaded` performs), splice it
-        // into both module tables the inner loop reads, and RE-ENTER the loop at
-        // `resume_ip`. The closure-body interpreter state (x_regs, y_stack,
-        // call_stack) lives on `self` and is preserved across the return, so the
-        // re-entry resumes the body in place. A load failure arms the
-        // `failed_autoload` hint so the re-dispatch raises a catchable `undef`
-        // (no infinite loop).
-        let result = loop {
-            match dispatch_loop::<P>(self, &module, &bif_table, ctx.as_deref_mut(), false) {
-                Err(InterpError::ModuleNotLoaded {
-                    module: missing,
-                    resume_ip,
-                }) => {
-                    // Try to satisfy the miss inline using the threaded ctx's
-                    // code server + path. Without a ctx (or its code server),
-                    // there is nothing to load against -> undef.
-                    let loaded = match ctx.as_deref_mut() {
-                        Some(c) => {
-                            let mut server_guard =
-                                c.code_server.as_deref().map(|mu| mu.lock().unwrap());
-                            let path_guard = c.code_path.as_deref().map(|rw| rw.read().unwrap());
-                            match (server_guard.as_deref_mut(), path_guard.as_deref()) {
-                                (Some(server), Some(path)) => inline_load_module(
-                                    server,
-                                    path,
-                                    c.atom_table,
-                                    bif_table.as_ref(),
-                                    missing.atom(),
-                                    c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
-                                ),
-                                _ => Ok(None),
-                            }
-                        }
-                        None => Ok(None),
-                    };
-                    match loaded {
-                        Ok(Some(dm)) => {
-                            // Splice into the inner loop's module tables (the
-                            // ctx-path reads `ctx.module_table`; the no-ctx path
-                            // and closure resolution read `process.module_table`).
-                            if let Err(error) =
-                                self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
-                            {
-                                tracing::error!(%error, "strict native import validation rejected autoload");
-                                self.failed_autoload = Some(missing);
-                            }
-                        }
-                        Ok(None) | Err(()) => {
-                            // Unresolvable / failed load: arm the undef-on-retry
-                            // hint so the re-dispatch raises undef through the
-                            // closure body's own catch machinery.
-                            self.failed_autoload = Some(missing);
-                        }
-                    }
-                    // Resume the closure body at the missed call. `resume_ip` is
-                    // that call instruction; `process.dispatch_module` was
-                    // persisted by `signal_autoload!` so the re-entered loop
-                    // restores `cur_module` to the (possibly cross-module)
-                    // callee's caller frame -- we do NOT take it here, the loop's
-                    // own entry does. The closure-body register/stack state is
-                    // preserved on `self` across the return.
-                    self.ip = resume_ip;
-                    continue;
-                }
-                other => break other,
-            }
-        };
+        let result = dispatch_loop::<P>(
+            self,
+            module.activated_module(),
+            &bif_table,
+            ctx.as_deref_mut(),
+            false,
+        );
 
         // Restore interpreter state after the recursive call.
         // Restore y_top (the watermark) without truncating y_stack, so any
@@ -12824,10 +14267,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 ///
 /// Bumped -- RELEASE-ordered, AFTER the new code is installed -- at EVERY
 /// module_table mutation: the in-slot `splice_module_table` /
-/// `desplice_module_table` (a same-slot `code:load_binary` / `code:delete`
-/// reload) AND the scheduler-side `ModuleRegistry::register` / `::remove` drain
-/// of `loaded_modules` / `deleted_modules` (in the reserved `dreamvm-sched`
-/// crate, which owns the same typed handle).
+/// `desplice_module_table` view and scheduler-side composite publication or
+/// delete removal (in `dreamvm-sched`, which owns the same typed handle).
 ///
 /// The leaf-JIT hook snapshots this epoch and clears its `JitCache` when the
 /// VM's epoch has moved past the snapshot, so a hot leaf never keeps executing
@@ -12872,12 +14313,12 @@ impl CodeLoadEpoch {
 }
 
 fn resolve_export_call_cached(
-    caller_module: &DreamModule,
+    caller_module: &ActiveExecutionModule,
     caller_ip: usize,
-    module_table: &Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    module_table: &Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>,
     code_load_epoch: &CodeLoadEpoch,
     dest: &ExtFunc,
-) -> (bool, Option<(Arc<DreamModule>, usize)>) {
+) -> (bool, Option<(Arc<ActivatedExecutionModule>, usize)>) {
     let code_epoch = code_load_epoch.load();
     let module_table_id = Arc::as_ptr(module_table) as usize;
 
@@ -12886,20 +14327,31 @@ fn resolve_export_call_cached(
     // matching `module_table_id` guarantees this same snapshot resolved the
     // cached offset, so the module found here is the generation that offset
     // belongs to.
-    let Some(target_mod) = module_table.get(&dest.module) else {
+    let caller_ir = caller_module.owner().module();
+    let target_name = caller_module
+        .owner()
+        .activated_module()
+        .atom(dest.module)
+        .expect("an executable external-call module locus was activated");
+    let target_function = caller_ir
+        .atom(dest.function)
+        .expect("an executable external-call function locus belongs to its module image");
+    let Some(target_mod) = module_table.get(target_name) else {
         return (false, None);
     };
 
-    if let Some(entry_ip) =
-        caller_module.export_call_cache_get(caller_ip, code_epoch, module_table_id)
+    if let Some(entry_ip) = caller_ir.export_call_cache_get(caller_ip, code_epoch, module_table_id)
     {
         return (true, Some((Arc::clone(target_mod), entry_ip)));
     }
 
-    let Some(entry_ip) = target_mod.resolve_exported_function(&dest.function, dest.arity) else {
+    let Some(entry_ip) = target_mod
+        .module()
+        .resolve_exported_function(target_function, dest.arity)
+    else {
         return (true, None);
     };
-    caller_module.export_call_cache_put(caller_ip, code_epoch, module_table_id, entry_ip);
+    caller_ir.export_call_cache_put(caller_ip, code_epoch, module_table_id, entry_ip);
     (true, Some((Arc::clone(target_mod), entry_ip)))
 }
 
@@ -12909,15 +14361,19 @@ fn resolve_export_call_cached(
 /// loop iteration resolves the now-loaded module. A `None` table is left `None`
 /// (the inner loop falls back to other resolution paths).
 fn splice_module_table(
-    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
-    module: Arc<DreamModule>,
+    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    module: Arc<ActivatedExecutionModule>,
     code_load_epoch: &CodeLoadEpoch,
 ) {
     let mut map = match table.as_ref() {
         Some(existing) => (**existing).clone(),
         None => std::collections::HashMap::new(),
     };
-    map.insert(module.name.clone(), module);
+    let name = module
+        .atom(module.module().name)
+        .expect("an activated executable module has an activated name")
+        .clone();
+    map.insert(name, module);
     *table = Some(Arc::new(map));
     // Code changed in this slot's view: invalidate any JIT-compiled leaf keyed
     // by this module NAME. Release-ordered AFTER the `Arc` install above.
@@ -12928,7 +14384,7 @@ fn splice_module_table(
 /// [`splice_module_table`]). Copy-on-write: a fresh `Arc<HashMap>` so any other
 /// holder of the snapshot keeps its view. No-op when the module is absent.
 fn desplice_module_table(
-    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
     module: &AtomIndex,
     code_load_epoch: &CodeLoadEpoch,
 ) {
@@ -12951,12 +14407,10 @@ fn desplice_module_table(
 /// `code:delete/1` removed `module`'s current code generation: drop it from this
 /// slot's `ctx.module_table` snapshot (so a same-slot follow-up call misses and
 /// re-triggers the auto-load hook) and record it in `ctx.deleted_modules` so the
-/// scheduler removes it from the authoritative dispatch table at slot end. The
-/// mirror of [`splice_and_track_loaded`].
+/// scheduler removes it from the authoritative dispatch table at slot end.
 fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
     desplice_module_table(&mut ctx.module_table, &module, &ctx.code_load_epoch);
-    // Drop the module's exports in-slot too (mirror of `splice_and_track_loaded`'s
-    // in-slot `register_module_exports`), so a same-slot `function_exported/3`
+    // Drop the module's exports in-slot too, so a same-slot `function_exported/3`
     // after the `code:delete` sees `false` before the slot ends. The slot-end
     // `Scheduler::unregister_module` drain (via `ctx.deleted_modules`) is the
     // canonical removal; without this in-slot hook the export registry kept the
@@ -12965,34 +14419,10 @@ fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
     if let Some(lookup) = ctx.resident_ops.export_lookup() {
         lookup.unregister_module(module.atom());
     }
-    // Cancel any EARLIER same-slot load of this module: the slot-end drain
-    // reconciles `loaded_modules` (register) against `deleted_modules`
-    // (unregister) as unordered sets, with loads winning ties so that a
-    // `code:delete(M)` THEN reload-on-call in one slot leaves M present. But that
-    // tie-break is only correct when the load is the LATER op. A module loaded
-    // (e.g. `code:ensure_loaded`) and THEN deleted in the same slot must end up
-    // deleted -- so drop the stale load here, leaving only the delete. Without
-    // this, the drain re-registers the just-deleted version and the follow-up
-    // autoload short-circuits on the stale authoritative entry, serving the old
-    // code where OTP reloads the newer `.beam` from the path.
-    ctx.loaded_modules.retain(|dm| dm.name != module);
     ctx.deleted_modules.push(module);
 }
 
-/// Splice `dm` into the running slot's `ctx.module_table` *and* record it
-/// for the slot-end drain into `Scheduler::module_table`. Combined helper
-/// for the `code:ensure_loaded` / `code:load_file` intercept arms (and
-/// future `code:atomic_load` / equivalents): keeps the two-step contract
-/// in one place so a new `code:*` intercept can't accidentally do one
-/// without the other.
-///
-/// Without the splice, same-slot dispatch (a subsequent `CallExt` to the
-/// freshly-loaded module) would miss `ctx.module_table` and trip an extra
-/// autoload roundtrip. Without the `loaded_modules` push, the next slot's
-/// `ctx` would not see the module either (the scheduler drains
-/// `loaded_modules` into `Scheduler::module_table` at slot end; without
-/// the drain, a cross-slot first-touch re-autoloads). The empirical-loop
-/// has surfaced both shapes; the helper documents the contract.
+/// Splice `dm` into a detached context's slot-local dispatch snapshot.
 /// Whether `m` is sticky in OTP's sense: `module_loaded(M) andalso flagged`.
 ///
 /// OTP's `code_server.erl::is_sticky/2` AND-s the per-module sticky flag with
@@ -13031,20 +14461,12 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
 
 fn splice_and_track_loaded(
     ctx: &mut ProcessBifCtx<'_>,
-    dm: Arc<DreamModule>,
+    dm: Arc<ActivatedExecutionModule>,
 ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
     let missing = if let Some(state) = ctx.native_imports.as_deref() {
         match check_native_imports_for_module(state, &dm) {
             Ok(missing) => missing,
             Err(error) => {
-                if let Some(server) = ctx.code_server.as_deref() {
-                    use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
-                    PurgerState::new().finish_after_on_load(
-                        dm.name.atom(),
-                        OnLoadResult::Fail(error.to_string()),
-                        &mut server.lock().expect("code server lock poisoned"),
-                    );
-                }
                 return Err(error);
             }
         }
@@ -13057,11 +14479,11 @@ fn splice_and_track_loaded(
 
 fn splice_and_track_prevalidated(
     ctx: &mut ProcessBifCtx<'_>,
-    dm: Arc<DreamModule>,
+    dm: Arc<ActivatedExecutionModule>,
     missing: &[&'static dreamvm_nif::imports::BeamImportRegistration],
 ) {
     if let Some(state) = ctx.native_imports.as_deref() {
-        let module_name = dm.name.atom().as_str();
+        let module_name = dm.module().module_name().as_str();
         record_native_import_reload(state, module_name, missing);
     }
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm), &ctx.code_load_epoch);
@@ -13069,45 +14491,57 @@ fn splice_and_track_prevalidated(
     // table immediately, so a same-slot caller chain that does
     // `Code.ensure_loaded?(Mod) -> function_exported?(Mod, F, A)`
     // (Phoenix.Endpoint.Supervisor.apply_or_ignore uses exactly this shape)
-    // sees the freshly-loaded module's exports before the slot ends. The
-    // canonical registration in `Scheduler::register_module` (called when
-    // the scheduler drains `ctx.loaded_modules` at slot end) still runs
-    // for cross-slot consumers, but mid-slot we need this hook too --
-    // without it, `function_exported?` returned `false` on the just-
+    // sees the freshly-loaded module's exports before the slot ends. Composite
+    // CodeService publication remains the cross-slot authority, but detached
+    // contexts still need this local hook. Without it, `function_exported?`
+    // returned `false` on the just-
     // loaded `Phoenix.LiveView.Socket:child_spec/1` and Phoenix silently
     // filtered the socket child_spec out of the supervision tree, which
     // left `endpoint.config({:socket, _})` returning nil and the WS
     // channel-join chain raised ArgumentError -> early EOF.
     if let Some(lookup) = ctx.resident_ops.export_lookup() {
-        let module_atom = dm.name.atom().clone();
+        let module_atom = dm.module().module_name().clone();
         let exports: Vec<(erly_symbols::Atom, u32)> = dm
+            .module()
             .metadata
             .exports
             .iter()
-            .map(|(f, a)| (f.atom().clone(), *a))
+            .map(|(f, a)| {
+                (
+                    dm.module()
+                        .atom(*f)
+                        .expect("an export locus belongs to its module image")
+                        .clone(),
+                    *a,
+                )
+            })
             .collect();
         lookup.register_module_exports(&module_atom, &exports);
         // Mirror the export registration for the full function set so a
         // same-slot `trace_pattern({Mod,'_','_'}, ...)` enumerates the
-        // just-loaded module's `[local]` functions too (the canonical
-        // `Scheduler::register_module` populates this at slot-end drain for
-        // cross-slot consumers).
+        // just-loaded module's `[local]` functions too.
         let functions: Vec<(erly_symbols::Atom, u32)> = dm
+            .module()
             .functions
             .iter()
-            .map(|f| (f.name.atom().clone(), f.arity))
+            .map(|f| {
+                (
+                    dm.module()
+                        .atom(f.name)
+                        .expect("a function locus belongs to its module image")
+                        .clone(),
+                    f.arity,
+                )
+            })
             .collect();
         lookup.register_module_functions(&module_atom, &functions);
     }
-    // Cancel any EARLIER same-slot delete of this module: a `code:delete(M)`
-    // followed by a reload of M in the same slot must leave M present (the
-    // newly-loaded version wins). Dropping the pending delete here makes the
-    // slot-end drain register the reload without a racing unregister, and keeps
-    // the load/delete reconciliation order-correct (last op wins) rather than
-    // relying on the unordered-set tie-break alone. Mirror of
-    // `desplice_and_track_deleted`'s `loaded_modules` cancel.
-    ctx.deleted_modules.retain(|name| *name != dm.name);
-    ctx.loaded_modules.push(dm);
+    // Composite scheduler publication owns cross-slot visibility. The local
+    // splice exists only for direct same-slot dispatch in detached contexts.
+    let module_name = dm
+        .atom(dm.module().name)
+        .expect("an activated executable module has an activated name");
+    ctx.deleted_modules.retain(|name| name != module_name);
 }
 
 fn record_native_import_reload(
@@ -13128,19 +14562,19 @@ fn record_native_import_reload(
 
 fn check_native_imports_for_module(
     state: &dreamvm_nif::imports::NativeImportState,
-    dm: &DreamModule,
+    dm: &ActivatedExecutionModule,
 ) -> Result<
     Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
     dreamvm_nif::imports::StrictImportViolation,
 > {
-    state.check_module_reload(dm.name.atom().as_str(), |_, function, arity| {
+    state.check_module_reload(dm.module().module_name().as_str(), |_, function, arity| {
         native_import_status(dm, function, arity)
     })
 }
 
 fn check_ctx_native_imports(
     ctx: &ProcessBifCtx<'_>,
-    dm: &DreamModule,
+    dm: &ActivatedExecutionModule,
 ) -> Result<
     Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
     dreamvm_nif::imports::StrictImportViolation,
@@ -13152,15 +14586,21 @@ fn check_ctx_native_imports(
 }
 
 fn native_import_status(
-    dm: &DreamModule,
+    dm: &ActivatedExecutionModule,
     function: &str,
     arity: u32,
 ) -> dreamvm_nif::imports::ImportTargetStatus {
     if dm
+        .module()
         .metadata
         .exports
         .iter()
-        .any(|(export, export_arity)| export.atom().as_str() == function && *export_arity == arity)
+        .any(|(export, export_arity)| {
+            dm.module()
+                .atom(*export)
+                .is_some_and(|export| export.as_str() == function)
+                && *export_arity == arity
+        })
     {
         dreamvm_nif::imports::ImportTargetStatus::Ok
     } else {
@@ -13200,10 +14640,12 @@ fn native_import_violation_reason(error: &dreamvm_nif::imports::StrictImportViol
 /// uniform contract with the explicit `code:ensure_loaded` arm avoids
 /// stale-cache divergence between the two autoload routes.
 fn splice_autoloaded_module(
-    self_module_table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    self_module_table: &mut Option<
+        Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>,
+    >,
     ctx: Option<&mut ProcessBifCtx<'_>>,
     code_load_epoch: &CodeLoadEpoch,
-    dm: Arc<DreamModule>,
+    dm: Arc<ActivatedExecutionModule>,
 ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
     if let Some(c) = ctx {
         splice_and_track_loaded(c, Arc::clone(&dm))?;
@@ -13328,8 +14770,8 @@ enum Apply2Setup {
 /// `apply/2` and `apply_fun` paths do.
 pub fn resolve_wire_decoded_local_fun<'a>(
     closure: &'a FunClosure,
-    home_module: Option<&DreamModule>,
-    module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    home_module: Option<&ActivatedExecutionModule>,
+    module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
 ) -> Cow<'a, FunClosure> {
     // Only wire-decoded LOCAL funs need resolution. An external `fun M:F/A`
     // also carries `fun_label == u32::MAX` but dispatches by MFA; a locally-
@@ -13342,7 +14784,13 @@ pub fn resolve_wire_decoded_local_fun<'a>(
     // autoload here: OTP's module-not-loaded path raises a distinct error the
     // downstream sync path already reproduces faithfully.
     let module = match home_module {
-        Some(home) if home.name == closure.module => Some(home),
+        Some(home)
+            if home
+                .atom(home.module().name)
+                .is_some_and(|name| name == &closure.module) =>
+        {
+            Some(home)
+        }
         _ => module_table
             .and_then(|mt| mt.get(&closure.module))
             .map(Arc::as_ref),
@@ -13353,16 +14801,19 @@ pub fn resolve_wire_decoded_local_fun<'a>(
 
     // Recover the canonical target and legacy metadata from the complete FunT
     // table using the exact entry index, callable arity, and module digest.
-    let Some(resolution) = closure
-        .new_uniq
-        .as_deref()
-        .and_then(|uniq| module.resolve_wire_lambda(closure.index, closure.arity, *uniq))
-    else {
+    let Some(resolution) = closure.new_uniq.as_deref().and_then(|uniq| {
+        module
+            .module()
+            .resolve_wire_lambda(closure.index, closure.arity, *uniq)
+    }) else {
         return Cow::Borrowed(closure);
     };
 
     Cow::Owned(FunClosure {
-        function: resolution.function,
+        function: module
+            .atom(resolution.function)
+            .expect("a resolved local fun name was activated with its module")
+            .clone(),
         fun_label: resolution.fun_label,
         old_index: resolution.old_index,
         old_uniq: resolution.old_uniq,
@@ -13401,16 +14852,12 @@ pub(crate) enum LocalFunGeneration {
 /// Admit one local-closure invocation through the CodeServer's exact current
 /// and old records.
 ///
-/// With a code server, raw module candidates are hints only and never enter
-/// the authority seam. The registry checks current first by logical fun
-/// identity, then checks old only when a distinct current does not own it. It
-/// mints a move-only lease while holding the same mutex that serializes purge
-/// admission, so an old call either enters before `PurgePending` or receives a
-/// wakeable retry after it.
-///
-/// Without a code server, the candidate remains the explicit Direct/serverless
-/// fallback and owns no callable-generation authority. A candidate that does
-/// not own the logical fun identity is reported as `Unloaded`.
+/// The registry checks current first by logical fun identity, then checks old
+/// only when a distinct current does not own it. It mints a move-only lease
+/// while holding the same mutex that serializes purge admission, so an old
+/// call either enters before `PurgePending` or receives a wakeable retry after
+/// it. A missing code server fails closed as `Unloaded`; an activated snapshot
+/// is visibility, not callable-generation authority.
 ///
 /// # Panics
 ///
@@ -13421,26 +14868,19 @@ pub(crate) enum LocalFunGeneration {
 #[inline]
 pub(crate) fn acquire_local_fun_generation(
     closure: &FunClosure,
-    candidate: Option<Arc<DreamModule>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
 ) -> LocalFunGeneration {
-    if let Some(server) = code_server {
-        let guard = server.lock().expect("code server lock poisoned");
-        return match guard.admit_local_fun(closure) {
-            CallableGenerationAdmission::Callable(lease) => {
-                LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))
-            }
-            CallableGenerationAdmission::Pending(retry) => LocalFunGeneration::Pending(retry),
-            CallableGenerationAdmission::Unloaded => LocalFunGeneration::Unloaded,
-            CallableGenerationAdmission::NoModule => LocalFunGeneration::NoModule,
-        };
-    }
-    match candidate {
-        Some(module) if module.owns_local_fun(closure.new_uniq.as_deref()) => {
-            LocalFunGeneration::Callable(ExecutionModuleOwner::direct(module))
+    let Some(server) = code_server else {
+        return LocalFunGeneration::Unloaded;
+    };
+    let guard = server.lock().expect("code server lock poisoned");
+    match guard.admit_local_fun(closure) {
+        CallableGenerationAdmission::Callable(lease) => {
+            LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))
         }
-        Some(_) => LocalFunGeneration::Unloaded,
-        None => LocalFunGeneration::NoModule,
+        CallableGenerationAdmission::Pending(retry) => LocalFunGeneration::Pending(retry),
+        CallableGenerationAdmission::Unloaded => LocalFunGeneration::Unloaded,
+        CallableGenerationAdmission::NoModule => LocalFunGeneration::NoModule,
     }
 }
 
@@ -13450,9 +14890,8 @@ pub(crate) fn acquire_local_fun_generation(
 /// An external fun always calls the latest code for its module
 /// (`erts/preloaded/src/erlang.erl`'s `fun_info/1` documentation; OTP resolves
 /// it through the export entry, which the loader repoints on every load). The
-/// code server is authoritative whenever present and admits its exact current
-/// record. Raw candidate and snapshot owners are used only by the explicit
-/// Direct/serverless fallback.
+/// code server admits its exact current record. A missing code server fails
+/// closed; activated snapshots are never converted into execution authority.
 ///
 /// `None` means no generation of the module is current, which leaves the
 /// caller's existing autoload or `undef` handling in charge.
@@ -13464,21 +14903,13 @@ pub(crate) fn acquire_local_fun_generation(
 #[inline]
 fn acquire_external_fun_generation(
     module: &AtomIndex,
-    candidate: Arc<DreamModule>,
-    snapshot: Option<&Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
 ) -> Option<ExecutionModuleOwner> {
-    if let Some(server) = code_server {
-        let guard = server.lock().expect("code server lock poisoned");
-        return guard
-            .admit_current_module(module.atom())
-            .map(ExecutionModuleOwner::callable);
-    }
-    let selected = snapshot
-        .and_then(|table| table.get(module))
-        .map(Arc::clone)
-        .unwrap_or(candidate);
-    Some(ExecutionModuleOwner::direct(selected))
+    let server = code_server?;
+    let guard = server.lock().expect("code server lock poisoned");
+    guard
+        .admit_current_module(module.atom())
+        .map(ExecutionModuleOwner::callable)
 }
 
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
@@ -13508,7 +14939,7 @@ fn acquire_external_fun_generation(
 fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
-    cur_module: &DreamModule,
+    cur_module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     trace_label: &str,
 ) -> Result<Apply2Setup, Exception> {
@@ -13604,10 +15035,10 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         // is the callable target -- look it up by name in the module table.
         // (BIF priority was checked above; reaching here means the MFA is
         // not a registered native BIF, so it must be a user-module export.)
-        let target = proc_ctx
+        let target_loaded = proc_ctx
             .and_then(|ctx| ctx.module_table.as_ref())
-            .and_then(|mt| mt.get(&closure.module).cloned());
-        let Some(target) = target else {
+            .is_some_and(|mt| mt.contains_key(&closure.module));
+        if !target_loaded {
             // Iter 54: target module not loaded -- signal autoload to the
             // caller so the dispatcher's outer loop loads it and re-runs
             // the CallExt arm.
@@ -13617,15 +15048,11 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 eff_arity,
             });
         };
-        // An external fun runs the LATEST current generation, so the table
-        // snapshot above is only a candidate: admission re-selects through the
-        // code server whenever it is no longer current.
+        // The table establishes that the module is visible. The code server
+        // independently admits the external fun into its exact latest current
+        // generation.
         let Some(owner) = acquire_external_fun_generation(
             &closure.module,
-            target,
-            // The candidate is the snapshot entry, so re-reading it would only
-            // refuse the same handle again.
-            None,
             proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
         ) else {
             return Ok(Apply2Setup::AutoloadNeeded {
@@ -13640,7 +15067,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         // label, not here, so it stays reachable).
         let entry = owner
             .module()
-            .resolve_exported_function(&closure.function, eff_arity)
+            .resolve_exported_function(closure.function.atom(), eff_arity)
             .ok_or_else(|| {
                 // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
                 // raises `undef`, not `badfun`. The autoload check above
@@ -13660,27 +15087,11 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         // erlang.beam tail-calling a closure built in another module --
         // `cur_module` is the wrong instruction stream.
         let code_server = proc_ctx.and_then(|ctx| ctx.code_server.as_deref());
-        let candidate: Option<Arc<DreamModule>> = if code_server.is_some() {
-            None
-        } else if closure.module == cur_module.name {
-            Some(Arc::new(cur_module.clone()))
-        } else {
-            proc_ctx
-                .and_then(|ctx| ctx.module_table.as_ref())
-                .and_then(|mt| mt.get(&closure.module))
-                .or_else(|| {
-                    process
-                        .module_table
-                        .as_ref()
-                        .and_then(|mt| mt.get(&closure.module))
-                })
-                .map(Arc::clone)
-        };
         // Code-server resolution checks current logical fun identity first and
         // old only when current does not own it. `erl_eval` applies every fun
         // through here, so shell, `-eval`, and `erlang:apply/2` share the same
         // rule as the `call_fun` opcodes.
-        let generation = acquire_local_fun_generation(&closure, candidate, code_server);
+        let generation = acquire_local_fun_generation(&closure, code_server);
         let owner = match generation {
             LocalFunGeneration::Callable(owner) => owner,
             LocalFunGeneration::Pending(retry) => {
@@ -13932,11 +15343,14 @@ fn native_wrapper_dispatch_ready(module_present: bool, interception_ready: Optio
 fn exact_loaded_resource_call_route(
     process_bif_table: &ProcessBifTable,
     idx: usize,
-    target: &DreamModule,
+    target: &ActivatedExecutionModule,
     ctx: &ProcessBifCtx<'_>,
 ) -> Option<LoadedResourceCallRoute> {
-    let interception =
-        linked_resource_call_owner(process_bif_table, idx, target.name.atom().as_str())?;
+    let interception = linked_resource_call_owner(
+        process_bif_table,
+        idx,
+        target.module().module_name().as_str(),
+    )?;
     let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
@@ -13957,11 +15371,11 @@ fn exact_loaded_resource_call_route(
 fn exact_static_loaded_resource_call_route(
     bif_table: &dreamvm_bif_erlang::BifTable,
     bif: BifRef,
-    target: &DreamModule,
+    target: &ActivatedExecutionModule,
     ctx: &ProcessBifCtx<'_>,
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
-        linked_static_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
+        linked_static_resource_call_owner(bif_table, bif, target.module().module_name().as_str())?;
     let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
@@ -13996,8 +15410,8 @@ fn current_loaded_resource_call_route(
         let code_server = code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target = code_server.lookup_current(module_atom.atom())?;
-        code_server.module_nif_resources(&target)?
+        let target = code_server.current_module(module_atom.atom())?;
+        code_server.module_nif_resources(target)?
     };
     Some(LoadedResourceCallRoute::new(
         interception,
@@ -14022,8 +15436,8 @@ fn current_static_loaded_resource_call_route(
         let code_server = code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target = code_server.lookup_current(module_atom.atom())?;
-        code_server.module_nif_resources(&target)?
+        let target = code_server.current_module(module_atom.atom())?;
+        code_server.module_nif_resources(target)?
     };
     Some(LoadedResourceCallRoute::new(
         interception,
@@ -14208,6 +15622,10 @@ impl DispatchSite {
     /// verbatim.
     fn wraps_apply_top_frame(self) -> bool {
         !matches!(self, DispatchSite::CallExt | DispatchSite::CallExtOnly)
+    }
+
+    fn is_direct(self) -> bool {
+        matches!(self, DispatchSite::CallExt | DispatchSite::CallExtOnly)
     }
 
     /// Trace-event label for this site (matches the historical per-site labels).
@@ -14404,7 +15822,7 @@ pub struct NativeRecursionYieldState {
 #[derive(Debug)]
 pub struct NativeRecursionContinuation {
     /// Module whose code the native recursion is executing.
-    pub module: Arc<DreamModule>,
+    pub module: Arc<ActivatedExecutionModule>,
     /// Local call shape that entered the native recursion.
     pub entry: NativeRecursionEntry,
     /// Raw captured state owned by the process until resume or materialization.
@@ -14476,7 +15894,7 @@ impl NativeRecursionContinuation {
             state,
             sites,
         } = self;
-        let _: &Arc<DreamModule> = module;
+        let _: &Arc<ActivatedExecutionModule> = module;
         let _: &NativeRecursionEntry = entry;
         let _: &NativeRecursionYieldState = state;
         let _: &Arc<[NativeRecursionSite]> = sites;
@@ -14502,7 +15920,7 @@ enum UnwindEntry {
     /// `cur_module` to the target before reconstruction so resume ips resolve.
     CallExt {
         return_ip: usize,
-        return_module: Arc<DreamModule>,
+        return_module: Arc<ActivatedExecutionModule>,
     },
 }
 
@@ -14543,7 +15961,7 @@ pub trait LeafJitHook {
     #[allow(clippy::too_many_arguments)]
     ///
     /// `owned_module` identifies a live dispatcher call and provides its shared
-    /// `Arc<DreamModule>`. On deopt, the hook restores the original arguments and
+    /// activated generation. On deopt, the hook restores the original arguments and
     /// returns [`LeafJitOutcome::NotCompiled`], so that dispatcher interprets the
     /// call in the existing process. This preserves process ownership and avoids
     /// a fresh-process argument copy. `None` is the standalone / bench entry,
@@ -14557,14 +15975,14 @@ pub trait LeafJitHook {
     #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
-        module: &DreamModule,
+        _module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
         bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
-        owned_module: Option<&Arc<DreamModule>>,
+        owned_module: Option<&Arc<ActivatedExecutionModule>>,
         code_load_epoch: &Arc<CodeLoadEpoch>,
         fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome;
@@ -14614,7 +16032,7 @@ pub trait LeafJitHook {
         proc_ctx: &mut ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
-        owned_module: Option<&Arc<DreamModule>>,
+        owned_module: Option<&Arc<ActivatedExecutionModule>>,
     ) -> LeafJitOutcome {
         self.try_call(
             module,
@@ -14733,24 +16151,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// direct home module was not already installed.
     pub fn new(
         process: &'a mut ProcessImpl<P>,
-        module: &DreamModule,
+        _module: &ActivatedExecutionModule,
         bif_table: &'a dreamvm_bif_erlang::BifTable,
         proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     ) -> Self {
-        let cur_module = match process.dispatch_module.take() {
-            Some(saved) => ActiveExecutionModule::new(saved),
-            None => {
-                ActiveExecutionModule::new(ExecutionModuleOwner::direct(Arc::new(module.clone())))
-            }
-        };
-
-        if process.module.is_none() {
-            let direct = cur_module
-                .owner()
-                .direct_module()
-                .expect("a callable dispatch resumes with its direct home module already seeded");
-            process.module = Some(Arc::clone(direct));
-        }
+        let cur_module = ActiveExecutionModule::new(
+            process
+                .dispatch_module
+                .take()
+                .expect("an executable dispatcher is seeded with an activated module owner"),
+        );
+        assert!(
+            process.module.is_some(),
+            "an executable dispatcher retains its activated home module"
+        );
         // Fallback for the single-call / test entry points (`run_function`,
         // `call_function`) that do NOT pre-seed `process.bif_table`: deep-clone
         // the table into a fresh `Arc` so recursive BIF re-entry has a table.
@@ -15263,6 +16677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // NativeInFlight before the body runs, so a trap, yield, or await cannot
         // dispatch it twice.
         self.process.restore_direct_callable_admission();
+        self.process.restore_module_activation_retry_x0();
         self.resume_pending_callable_admission()?;
         while matches!(
             self.process.pending_apply_fun.last().map(|p| &p.execution),
@@ -15315,8 +16730,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.terminate_on_resume = false;
             self.process.resume_via_sentinel_return = false;
             let current_owner = self.cur_module.owner();
-            let cur = &*self.cur_module;
-            let raise_res = raise_exception(self.process, cur, current_owner, exc);
+            let cur = current_owner.dispatch_borrow();
+            let raise_res = raise_exception(self.process, &cur, current_owner, exc);
             // Emit any `exception_from` events the unwind staged before acting
             // on the verdict (the Err arm returns, so flush first).
             self.flush_pending_exception_from();
@@ -15438,11 +16853,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     return Err(InterpError::InstructionPointerOutOfRange {
                         ip,
-                        module: module_arc.name.atom().as_str().to_owned(),
+                        module: module_arc.module_name().as_str().to_owned(),
                     });
                 }
             };
 
+            let fcalls_before_instruction = fcalls;
             let cost = P::CostModel::cost(instr);
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
@@ -15480,7 +16896,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Yielded { resume_ip: ip });
             }
 
-            let module: &DreamModule = &module_arc;
+            let module = &module_arc;
             match self.dispatch_instr::<JIT>(instr, module, &mut ip, &mut fcalls) {
                 Ok(()) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
@@ -15574,8 +16990,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     let current_owner = self.cur_module.owner();
-                    let cur = &*self.cur_module;
-                    let raise_res = raise_exception(self.process, cur, current_owner, exc);
+                    let cur = current_owner.dispatch_borrow();
+                    let raise_res = raise_exception(self.process, &cur, current_owner, exc);
                     // Emit any staged `exception_from` events before acting on
                     // the verdict (the Err arm returns, so flush first).
                     self.flush_pending_exception_from();
@@ -15608,6 +17024,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // resume the closure body against the wrong module's instruction
                 // stream (out-of-range ip / wrong function). Leave the
                 // setup_closure_entry-set `dispatch_module` intact.
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::OperandMaterializationRequested { .. },
+                )) => {
+                    // Materialization is preparation for this exact Move, not
+                    // execution of it. Restore the pre-instruction budget so
+                    // the same-IP ready-holder consumer bears the sole opcode
+                    // charge when the scheduler immediately re-enters us.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                Err(DispatchStop::Error(e @ InterpError::ModuleActivationPending { .. })) => {
+                    // Reservation waiting is preparation for the exact direct
+                    // runtime operation. The replayed instruction bears the
+                    // only opcode charge.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
                 Err(DispatchStop::Error(e @ InterpError::ApplyFunRequested { .. })) => {
                     // Boundary: the apply handler already set `self.process.ip` to
                     // the closure entry directly; flush `fcalls` so the budget is
@@ -16078,9 +17514,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
                     pid = self.process.pid.id(),
-                    from = self.cur_module.name.atom().as_str(),
+                    from = self.cur_module.module_name().as_str(),
                     to_ip = frame.return_ip,
-                    to_mod = frame.return_module.as_ref().map(|m| m.module().name.atom().as_str()),
+                    to_mod = frame
+                        .return_module
+                        .as_ref()
+                        .map(|m| m.module().module_name().as_str()),
                     "tail_return",
                 );
                 self.process.ip = frame.return_ip;
@@ -16220,22 +17659,74 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(a) => a.clone(),
             None => return None,
         };
-        let dest = ExtFunc {
-            module: unicode_mod,
-            function: int_fn_atom,
-            arity: 2,
-            bif_slot: None,
-        };
         // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
         // forwards them unchanged, so no register shuffle is needed.
-        Some(if is_tail {
-            self.op_call_ext_only_user_module_fallback(&dest)
+        Some(self.dispatch_synthetic_user_mfa(unicode_mod, int_fn_atom, 2, is_tail))
+    }
+
+    /// Dispatch a runtime-selected user MFA without fabricating portable atom
+    /// loci. Synthetic interpreter redirects use this narrow route because an
+    /// [`ExtFunc`] may contain only atom-image loci from a real instruction.
+    fn dispatch_synthetic_user_mfa(
+        &mut self,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let target = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.module_table.as_ref())
+            .or(self.process.module_table.as_ref())
+            .and_then(|table| table.get(&module))
+            .cloned();
+        let can_autoload = self
+            .proc_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.code_server.is_some());
+        let Some(target) = target else {
+            return self.signal_autoload(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module,
+                function,
+                arity,
+                Term::int(i64::from(arity)),
+                can_autoload,
+                is_tail,
+            );
+        };
+        let target_owner = ExecutionModuleOwner::activated(target);
+        let target_borrow = target_owner.dispatch_borrow();
+        let Some(entry_ip) = target_borrow.resolve_exported_function(function.atom(), arity) else {
+            let exception = Exception::undef_with_mfa_no_interner(
+                Term::atom_indexed(module),
+                Term::atom_indexed(function),
+                self.args_list_for_undef(arity),
+            );
+            return Err(InterpError::Exception(if is_tail {
+                exception.with_omitted_raise_site_frame()
+            } else {
+                exception
+            }));
+        };
+
+        let return_trace = self.call_entry_trace(&target_borrow, entry_ip, is_tail);
+        if is_tail {
+            self.enter_tail_module(target_owner);
+            self.push_tail_trace_return_frame(return_trace);
         } else {
-            // Rare UTF-16/32 redirect; use the hook-free monomorphization (a
-            // missed cross-module leaf JIT here is negligible, and it keeps the
-            // non-`unsafe-jit` build to a single instantiation).
-            self.op_call_ext_user_module_fallback::<false>(&dest)
-        })
+            let caller = self.cur_module.replace(target_owner);
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(caller),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace,
+            });
+        }
+        self.process.ip = entry_ip;
+        Ok(DispatchStep::Continue)
     }
 
     /// Attempt to dispatch an undefined `target_module:target_function/arity`
@@ -16277,11 +17768,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         else {
             return false;
         };
-        let entry_ip = handler_mod
+        let handler_ir = handler_mod.module();
+        let entry_ip = handler_ir
             .functions
             .iter()
-            .find(|f| f.name == undefined_function_atom_index() && f.arity == 3)
-            .and_then(|f| handler_mod.label_offsets.get(&f.entry))
+            .find(|f| {
+                handler_mod
+                    .atom(f.name)
+                    .is_some_and(|name| name == &undefined_function_atom_index())
+                    && f.arity == 3
+            })
+            .and_then(|f| handler_ir.label_offsets.get(&f.entry))
             .copied();
         let Some(ip) = entry_ip else {
             return false;
@@ -16292,7 +17789,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args_list = self.args_list_for_undef(arity);
         let caller = self
             .cur_module
-            .replace(ExecutionModuleOwner::direct(handler_mod));
+            .replace(ExecutionModuleOwner::activated(handler_mod));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: Some(caller),
@@ -16355,19 +17852,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `function_exported/3`, not merely "defined": OTP consults the export
         // table, so a module with a *private* `'$handle_undefined_function'/2`
         // still crashes with `undef`.
-        if !module
-            .metadata
-            .exports
-            .iter()
-            .any(|(name, arity)| *name == handler_name && *arity == 2)
-        {
+        let module_ir = module.module();
+        if !module_ir.metadata.exports.iter().any(|(name, arity)| {
+            module.atom(*name).is_some_and(|name| name == &handler_name) && *arity == 2
+        }) {
             return false;
         }
-        let entry_ip = module
+        let entry_ip = module_ir
             .functions
             .iter()
-            .find(|f| f.name == handler_name && f.arity == 2)
-            .and_then(|f| module.label_offsets.get(&f.entry))
+            .find(|f| {
+                module
+                    .atom(f.name)
+                    .is_some_and(|name| name == &handler_name)
+                    && f.arity == 2
+            })
+            .and_then(|f| module_ir.label_offsets.get(&f.entry))
             .copied();
         let Some(ip) = entry_ip else {
             return false;
@@ -16376,7 +17876,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args_list = self.args_list_for_undef(arity);
         let caller = self
             .cur_module
-            .replace(ExecutionModuleOwner::direct(module));
+            .replace(ExecutionModuleOwner::activated(module));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: Some(caller),
@@ -16513,7 +18013,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn dispatch_instr<const JIT: bool>(
         &mut self,
         instr: &Instruction,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
@@ -16935,8 +18435,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
-        let v = eval_operand(src, self.process).map_err(DispatchStop::Error)?;
-        store_register(*dst, v, self.process).map_err(DispatchStop::Error)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let prepared = match self.process.prepare_operand(
+                src,
+                *dst,
+                self.cur_module.owner().dispatch_borrow(),
+                *ip,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.process.ip = *ip;
+                    return Err(DispatchStop::Error(error));
+                }
+            };
+            self.process
+                .publish_prepared_operand(prepared, *dst)
+                .map_err(DispatchStop::Error)?;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let v = eval_operand(src, self.process).map_err(DispatchStop::Error)?;
+            store_register(*dst, v, self.process).map_err(DispatchStop::Error)?;
+        }
         *ip += 1;
         Ok(())
     }
@@ -17023,7 +18544,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
@@ -17040,8 +18561,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         debug_assert_eq!(*arity, dest.arity);
-        let module_name = dest.module.atom().as_str();
-        let func_name = dest.function.atom().as_str();
+        let module_name = module.atom(dest.module).atom().as_str();
+        let func_name = module.atom(dest.function).atom().as_str();
         let dest_arity = dest.arity;
         if !Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity) {
             return self.with_canonical_dispatch(ip, fcalls, |s| {
@@ -17114,7 +18635,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn dispatch_cold(
         &mut self,
         instr: &Instruction,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         match instr {
             Instruction::Label { .. }
@@ -17123,7 +18644,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             | Instruction::OnLoad => self.op_marker(module),
 
             Instruction::NifStartBifIntercept { bif, arity } => {
-                self.op_nif_start_bif_intercept(*bif, *arity, module)
+                self.op_nif_start_bif_intercept(*bif, *arity)
             }
 
             Instruction::FuncInfo {
@@ -17750,10 +19271,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         bif: BifRef,
         arity: u32,
-        module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let process_bif_index = self.bif_table.process_bif_index(bif);
-        let module_name = module.name.atom().as_str();
+        let module_name = self.cur_module.module_name().as_str();
         let requires_committed_activation = if let Some(idx) = process_bif_index {
             let Some(ctx) = self.proc_ctx.as_deref() else {
                 return Err(InterpError::UnsupportedInstruction {
@@ -17768,9 +19288,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let loaded_resource_call = if requires_committed_activation {
             self.proc_ctx.as_deref().and_then(|ctx| {
                 if let Some(idx) = process_bif_index {
-                    exact_loaded_resource_call_route(ctx.process_bif_table, idx, module, ctx)
+                    exact_loaded_resource_call_route(
+                        ctx.process_bif_table,
+                        idx,
+                        self.cur_module.activated_module(),
+                        ctx,
+                    )
                 } else {
-                    exact_static_loaded_resource_call_route(self.bif_table, bif, module, ctx)
+                    exact_static_loaded_resource_call_route(
+                        self.bif_table,
+                        bif,
+                        self.cur_module.activated_module(),
+                        ctx,
+                    )
                 }
             })
         } else {
@@ -17895,12 +19425,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::FuncInfo`].
     fn op_func_info(
         &mut self,
-        fi_module: &AtomIndex,
-        fi_function: &AtomIndex,
+        fi_module: &ModuleAtomIndex,
+        fi_function: &ModuleAtomIndex,
         fi_arity: &u32,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         // The `func_info` opcode is the fall-through target when no
         // clause head matched. OTP's `find_func_info` walks back to
         // the surrounding `func_info` to name the failing function and
@@ -17943,7 +19472,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         f.return_ip,
                         f.return_module
                             .as_ref()
-                            .map(|m| m.module().name.atom().as_str())
+                            .map(|m| m.module().module_name().as_str())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -17951,10 +19480,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             tracing::trace!(
                 target: "dreamvm_interp::funcinfo",
                 pid = self.process.pid.id(),
-                cur_module = self.cur_module.name.atom().as_str(),
+                cur_module = self.cur_module.module_name().as_str(),
                 ip = self.process.ip,
-                fi_module = fi_module.atom().as_str(),
-                fi_function = fi_function.atom().as_str(),
+                fi_module = module.atom(*fi_module).atom().as_str(),
+                fi_function = module.atom(*fi_function).atom().as_str(),
                 fi_arity,
                 stack = stack.as_str(),
                 "funcinfo",
@@ -17974,8 +19503,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let v = eval_operand(src, self.process)?;
-        store_register(*dst, v, self.process)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let resume_ip = self.process.ip;
+            let prepared = self.process.prepare_operand(
+                src,
+                *dst,
+                self.cur_module.owner().dispatch_borrow(),
+                resume_ip,
+            )?;
+            self.process.publish_prepared_operand(prepared, *dst)?;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let v = eval_operand(src, self.process)?;
+            store_register(*dst, v, self.process)?;
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -18041,8 +19584,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .unwrap_or_else(|| self.cur_module.as_ref());
                 module.function_at_ip(f.return_ip).map(|fi| {
                     (
-                        module.name.atom().as_str(),
-                        fi.name.atom().as_str(),
+                        module.module_name().as_str(),
+                        module
+                            .atom(fi.name)
+                            .expect("a function name belongs to its module atom image")
+                            .as_str(),
                         fi.arity,
                     )
                 })
@@ -18196,10 +19742,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 tracing::trace!(
                     target: "dreamvm_interp::return",
                     pid = self.process.pid.id(),
-                    from = self.cur_module.name.atom().as_str(),
+                    from = self.cur_module.module_name().as_str(),
                     from_ip = self.process.ip,
                     to_ip = frame.return_ip,
-                    to_mod = frame.return_module.as_ref().map(|m| m.module().name.atom().as_str()),
+                    to_mod = frame
+                        .return_module
+                        .as_ref()
+                        .map(|m| m.module().module_name().as_str()),
                     "return",
                 );
                 self.process.ip = frame.return_ip;
@@ -18275,8 +19824,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if dreamvm_bif_erlang::trace::any_call_memory_active() {
                     let caller = self.cur_module.function_at_ip(self.process.ip).map(|fi| {
                         (
-                            self.cur_module.name.atom().as_str(),
-                            fi.name.atom().as_str(),
+                            self.cur_module.module_name().as_str(),
+                            self.cur_module.atom(fi.name).atom().as_str(),
                             fi.arity,
                         )
                     });
@@ -18312,9 +19861,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let (f, a) = self
                             .cur_module
                             .function_at_ip(self.process.ip)
-                            .map(|fi| (fi.name.atom().as_str(), fi.arity))
+                            .map(|fi| (self.cur_module.atom(fi.name).atom().as_str(), fi.arity))
                             .unwrap_or(("unknown", 0));
-                        let mod_name = self.cur_module.name.atom().as_str();
+                        let mod_name = self.cur_module.module_name().as_str();
                         emit_return_to_event(
                             &mut ctx.resident_ops,
                             &cur_pid,
@@ -18727,7 +20276,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// frame, which is the only thing `{caller}` needs beyond that position.
     fn call_entry_trace(
         &mut self,
-        callee_module: &DreamModule,
+        callee_module: &ExecutionModuleDispatchBorrow,
         target_ip: usize,
         tail_call: bool,
     ) -> Option<Box<ReturnTraceMark>> {
@@ -18736,9 +20285,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        let mod_name = callee_module.name.atom().as_str().to_string();
+        let mod_name = callee_module
+            .atom(callee_module.name)
+            .atom()
+            .as_str()
+            .to_string();
         let fi = callee_module.function_at_ip(target_ip)?;
-        let func_name = fi.name.atom().as_str().to_string();
+        let func_name = callee_module.atom(fi.name).atom().as_str().to_string();
         let callee_arity = fi.arity;
         dreamvm_bif_erlang::trace::call_profile_enter(
             &self.process.pid,
@@ -18761,7 +20314,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // function making this traced call. The `{caller}` and `{process_dump}`
         // actions read it here.
         let trace_ctx = TraceCallerContext {
-            cur_module: &self.cur_module,
+            cur_module: self.cur_module.owner().dispatch_borrow(),
             cur_ip: self.process.ip,
             call_stack: &self.process.call_stack,
             tail_call,
@@ -18810,7 +20363,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_ext_leaf(
         &mut self,
-        module: &Arc<DreamModule>,
+        module: &Arc<ActivatedExecutionModule>,
         func: &AtomIndex,
         arity: u32,
     ) -> LeafJitOutcome {
@@ -18823,7 +20376,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A `call_ext` reaches only EXPORTED functions (a private target raises
         // `undef`, as on C BEAM). Gate the JIT on the SAME export check the
         // fallback uses, so the JIT never makes a private function callable.
-        if module.resolve_exported_function(func, arity).is_none() {
+        if module
+            .module()
+            .resolve_exported_function(func, arity)
+            .is_none()
+        {
             return LeafJitOutcome::NotCompiled;
         }
         // Frame-reuse: the JIT runs over the process's own register bank (no
@@ -18845,7 +20402,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let fcalls = &mut self.process.fcalls;
         with_leaf_jit_hook(|hook| {
             hook.try_call(
-                module,
+                module.module(),
                 func,
                 arity,
                 x_regs,
@@ -18907,7 +20464,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } => {
                 self.process.call_stack.push(ReturnFrame {
                     return_ip,
-                    return_module: Some(ExecutionModuleOwner::direct(return_module)),
+                    return_module: Some(ExecutionModuleOwner::activated(return_module)),
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
                     return_trace: None,
@@ -19022,12 +20579,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             result.as_ref().ok(),
             Some(DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. })
         ) {
-            let module = self
-                .cur_module
-                .owner()
-                .direct_module()
-                .expect("native execution is admitted only for direct module owners");
-            self.process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(module)));
+            self.process.dispatch_module = Some(self.cur_module.owner().shared_execution_handle());
         }
         result
     }
@@ -19045,7 +20597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn materialize_native_recursion(&mut self, cont: NativeRecursionContinuation) {
         drop(
             self.cur_module
-                .replace(ExecutionModuleOwner::direct(Arc::clone(&cont.module))),
+                .replace(ExecutionModuleOwner::activated(Arc::clone(&cont.module))),
         );
         self.process.x_regs[0] = Term::int(cont.state.current_x0);
 
@@ -19168,7 +20720,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         drop(
             self.cur_module
-                .replace(ExecutionModuleOwner::direct(Arc::clone(&cont.module))),
+                .replace(ExecutionModuleOwner::activated(Arc::clone(&cont.module))),
         );
         let entry = cont.entry;
         let module = Arc::clone(&cont.module);
@@ -19237,13 +20789,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     state,
                     sites: cont.sites,
                 });
-                let active = self
-                    .cur_module
-                    .owner()
-                    .direct_module()
-                    .expect("native recursion retains a direct module owner");
-                self.process.dispatch_module =
-                    Some(ExecutionModuleOwner::direct(Arc::clone(active)));
+                let active = self.cur_module.owner().shared_execution_handle();
+                self.process.dispatch_module = Some(active);
                 Err(self.yield_at_native_reduction_boundary(resume_ip))
             }
             LeafJitOutcome::ProcessExit { frames, result } => self
@@ -19279,12 +20826,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             return LeafJitOutcome::NotCompiled;
         }
-        // Callable generations remain interpreted in this packet. Native code
-        // has no generation binding yet, so only a proven direct owner may
-        // cross the JIT seam.
-        let Some(module) = self.cur_module.owner().direct_module().map(Arc::clone) else {
-            return LeafJitOutcome::NotCompiled;
-        };
+        let module = self.cur_module.owner().activated_module();
         // Frame-reuse: run the JIT over the process's own register bank (no
         // per-call frame alloc; the hook grows it lazily iff native code runs).
         // Clone the direct module Arc so the X bank can be mutably borrowed
@@ -19292,13 +20834,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // clone rather than through `self.cur_module` lets the name stay a
         // borrow: this runs on every non-skipped local call, and the atom clone
         // it replaces was a per-call refcount round trip for nothing.
-        let Some(func) = module.function_at_ip(target_ip) else {
+        let Some(func) = module.module().function_at_ip(target_ip) else {
             return LeafJitOutcome::NotCompiled;
         };
         if func.arity != arity {
             return LeafJitOutcome::NotCompiled;
         }
-        let name = &func.name;
+        let name = module
+            .atom(func.name)
+            .expect("a native function locus was activated with its module");
         let bif = self
             .process
             .bif_table
@@ -19311,7 +20855,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(proc_ctx) = self.proc_ctx.as_deref_mut() {
             with_leaf_jit_hook(|hook| {
                 hook.try_process_call(
-                    &module,
+                    module.module(),
                     name,
                     arity,
                     x_regs,
@@ -19319,21 +20863,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     proc_ctx,
                     fcalls,
                     allow_native_yield,
-                    Some(&module),
+                    Some(module),
                 )
             })
             .unwrap_or(LeafJitOutcome::NotCompiled)
         } else {
             with_leaf_jit_hook(|hook| {
                 hook.try_call(
-                    &module,
+                    module.module(),
                     name,
                     arity,
                     x_regs,
                     bif,
                     fcalls,
                     allow_native_yield,
-                    Some(&module),
+                    Some(module),
                     &code_load_epoch,
                     // No ctx installed (non-scheduler path); never batches.
                     None,
@@ -19369,7 +20913,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (edited elsewhere) stay untouched.
         #[cfg(feature = "unsafe-jit")]
         if JIT
-            && self.cur_module.owner().direct_module().is_some()
+            && self
+                .cur_module
+                .owner()
+                .activated_arc_if_unleased()
+                .is_some()
             && !self.cur_module.jit_skip_get(target_ip)
         {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
@@ -19418,8 +20966,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         module: Arc::clone(
                             self.cur_module
                                 .owner()
-                                .direct_module()
-                                .expect("local native entry retains a direct owner"),
+                                .activated_arc_if_unleased()
+                                .expect("local native entry retains an unleased activated owner"),
                         ),
                         entry: NativeRecursionEntry::Call { return_ip },
                         state,
@@ -19536,7 +21084,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // hook-free monomorphization; see `op_call`.
         #[cfg(feature = "unsafe-jit")]
         if JIT
-            && self.cur_module.owner().direct_module().is_some()
+            && self
+                .cur_module
+                .owner()
+                .activated_arc_if_unleased()
+                .is_some()
             && !self.cur_module.jit_skip_get(target_ip)
         {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
@@ -19577,8 +21129,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         module: Arc::clone(
                             self.cur_module
                                 .owner()
-                                .direct_module()
-                                .expect("local native entry retains a direct owner"),
+                                .activated_arc_if_unleased()
+                                .expect("local native entry retains an unleased activated owner"),
                         ),
                         entry: NativeRecursionEntry::TailCall,
                         state,
@@ -19736,8 +21288,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         dest_arity: u32,
         arity: u32,
-        is_tail: bool,
+        site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
+        let is_tail = site.is_tail();
         // `erts_code_purger:purge/1` + `:soft_purge/1` are the registered-process
         // entry points OTP code (`code_server::do_purge/1`, called inline by every
         // `code:load_binary`/`load_file` that must free an old generation before
@@ -19768,18 +21321,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // intercepts BEFORE the synchronous `dispatch_code_bif` (whose
         // `spawn_intent`-proxy purge is the audit FALSE NEGATIVE this replaces).
         if let Some((is_hard, return_shape)) = purge_intercept
-            && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, is_tail)
+            && let Some(res) =
+                self.try_purge_orchestrate(is_hard, return_shape, site.is_direct(), is_tail)
         {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(res);
         }
-        // Past the cross-module purge intercept, only `code:*` BIFs are served
-        // here. `erts_code_purger:*` non-purge calls (none reach this point in
-        // practice) fall through to the normal autoload + dispatch path.
-        if module_name != "code" {
+        // Raw `erlang:delete_module/1` shares the serialized delete operation;
+        // every other operation here belongs to `code:*`.
+        let operation = if module_name == "code" {
+            self.normalized_code_service_operation(func_name, arity)
+        } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {
+            match self.process.x_regs[0].view() {
+                ReprView::Atom(module) => Some(CodeServiceOperation::Delete {
+                    module: module.atom().clone(),
+                    raw: true,
+                }),
+                _ => None,
+            }
+        } else {
             return None;
-        }
-        let operation = self.normalized_code_service_operation(func_name, arity);
+        };
         #[cfg(feature = "test-observability")]
         let normalized = operation.is_some();
         #[cfg(feature = "test-observability")]
@@ -19815,6 +21377,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 };
                 return Some(self.bif_trap_step(future, is_tail));
             }
+        }
+        if module_name != "code" {
+            return None;
         }
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
@@ -19987,6 +21552,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 path: std::path::PathBuf::from(term_to_path_string(&args[0])?),
                 stick: function == "stick_dir",
             }),
+            ("stick_mod", 1) | ("unstick_mod", 1) => Some(CodeServiceOperation::StickModule {
+                module: module(&args[0])?,
+                stick: function == "stick_mod",
+            }),
             ("add_path", 1)
             | ("add_path", 2)
             | ("add_pathz", 1)
@@ -20001,9 +21570,60 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     prepend: function == "add_patha",
                 })
             }
+            ("add_paths", 1)
+            | ("add_paths", 2)
+            | ("add_pathsz", 1)
+            | ("add_pathsz", 2)
+            | ("add_pathsa", 1)
+            | ("add_pathsa", 2) => {
+                if arity == 2 && !cache_option(&args[1]) {
+                    return None;
+                }
+                let mut paths = Vec::new();
+                let mut cursor = &args[0];
+                loop {
+                    match cursor.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(head, tail) => {
+                            if let Some(path) = atom_or_charlist(head) {
+                                paths.push(std::path::PathBuf::from(path));
+                            }
+                            cursor = tail;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(CodeServiceOperation::AddPaths {
+                    paths,
+                    prepend: function == "add_pathsa",
+                })
+            }
             ("replace_path", 2) => Some(CodeServiceOperation::ReplacePath {
                 application: atom_or_charlist(&args[0])?,
                 path: std::path::PathBuf::from(atom_or_charlist(&args[1])?),
+            }),
+            ("del_path", 1) => Some(CodeServiceOperation::DelPath(atom_or_charlist(&args[0])?)),
+            ("set_path", 1) | ("set_path", 2) => {
+                if arity == 2 && !cache_option(&args[1]) {
+                    return None;
+                }
+                let mut paths = Vec::new();
+                let mut cursor = &args[0];
+                loop {
+                    match cursor.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(head, tail) => {
+                            paths.push(std::path::PathBuf::from(atom_or_charlist(head)?));
+                            cursor = tail;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(CodeServiceOperation::SetPath(paths))
+            }
+            ("delete", 1) => Some(CodeServiceOperation::Delete {
+                module: module(&args[0])?,
+                raw: false,
             }),
             ("which", 1) => Some(CodeServiceOperation::Which(module(&args[0])?)),
             ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(charlist(&args[0])?)),
@@ -20048,11 +21668,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         is_hard: bool,
         return_shape: dreamvm_process::PurgeReturnShape,
+        direct: bool,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
+        if !direct {
+            return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+        }
         let module_term = self.process.x_regs[0].clone();
+        let ReprView::Atom(module) = module_term.view() else {
+            return None;
+        };
+        let module_name = module.atom().clone();
+        let operation = ModuleActivationRetryOperation::OrdinaryPurge {
+            is_hard,
+            return_shape,
+        };
+        self.process
+            .consume_module_activation_replay(operation, &module_name);
         let purpose = dreamvm_process::PendingPurgePurpose::Return(return_shape);
-        match self.begin_purge_orchestration(module_term, is_hard, purpose)? {
+        match self.begin_purge_orchestration(
+            module_term,
+            is_hard,
+            purpose,
+            PurgePreparation::OldGeneration,
+        )? {
             PurgeStart::NoOldGeneration => {
                 let value = if is_hard {
                     Self::hard_purge_result(return_shape, false, false)
@@ -20065,6 +21704,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Self::hard_purge_result(return_shape, true, false),
                 is_tail,
             )),
+            PurgeStart::FailedTerminal => {
+                Some(Err(InterpError::Exception(Exception::badarg_no_interner())))
+            }
+            PurgeStart::ActivationReserved(retry) => {
+                self.process
+                    .park_module_activation_retry(retry, operation, module_name);
+                self.save_dispatch_module();
+                Some(Err(InterpError::ModuleActivationPending {
+                    resume_ip: self.process.ip,
+                }))
+            }
             PurgeStart::ExistingPurge(_) => Some(self.finish_intercept_value(
                 Self::hard_purge_result(return_shape, true, false),
                 is_tail,
@@ -20078,9 +21728,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module_term: Term,
         is_hard: bool,
         purpose: dreamvm_process::PendingPurgePurpose,
+        preparation: PurgePreparation,
     ) -> Option<PurgeStart> {
-        use dreamvm_resources::cross_sched::IntrospectReply;
-
         let ReprView::Atom(module) = module_term.view() else {
             return None;
         };
@@ -20093,11 +21742,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let prepared = {
             let mut guard = server_arc.lock().expect("code server lock poisoned");
-            guard.prepare_old_callable_purge(&module_name)
+            match preparation {
+                PurgePreparation::OldGeneration => guard.prepare_old_callable_purge(&module_name),
+                PurgePreparation::FailedOnLoad => {
+                    return match guard.prepare_failed_on_load_purge(&module_name) {
+                        Ok(token) => {
+                            drop(guard);
+                            self.install_callable_purge_scan(
+                                module_term,
+                                module,
+                                token,
+                                is_hard,
+                                purpose,
+                            )
+                        }
+                        Err(
+                            dreamvm_code_server::PrepareFailedOnLoadPurgeError::CodeServerClosed
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoCandidate {
+                                ..
+                            }
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoOnLoad {
+                                ..
+                            }
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NotFailed {
+                                ..
+                            }
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::AttemptIdentityExhausted,
+                        ) => Some(PurgeStart::FailedTerminal),
+                        Err(
+                            dreamvm_code_server::PrepareFailedOnLoadPurgeError::ActivationReserved {
+                                retry,
+                                ..
+                            },
+                        ) => Some(PurgeStart::ActivationReserved(retry)),
+                        Err(
+                            dreamvm_code_server::PrepareFailedOnLoadPurgeError::NifLoadInFlight {
+                                ..
+                            }
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::PurgeInProgress {
+                                ..
+                            },
+                        ) => Some(PurgeStart::Busy),
+                    };
+                }
+            }
         };
         let token = match prepared {
             PrepareCallablePurge::NoOldGeneration => {
                 return Some(PurgeStart::NoOldGeneration);
+            }
+            PrepareCallablePurge::ActivationReserved(retry) => {
+                return Some(PurgeStart::ActivationReserved(retry));
             }
             PrepareCallablePurge::AlreadyPending(retry)
             | PrepareCallablePurge::AlreadyKilling(retry)
@@ -20110,8 +21805,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             | PrepareCallablePurge::AttemptIdentityExhausted => return Some(PurgeStart::Busy),
             PrepareCallablePurge::Prepared(token) => token,
         };
-        self.process.callable_purge_token = Some(token);
+        self.install_callable_purge_scan(module_term, module, token, is_hard, purpose)
+    }
 
+    fn install_callable_purge_scan(
+        &mut self,
+        module_term: Term,
+        module: AtomIndex,
+        token: CallablePurgeToken,
+        is_hard: bool,
+        purpose: dreamvm_process::PendingPurgePurpose,
+    ) -> Option<PurgeStart> {
+        use dreamvm_resources::cross_sched::IntrospectReply;
+
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        self.process.callable_purge_token = Some(token);
         let self_erl = self.process.pid.clone();
         let requester = self.process.pid.clone();
         let candidate_pids: Vec<dreamvm_term::Pid> = ctx
@@ -20592,6 +22300,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     module,
                     true,
                     dreamvm_process::PendingPurgePurpose::ResumeLoadBinary,
+                    PurgePreparation::OldGeneration,
                 ) {
                     Some(PurgeStart::NoOldGeneration) => {
                         Some(self.settle_load_binary_purge(true, false))
@@ -20615,9 +22324,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Some(future)
                     }
                     Some(PurgeStart::Trapped(future)) => Some(future),
-                    Some(PurgeStart::Busy) | None => {
-                        Some(self.settle_load_binary_purge(false, false))
-                    }
+                    Some(
+                        PurgeStart::Busy
+                        | PurgeStart::FailedTerminal
+                        | PurgeStart::ActivationReserved(_),
+                    )
+                    | None => Some(self.settle_load_binary_purge(false, false)),
                 }
             }
         }
@@ -22005,13 +23717,213 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         dest_arity: u32,
         arity: u32,
-        is_tail: bool,
+        site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" && module_name != "erts_internal" && module_name != "dreamvm" {
+        let is_tail = site.is_tail();
+        if module_name != "erlang"
+            && module_name != "erts_internal"
+            && module_name != "dreamvm"
+            && module_name != "dreamvm_on_load_coordinator"
+        {
             return None;
         }
         if !runtime_bif_may_intercept(module_name, func_name, arity) {
             return None;
+        }
+        if module_name == "dreamvm_on_load_coordinator" && func_name == "finish" && arity == 2 {
+            if !site.is_direct() {
+                return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+            }
+            let module_term = self.process.x_regs[0].clone();
+            let module = match module_term.view() {
+                ReprView::Atom(module) => module.atom().clone(),
+                _ => return Some(Err(InterpError::Exception(Exception::badarg_no_interner()))),
+            };
+            let keep = matches!(
+                self.process.x_regs[1].view(),
+                ReprView::Atom(value) if value.atom().as_str() == "ok"
+            );
+            if !keep {
+                self.process.consume_module_activation_replay(
+                    ModuleActivationRetryOperation::FailedOnLoadPurge,
+                    &module,
+                );
+            }
+            let recovering_failed_purge =
+                !keep && self.process.resume_failed_on_load_purge(&module);
+            if !recovering_failed_purge && !self.process.classify_on_load_result(&module, keep) {
+                return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+            }
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if keep {
+                return Some(self.finish_intercept_value(Term::atom(Atom::known("true")), is_tail));
+            }
+
+            if !recovering_failed_purge {
+                let marked = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.code_server.as_deref())
+                    .is_some_and(|server| {
+                        server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .mark_pending_on_load_failed(&module)
+                            .is_ok()
+                    });
+                if !marked {
+                    self.process.mark_on_load_failed_terminal(&module);
+                    return Some(
+                        self.finish_intercept_value(Term::atom(Atom::known("false")), is_tail),
+                    );
+                }
+            }
+            let purpose = dreamvm_process::PendingPurgePurpose::Return(
+                dreamvm_process::PurgeReturnShape::Boolean,
+            );
+            return Some(
+                match self.begin_purge_orchestration(
+                    module_term,
+                    true,
+                    purpose,
+                    PurgePreparation::FailedOnLoad,
+                ) {
+                    Some(PurgeStart::Trapped(future)) => self.bif_trap_step(future, is_tail),
+                    Some(PurgeStart::NoOldGeneration) => {
+                        self.finish_intercept_value(Term::atom(Atom::known("true")), is_tail)
+                    }
+                    Some(PurgeStart::FailedTerminal) => {
+                        self.process.mark_on_load_failed_terminal(&module);
+                        self.finish_intercept_value(Term::atom(Atom::known("false")), is_tail)
+                    }
+                    Some(PurgeStart::ActivationReserved(retry)) => {
+                        self.process.park_module_activation_retry(
+                            retry,
+                            ModuleActivationRetryOperation::FailedOnLoadPurge,
+                            module,
+                        );
+                        self.save_dispatch_module();
+                        Err(InterpError::ModuleActivationPending {
+                            resume_ip: self.process.ip,
+                        })
+                    }
+                    Some(PurgeStart::Busy | PurgeStart::ExistingPurge(_)) | None => {
+                        Err(InterpError::Exception(Exception::badarg_no_interner()))
+                    }
+                },
+            );
+        }
+        if module_name == "erlang" && func_name == "call_on_load_function" && arity == 1 {
+            let argument = self.process.x_regs[0].clone();
+            let module = match argument.view() {
+                ReprView::Atom(module) => module.atom().clone(),
+                _ => {
+                    let site = if is_tail {
+                        DispatchSite::CallExtOnly
+                    } else {
+                        DispatchSite::CallExt
+                    };
+                    let error = Self::maybe_wrap_apply_top_frame(
+                        site,
+                        Exception::badarg_no_interner(),
+                        module_name,
+                        func_name,
+                        &[argument],
+                    );
+                    return Some(Err(InterpError::Exception(error)));
+                }
+            };
+            let lease = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server.as_deref())
+                .and_then(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .acquire_pending_on_load(&module)
+                        .ok()
+                });
+            let Some(lease) = lease else {
+                let site = if is_tail {
+                    DispatchSite::CallExtOnly
+                } else {
+                    DispatchSite::CallExt
+                };
+                let error = Self::maybe_wrap_apply_top_frame(
+                    site,
+                    Exception::badarg_no_interner(),
+                    module_name,
+                    func_name,
+                    &[argument],
+                );
+                return Some(Err(InterpError::Exception(error)));
+            };
+            let entry_ip = lease.entry_ip();
+            let owner = ExecutionModuleOwner::pending_on_load(lease);
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if is_tail {
+                self.enter_tail_module(owner);
+            } else {
+                let caller = self.cur_module.replace(owner);
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace: None,
+                });
+            }
+            self.process.ip = entry_ip;
+            return Some(Ok(DispatchStep::Continue));
+        }
+        if module_name == "erlang" && func_name == "finish_after_on_load" && arity == 2 {
+            let module_argument = self.process.x_regs[0].clone();
+            let keep_argument = self.process.x_regs[1].clone();
+            let module = match module_argument.view() {
+                ReprView::Atom(module) => module.atom().clone(),
+                _ => {
+                    return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+                }
+            };
+            let keep = match keep_argument.view() {
+                ReprView::Atom(keep) if keep.atom().as_str() == "true" => true,
+                ReprView::Atom(keep) if keep.atom().as_str() == "false" => false,
+                _ => {
+                    return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+                }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if keep {
+                let submission = self.proc_ctx.as_ref().and_then(|ctx| {
+                    let caller = ctx.resident_ops.current_pid()?.clone();
+                    Some((ctx.code_service.as_ref()?.clone(), caller))
+                });
+                let Some((service, caller)) = submission else {
+                    return Some(Err(InterpError::Exception(Exception::badarg_no_interner())));
+                };
+                return Some(self.bif_trap_step(
+                    service.submit(caller, CodeServiceOperation::FinishAfterOnLoad(module)),
+                    is_tail,
+                ));
+            }
+
+            let marked = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.code_server.as_deref())
+                .is_some_and(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mark_pending_on_load_failed(&module)
+                        .is_ok()
+                });
+            return Some(if marked {
+                self.finish_intercept_value(Term::atom(Atom::known("true")), is_tail)
+            } else {
+                Err(InterpError::Exception(Exception::badarg_no_interner()))
+            });
         }
         if module_name == "erlang"
             && func_name == "finish_loading"
@@ -22025,10 +23937,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ))
             })
             && let Some(handles) = prepared_code_handles(&self.process.x_regs[0])
-            && let Some(prepared) = prepared_code.take_many(&handles)
+            && let Some(claim) = prepared_code.claim_many(&handles)
         {
-            let inputs = prepared
-                .into_iter()
+            let inputs = claim
+                .prepared()
+                .iter()
+                .cloned()
                 .map(|(module, bytes)| AtomicLoadInput::Binary {
                     module,
                     filename: dreamvm_code_server::LoadedFilename::Atom("preloaded".to_owned()),
@@ -22037,7 +23951,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .collect();
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.bif_trap_step(
-                service.submit(caller, CodeServiceOperation::FinishLoading(inputs)),
+                service.submit(
+                    caller,
+                    CodeServiceOperation::FinishLoading { inputs, claim },
+                ),
                 is_tail,
             ));
         }
@@ -22047,7 +23964,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let caller_pid = self.process.pid.clone();
         // Borrows `self.cur_module` disjointly from the `self.proc_ctx` borrow
         // below; load_nif keys lifecycle state on this exact code object.
-        let caller_module = self.cur_module.as_ref();
+        let caller_module = self.cur_module.owner().activated_module();
+        if site.is_direct() {
+            if module_name == "erlang" && func_name == "load_nif" && arity == 2 {
+                let module = caller_module.module().module_name().clone();
+                self.process.consume_module_activation_replay(
+                    ModuleActivationRetryOperation::LoadNif,
+                    &module,
+                );
+            } else if module_name == "erts_internal"
+                && func_name == "purge_module"
+                && arity == 2
+                && let (ReprView::Atom(module), ReprView::Atom(operation)) =
+                    (self.process.x_regs[0].view(), self.process.x_regs[1].view())
+            {
+                let operation = match operation.atom().as_str() {
+                    "prepare" => Some(ModuleActivationRetryOperation::ErtsInternalPrepare {
+                        failed_on_load: false,
+                    }),
+                    "prepare_on_load" => {
+                        Some(ModuleActivationRetryOperation::ErtsInternalPrepare {
+                            failed_on_load: true,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(operation) = operation {
+                    let module = module.atom().clone();
+                    self.process
+                        .consume_module_activation_replay(operation, &module);
+                }
+            }
+        }
         let current_slot_reductions =
             (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
         let mut load_timeslice = RuntimeLoadTimeslice {
@@ -22065,31 +24013,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 RuntimeBifCaller {
                     pid: &caller_pid,
                     current_slot_reductions,
-                    direct_module: Some(caller_module),
-                    callable_purge_token: Some(&mut self.process.callable_purge_token),
+                    direct_module: site.is_direct().then_some(caller_module),
+                    callable_purge_token: site
+                        .is_direct()
+                        .then_some(&mut self.process.callable_purge_token),
                     timeslice: Some(&mut load_timeslice),
                 },
             )
         })?;
-        #[cfg(feature = "test-observability")]
-        if module_name == "erlang"
-            && func_name == "finish_loading"
-            && arity == 1
-            && let Some(observation) = self
-                .proc_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.code_service_observation.as_ref())
-        {
-            observation.record_fallback(
-                code_service_observation::CodeServiceFallback::FinishLoadingCompatibility,
-            );
-        }
         self.process
             .charge_raw_reductions(rt_dispatch.extra_reductions);
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match rt_dispatch.result {
+            RuntimeBifResult::ModuleNotLoaded { module } => {
+                self.save_dispatch_module();
+                Err(InterpError::ModuleNotLoaded {
+                    module,
+                    resume_ip: self.process.ip,
+                })
+            }
+            RuntimeBifResult::ActivationReserved {
+                retry,
+                operation,
+                module,
+            } => {
+                debug_assert!(site.is_direct());
+                self.process
+                    .park_module_activation_retry(retry, operation, module);
+                self.save_dispatch_module();
+                Err(InterpError::ModuleActivationPending {
+                    resume_ip: self.process.ip,
+                })
+            }
             // GAP-12: `erlang:halt` sets `halt_caller` to stop the caller here.
-            Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
+            RuntimeBifResult::Complete(Ok(v)) => self.finish_intercept_value_or_halt(v, is_tail),
             // A faulting runtime-intercept BIF (e.g. `erlang:binary_to_atom`,
             // `list_to_atom` -- routed here, not via the `#[bif]`/static-BIF
             // path, because they need the node atom table) must still name the
@@ -22099,7 +24056,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // so an atom-conversion badarg/system_limit surfaced with the
             // *caller's* frame on top instead of the BIF's. Reuse the same
             // helper so both paths produce identical OTP-faithful top frames.
-            Err(exc) => {
+            RuntimeBifResult::Complete(Err(exc)) => {
                 let site = if is_tail {
                     DispatchSite::CallExtOnly
                 } else {
@@ -23498,9 +25455,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
     }
 
-    /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
-    /// `Some(Ok(step))` when handled (caller returns the step); `Some(Err(_))`
-    /// on badarg / undef / BIF failure.
+    /// Dispatch the centrally admitted `erlang:apply/3` intercept.
+    ///
+    /// [`native_entry_intercept_kind`] selects this body from the same ordered
+    /// descriptors exposed to native-entry catalog construction. The result is
+    /// `Some(Ok(step))` when handled or `Some(Err(_))` on badarg, undef, or BIF
+    /// failure.
     ///
     /// Shared by `op_call_ext` (`is_tail=false`) and `op_call_ext_only`
     /// (`is_tail=true`). The two paths differ in:
@@ -23526,9 +25486,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
         entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" || func_name != "apply" || arity != 3 {
-            return None;
-        }
+        debug_assert_eq!(
+            native_entry_intercept_kind(module_name, func_name, arity),
+            Some(NativeEntryInterceptKind::Apply3),
+        );
         // `apply` claims here, unconditionally, and its body re-enters the
         // dispatch funnel for the TARGET -- whose own `call` event would
         // otherwise reach the tracer first. OTP orders them the other way: the
@@ -23666,7 +25627,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // module_table (else the autoload signal already returned).
                 // A `!dispatched` outcome means the module is loaded but the
                 // export is missing -- OTP raises `error:undef`.
-                let target_mod: Option<Arc<DreamModule>> = self
+                let target_mod: Option<Arc<ActivatedExecutionModule>> = self
                     .proc_ctx
                     .as_ref()
                     .and_then(|ctx| ctx.module_table.as_ref())
@@ -23682,7 +25643,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // only EXPORTED functions -- a private target raises
                     // undef exactly as the C BEAM resolves apply through the
                     // export table (e.g. `Float.round/3`, a private helper).
-                    if let Some(entry_ip) = target_mod.resolve_exported_function(&f_idx, eff_arity)
+                    if let Some(entry_ip) = target_mod
+                        .module()
+                        .resolve_exported_function(f_idx.atom(), eff_arity)
                     {
                         trace_dispatch(
                             trace_label,
@@ -23703,7 +25666,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         if !is_tail {
                             let caller = self
                                 .cur_module
-                                .replace(ExecutionModuleOwner::direct(target_mod));
+                                .replace(ExecutionModuleOwner::activated(target_mod));
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
                                 return_module: Some(caller),
@@ -23716,7 +25679,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // the current module onto the top frame (C16) before the
                             // swap so a `None` frame from a local `call` restores the
                             // right module on the eventual return.
-                            self.enter_tail_module(ExecutionModuleOwner::direct(target_mod));
+                            self.enter_tail_module(ExecutionModuleOwner::activated(target_mod));
                         }
                         self.process.ip = entry_ip;
                         true
@@ -23751,9 +25714,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Try the `erlang:apply/2` intercept. Returns `None` for non-apply MFAs;
-    /// `Some(Ok(step))` when the apply was dispatched (the caller returns the
-    /// step); `Some(Err(_))` on validation / autoload failure.
+    /// Dispatch the centrally admitted `erlang:apply/2` intercept.
+    ///
+    /// [`native_entry_intercept_kind`] selects this body from the same ordered
+    /// descriptors exposed to native-entry catalog construction. The result is
+    /// `Some(Ok(step))` when dispatched or `Some(Err(_))` on validation or
+    /// autoload failure.
     ///
     /// Shared by op_call_ext (non-tail) and op_call_ext_only (tail). The two
     /// paths differ only in whether a return frame is pushed (non-tail) and
@@ -23768,9 +25734,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
         entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" || func_name != "apply" || arity != 2 {
-            return None;
-        }
+        debug_assert_eq!(
+            native_entry_intercept_kind(module_name, func_name, arity),
+            Some(NativeEntryInterceptKind::Apply2),
+        );
         // `apply` claims here, unconditionally, and its body re-enters the
         // dispatch funnel for the TARGET -- whose own `call` event would
         // otherwise reach the tracer first. OTP orders them the other way: the
@@ -23843,7 +25810,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match prepare_apply2_dispatch(
             self.process,
             self.proc_ctx.as_deref(),
-            &self.cur_module,
+            self.cur_module.activated_module(),
             self.bif_table,
             trace_label,
         ) {
@@ -23858,8 +25825,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // target (`prepare_apply2_dispatch` already emitted trace_dispatch
                 // but kept no MFA fields on UserCall).
                 if let Some(fi) = target_module.module().function_at_ip(entry_ip) {
-                    let mod_name = target_module.module().name.atom().as_str().to_owned();
-                    let fun_name = fi.name.atom().as_str().to_owned();
+                    let mod_name = target_module
+                        .atom(target_module.module().name)
+                        .atom()
+                        .as_str()
+                        .to_owned();
+                    let fun_name = target_module.atom(fi.name).atom().as_str().to_owned();
                     self.count_dynamic_call_entry(&mod_name, &fun_name, fi.arity);
                 }
                 if !is_tail {
@@ -24098,7 +26069,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         process_info_self_exec_state(
             key,
             &ExecStateSnapshot {
-                cur_module: &self.cur_module,
+                cur_module: self.cur_module.owner().dispatch_borrow(),
                 cur_ip: self.process.ip,
                 call_stack: &self.process.call_stack,
                 pdict: &self.process.pdict,
@@ -24207,7 +26178,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // which would conflict with an immutable `self.process.pid` borrow.
         let self_erl = self.process.pid.clone();
         // Clone the code-server handle up front: the `CheckProcessCode` op
-        // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
+        // resolves the old activated generation from it, and retaining the
         // `Arc` releases the `ctx` borrow before the per-request loop reborrows
         // `ctx.resident_ops`. Cheap refcount bump; `None` when no code server is wired
         // (constructed-unit dispatch -- the scan then degrades to `false`).
@@ -24248,7 +26219,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(proc_reductions.saturating_add(in_flight))
         };
         let state = ExecStateSnapshot {
-            cur_module,
+            cur_module: cur_module.owner().dispatch_borrow(),
             cur_ip: process.ip,
             call_stack: &process.call_stack,
             pdict: &process.pdict,
@@ -24378,7 +26349,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Serve a `check_process_code` live-frame request against this process's
     /// own frames. Resolves the old-instance
-    /// `Arc<DreamModule>` for `module` from the code server, scans this
+    /// activated generation for `module` from the code server, scans this
     /// process's continuation-pointer surface via
     /// [`scan_process_code`], and returns `true` / `false` as a
     /// boolean atom `Term` for the orchestrator to collect.
@@ -24942,6 +26913,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // non-empty. The typed hibernate continuation carries both
                 // duties to the scheduler, which owns the heap.
                 let resume_ip = self.process.ip + 1;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let continuation = {
+                    let context = self.proc_ctx.as_deref_mut().expect(
+                        "hibernate/0 migration dispatch requires the exact current process context",
+                    );
+                    let ok = context
+                        .atom_table
+                        .existing("ok")
+                        .expect("the VM atom table must retain the hibernate result atom");
+                    do_hibernate0(self.process, &mut context.resident_ops, &ok, resume_ip)
+                };
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let continuation = do_hibernate0(self.process, resume_ip);
                 self.save_dispatch_module();
                 Some(Err(InterpError::Hibernate { continuation }))
@@ -24950,11 +26933,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Bound in its own statement so the shared borrows the
                 // resolution takes on `self` end before the arms below mutate
                 // the process.
-                let setup = resolve_hibernate3(
-                    &self.process.x_regs,
-                    &self.proc_ctx,
-                    self.hibernate_native_tables(),
-                );
+                let setup = resolve_hibernate3(&self.process.x_regs, &self.proc_ctx);
                 Some(match setup {
                     HibernateSetup::Ready {
                         entry_ip,
@@ -25001,22 +26980,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
             _ => None,
-        }
-    }
-
-    /// Borrow every native dispatch table this slot was given, so a hibernate
-    /// resume point resolves with the same native-before-bytecode precedence an
-    /// ordinary `call_ext` applies.
-    fn hibernate_native_tables(&self) -> NativeMfaTables<'_> {
-        let ctx = self.proc_ctx.as_ref();
-        NativeMfaTables {
-            bif_table: self.process.bif_table.as_deref(),
-            process_bif_table: ctx.map(|ctx| ctx.process_bif_table),
-            lists_ho_bif_table: ctx.and_then(|ctx| ctx.lists_ho_bif_table),
-            maps_ho_bif_table: ctx.and_then(|ctx| ctx.maps_ho_bif_table),
-            ets_bif_table: ctx.and_then(|ctx| ctx.ets_bif_table),
-            ets_ho_bif_table: ctx.and_then(|ctx| ctx.ets_ho_bif_table),
-            ssl_ho_bif_table: ctx.and_then(|ctx| ctx.ssl_ho_bif_table),
         }
     }
 
@@ -25273,19 +27236,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: `erts/emulator/beam/emu/instrs.tab`
     /// `i_enabled_line_breakpoint`; `erts/emulator/beam/beam_bp.c`
     /// `erts_line_breakpoint_hit__prepare_call`.
-    fn op_line_marker(&mut self, module: &DreamModule, ip: &mut usize) -> Result<(), DispatchStop> {
+    fn op_line_marker(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: &mut usize,
+    ) -> Result<(), DispatchStop> {
         if dreamvm_bif_erlang::debugger::attached()
             && dreamvm_bif_erlang::debugger::any_line_breakpoint()
             && let Some(loc) = module.location_at_ip(*ip)
         {
-            let module_atom = self.cur_module.name.atom().clone();
-            if dreamvm_bif_erlang::debugger::is_line_breakpoint(&module_atom, loc.line) {
+            let module_atom = module.atom(module.name).clone();
+            if dreamvm_bif_erlang::debugger::is_line_breakpoint(module_atom.atom(), loc.line) {
                 // Synthesize the breakpoint/4 MFA exactly as OTP does: the
                 // enclosing function's {Module, Function, Arity} + the line.
                 let mfa = match module.function_at_ip(*ip) {
                     Some(func) => Term::tuple(vec![
-                        Term::atom_indexed(self.cur_module.name.clone()),
-                        Term::atom_indexed(func.name.clone()),
+                        Term::atom_indexed(module.atom(module.name).clone()),
+                        Term::atom_indexed(module.atom(func.name).clone()),
                         Term::int(func.arity as i64),
                     ]),
                     // No enclosing function (should not occur for a `line` in a
@@ -25317,7 +27284,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// current generation. `None` means the module has no current code, which is
     /// what OTP's `erts_get_module` / null `code_hdr` check reports as
     /// `{badkey, Module}`.
-    fn debugger_loaded_module(&self, name: &erly_symbols::Atom) -> Option<Arc<DreamModule>> {
+    fn debugger_loaded_module(
+        &self,
+        name: &erly_symbols::Atom,
+    ) -> Option<Arc<ActivatedExecutionModule>> {
         let ctx = self.proc_ctx.as_ref()?;
         if let Some(table) = ctx.module_table.as_ref()
             && let Ok(index) = ctx.atom_table.intern(name.as_str())
@@ -25327,7 +27297,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         ctx.code_server
             .as_deref()
-            .and_then(|server| server.lock().unwrap().lookup_current(name))
+            .and_then(|server| server.lock().unwrap().acquire_current_for_dispatch(name))
     }
 
     /// `erl_debugger:breakpoint/3` error-taxonomy intercept.
@@ -25410,13 +27380,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
 
-        if module.breakpoint_lines.contains_line(line) {
+        if module.module().breakpoint_lines.contains_line(line) {
             // An armable line: fall through to the installing `#[bif]`.
             return None;
         }
         // Named by the location table but carrying no breakpoint site ->
         // `unsupported`; never named at all -> `badkey`.
-        let verdict = if module.line_map.contains_line(line) {
+        let verdict = if module.module().line_map.contains_line(line) {
             "unsupported"
         } else {
             "badkey"
@@ -25529,7 +27499,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (OTP keeps one instrumentation point per `debug_line` marker but folds
         // them into a single map key).
         let lines_map = |index: u32| {
-            let mut lines: Vec<u32> = module.breakpoint_lines.lines_for_function(index).collect();
+            let mut lines: Vec<u32> = module
+                .module()
+                .breakpoint_lines
+                .lines_for_function(index)
+                .collect();
             lines.sort_unstable();
             lines.dedup();
             Term::map_from_pairs(
@@ -25543,13 +27517,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let value = match target {
             None => Term::map_from_pairs(
                 module
+                    .module()
                     .functions
                     .iter()
                     .enumerate()
                     .map(|(index, function)| {
                         (
                             Term::tuple(vec![
-                                Term::atom_indexed(function.name.clone()),
+                                Term::atom_indexed(
+                                    module
+                                        .atom(function.name)
+                                        .expect("a debugger function name was activated")
+                                        .clone(),
+                                ),
                                 Term::int(i64::from(function.arity)),
                             ]),
                             lines_map(index as u32),
@@ -25558,8 +27538,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .collect(),
             ),
             Some((f_atom, f_arity)) => {
-                let found = module.functions.iter().position(|function| {
-                    function.name.atom().as_str() == f_atom.as_str() && function.arity == f_arity
+                let found = module.module().functions.iter().position(|function| {
+                    module
+                        .atom(function.name)
+                        .is_some_and(|name| name.atom().as_str() == f_atom.as_str())
+                        && function.arity == f_arity
                 });
                 match found {
                     Some(index) => lines_map(index as u32),
@@ -25639,7 +27622,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // breakpoint(Module, Func, Args) = X0..X2.
         let caller = self
             .cur_module
-            .replace(ExecutionModuleOwner::direct(handler_mod));
+            .replace(ExecutionModuleOwner::activated(handler_mod));
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: Some(caller),
@@ -25729,10 +27712,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|mt| mt.get(&mod_idx));
             match module {
                 Some(m) => m
+                    .module()
                     .functions
                     .iter()
                     .filter(|f| {
-                        want_func.as_ref().is_none_or(|wf| &f.name == wf)
+                        want_func
+                            .as_ref()
+                            .is_none_or(|wf| m.atom(f.name).is_some_and(|name| name == wf))
                             && want_arity.is_none_or(|wa| f.arity == wa)
                     })
                     .count() as u64,
@@ -25870,10 +27856,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         dest_arity: u32,
         arity: u32,
-        is_tail: bool,
+        site: DispatchSite,
         entry: &mut Option<InterceptCallEntry>,
     ) -> Option<MfaDispatchOutcome> {
         use MfaDispatchOutcome::Handled;
+        let is_tail = site.is_tail();
 
         // --- Ordered intercept chain (shared with the direct CallExt path) ---
         // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
@@ -25902,21 +27889,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Some(Handled(res));
         }
-        if let Some(res) = self.try_intercept_apply2(module_name, func_name, arity, is_tail, entry)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_apply3(module_name, func_name, arity, is_tail, entry)
-        {
-            return Some(Handled(res));
+        if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity) {
+            let result = match intercept {
+                NativeEntryInterceptKind::Apply2 => {
+                    self.try_intercept_apply2(module_name, func_name, arity, is_tail, entry)
+                }
+                NativeEntryInterceptKind::Apply3 => {
+                    self.try_intercept_apply3(module_name, func_name, arity, is_tail, entry)
+                }
+            };
+            return Some(Handled(result.expect(
+                "the native-entry intercept authority selects a claiming body",
+            )));
         }
         if let Some(res) =
             self.try_intercept_check_process_code(module_name, func_name, arity, is_tail)
         {
             return Some(Handled(res));
         }
-        if let Some(res) =
-            self.try_intercept_code(module_name, func_name, dest_arity, arity, is_tail)
+        if let Some(res) = self.try_intercept_code(module_name, func_name, dest_arity, arity, site)
         {
             return Some(Handled(res));
         }
@@ -25983,7 +27974,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Handled(res));
         }
         if let Some(res) =
-            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, arity, is_tail)
+            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, arity, site)
         {
             return Some(Handled(res));
         }
@@ -26217,7 +28208,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 func_name,
                 dest_arity,
                 arity,
-                is_tail,
+                site,
                 &mut entry,
             );
             if let Some(outcome) = outcome {
@@ -26355,13 +28346,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 let mfa = match self.cur_module.function_at_ip(self.process.ip) {
                                     Some(f) => format!(
                                         "{}:{}/{}",
-                                        self.cur_module.name.atom().as_str(),
-                                        f.name.atom().as_str(),
+                                        self.cur_module.atom(self.cur_module.name).atom().as_str(),
+                                        self.cur_module.atom(f.name).atom().as_str(),
                                         f.arity
                                     ),
                                     None => format!(
                                         "{}:?ip={}",
-                                        self.cur_module.name.atom().as_str(),
+                                        self.cur_module.atom(self.cur_module.name).atom().as_str(),
                                         self.process.ip
                                     ),
                                 };
@@ -26721,7 +28712,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // The staged on_load process may call back into its own module even
         // though that module is intentionally absent from the public table.
-        if self.cur_module.name == module {
+        if self.cur_module.atom(self.cur_module.name) == &module {
             return None;
         }
 
@@ -26954,7 +28945,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let cur_pid = self.process.pid.clone();
         let trace_ctx = TraceCallerContext {
-            cur_module: &entry.caller_module,
+            cur_module: entry.caller_module.shared(),
             cur_ip: entry.caller_ip,
             call_stack: &self.process.call_stack,
             tail_call: entry.tail_call,
@@ -27026,8 +29017,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let caller_fi = entry.caller_module.function_at_ip(entry.caller_ip);
             let caller = caller_fi.map(|fi| {
                 (
-                    entry.caller_module.name.atom().as_str(),
-                    fi.name.atom().as_str(),
+                    entry
+                        .caller_module
+                        .atom(entry.caller_module.name)
+                        .atom()
+                        .as_str(),
+                    entry.caller_module.atom(fi.name).atom().as_str(),
                     fi.arity,
                 )
             });
@@ -27109,7 +29104,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .collect();
             let cur_pid = self.process.pid.clone();
             let trace_ctx = TraceCallerContext {
-                cur_module: &self.cur_module,
+                cur_module: self.cur_module.owner().dispatch_borrow(),
                 cur_ip: self.process.ip,
                 call_stack: &self.process.call_stack,
                 tail_call,
@@ -27546,9 +29541,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         #[cfg(feature = "test-observability")]
         let native_boundary_scope =
             enter_interpreter_external_callsite(module, self.process.ip, dest);
@@ -27564,8 +29558,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // NOT in `self.cur_module`, so these `&str` views stay valid across the
         // `self.cur_module` reassignments the cross-module dispatch arms perform
         // below -- no owned copy is required.
-        let module_name: &str = dest.module.atom().as_str();
-        let func_name: &str = dest.function.atom().as_str();
+        let target_module = module.atom(dest.module);
+        let target_function = module.atom(dest.function);
+        let module_name: &str = target_module.atom().as_str();
+        let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         // #ep-5 (Phase 8b): record EVERY CallExt onto the last_calls ring
         // buffer when `save_calls > 0`, regardless of which dispatch path
@@ -27579,8 +29575,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let cur_pid = self.process.pid.clone();
             ctx.resident_ops.record_last_call(
                 &cur_pid,
-                dest.module.clone(),
-                dest.function.clone(),
+                target_module.clone(),
+                target_function.clone(),
                 dest_arity,
             );
         }
@@ -27611,7 +29607,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest.process_bif_index(),
         ) {
             MfaDispatchOutcome::Handled(step) => step,
-            MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
+            MfaDispatchOutcome::FallThrough => {
+                self.op_call_ext_user_module_fallback::<JIT>(dest, module)
+            }
         }
     }
 
@@ -27626,6 +29624,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_call_ext_user_module_fallback<const JIT: bool>(
         &mut self,
         dest: &ExtFunc,
+        caller_module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         // S7: cross-module call to a JIT-compiled leaf. We are past the
         // BIF/intercept exclusion (this is the user-module FallThrough), so the
@@ -27654,7 +29653,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ext_callsite_ip = self.process.ip;
         #[cfg(feature = "unsafe-jit")]
         if JIT
-            && self.cur_module.owner().direct_module().is_some()
+            && self
+                .cur_module
+                .owner()
+                .activated_arc_if_unleased()
+                .is_some()
             && !self.cur_module.jit_skip_get(ext_callsite_ip)
             && let Some(target_mod) = self
                 .proc_ctx
@@ -27664,10 +29667,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // seeds `process.module_table` instead -- try both, matching the
                 // fallback below.
                 .or(self.process.module_table.as_ref())
-                .and_then(|mt| mt.get(&dest.module))
+                .and_then(|mt| mt.get(caller_module.atom(dest.module)))
                 .cloned()
         {
-            let outcome = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity);
+            let outcome =
+                self.try_jit_ext_leaf(&target_mod, caller_module.atom(dest.function), dest.arity);
             if matches!(
                 &outcome,
                 LeafJitOutcome::Ran(_)
@@ -27698,13 +29702,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let return_module = Arc::clone(
                         self.cur_module
                             .owner()
-                            .direct_module()
-                            .expect("cross-module native entry has a direct caller"),
+                            .activated_arc_if_unleased()
+                            .expect("cross-module native entry has an unleased activated caller"),
                     );
                     let return_ip = self.process.ip + 1;
                     drop(
                         self.cur_module
-                            .replace(ExecutionModuleOwner::direct(Arc::clone(&target_mod))),
+                            .replace(ExecutionModuleOwner::activated(Arc::clone(&target_mod))),
                     );
                     return self.reconstruct_unwind_and_resume(
                         frames,
@@ -27718,13 +29722,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let return_module = Arc::clone(
                         self.cur_module
                             .owner()
-                            .direct_module()
-                            .expect("cross-module native entry has a direct caller"),
+                            .activated_arc_if_unleased()
+                            .expect("cross-module native entry has an unleased activated caller"),
                     );
                     let return_ip = self.process.ip + 1;
                     drop(
                         self.cur_module
-                            .replace(ExecutionModuleOwner::direct(Arc::clone(&target_mod))),
+                            .replace(ExecutionModuleOwner::activated(Arc::clone(&target_mod))),
                     );
                     return self.reconstruct_process_jit_exit(
                         frames,
@@ -27744,8 +29748,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        let module_name: &str = dest.module.atom().as_str();
-        let func_name: &str = dest.function.atom().as_str();
+        let target_module = caller_module.atom(dest.module);
+        let target_function = caller_module.atom(dest.function);
+        let module_name: &str = target_module.atom().as_str();
+        let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Fallback 3: cross-module user-code dispatch via
@@ -27812,7 +29818,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // making this cross-module
                     // call; `{caller}` and `{process_dump}` read it directly.
                     let trace_ctx = TraceCallerContext {
-                        cur_module: &self.cur_module,
+                        cur_module: self.cur_module.owner().dispatch_borrow(),
                         cur_ip: self.process.ip,
                         call_stack: &self.process.call_stack,
                         // `call_ext`: a return frame was pushed for this call, so the
@@ -27862,7 +29868,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Push cross-module return frame.
                 let caller = self
                     .cur_module
-                    .replace(ExecutionModuleOwner::direct(target_mod));
+                    .replace(ExecutionModuleOwner::activated(target_mod));
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -27883,8 +29889,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // consume them by value into owned-data sinks. The
                 // dispatched fast path (the common case) pays no
                 // clone.
-                let target_module = dest.module.clone();
-                let target_function = dest.function.clone();
+                let target_module = target_module.clone();
+                let target_function = target_function.clone();
                 // D1b auto-load hook. Module absent ->
                 // signal a load (the scheduler, or the
                 // apply_fun inline retry, resolves it on
@@ -27960,8 +29966,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Static BIF table was already consulted by
             // the outer match arm above; this branch only
             // handles cross-module user code.
-            let target_module = dest.module.clone();
-            let target_function = dest.function.clone();
+            let target_module = target_module.clone();
+            let target_function = target_function.clone();
             let (module_present, target) = self
                 .process
                 .module_table
@@ -27986,7 +29992,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 let caller = self
                     .cur_module
-                    .replace(ExecutionModuleOwner::direct(target_mod));
+                    .replace(ExecutionModuleOwner::activated(target_mod));
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -28048,9 +30054,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         #[cfg(feature = "test-observability")]
         let native_boundary_scope =
             enter_interpreter_external_callsite(module, self.process.ip, dest);
@@ -28066,8 +30071,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExtOnly; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
-        let module_name: &str = dest.module.atom().as_str();
-        let func_name: &str = dest.function.atom().as_str();
+        let module_name: &str = module.atom(dest.module).atom().as_str();
+        let func_name: &str = module.atom(dest.function).atom().as_str();
         // Resolve the MFA through the shared dispatch choke-point (tail
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.
@@ -28080,7 +30085,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest.process_bif_index(),
         ) {
             MfaDispatchOutcome::Handled(step) => step,
-            MfaDispatchOutcome::FallThrough => self.op_call_ext_only_user_module_fallback(dest),
+            MfaDispatchOutcome::FallThrough => {
+                self.op_call_ext_only_user_module_fallback(dest, module)
+            }
         }
     }
 
@@ -28093,9 +30100,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_call_ext_only_user_module_fallback(
         &mut self,
         dest: &ExtFunc,
+        caller_module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let module_name: &str = dest.module.atom().as_str();
-        let func_name: &str = dest.function.atom().as_str();
+        let target_module = caller_module.atom(dest.module);
+        let target_function = caller_module.atom(dest.function);
+        let module_name: &str = target_module.atom().as_str();
+        let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Read up front, because this is the only thing the not-dispatched
@@ -28156,7 +30166,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .collect();
                     let cur_pid = self.process.pid.clone();
                     let trace_ctx = TraceCallerContext {
-                        cur_module: &self.cur_module,
+                        cur_module: self.cur_module.owner().dispatch_borrow(),
                         cur_ip: self.process.ip,
                         call_stack: &self.process.call_stack,
                         // `call_ext_only`: the tail form pushed no frame, so OTP's
@@ -28215,7 +30225,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // synthetic trace frame.
                 let caller = self
                     .cur_module
-                    .replace(ExecutionModuleOwner::direct(target_mod));
+                    .replace(ExecutionModuleOwner::activated(target_mod));
                 if let Some(frame) = self.process.call_stack.last_mut()
                     && frame.return_module.is_none()
                 {
@@ -28232,8 +30242,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // path (autoload / undef synthesis); the dispatched
                 // tail-call fast path pays no clone. See the non-tail
                 // CallExt arm for the borrow rationale (D1b).
-                let target_module = dest.module.clone();
-                let target_function = dest.function.clone();
+                let target_module = target_module.clone();
+                let target_function = target_function.clone();
                 // D1b auto-load hook (tail-call). resume_ip
                 // is this CallExtOnly so the load + re-run
                 // re-executes the tail call. Module present
@@ -28272,8 +30282,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // by `apply_fun`. Fall back to `self.process.module_table`
             // for cross-module tail dispatch so a fun body
             // can tail-call user code in another module.
-            let target_module = dest.module.clone();
-            let target_function = dest.function.clone();
+            let target_module = target_module.clone();
+            let target_function = target_function.clone();
             let (module_present, target) = self
                 .process
                 .module_table
@@ -28301,7 +30311,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (C16) before the swap so a `None` frame
                 // pushed by a local `call` restores the
                 // right module on the eventual return.
-                self.enter_tail_module(ExecutionModuleOwner::direct(target_mod));
+                self.enter_tail_module(ExecutionModuleOwner::activated(target_mod));
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -29298,11 +31308,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         dest: &ExtFunc,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let module_name = dest.module.atom().as_str();
-        let func_name = dest.function.atom().as_str();
+        let target_module = module.atom(dest.module);
+        let target_function = module.atom(dest.function);
+        let module_name = target_module.atom().as_str();
+        let func_name = target_function.atom().as_str();
         // Iter 43: route the zero-arg pdict BIFs through the process
         // pdict (see op_bif2 for the full rationale).
         if let Some(result) = self.try_pdict_bif_0(module_name, func_name) {
@@ -29385,10 +31396,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             } else {
-                return Err(Self::bif0_undef(dest));
+                return Err(Self::bif0_undef(target_module, target_function));
             }
         } else {
-            return Err(Self::bif0_undef(dest));
+            return Err(Self::bif0_undef(target_module, target_function));
         }
         Ok(DispatchStep::Continue)
     }
@@ -29398,17 +31409,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Arity is 0, so the top stack frame's third element is the empty args
     /// list -- the same `{M, F, Args, _}` shape `op_call_ext`'s undef site
     /// builds.
-    fn bif0_undef(dest: &ExtFunc) -> InterpError {
+    fn bif0_undef(module: &AtomIndex, function: &AtomIndex) -> InterpError {
         trace_dispatch(
             "Bif0",
-            dest.module.atom().as_str(),
-            dest.function.atom().as_str(),
+            module.atom().as_str(),
+            function.atom().as_str(),
             0,
             DispatchOutcome::Undef,
         );
         InterpError::Exception(Exception::undef_with_mfa_no_interner(
-            Term::atom_indexed(dest.module.clone()),
-            Term::atom_indexed(dest.function.clone()),
+            Term::atom_indexed(module.clone()),
+            Term::atom_indexed(function.clone()),
             Term::nil(),
         ))
     }
@@ -29545,11 +31556,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: &Label,
         src: &Operand,
         arity: &u32,
-        tag: &AtomIndex,
-        module: &DreamModule,
+        tag: &ModuleAtomIndex,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        dispatch::guards::is_tagged_tuple(self.process, &self.cur_module, *fail, src, *arity, tag)?;
+        dispatch::guards::is_tagged_tuple(
+            self.process,
+            &self.cur_module,
+            *fail,
+            src,
+            *arity,
+            module.atom(*tag),
+        )?;
         Ok(DispatchStep::Continue)
     }
 
@@ -29692,7 +31709,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: &Label,
         rec: &Operand,
         scope: &Operand,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let rec_term = eval_operand(rec, self.process)?;
         let scope_atom = self.operand_atom(scope)?;
@@ -29703,7 +31720,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 // Wildcard (`auto_local`): the scope atom is the executing
                 // module; accessible if exported OR defined in this module.
-                r.is_exported || r.module == module.name
+                r.is_exported || &r.module == module.atom(module.name)
             }
         });
         if accessible {
@@ -29802,7 +31819,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         dst: &Register,
         updates: &[(Operand, Operand)],
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let src_term = eval_operand(src, self.process)?;
         let result = if src_term.is_nil() {
@@ -29822,14 +31839,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         id: &Operand,
         updates: &[(Operand, Operand)],
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<Term, InterpError> {
         let id_term = eval_operand(id, self.process)?;
 
         // Resolve (record_module, record_name, is_external). A local atom id
         // names a record in the executing module; a `{Module, Name}` tuple id
         // is external (must resolve AND be exported). A malformed id -> badrecord.
-        let Some((rec_module, rec_name, is_external)) = classify_record_id(&id_term, &module.name)
+        let Some((rec_module, rec_name, is_external)) =
+            classify_record_id(&id_term, module.atom(module.name))
         else {
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
@@ -29846,7 +31864,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // a module that is not loaded yields NULL there, which surfaces as
         // `badrecord`. DREAM mirrors that: a foreign module absent from the
         // loaded-module table is `badrecord` with the id.
-        let foreign_module = if is_external && rec_module != module.name {
+        let foreign_module = if is_external && &rec_module != module.atom(module.name) {
             match self.resolve_loaded_module(&rec_module) {
                 Some(m) => Some(m),
                 None => {
@@ -29858,12 +31876,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             None
         };
-        let def_module_records = match &foreign_module {
-            Some(m) => m.records.as_slice(),
-            None => module.records.as_slice(),
+        let def_module = match &foreign_module {
+            Some(module) => module.as_ref(),
+            None => module.activated_module(),
         };
+        let def_module_records = def_module.module().records.as_slice();
 
-        let Some(def) = def_module_records.iter().find(|d| d.name == rec_name) else {
+        let Some(def) = def_module_records.iter().find(|def| {
+            def_module
+                .atom(def.name)
+                .is_some_and(|name| name == &rec_name)
+        }) else {
             // Unknown record for this id. OTP raises badrecord with the id.
             return Err(InterpError::Exception(
                 dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
@@ -29890,7 +31913,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // default; badfield beats a mandatory-field novalue) via the shared
         // construction core. On a failure marker, map it to the full OTP
         // exception with its `{{Module,Name},Field}` fvalue payload.
-        match build_created_record(&rec_module, &rec_name, def, &supplied) {
+        match build_created_record(&rec_module, &rec_name, def, &supplied, def_module) {
             RecordBuild::Ok(record) => Ok(Term::native_record(record)),
             RecordBuild::Badfield(bad) => {
                 let fvalue = self.record_field_fvalue(&rec_module, &rec_name, &bad);
@@ -29980,7 +32003,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `erts_record_find_entry` returns NULL for an unloaded module, which the
     /// caller maps to `badrecord`. Returns a refcount-bumped `Arc` so the caller
     /// can borrow the module's `RecordDef`s past this call.
-    fn resolve_loaded_module(&self, name: &AtomIndex) -> Option<Arc<DreamModule>> {
+    fn resolve_loaded_module(&self, name: &AtomIndex) -> Option<Arc<ActivatedExecutionModule>> {
         if let Some(mt) = self.process.module_table.as_ref()
             && let Some(m) = mt.get(name)
         {
@@ -30569,7 +32592,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&pid) {
                     let sp = snapshot.save_ptr;
                     let shape = alias_trace_term_shape(&msg);
-                    let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                    let module = self.cur_module.owner().dispatch_borrow();
+                    let mfa = Self::alias_trace_mfa_at(&module, self.process.ip);
                     for r in &snapshot.held_aliases {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "rcv-loop",
@@ -30696,7 +32720,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ),
                     },
                 };
-                let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                let module = self.cur_module.owner().dispatch_borrow();
+                let mfa = Self::alias_trace_mfa_at(&module, self.process.ip);
                 for r in &snapshot.held_aliases {
                     dreamvm_resources::alias_trace::record_exit_event(
                         "consume-any",
@@ -30726,7 +32751,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let remove_is_reply = to_remove.and_then(extract_alias_reply_ref).is_some();
                 if matched_shape != remove_shape || matched_is_reply != remove_is_reply {
                     let sp = snapshot.save_ptr;
-                    let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                    let module = self.cur_module.owner().dispatch_borrow();
+                    let mfa = Self::alias_trace_mfa_at(&module, self.process.ip);
                     // Decisive datum: the ref of the DOWN/alias message being
                     // removed. If it EQUALS a held Mref, a do_call DOWN clause
                     // legitimately matched (but should have exited, not re-parked);
@@ -30819,15 +32845,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Resolve a `module:function/arity` label for an ip in `self.cur_module`,
     /// for the receive/consume instruments (names the instruction so the
     /// abandoned-do_call receive is identified). Only called under the trace gate.
-    fn alias_trace_mfa_at(cur_module: &DreamModule, ip: usize) -> String {
+    fn alias_trace_mfa_at(cur_module: &ExecutionModuleDispatchBorrow, ip: usize) -> String {
         match cur_module.function_at_ip(ip) {
             Some(f) => format!(
                 "{}:{}/{}",
-                cur_module.name.atom().as_str(),
-                f.name.atom().as_str(),
+                cur_module.atom(cur_module.name).atom().as_str(),
+                cur_module.atom(f.name).atom().as_str(),
                 f.arity
             ),
-            None => format!("{}:?", cur_module.name.atom().as_str()),
+            None => format!("{}:?", cur_module.atom(cur_module.name).atom().as_str()),
         }
     }
 
@@ -30840,7 +32866,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let pid = self.process.pid.clone();
         if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&pid) {
-            let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
+            let module = self.cur_module.owner().dispatch_borrow();
+            let mfa = Self::alias_trace_mfa_at(&module, ip);
             for r in &snapshot.held_aliases {
                 dreamvm_resources::alias_trace::record_exit_event(
                     tag,
@@ -30886,7 +32913,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let Some(instr) = self.cur_module.instructions.get(ip) else {
                 return Err(InterpError::InstructionPointerOutOfRange {
                     ip,
-                    module: self.cur_module.name.atom().as_str().to_owned(),
+                    module: self
+                        .cur_module
+                        .atom(self.cur_module.name)
+                        .atom()
+                        .as_str()
+                        .to_owned(),
                 });
             };
             match instr {
@@ -31713,8 +33745,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[allow(clippy::too_many_arguments)]
     fn op_make_fun3(
         &mut self,
-        mod_idx: &AtomIndex,
-        fun_idx: &AtomIndex,
+        mod_idx: &ModuleAtomIndex,
+        fun_idx: &ModuleAtomIndex,
         arity: &u32,
         fun_label: &u32,
         num_free: &u32,
@@ -31723,9 +33755,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         index: &u32,
         old_index: &i32,
         old_uniq: &u32,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         // Evaluate env operands into a Vec<Term>.
         let mut captured: Vec<Term> = Vec::with_capacity(*num_free as usize);
         for env_op in env {
@@ -31748,8 +33779,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dreamvm_loader::BeamSourceIdentity::Synthetic => None,
         };
         let closure = FunClosure {
-            module: mod_idx.clone(),
-            function: fun_idx.clone(),
+            module: module.atom(*mod_idx).clone(),
+            function: module.atom(*fun_idx).clone(),
             arity: *arity,
             fun_label: *fun_label,
             env: captured,
@@ -31864,7 +33895,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // arm and autoload path consult).
         let closure = resolve_wire_decoded_local_fun(
             closure,
-            Some(&self.cur_module),
+            Some(self.cur_module.activated_module()),
             self.process.module_table.as_ref(),
         );
         if closure.arity as usize != arity_usize {
@@ -31945,18 +33976,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Not a native BIF: dispatch into the user module.
                     let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
                         if let Some(ref mt) = ctx.module_table {
-                            if let Some(target_mod) = mt.get(&closure.module).cloned() {
-                                // An external fun runs the LATEST current
-                                // generation, so the snapshot entry is only a
-                                // candidate; admission re-selects through the
-                                // code server when it is no longer current.
+                            if mt.contains_key(&closure.module) {
+                                // The table establishes module visibility. The
+                                // code server independently admits the external
+                                // fun into its exact latest current generation.
                                 let target_owner = acquire_external_fun_generation(
                                     &closure.module,
-                                    target_mod,
-                                    // The candidate is the snapshot entry, so
-                                    // re-reading it would refuse the same
-                                    // handle again.
-                                    None,
                                     ctx.code_server.as_deref(),
                                 );
                                 // Export-gated: an external `fun M:F/A`
@@ -31965,7 +33990,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 let entry = target_owner.as_ref().and_then(|owner| {
                                     owner
                                         .module()
-                                        .resolve_exported_function(&closure.function, arity)
+                                        .resolve_exported_function(closure.function.atom(), arity)
                                 });
                                 if let (Some(ip), Some(target_owner)) = (entry, target_owner) {
                                     trace_dispatch(
@@ -32008,7 +34033,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             .collect();
                                         let cur_pid = self.process.pid.clone();
                                         let trace_ctx = TraceCallerContext {
-                                            cur_module: &self.cur_module,
+                                            cur_module: self.cur_module.owner().dispatch_borrow(),
                                             cur_ip: self.process.ip,
                                             call_stack: &self.process.call_stack,
                                             // `call_fun_last` / `call_fun2_last` deallocate and dispatch in
@@ -32202,79 +34227,64 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .proc_ctx
                 .as_ref()
                 .and_then(|ctx| ctx.code_server.as_deref());
-            let active_direct_generation = code_server.is_none()
-                && self.cur_module.name == closure.module
-                && self.cur_module.owns_local_fun(closure.new_uniq.as_deref());
-            let candidate = self
-                .process
-                .module_table
-                .as_ref()
-                .and_then(|mt| mt.get(&closure.module))
-                .map(Arc::clone);
             // Code-server resolution checks current logical fun identity first
-            // and old only when current does not own it. The candidate remains
-            // relevant only to the explicit Direct/serverless fallback.
-            let target_owner = if active_direct_generation {
-                None
-            } else {
-                let generation = acquire_local_fun_generation(&closure, candidate, code_server);
-                Some(match generation {
-                    LocalFunGeneration::Callable(owner) => owner,
-                    LocalFunGeneration::Pending(retry) => {
-                        self.process.park_direct_callable_admission(retry);
-                        self.save_dispatch_module();
-                        return Err(InterpError::CallablePurgePending {
-                            resume_ip: self.process.ip,
-                        });
-                    }
-                    // Some generation of the module is current but none defines
-                    // this fun: OTP's `EXC_BADFUN` arm. Autoloading cannot conjure
-                    // the missing generation, so raise directly.
-                    LocalFunGeneration::Unloaded => {
-                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                        return Err(InterpError::Exception(exc));
-                    }
-                    // No generation of the module is loaded. Signal autoload so the
-                    // dispatcher's outer loop loads and re-executes this CallFun.
-                    // OTP reaches the same place through
-                    // `error_handler:undefined_lambda/3`'s `ensure_loaded`.
-                    LocalFunGeneration::NoModule => {
-                        let autoload_possible = self.proc_ctx.is_some()
-                            && !self.process.autoload_already_failed(&closure.module);
-                        if autoload_possible {
-                            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                                Term::cons(self.process.x_regs[i].clone(), acc)
-                            });
-                            return self.signal_autoload(
-                                label,
-                                closure.module.clone(),
-                                closure.function.clone(),
-                                arity,
-                                args_list,
-                                true,
-                                dealloc.is_some(),
-                            );
-                        }
-                        // Autoload is impossible or already failed, so no
-                        // generation of the module will ever be current. OTP's
-                        // `undefined_lambda/3` falls through to
-                        // `crash(Fun, Args)`, which raises `undef`, not the
-                        // `badfun` reserved above for a current module that does
-                        // not define the fun. It uses a `{Fun, Args, []}` frame naming
-                        // the fun value rather than an MFA.
+            // and old only when current does not own it. Admission always
+            // returns a callable-generation lease before execution begins.
+            let generation = acquire_local_fun_generation(&closure, code_server);
+            let target_owner = match generation {
+                LocalFunGeneration::Callable(owner) => owner,
+                LocalFunGeneration::Pending(retry) => {
+                    self.process.park_direct_callable_admission(retry);
+                    self.save_dispatch_module();
+                    return Err(InterpError::CallablePurgePending {
+                        resume_ip: self.process.ip,
+                    });
+                }
+                // Some generation of the module is current but none defines
+                // this fun: OTP's `EXC_BADFUN` arm. Autoloading cannot conjure
+                // the missing generation, so raise directly. A missing code
+                // server also fails closed through this catchable error.
+                LocalFunGeneration::Unloaded => {
+                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                    return Err(InterpError::Exception(exc));
+                }
+                // No generation of the module is loaded. Signal autoload so the
+                // dispatcher's outer loop loads and re-executes this CallFun.
+                // OTP reaches the same place through
+                // `error_handler:undefined_lambda/3`'s `ensure_loaded`.
+                LocalFunGeneration::NoModule => {
+                    let autoload_possible = self.proc_ctx.is_some()
+                        && !self.process.autoload_already_failed(&closure.module);
+                    if autoload_possible {
                         let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                             Term::cons(self.process.x_regs[i].clone(), acc)
                         });
-                        let exc =
-                            dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
-                        return Err(InterpError::Exception(exc));
+                        return self.signal_autoload(
+                            label,
+                            closure.module.clone(),
+                            closure.function.clone(),
+                            arity,
+                            args_list,
+                            true,
+                            dealloc.is_some(),
+                        );
                     }
-                })
+                    // Autoload is impossible or already failed, so no
+                    // generation of the module will ever be current. OTP's
+                    // `undefined_lambda/3` falls through to
+                    // `crash(Fun, Args)`, which raises `undef`, not the
+                    // `badfun` reserved above for a current module that does
+                    // not define the fun. It uses a `{Fun, Args, []}` frame naming
+                    // the fun value rather than an MFA.
+                    let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                        Term::cons(self.process.x_regs[i].clone(), acc)
+                    });
+                    let exc =
+                        dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
+                    return Err(InterpError::Exception(exc));
+                }
             };
-            let target_borrow = target_owner
-                .as_ref()
-                .map(ExecutionModuleOwner::dispatch_borrow)
-                .unwrap_or_else(|| self.cur_module.owner().dispatch_borrow());
+            let target_borrow = target_owner.dispatch_borrow();
             let entry_ip = resolve_label(&target_borrow, Label(closure.fun_label))?;
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
@@ -32314,14 +34324,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.y_top = self.process.y_top.saturating_sub(d as usize);
                     self.process
                         .shrink_stack_words((d as usize).saturating_add(1));
-                    if let Some(target_owner) = target_owner {
-                        self.enter_tail_module(target_owner);
-                    }
+                    self.enter_tail_module(target_owner);
                     self.push_tail_trace_return_frame(return_trace_mark);
                 }
                 None => {
-                    let return_module =
-                        target_owner.map(|target_owner| self.cur_module.replace(target_owner));
+                    let return_module = Some(self.cur_module.replace(target_owner));
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
                         return_module,
@@ -32422,7 +34429,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// module table; an unresolvable one signals an autoload or raises
     /// `error:undef`, never an interpreter fault.
     /// Opcode helper for [`Instruction::Apply`].
-    fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+    fn op_apply(
+        &mut self,
+        arity: &u32,
+        module: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         // M/F live at X[arity]/X[arity+1] (placed by the caller); read via
         // `read_x` so a slot past the grown bank yields nil (the eager-1024
@@ -32484,8 +34495,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `undef` while the static `unicode_util:casefold/1` call_ext
                 // (which already has the fallback) resolved fine. Mirrors the
                 // CallExt no-proc_ctx arm.
-                let cross_module = mod_idx != module.name;
-                let target_mod_arc: Option<Arc<DreamModule>> = if cross_module {
+                let cross_module = &mod_idx != module.atom(module.name);
+                let target_owner = if cross_module {
                     self.proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
@@ -32496,22 +34507,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .as_ref()
                                 .and_then(|mt| mt.get(&mod_idx).cloned())
                         })
+                        .map(ExecutionModuleOwner::activated)
                 } else {
                     None
                 };
-                let target_module = if cross_module {
-                    target_mod_arc.as_deref()
+                let target_module = if let Some(owner) = target_owner.as_ref() {
+                    Some(owner.dispatch_borrow())
+                } else if cross_module {
+                    None
                 } else {
-                    Some(self.cur_module.as_ref())
+                    Some(module.shared())
                 };
-                if let Some(target_module) = target_module {
+                if let Some(target_module) = target_module.as_ref() {
                     // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                     // replaces the per-apply `functions.iter().find(...)` scan.
                     // Export-gated: the `Apply` opcode is a cross-module
                     // dispatch, so it reaches only EXPORTED functions even
                     // when applying to self (`apply(?MODULE, Priv, A)` raises
                     // undef on the C BEAM -- apply always goes via exports).
-                    match target_module.resolve_exported_function(&fun_idx, *arity) {
+                    match target_module.resolve_exported_function(fun_idx.atom(), *arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "Apply",
@@ -32528,16 +34542,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // counted nor reported. Run before the frame push
                             // so `{caller}` resolves the CALLING position.
                             let return_trace =
-                                if let Some(target_mod_arc) = target_mod_arc.as_deref() {
-                                    self.call_entry_trace(target_mod_arc, entry_ip, false)
-                                } else {
-                                    let target_borrow = self.cur_module.owner().dispatch_borrow();
-                                    self.call_entry_trace(&target_borrow, entry_ip, false)
-                                };
-                            let return_module = target_mod_arc.map(|target_mod_arc| {
-                                self.cur_module
-                                    .replace(ExecutionModuleOwner::direct(target_mod_arc))
-                            });
+                                self.call_entry_trace(target_module, entry_ip, false);
+                            let return_module = target_owner
+                                .map(|target_owner| self.cur_module.replace(target_owner));
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
                                 return_module,
@@ -32629,7 +34636,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         dealloc: &u16,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         // M/F at X[arity]/X[arity+1] read via `read_x`: nil for a slot past the
@@ -32672,8 +34679,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // dispatch_loop entry, the only one populated when ApplyLast
                 // runs inside a recursive dispatch_loop with no proc_ctx).
                 // Mirrors `op_apply` + the CallExt no-proc_ctx arm.
-                let cross_module = mod_idx != module.name;
-                let target_mod_arc: Option<Arc<DreamModule>> = if cross_module {
+                let cross_module = &mod_idx != module.atom(module.name);
+                let target_owner = if cross_module {
                     self.proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
@@ -32684,6 +34691,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .as_ref()
                                 .and_then(|mt| mt.get(&mod_idx).cloned())
                         })
+                        .map(ExecutionModuleOwner::activated)
                 } else {
                     None
                 };
@@ -32691,7 +34699,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the scheduler to resolve M.beam and RE-RUN this instruction.
                 // This MUST happen BEFORE the destructive Y-slot deallocate; a
                 // re-run after a load would double-pop the stack.
-                if cross_module && target_mod_arc.is_none() {
+                if cross_module && target_owner.is_none() {
                     let can_autoload = self
                         .proc_ctx
                         .as_ref()
@@ -32707,9 +34715,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         true,
                     );
                 }
-                let target_module = target_mod_arc
-                    .as_deref()
-                    .unwrap_or_else(|| self.cur_module.as_ref());
+                let target_module = target_owner
+                    .as_ref()
+                    .map(ExecutionModuleOwner::dispatch_borrow)
+                    .unwrap_or_else(|| module.shared());
                 // Deallocate Y-slots before the tail-jump into the callee, which
                 // expects the caller's frame already popped. Move the watermark
                 // down; do NOT truncate y_stack (latent data is preserved).
@@ -32721,7 +34730,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Export-gated: `apply_last` is cross-module, so it reaches
                 // only EXPORTED functions even when applying to self
                 // (`apply(?MODULE, Priv, A)` raises undef on the C BEAM).
-                match target_module.resolve_exported_function(&fun_idx, *arity) {
+                match target_module.resolve_exported_function(fun_idx.atom(), *arity) {
                     Some(entry_ip) => {
                         trace_dispatch(
                             "ApplyLast",
@@ -32733,20 +34742,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // Chain B (f): the tail form of the same callee-entry
                         // breakpoint. Run before `cur_module` and `ip` move so
                         // `{caller}` still resolves the CALLING position.
-                        let mark = if let Some(target_mod_arc) = target_mod_arc.as_deref() {
-                            self.call_entry_trace(target_mod_arc, entry_ip, true)
-                        } else {
-                            let target_borrow = self.cur_module.owner().dispatch_borrow();
-                            self.call_entry_trace(&target_borrow, entry_ip, true)
-                        };
-                        if let Some(target_mod_arc) = target_mod_arc {
+                        let mark = self.call_entry_trace(&target_module, entry_ip, true);
+                        if let Some(target_owner) = target_owner {
                             // Cross-module tail apply: no frame is pushed, so stamp
                             // the current module onto the top frame (C16) before the
                             // swap. A `None` frame from a local `call` must restore
                             // the right module on the eventual return. Done BEFORE
                             // the optional tail-trace frame push so the stamp
                             // repairs the REAL caller frame, not the synthetic one.
-                            self.enter_tail_module(ExecutionModuleOwner::direct(target_mod_arc));
+                            self.enter_tail_module(target_owner);
                         }
                         self.push_tail_trace_return_frame(mark);
                         self.process.ip = entry_ip;
@@ -33567,7 +35571,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 /// variant breakdown this shares.
 pub fn run(
     process: &mut Process,
-    module: &DreamModule,
+    module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
 ) -> Result<Term, InterpError> {
@@ -33601,7 +35605,7 @@ pub fn run(
 /// [`call_function_with_policy`]'s errors (see there): an uncaught
 /// `Exception`, or an interpreter/bytecode consistency fault.
 pub fn call_function(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -33628,13 +35632,13 @@ pub fn call_function(
 /// an unresolvable cross-module call or apply). Other [`InterpError`]
 /// variants signal an interpreter or bytecode consistency fault.
 pub fn call_function_with_policy<P: SchedulingPolicy>(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Term, InterpError> {
     call_function_inner::<P>(
-        Arc::new(module.clone()),
+        Arc::clone(module),
         function,
         args,
         bif_table,
@@ -33658,7 +35662,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// matching `(function, args.len())` entry, `Exception` for an uncaught
 /// exception, or another [`InterpError`] variant for an interpreter fault.
 pub fn call_function_shared(
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -33681,7 +35685,7 @@ pub fn call_function_shared(
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_bif_table(
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
@@ -33710,7 +35714,7 @@ pub fn call_function_shared_with_bif_table(
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch(
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -33741,7 +35745,7 @@ pub fn call_function_shared_with_epoch(
 /// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch_and_bif_table(
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
@@ -33785,14 +35789,14 @@ pub fn call_function_shared_with_epoch_and_bif_table(
 /// Other [`InterpError`] variants signal an interpreter or bytecode
 /// consistency fault.
 pub fn call_function_with_modules<P: SchedulingPolicy>(
-    module: &DreamModule,
+    module: &Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
-    module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    module_table: Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>,
 ) -> Result<Term, InterpError> {
     call_function_inner::<P>(
-        Arc::new(module.clone()),
+        Arc::clone(module),
         function,
         args,
         bif_table,
@@ -33804,10 +35808,11 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
 
 fn seed_call_owners<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    module: &Arc<DreamModule>,
+    module: &Arc<ActivatedExecutionModule>,
     shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
 ) {
-    process.dispatch_module = Some(ExecutionModuleOwner::direct(Arc::clone(module)));
+    process.module = Some(Arc::clone(module));
+    process.dispatch_module = Some(ExecutionModuleOwner::activated(Arc::clone(module)));
     process.bif_table = shared_bif_table.map(Arc::clone);
 }
 
@@ -33819,23 +35824,23 @@ fn seed_call_owners<P: SchedulingPolicy>(
 /// closure apply / cross-module calls resolve, mirroring the scheduler's
 /// `Dispatcher::new` prologue.
 fn call_function_inner<P: SchedulingPolicy>(
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
     shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
-    module_table: Option<Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
+    module_table: Option<Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
     code_load_epoch: Option<Arc<CodeLoadEpoch>>,
 ) -> Result<Term, InterpError> {
     let arity = args.len() as u32;
 
-    let entry_ip =
-        module
-            .resolve_function(&function, arity)
-            .ok_or_else(|| InterpError::FunctionNotFound {
-                name: function,
-                arity,
-            })?;
+    let entry_ip = module
+        .module()
+        .resolve_function(function.atom(), arity)
+        .ok_or_else(|| InterpError::FunctionNotFound {
+            name: function,
+            arity,
+        })?;
 
     let identity_domain = dreamvm_term::VmIdentityDomain::new();
     let pid = identity_domain
@@ -33865,7 +35870,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     seed_call_owners(&mut process, &module, shared_bif_table);
 
     // `preemptible = false`: single-call convenience with no scheduler.
-    dispatch_loop::<P>(&mut process, &module, bif_table, None, false)
+    dispatch_loop::<P>(&mut process, module.as_ref(), bif_table, None, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -34676,7 +36681,7 @@ fn leak_poison_enabled() -> bool {
 
 fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    module: &DreamModule,
+    module: &ActivatedExecutionModule,
     bif_table: &dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     preemptible: bool,
@@ -34851,8 +36856,15 @@ fn unwritten_x_nil() -> &'static Term {
 /// type semantics exactly as before.
 #[inline]
 fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>) -> Option<i64> {
-    let term = match op {
-        Operand::Literal(t) => t.as_term(),
+    let resident = match op {
+        Operand::Literal(value) => {
+            return match value.as_ref() {
+                dreamvm_ir::ModuleValue::Small(value) => Some(*value),
+                dreamvm_ir::ModuleValue::Atom(_)
+                | dreamvm_ir::ModuleValue::Nil
+                | dreamvm_ir::ModuleValue::Image(_) => None,
+            };
+        }
         Operand::Register(Register::X(idx)) => process.x_regs.get(*idx as usize)?,
         Operand::Register(Register::Y(idx)) => {
             let y_top = process.y_top;
@@ -34864,11 +36876,22 @@ fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>)
             }
         }
     };
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    return match dreamvm_term::execution_word_proof()
+        .classify(*resident)
+        .expect("a resident execution word remains structurally valid")
+    {
+        dreamvm_term::DecodedExecutionWord::Small(value) => Some(value),
+        _ => None,
+    };
+
     // `as_int()` routes through the dedicated `tagged::small_int` tag probe
     // (inlines to one tag compare), NOT the full `view()` -- the gc_bif
     // int-fast path probes both operands per arithmetic opcode, so skipping
     // the ReprView build / boxed re-classification is the hot win here.
-    term.as_int()
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    resident.as_int()
 }
 
 // ---------------------------------------------------------------------------
@@ -35108,14 +37131,14 @@ fn bp_resume_marker_func() -> dreamvm_term::AtomIndex {
 }
 
 fn find_function_entry_ip(
-    module: &DreamModule,
+    module: &ActivatedExecutionModule,
     function: &dreamvm_term::AtomIndex,
     arity: u32,
 ) -> Option<usize> {
     // Delegates to the O(1) per-module resolution cache (built lazily on
     // first lookup), replacing the per-call `functions.iter().find(...)`
     // linear scan this helper previously did. Same first-wins semantics.
-    module.resolve_function(function, arity)
+    module.module().resolve_function(function.atom(), arity)
 }
 
 // ---------------------------------------------------------------------------
@@ -35142,7 +37165,7 @@ fn find_function_entry_ip(
 /// (`erts_print_stack`) and `erl_db_util.c`
 /// `matchProcessDump` (`print_process_info`).
 fn build_backtrace_text(
-    cur_module: &DreamModule,
+    cur_module: &ExecutionModuleDispatchBorrow,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
 ) -> Term {
@@ -35150,20 +37173,21 @@ fn build_backtrace_text(
     let mut buf = String::new();
     let mut frames_written = 0usize;
 
-    let push_line = |m: &DreamModule, ip: usize, buf: &mut String, written: &mut usize| {
-        if *written >= cap {
-            return;
-        }
-        if let Some(func) = m.function_at_ip(ip) {
-            buf.push_str(m.name.atom().as_str());
-            buf.push(':');
-            buf.push_str(func.name.atom().as_str());
-            buf.push('/');
-            buf.push_str(&func.arity.to_string());
-            buf.push('\n');
-            *written += 1;
-        }
-    };
+    let push_line =
+        |m: &ExecutionModuleDispatchBorrow, ip: usize, buf: &mut String, written: &mut usize| {
+            if *written >= cap {
+                return;
+            }
+            if let Some(func) = m.function_at_ip(ip) {
+                buf.push_str(m.atom(m.name).atom().as_str());
+                buf.push(':');
+                buf.push_str(m.atom(func.name).atom().as_str());
+                buf.push('/');
+                buf.push_str(&func.arity.to_string());
+                buf.push('\n');
+                *written += 1;
+            }
+        };
 
     // Top frame: cur_module at cur_ip.
     push_line(cur_module, cur_ip, &mut buf, &mut frames_written);
@@ -35171,18 +37195,20 @@ fn build_backtrace_text(
     // Call stack: most-recent (top) first, so iterate in reverse. Intra-module
     // frames (`return_module: None`) inherit the last cross-module module, the
     // same walk `build_stacktrace_term` uses.
-    let mut active_module: Option<&DreamModule> = None;
+    let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
     for ret_frame in call_stack.iter().rev() {
         if frames_written >= cap {
             break;
         }
-        let m: &DreamModule = match &ret_frame.return_module {
+        let m = match &ret_frame.return_module {
             Some(owner) => {
-                active_module = Some(owner.module());
-                owner.module()
+                active_module = Some(owner.dispatch_borrow());
+                active_module
+                    .as_ref()
+                    .expect("the return owner was installed")
             }
             None => match active_module {
-                Some(module) => module,
+                Some(ref module) => module,
                 None => cur_module,
             },
         };
@@ -35337,7 +37363,7 @@ fn innermost_frame_of(exc: &Exception) -> Option<InnermostFrame<'_>> {
 }
 
 fn build_stacktrace_term(
-    cur_module: &DreamModule,
+    cur_module: &ExecutionModuleDispatchBorrow,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
     top_frame_args: Option<&Term>,
@@ -35387,7 +37413,7 @@ fn build_stacktrace_term(
     // existing extra proplist (`[]`, `[{error_info, Map}]`, or the
     // DREAM-internal `[{ip, N}]`). Modules compiled without line info
     // (`+slim`) resolve to `None`, leaving the OTP-faithful no-location slot.
-    let push_frame = |m: &DreamModule,
+    let push_frame = |m: &ExecutionModuleDispatchBorrow,
                       ip: usize,
                       line_ip: usize,
                       args_override: Option<&Term>,
@@ -35397,8 +37423,8 @@ fn build_stacktrace_term(
             return;
         }
         if let Some(func) = m.function_at_ip(ip) {
-            let mod_term = Term::atom_indexed(m.name.clone());
-            let fun_term = Term::atom_indexed(func.name.clone());
+            let mod_term = Term::atom_indexed(m.atom(m.name).clone());
+            let fun_term = Term::atom_indexed(m.atom(func.name).clone());
             // OTP `erts_build_mfa_item` (utils.c:3447) only substitutes the
             // supplied `Args` for the arity slot when it is a proper list or
             // nil; for any other term it falls back to the integer arity. This
@@ -35416,7 +37442,7 @@ fn build_stacktrace_term(
                 _ => Term::int(func.arity as i64),
             };
             let base_loc = extra_proplist.unwrap_or(Term::nil());
-            let info_term = prepend_file_line(m, line_ip, base_loc);
+            let info_term = prepend_file_line(m.module(), line_ip, base_loc);
             frames.push(Term::tuple(vec![
                 mod_term,
                 fun_term,
@@ -35502,19 +37528,21 @@ fn build_stacktrace_term(
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
     // iterate in reverse.
-    let mut active_module: Option<&DreamModule> = None;
+    let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
     for ret_frame in call_stack.iter().rev() {
-        let m: &DreamModule = match &ret_frame.return_module {
+        let m = match &ret_frame.return_module {
             Some(owner) => {
-                active_module = Some(owner.module());
-                owner.module()
+                active_module = Some(owner.dispatch_borrow());
+                active_module
+                    .as_ref()
+                    .expect("the return owner was installed")
             }
             None => {
                 // Intra-module frame: use the last cross-module module, or fall
                 // back to `cur_module` (the innermost module is the right owner
                 // for the first chain of intra-module frames).
                 match active_module {
-                    Some(module) => module,
+                    Some(ref module) => module,
                     None => cur_module,
                 }
             }
@@ -35673,7 +37701,7 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
 /// argument-count limit.
 struct ExecStateSnapshot<'a> {
     /// The running module (the function that *called* `process_info`).
-    cur_module: &'a DreamModule,
+    cur_module: ExecutionModuleDispatchBorrow,
     /// The running instruction pointer within `cur_module`.
     cur_ip: usize,
     /// The target's return-frame call stack (most-recent last).
@@ -35708,17 +37736,15 @@ struct ExecStateSnapshot<'a> {
 }
 
 fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Option<Term> {
-    let ExecStateSnapshot {
-        cur_module,
-        cur_ip,
-        call_stack,
-        pdict,
-        y_top,
-        catch_depth,
-        gc_info,
-        live_reductions,
-        sensitive,
-    } = *state;
+    let cur_module = &state.cur_module;
+    let cur_ip = state.cur_ip;
+    let call_stack = state.call_stack;
+    let pdict = state.pdict;
+    let y_top = state.y_top;
+    let catch_depth = state.catch_depth;
+    let gc_info = state.gc_info;
+    let live_reductions = state.live_reductions;
+    let sensitive = state.sensitive;
     // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
     // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
     // OTP source: `erl_bif_info.c:852` pi_args entry for `{dictionary, _}` --
@@ -35797,8 +37823,8 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             //   location at v0.4, so Loc = [] (matching build_stacktrace_term).
             let value = match cur_module.function_at_ip(cur_ip) {
                 Some(func) => {
-                    let m_term = Term::atom_indexed(cur_module.name.clone());
-                    let f_term = Term::atom_indexed(func.name.clone());
+                    let m_term = Term::atom_indexed(cur_module.atom(cur_module.name).clone());
+                    let f_term = Term::atom_indexed(cur_module.atom(func.name).clone());
                     let a_term = Term::int(func.arity as i64);
                     if key_str == "current_function" {
                         Term::tuple(vec![m_term, f_term, a_term])
@@ -36004,7 +38030,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
 /// `is_CP` loop walks. OTP compares each on-stack CP against the old module's
 /// code area (`mod_start` / `mod_size`); DREAM has no flat code area, so the
 /// generation-identity test is `Arc::ptr_eq` against the OLD-generation
-/// `Arc<DreamModule>` the code server holds in `entry.old`. A frame that names
+/// activated generation the code server holds in `entry.old`. A frame that names
 /// the same module but is a clone of the CURRENT generation's Arc is NOT a
 /// match -- exactly OTP's "into the OLD instance" semantics (a process merely
 /// running the current version, or linked/registered, does not count).
@@ -36395,7 +38421,7 @@ fn serve_introspect_key_list(
 /// resumes cleanly when its trap completes or its message arrives.
 pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
     interp: &ProcessImpl<P>,
-    task_module: &Arc<DreamModule>,
+    task_module: &Arc<ActivatedExecutionModule>,
     items: &dreamvm_resources::cross_sched::IntrospectItems,
     gc_info: Option<&dreamvm_process::GcInfoSnapshot>,
     live_reductions: Option<u64>,
@@ -36406,9 +38432,19 @@ pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
     // cross-module dispatch module (the module the process was actually
     // executing in when it parked), then its home module, then the task's
     // entry module. NEVER `.take()` -- that corrupts the saved resume state.
-    let cur_module: &DreamModule = interp
-        .current_dispatch_module()
-        .unwrap_or(task_module.as_ref());
+    let cur_module = interp
+        .dispatch_module
+        .as_ref()
+        .map(ExecutionModuleOwner::dispatch_borrow)
+        .or_else(|| {
+            interp
+                .module
+                .as_ref()
+                .map(|module| ExecutionModuleOwner::activated(Arc::clone(module)).dispatch_borrow())
+        })
+        .unwrap_or_else(|| {
+            ExecutionModuleOwner::activated(Arc::clone(task_module)).dispatch_borrow()
+        });
     let state = ExecStateSnapshot {
         cur_module,
         cur_ip: interp.ip,
@@ -36586,7 +38622,7 @@ fn stage_exception_from<P: SchedulingPolicy>(
 /// - X[3] = class atom (`error`, `exit`, or `throw`)
 fn raise_exception<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    module: &DreamModule,
+    module: &ExecutionModuleDispatchBorrow,
     current_owner: &ExecutionModuleOwner,
     exc: dreamvm_error::Exception,
 ) -> Result<(usize, Option<ExecutionModuleOwner>), InterpError> {
@@ -36993,7 +39029,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ets::{TableOptions, TableType};
-    use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
+    use dreamvm_ir::{DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, ReprOwned, ReprView, Term};
 
@@ -38516,7 +40552,7 @@ mod tests {
 
     fn attach_test_native_resources(
         code_server: &mut dreamvm_code_server::CodeServer,
-        module: &DreamModule,
+        module: &ActivatedExecutionModule,
     ) -> Arc<dreamvm_resources::NativeResourceSet> {
         let dreamvm_code_server::ModuleNifLoadResult::Started(attempt) =
             code_server.begin_module_nif_load(module)
@@ -38587,12 +40623,12 @@ mod tests {
         process_bif_table: &ProcessBifTable,
         idx: usize,
         module: &str,
-        executing: &DreamModule,
+        executing: &ActivatedExecutionModule,
         process: &mut Process,
         ctx: &mut ProcessBifCtx<'_>,
         args: &[Term],
     ) -> NativeOutcome {
-        assert_eq!(executing.name.atom().as_str(), module);
+        assert_eq!(executing.module().module_name().as_str(), module);
         let route = exact_loaded_resource_call_route(process_bif_table, idx, executing, ctx);
         with_loaded_resource_call_route(route, || {
             dispatch_process_bif_with_args(idx, process, ctx, args)
@@ -38738,6 +40774,7 @@ mod tests {
     /// The committed fixture is generated against the mise-pinned OTP with
     /// `mise exec -- erlc +deterministic -o crates/dreamvm-interp/tests/fixtures
     /// crates/dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.erl`.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn local_nif_start_dispatches_rustler_env_pole_from_real_beam() {
         use std::sync::Arc;
@@ -38822,12 +40859,9 @@ mod tests {
             .iter()
             .find(|function: &&FunctionIr| function.name == local_consume && function.arity == 1)
             .expect("local_consume/1 export");
-        let mut code_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            code_server.load_module(Arc::clone(&module), module_info.clone()),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let code_server = Arc::new(Mutex::new(code_server));
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_module = activation.publish(Arc::clone(&module), module_info.clone(), None);
+        let code_server = Arc::clone(&activation.server);
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let pre_activation_caller = process_table.spawn(SpawnOpts::default());
@@ -38891,7 +40925,7 @@ mod tests {
 
         let expected_resources = {
             let mut server = code_server.lock().unwrap();
-            attach_test_native_resources(&mut server, &module)
+            attach_test_native_resources(&mut server, &activated_module)
         };
         let caller = process_table.spawn(SpawnOpts::default());
         let caller = process_table
@@ -39027,14 +41061,8 @@ mod tests {
         let replacement = Arc::new((*module).clone());
         let mut replacement_info = module_info;
         replacement_info.md5[0] ^= 0xff;
-        assert_eq!(
-            code_server
-                .lock()
-                .unwrap()
-                .load_module(replacement, replacement_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
         drop(ctx);
+        let _replacement = activation.publish(replacement, replacement_info, None);
 
         let old_caller = process_table.spawn(SpawnOpts::default());
         let old_caller = process_table
@@ -39072,6 +41100,7 @@ mod tests {
     /// and installs the target module's current resource generation. This is
     /// intentionally not composed from the route and dispatch helpers in the
     /// test: it pins the production instruction-to-body path end to end.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn shared_mfa_funnel_installs_cross_module_rustler_resources() {
         use dreamvm_ir::{ExtFunc, FunctionIr};
@@ -39084,13 +41113,13 @@ mod tests {
 
         let (target, target_info) =
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [11; 16]);
-        let mut code_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            code_server.load_module(Arc::clone(&target), target_info),
-            dreamvm_code_server::LoadResult::Loaded,
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_target = activation.publish(Arc::clone(&target), target_info, None);
+        let expected_resources = attach_test_native_resources(
+            &mut activation.server.lock().expect("test code server lock"),
+            &activated_target,
         );
-        let expected_resources = attach_test_native_resources(&mut code_server, &target);
-        let code_server = Arc::new(Mutex::new(code_server));
+        let code_server = Arc::clone(&activation.server);
 
         let driver_name = atom_table
             .intern("loaded_resource_shared_mfa_driver")
@@ -39302,6 +41331,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn exact_module_activation_rejects_veto_foreign_vm_and_unready_replacement() {
         use dreamvm_code_server::ModuleNifLoadResult;
@@ -39338,12 +41368,9 @@ mod tests {
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [32; 16]);
         let (foreign_target, foreign_info) =
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [41; 16]);
-        let mut server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            server.load_module(Arc::clone(&target), target_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let server = Arc::new(Mutex::new(server));
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_target = activation.publish(Arc::clone(&target), target_info, None);
+        let server = Arc::clone(&activation.server);
 
         let driver_name = atom_table
             .intern("rustler_activation_driver")
@@ -39369,8 +41396,13 @@ mod tests {
         )])));
 
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
-                .is_none()
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_target,
+                &ctx,
+            )
+            .is_none()
         );
         let mut same_module_dispatcher =
             Dispatcher::<LatencyPolicy>::new(&mut process, &target, &bif_table, Some(&mut ctx));
@@ -39477,7 +41509,9 @@ mod tests {
 
         let veto = {
             let mut server = server.lock().unwrap();
-            let ModuleNifLoadResult::Started(veto) = server.begin_module_nif_load(&target) else {
+            let ModuleNifLoadResult::Started(veto) =
+                server.begin_module_nif_load(&activated_target)
+            else {
                 panic!("first activation attempt must start");
             };
             veto
@@ -39488,17 +41522,27 @@ mod tests {
             .finalize_module_nif_load(veto, None)
             .expect("a callback veto must roll back cleanly");
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
-                .is_none()
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_target,
+                &ctx,
+            )
+            .is_none()
         );
 
         let target_resources = {
             let mut server = server.lock().unwrap();
-            attach_test_native_resources(&mut server, &target)
+            attach_test_native_resources(&mut server, &activated_target)
         };
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
-                .is_some()
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_target,
+                &ctx,
+            )
+            .is_some()
         );
         let normal_fun = resource_route_external_fun(
             &atom_table,
@@ -39541,16 +41585,19 @@ mod tests {
         }
         drop(dispatcher);
 
-        let mut foreign_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            foreign_server.load_module(Arc::clone(&foreign_target), foreign_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let foreign_server = Arc::new(Mutex::new(foreign_server));
+        let mut foreign_activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_foreign =
+            foreign_activation.publish(Arc::clone(&foreign_target), foreign_info, None);
+        let foreign_server = Arc::clone(&foreign_activation.server);
         ctx.code_server = Some(Arc::clone(&foreign_server));
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
-                .is_none(),
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_target,
+                &ctx,
+            )
+            .is_none(),
             "another VM's committed same-name generation is not authority for this Arc"
         );
 
@@ -39580,13 +41627,13 @@ mod tests {
 
         let foreign_resources = {
             let mut server = foreign_server.lock().unwrap();
-            attach_test_native_resources(&mut server, &foreign_target)
+            attach_test_native_resources(&mut server, &activated_foreign)
         };
         assert!(
             exact_loaded_resource_call_route(
                 &process_bif_table,
                 process_idx,
-                &foreign_target,
+                &activated_foreign,
                 &ctx,
             )
             .is_some()
@@ -39615,27 +41662,32 @@ mod tests {
         assert_eq!(take_loaded_resource_route_invocations(), 1);
 
         ctx.code_server = Some(Arc::clone(&server));
-        assert_eq!(
-            server
-                .lock()
-                .unwrap()
-                .load_module(Arc::clone(&replacement), replacement_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
+        let activated_replacement =
+            activation.publish(Arc::clone(&replacement), replacement_info, None);
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &target, &ctx)
-                .is_some(),
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_target,
+                &ctx,
+            )
+            .is_some(),
             "the retained old generation keeps its committed authority"
         );
         assert!(
-            exact_loaded_resource_call_route(&process_bif_table, process_idx, &replacement, &ctx)
-                .is_none(),
+            exact_loaded_resource_call_route(
+                &process_bif_table,
+                process_idx,
+                &activated_replacement,
+                &ctx,
+            )
+            .is_none(),
             "the replacement cannot borrow the old generation's activation"
         );
         let retained_resources = server
             .lock()
             .unwrap()
-            .module_nif_resources(&target)
+            .module_nif_resources(&activated_target)
             .expect("retained-old resources");
         assert!(Arc::ptr_eq(&retained_resources, &target_resources));
 
@@ -39669,7 +41721,7 @@ mod tests {
         complete_old_callable_purge_for_test(&mut server.lock().unwrap(), target.name.atom());
         let replacement_resources = {
             let mut server = server.lock().unwrap();
-            attach_test_native_resources(&mut server, &replacement)
+            attach_test_native_resources(&mut server, &activated_replacement)
         };
         let mut old_caller =
             Dispatcher::<LatencyPolicy>::new(&mut process, &target, &bif_table, Some(&mut ctx));
@@ -39742,6 +41794,7 @@ mod tests {
     /// Local interception keeps exact-generation authority, while every
     /// fully-qualified MFA and named external fun resolves current code even
     /// when old same-module code or a retained-old native frame initiated it.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn loaded_resource_routes_local_exact_and_external_current_generations() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -39802,18 +41855,18 @@ mod tests {
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [2; 16]);
         let (cross, cross_info) =
             resource_route_module(&atom_table, DREAM_RUSTLER_CROSS_RESOURCE_MODULE, [3; 16]);
-        let mut code_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            code_server.load_module(Arc::clone(&current), current_info),
-            dreamvm_code_server::LoadResult::Loaded,
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_current = activation.publish(Arc::clone(&current), current_info, None);
+        let current_resources = attach_test_native_resources(
+            &mut activation.server.lock().expect("test code server lock"),
+            &activated_current,
         );
-        let current_resources = attach_test_native_resources(&mut code_server, &current);
-        assert_eq!(
-            code_server.load_module(Arc::clone(&cross), cross_info),
-            dreamvm_code_server::LoadResult::Loaded,
+        let activated_cross = activation.publish(Arc::clone(&cross), cross_info, None);
+        let cross_resources = attach_test_native_resources(
+            &mut activation.server.lock().expect("test code server lock"),
+            &activated_cross,
         );
-        let cross_resources = attach_test_native_resources(&mut code_server, &cross);
-        let code_server = Arc::new(Mutex::new(code_server));
+        let code_server = Arc::clone(&activation.server);
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
@@ -39840,13 +41893,8 @@ mod tests {
         // current code but before the native body enters. The owned route is
         // both admission and resource authority, so it must retain generation
         // A rather than re-resolving unactivated generation B.
-        assert_eq!(
-            code_server
-                .lock()
-                .unwrap()
-                .load_module(Arc::clone(&replacement), replacement_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
+        let activated_replacement =
+            activation.publish(Arc::clone(&replacement), replacement_info, None);
         let current_outcome = with_loaded_resource_call_route(Some(current_route), || {
             dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
         });
@@ -39870,8 +41918,12 @@ mod tests {
         // local NIF interception keeps exact old authority, but a fresh
         // fully-qualified resolution sees the unactivated current code.
         take_loaded_resource_route_observation();
-        let old_route =
-            exact_loaded_resource_call_route(&process_bif_table, primary_idx, &current, &ctx);
+        let old_route = exact_loaded_resource_call_route(
+            &process_bif_table,
+            primary_idx,
+            &activated_current,
+            &ctx,
+        );
         assert!(matches!(
             with_loaded_resource_call_route(old_route, || {
                 dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
@@ -40003,7 +42055,7 @@ mod tests {
         complete_old_callable_purge_for_test(&mut code_server.lock().unwrap(), current.name.atom());
         let replacement_resources = {
             let mut server = code_server.lock().unwrap();
-            attach_test_native_resources(&mut server, &replacement)
+            attach_test_native_resources(&mut server, &activated_replacement)
         };
         take_loaded_resource_route_observation();
         let current_from_old_caller = current_loaded_resource_call_route(
@@ -40062,6 +42114,7 @@ mod tests {
     /// allocation may be encoded again by a later generation in the same VM,
     /// but exact decoding remains generation-scoped and another VM is never a
     /// valid encoding destination.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn rustler_resource_arc_generation_vm_lifecycle_uses_exact_process_bif_authority() {
         use dreamvm_code_server::{DeleteResult, ModuleNifLoadResult};
@@ -40140,17 +42193,24 @@ mod tests {
         let (fresh, fresh_info) =
             resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [13; 16]);
 
-        let mut first_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            first_server.load_module(Arc::clone(&first), first_info),
-            dreamvm_code_server::LoadResult::Loaded,
+        let mut first_activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let activated_first = first_activation.publish(Arc::clone(&first), first_info, None);
+        let first_resources = attach_test_native_resources(
+            &mut first_activation
+                .server
+                .lock()
+                .expect("test code server lock"),
+            &activated_first,
         );
-        let first_resources = attach_test_native_resources(&mut first_server, &first);
         let first_lease = first_resources
             .lease_for::<RustlerRouteResource>()
             .expect("first generation resource lease");
         assert!(matches!(
-            first_server.begin_module_nif_load(&first),
+            first_activation
+                .server
+                .lock()
+                .expect("test code server lock")
+                .begin_module_nif_load(&activated_first),
             ModuleNifLoadResult::Reload
         ));
 
@@ -40159,15 +42219,18 @@ mod tests {
         let second_atom_table = Arc::new(make_atom_table());
         let (second, second_info) =
             resource_route_module(&second_atom_table, __DREAM_RUSTLER_MODULE, [21; 16]);
-        let mut second_server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            second_server.load_module(Arc::clone(&second), second_info),
-            dreamvm_code_server::LoadResult::Loaded,
+        let mut second_activation = TestCodeActivation::new(Arc::clone(&second_atom_table));
+        let activated_second = second_activation.publish(Arc::clone(&second), second_info, None);
+        attach_test_native_resources(
+            &mut second_activation
+                .server
+                .lock()
+                .expect("test code server lock"),
+            &activated_second,
         );
-        attach_test_native_resources(&mut second_server, &second);
 
-        let first_server = Arc::new(Mutex::new(first_server));
-        let second_server = Arc::new(Mutex::new(second_server));
+        let first_server = Arc::clone(&first_activation.server);
+        let second_server = Arc::clone(&second_activation.server);
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
@@ -40181,14 +42244,20 @@ mod tests {
         ctx.code_server = Some(Arc::clone(&first_server));
 
         let old_term = returned_term(
-            dispatch_resource!(new_idx, &first, &mut process, &mut ctx, &[Term::int(41)]),
+            dispatch_resource!(
+                new_idx,
+                &activated_first,
+                &mut process,
+                &mut ctx,
+                &[Term::int(41)]
+            ),
             "first-generation allocation",
         );
 
         let first_read = returned_term(
             dispatch_resource!(
                 read_idx,
-                &first,
+                &activated_first,
                 &mut process,
                 &mut ctx,
                 std::slice::from_ref(&old_term)
@@ -40201,29 +42270,27 @@ mod tests {
         // 0.37 has no upgrade callback, so both generations cannot own live
         // CREATE-only resource types at once: the replacement remains an
         // unbound BEAM generation until the old generation is purged.
-        assert_eq!(
+        let activated_replacement =
+            first_activation.publish(Arc::clone(&replacement), replacement_info, None);
+        assert!(matches!(
             first_server
                 .lock()
                 .unwrap()
-                .load_module(Arc::clone(&replacement), replacement_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
-        assert!(matches!(
-            first_server.lock().unwrap().begin_module_nif_load(&first),
+                .begin_module_nif_load(&activated_first),
             ModuleNifLoadResult::OldCode
         ));
         assert!(matches!(
             first_server
                 .lock()
                 .unwrap()
-                .begin_module_nif_load(&replacement),
+                .begin_module_nif_load(&activated_replacement),
             ModuleNifLoadResult::Upgrade
         ));
 
         let retained_old_read = returned_term(
             dispatch_resource!(
                 read_idx,
-                &first,
+                &activated_first,
                 &mut process,
                 &mut ctx,
                 std::slice::from_ref(&old_term)
@@ -40264,7 +42331,7 @@ mod tests {
             first_server
                 .lock()
                 .unwrap()
-                .module_nif_resources(&first)
+                .module_nif_resources(&activated_first)
                 .is_none()
         );
         assert_eq!(
@@ -40279,16 +42346,10 @@ mod tests {
             replacement.name.atom(),
         );
 
-        assert_eq!(
-            first_server
-                .lock()
-                .unwrap()
-                .load_module(Arc::clone(&fresh), fresh_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
+        let activated_fresh = first_activation.publish(Arc::clone(&fresh), fresh_info, None);
         let fresh_resources = {
             let mut server = first_server.lock().unwrap();
-            attach_test_native_resources(&mut server, &fresh)
+            attach_test_native_resources(&mut server, &activated_fresh)
         };
         let fresh_lease = fresh_resources
             .lease_for::<RustlerRouteResource>()
@@ -40299,7 +42360,7 @@ mod tests {
         let reencoded = returned_term(
             dispatch_resource!(
                 retained_idx,
-                &fresh,
+                &activated_fresh,
                 &mut process,
                 &mut ctx,
                 &[Term::int(0)]
@@ -40314,7 +42375,7 @@ mod tests {
         assert_exception_atom(
             dispatch_resource!(
                 read_idx,
-                &fresh,
+                &activated_fresh,
                 &mut process,
                 &mut ctx,
                 std::slice::from_ref(&reencoded)
@@ -40342,7 +42403,7 @@ mod tests {
         let second_term = returned_term(
             dispatch_resource!(
                 new_idx,
-                &second,
+                &activated_second,
                 &mut second_process,
                 &mut second_ctx,
                 &[Term::int(84)]
@@ -40352,7 +42413,7 @@ mod tests {
         let second_read = returned_term(
             dispatch_resource!(
                 read_idx,
-                &second,
+                &activated_second,
                 &mut second_process,
                 &mut second_ctx,
                 std::slice::from_ref(&second_term)
@@ -40364,7 +42425,7 @@ mod tests {
         assert_exception_atom(
             dispatch_resource!(
                 read_idx,
-                &second,
+                &activated_second,
                 &mut second_process,
                 &mut second_ctx,
                 std::slice::from_ref(&old_term)
@@ -40375,7 +42436,7 @@ mod tests {
         assert_exception_atom(
             dispatch_resource!(
                 retained_idx,
-                &second,
+                &activated_second,
                 &mut second_process,
                 &mut second_ctx,
                 &[Term::int(0)]
@@ -40388,13 +42449,19 @@ mod tests {
         // Delete moves the exact resource-bearing generation to old, where a
         // live old frame must continue to decode and re-encode its values.
         let fresh_term = returned_term(
-            dispatch_resource!(new_idx, &fresh, &mut process, &mut ctx, &[Term::int(42)]),
+            dispatch_resource!(
+                new_idx,
+                &activated_fresh,
+                &mut process,
+                &mut ctx,
+                &[Term::int(42)]
+            ),
             "fresh-generation allocation",
         );
         let fresh_read = returned_term(
             dispatch_resource!(
                 read_idx,
-                &fresh,
+                &activated_fresh,
                 &mut process,
                 &mut ctx,
                 std::slice::from_ref(&fresh_term)
@@ -40412,7 +42479,7 @@ mod tests {
         let deleted_old_read = returned_term(
             dispatch_resource!(
                 read_idx,
-                &fresh,
+                &activated_fresh,
                 &mut process,
                 &mut ctx,
                 std::slice::from_ref(&fresh_term)
@@ -40424,7 +42491,7 @@ mod tests {
         let deleted_old_reencoded = returned_term(
             dispatch_resource!(
                 retained_idx,
-                &fresh,
+                &activated_fresh,
                 &mut process,
                 &mut ctx,
                 &[Term::int(2)]
@@ -40443,7 +42510,7 @@ mod tests {
             first_server
                 .lock()
                 .unwrap()
-                .module_nif_resource_count(&fresh),
+                .module_nif_resource_count(&activated_fresh),
             None,
             "purged code must not recover decoder authority",
         );
@@ -42289,35 +44356,77 @@ mod tests {
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
-    /// AtomLowerer impl backed by an AtomTable.
-    struct TableLowerer<'a>(&'a AtomTable);
-
-    impl<'a> AtomLowerer for TableLowerer<'a> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0
-                .intern(atom.as_str())
-                .expect("atom table cap exceeded")
-        }
-    }
-
     /// Build the standard pipeline: bytes -> ModuleRepr -> DreamModule.
-    fn load_module(bytes: &[u8], atom_table: &AtomTable, bif_table: &BifTable) -> DreamModule {
+    fn load_module(bytes: &[u8], _atom_table: &AtomTable, bif_table: &BifTable) -> DreamModule {
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-        let lowerer = TableLowerer(atom_table);
-        lower(&module_repr, &lowerer, bif_table).expect("lower must succeed")
+        lower(&module_repr, bif_table).expect("lower must succeed")
     }
 
     fn load_module_with_info(
         fixture: &str,
-        atom_table: &AtomTable,
+        _atom_table: &AtomTable,
         bif_table: &BifTable,
     ) -> (Arc<DreamModule>, dreamvm_loader::LoadedModuleInfo) {
         let module_repr =
             parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).expect("fixture parses");
         let info = module_repr.loaded_info();
-        let module =
-            lower(&module_repr, &TableLowerer(atom_table), bif_table).expect("fixture lowers");
+        let module = lower(&module_repr, bif_table).expect("fixture lowers");
         (Arc::new(module), info)
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    struct TestCodeActivation {
+        server: Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+        lease: dreamvm_term::SchedulerTermLease,
+        _term_owner: dreamvm_term::TermDomainOwner,
+        _runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    impl TestCodeActivation {
+        fn new(atoms: Arc<AtomTable>) -> Self {
+            let vm = dreamvm_term::VmIdentityDomain::new();
+            let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+            let (term_owner, lease) = runtime_owner
+                .claim_term_domain_owner()
+                .expect("one test VM claims one term domain");
+            Self {
+                server: Arc::new(std::sync::Mutex::new(dreamvm_code_server::CodeServer::new(
+                    vm, atoms,
+                ))),
+                lease,
+                _term_owner: term_owner,
+                _runtime_owner: runtime_owner,
+            }
+        }
+
+        fn publish(
+            &mut self,
+            module: Arc<DreamModule>,
+            info: dreamvm_loader::LoadedModuleInfo,
+            source: Option<dreamvm_code_server::LoadedFilename>,
+        ) -> Arc<ActivatedExecutionModule> {
+            let name = info.name.clone();
+            let mut server = self.server.lock().expect("test code server lock");
+            let mut claim = server
+                .reserve_module_activation(module, info, source)
+                .expect("test module activation reserves");
+            claim
+                .prepare_activation(&self.lease)
+                .expect("test module activates in its exact VM");
+            let prepared = claim
+                .into_prepared()
+                .expect("activated test module is allocation-complete");
+            let token = server
+                .stage_activated(prepared)
+                .expect("activated test module stages");
+            server
+                .commit_staged_module(token)
+                .expect("activated test module commits");
+            server
+                .acquire_current_for_dispatch(&name)
+                .expect("committed test module is current")
+        }
     }
 
     /// Make a test Pid.
@@ -42439,6 +44548,54 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn peek_int_operand_reads_inline_and_resident_smalls_without_masking_bounds() {
+        let mut process = make_process();
+        process.x_regs[0] = Term::int(23);
+        process.x_regs[1] = Term::nil();
+        process.y_stack.push(Term::int(-41));
+        process.y_top = 1;
+
+        assert_eq!(
+            peek_int_operand(
+                &Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(-17))),
+                &process,
+            ),
+            Some(-17),
+        );
+        assert_eq!(
+            peek_int_operand(
+                &Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil)),
+                &process,
+            ),
+            None,
+        );
+        assert_eq!(
+            peek_int_operand(&Operand::Register(Register::X(0)), &process),
+            Some(23),
+        );
+        assert_eq!(
+            peek_int_operand(&Operand::Register(Register::X(1)), &process),
+            None,
+        );
+        assert_eq!(
+            peek_int_operand(
+                &Operand::Register(Register::X(X_REG_COUNT as u16)),
+                &process,
+            ),
+            None,
+        );
+        assert_eq!(
+            peek_int_operand(&Operand::Register(Register::Y(0)), &process),
+            Some(-41),
+        );
+        assert_eq!(
+            peek_int_operand(&Operand::Register(Register::Y(1)), &process),
+            None,
+        );
     }
 
     /// `hibernate/3` never returns to the higher-order BIF whose callback
@@ -42640,14 +44797,15 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn callable_generation_wait_fixture(
-        atom_table: &AtomTable,
+        atom_table: &Arc<AtomTable>,
         bif_table: &BifTable,
     ) -> (
         Arc<DreamModule>,
         Arc<DreamModule>,
         Term,
-        Arc<Mutex<dreamvm_code_server::CodeServer>>,
+        TestCodeActivation,
         dreamvm_code_server::CallablePurgeToken,
     ) {
         let (old, old_info) =
@@ -42657,20 +44815,19 @@ mod tests {
         let make_local = atom_table.intern("make_local").expect("fixture atom");
         let closure = call_function(&old, make_local, &[], bif_table)
             .expect("the old fixture creates its local fun");
-        let mut server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            server.load_module(Arc::clone(&old), old_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        assert_eq!(
-            server.load_module(Arc::clone(&current), current_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
-        let token = match server.prepare_old_callable_purge(old.name.atom()) {
+        let mut activation = TestCodeActivation::new(Arc::clone(atom_table));
+        activation.publish(Arc::clone(&old), old_info, None);
+        activation.publish(Arc::clone(&current), current_info, None);
+        let token = match activation
+            .server
+            .lock()
+            .expect("test code server lock")
+            .prepare_old_callable_purge(old.name.atom())
+        {
             dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
             other => panic!("the old callable generation must prepare: {other:?}"),
         };
-        (old, current, closure, Arc::new(Mutex::new(server)), token)
+        (old, current, closure, activation, token)
     }
 
     fn poll_callable_wait(
@@ -42680,6 +44837,7 @@ mod tests {
         std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(waker))
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn initial_higher_order_admission_wait_aborts_and_reenters_exact_old_generation() {
         use dreamvm_bif_erlang::ProcessBifTable;
@@ -42688,8 +44846,9 @@ mod tests {
 
         let atom_table = Arc::new(make_atom_table());
         let bif_table = BifTable::new();
-        let (old, current, closure, server, token) =
+        let (old, current, closure, activation, token) =
             callable_generation_wait_fixture(&atom_table, &bif_table);
+        let server = Arc::clone(&activation.server);
         let caller = Arc::new(minimal_module(vec![Instruction::Return]));
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -42786,6 +44945,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn tail_higher_order_admission_wait_moves_the_exact_caller_until_retry() {
         use dreamvm_bif_erlang::ProcessBifTable;
@@ -42794,8 +44954,9 @@ mod tests {
 
         let atom_table = Arc::new(make_atom_table());
         let bif_table = BifTable::new();
-        let (old, current, closure, server, token) =
+        let (old, current, closure, activation, token) =
             callable_generation_wait_fixture(&atom_table, &bif_table);
+        let server = Arc::clone(&activation.server);
         let caller = Arc::new(minimal_module(vec![Instruction::Return]));
         let process_bif_table = ProcessBifTable::new();
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -42879,6 +45040,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn later_ssl_callback_admission_wait_completes_without_owner_or_root_residue() {
         use dreamvm_bif_erlang::ProcessBifTable;
@@ -42887,8 +45049,9 @@ mod tests {
 
         let atom_table = Arc::new(make_atom_table());
         let bif_table = BifTable::new();
-        let (old, current, zero_arity_closure, server, token) =
+        let (old, current, zero_arity_closure, activation, token) =
             callable_generation_wait_fixture(&atom_table, &bif_table);
+        let server = Arc::clone(&activation.server);
         let closure = match zero_arity_closure.view() {
             ReprView::Fun(fun) => {
                 let mut fun = fun.clone();
@@ -53132,21 +55295,19 @@ mod tests {
     // K3: per-BIF reduction cost charging
     // -----------------------------------------------------------------------
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn process_code_scan_charges_otp_fixed_and_stack_work() {
-        let atoms = make_atom_table();
+        let atoms = Arc::new(make_atom_table());
         let (old, old_info) = resource_route_module(&atoms, "scan_generation", [1; 16]);
         let (current, current_info) = resource_route_module(&atoms, "scan_generation", [2; 16]);
-        let mut server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            server.load_module(Arc::clone(&old), old_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        assert_eq!(
-            server.load_module(Arc::clone(&current), current_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
-        let old_scan = server
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        activation.publish(Arc::clone(&old), old_info, None);
+        activation.publish(Arc::clone(&current), current_info, None);
+        let old_scan = activation
+            .server
+            .lock()
+            .expect("test code server lock")
             .old_code_scan_identity(&old.name.atom().clone())
             .expect("the first generation is retained for CPC");
         let mut process = make_process();
@@ -53189,9 +55350,10 @@ mod tests {
         assert!(dispatch_match.has_live_frame);
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn process_code_scan_uses_callable_generation_identity_for_shared_module_arcs() {
-        let atoms = make_atom_table();
+        let atoms = Arc::new(make_atom_table());
         let (shared, first_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
         let closure = FunClosure {
             module: shared.name.clone(),
@@ -53206,25 +55368,32 @@ mod tests {
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         };
-        let mut server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            server.load_module(Arc::clone(&shared), first_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let old_lease = match server.admit_local_fun(&closure) {
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        activation.publish(Arc::clone(&shared), first_info, None);
+        let old_lease = match activation
+            .server
+            .lock()
+            .expect("test code server lock")
+            .admit_local_fun(&closure)
+        {
             dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
             other => panic!("first generation must admit: {other:?}"),
         };
         let (_, second_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
-        assert_eq!(
-            server.load_module(Arc::clone(&shared), second_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
-        let current_lease = match server.admit_local_fun(&closure) {
+        activation.publish(Arc::clone(&shared), second_info, None);
+        let current_lease = match activation
+            .server
+            .lock()
+            .expect("test code server lock")
+            .admit_local_fun(&closure)
+        {
             dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
             other => panic!("identical reload must resolve current first: {other:?}"),
         };
-        let old_scan = server
+        let old_scan = activation
+            .server
+            .lock()
+            .expect("test code server lock")
             .old_code_scan_identity(shared.name.atom())
             .expect("the first generation remains the exact CPC target");
 
@@ -53246,13 +55415,15 @@ mod tests {
         assert!(scan_process_code(&process, false, &old_scan).has_live_frame);
         process.call_stack.clear();
 
-        let mut foreign = dreamvm_code_server::CodeServer::new();
+        let mut foreign_activation = TestCodeActivation::new(Arc::clone(&atoms));
         let (_, foreign_info) = resource_route_module(&atoms, "scan_shared_arc", [7; 16]);
-        assert_eq!(
-            foreign.load_module(Arc::clone(&shared), foreign_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let foreign_lease = match foreign.admit_local_fun(&closure) {
+        foreign_activation.publish(Arc::clone(&shared), foreign_info, None);
+        let foreign_lease = match foreign_activation
+            .server
+            .lock()
+            .expect("test code server lock")
+            .admit_local_fun(&closure)
+        {
             dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
             other => panic!("foreign server admits its own generation: {other:?}"),
         };
@@ -55117,6 +57288,7 @@ mod tests {
         domain.mint_pid(99, 0).expect("test owner pid")
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn direct_purge_module_protocol_retains_the_exact_process_token() {
         let atom_table = Arc::new(make_atom_table());
@@ -55125,16 +57297,10 @@ mod tests {
         let caller = test_owner_pid(process_table.identity_domain());
         let (old, old_info) = resource_route_module(&atom_table, "direct_purge", [1; 16]);
         let (current, current_info) = resource_route_module(&atom_table, "direct_purge", [2; 16]);
-        let mut server = dreamvm_code_server::CodeServer::new();
-        assert_eq!(
-            server.load_module(old, old_info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        assert_eq!(
-            server.load_module(current, current_info),
-            dreamvm_code_server::LoadResult::Upgraded,
-        );
-        let server = Arc::new(Mutex::new(server));
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        activation.publish(old, old_info, None);
+        activation.publish(current, current_info, None);
+        let server = Arc::clone(&activation.server);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&server));
         let mut token = None;
@@ -55446,13 +57612,19 @@ mod tests {
     //
     // OTP rule: `is_loaded(M) == false -> not_loaded`
     // (code.erl:2094).
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn code_module_status_not_loaded_for_unknown_module() {
-        let cs = dreamvm_code_server::CodeServer::new();
+        let atoms = Arc::new(make_atom_table());
+        let activation = TestCodeActivation::new(atoms);
         let cp = dreamvm_code_server::CodePath::new();
         let name = erly_symbols::Atom::from_utf8(b"does_not_exist").unwrap();
         assert_eq!(
-            code_module_status(&name, &cs, &cp),
+            code_module_status(
+                &name,
+                &activation.server.lock().expect("test code server lock"),
+                &cp,
+            ),
             "not_loaded",
             "module not in registry must report not_loaded"
         );
@@ -55488,17 +57660,23 @@ mod tests {
     //
     // OTP rule: `{file, preloaded} -> loaded`
     // (code.erl:2096). No source_path recorded = treated as preloaded.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn code_module_status_loaded_for_preloaded_module() {
-        let mut cs = dreamvm_code_server::CodeServer::new();
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
         let cp = dreamvm_code_server::CodePath::new();
         let md5 = [1u8; 16];
         let (dm, repr) = make_code_module("myapp", md5);
-        cs.load_module(dm, repr);
+        activation.publish(dm, repr, None);
         // No source_path set -- module was "preloaded" or via load_binary with no path.
         let name = erly_symbols::Atom::from_utf8(b"myapp").unwrap();
         assert_eq!(
-            code_module_status(&name, &cs, &cp),
+            code_module_status(
+                &name,
+                &activation.server.lock().expect("test code server lock"),
+                &cp,
+            ),
             "loaded",
             "loaded module with no source_path must report loaded (preloaded semantics)"
         );
@@ -55509,19 +57687,22 @@ mod tests {
     // OTP rule: `which(M, PathFiles) == non_existing -> removed`
     // (code.erl:2107-2108). Module has a recorded path but the .beam file
     // no longer appears on the current code path.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn code_module_status_removed_when_beam_not_on_path() {
-        let mut cs = dreamvm_code_server::CodeServer::new();
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
         let cp = dreamvm_code_server::CodePath::new(); // empty path -- no .beam anywhere
         let md5 = [2u8; 16];
         let (dm, repr) = make_code_module("orphan", md5);
-        cs.load_module(dm, repr);
+        activation.publish(dm, repr, None);
         // Record a non-existent source_path so the status check enters the
         // "has a path" branch (rule 4 in code.erl).
         let name = erly_symbols::Atom::from_utf8(b"orphan").unwrap();
-        cs.set_source_path(&name, std::path::PathBuf::from("/no/such/dir/orphan.beam"));
+        let mut server = activation.server.lock().expect("test code server lock");
+        server.set_source_path(&name, std::path::PathBuf::from("/no/such/dir/orphan.beam"));
         assert_eq!(
-            code_module_status(&name, &cs, &cp),
+            code_module_status(&name, &server, &cp),
             "removed",
             "loaded module whose .beam is not on the current code path must report removed"
         );
@@ -55539,6 +57720,7 @@ mod tests {
     // is computed by `parse_beam` and compared against what the registry holds.
     // Loading the same bytes into the registry gives `loaded`; using a different
     // MD5 (all-zeros) gives `modified`.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn code_module_status_loaded_and_modified_against_real_fixture() {
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
@@ -55550,18 +57732,20 @@ mod tests {
         let beam_path = dreamvm_test_fixtures::fixture_path("factorial");
         let fixture_dir = beam_path.parent().expect("fixture dir");
 
-        let mut cs = dreamvm_code_server::CodeServer::new();
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
         let mut cp = dreamvm_code_server::CodePath::new();
         cp.add_pathz(fixture_dir.to_path_buf());
 
         // Case 1: registry holds the same MD5 as the disk file -> `loaded`.
         {
             let (dm, repr_same) = make_code_module("factorial", disk_md5);
-            cs.load_module(dm, repr_same);
+            activation.publish(dm, repr_same, None);
             let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
-            cs.set_source_path(&name, beam_path.clone());
+            let mut server = activation.server.lock().expect("test code server lock");
+            server.set_source_path(&name, beam_path.clone());
             assert_eq!(
-                code_module_status(&name, &cs, &cp),
+                code_module_status(&name, &server, &cp),
                 "loaded",
                 "matching MD5 must report loaded"
             );
@@ -55577,19 +57761,27 @@ mod tests {
             // After case 1 there is only one generation (curr). Load again
             // to promote it to old, then purge old before loading the stale.
             let (dm_tmp, repr_tmp) = make_code_module("factorial", disk_md5);
-            cs.load_module(dm_tmp, repr_tmp); // curr -> old; stale is now curr's successor
-            complete_old_callable_purge_for_test(&mut cs, &name);
-            cs.load_module(dm2, repr2); // load stale MD5 as curr
-            cs.set_source_path(&name, beam_path.clone());
+            activation.publish(dm_tmp, repr_tmp, None);
+            complete_old_callable_purge_for_test(
+                &mut activation.server.lock().expect("test code server lock"),
+                &name,
+            );
+            activation.publish(dm2, repr2, None);
+            let mut server = activation.server.lock().expect("test code server lock");
+            server.set_source_path(&name, beam_path.clone());
             assert_eq!(
-                code_module_status(&name, &cs, &cp),
+                code_module_status(&name, &server, &cp),
                 "modified",
                 "differing MD5 must report modified"
             );
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        unix,
+        feature = "term-heap-kernel-migration",
+        target_pointer_width = "64"
+    ))]
     #[test]
     fn code_module_status_existing_but_unreadable_beam_is_modified() {
         use std::os::unix::fs::PermissionsExt;
@@ -55600,10 +57792,12 @@ mod tests {
         let beam = dir.path().join("factorial.beam");
         std::fs::write(&beam, bytes).unwrap();
 
-        let mut server = dreamvm_code_server::CodeServer::new();
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
         let (module, repr) = make_code_module("factorial", disk_repr.md5);
-        server.load_module(module, repr);
+        activation.publish(module, repr, None);
         let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+        let mut server = activation.server.lock().expect("test code server lock");
         server.set_source_path(&name, beam.clone());
         let path = dreamvm_code_server::CodePath::from_dirs([dir.path().to_path_buf()]);
 
@@ -55616,12 +57810,15 @@ mod tests {
         assert_eq!(code_module_status(&name, &server, &path), "modified");
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn code_module_status_unreadable_archive_without_an_entry_probe_is_removed() {
         let name = erly_symbols::Atom::from_utf8(b"archived_mod").unwrap();
         let (module, repr) = make_code_module("archived_mod", [3; 16]);
-        let mut server = dreamvm_code_server::CodeServer::new();
-        server.load_module(module, repr);
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
+        activation.publish(module, repr, None);
+        let mut server = activation.server.lock().expect("test code server lock");
         server.set_source_path(
             &name,
             std::path::PathBuf::from("/__dream_broken_status__/app/ebin/archived_mod.beam"),
@@ -55790,77 +57987,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // code:load_binary/3 with a module-name mismatch.
-    //
-    // The requested module atom differs from the module name baked into the
-    // `.beam`. OTP returns `{error, badfile}` (the loader's default failure
-    // value; `beam_load.c:129,186` + `code.erl:333` doc), NOT `{error,
-    // badarg}`. Differential-verified on OTP 29.0.5:
-    //   `code:load_binary(wrong_name, "tv.beam", <validBeamForTv>)`
-    //   => `{error, badfile}`.
-    //
-    // Driven through a REAL OTP-compiled fixture (`factorial.beam`, module name
-    // `factorial`) loaded under the deliberately-wrong atom `wrong_name`.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
-    fn dispatch_code_bif_load_binary_module_mismatch_is_badfile() {
+    fn dispatch_code_bif_valid_load_binary_requires_code_service() {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_code_server::CodePath;
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let atom_table = Arc::new(make_atom_table());
+        let activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
-
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
 
-        // Real OTP-compiled fixture: module name in the bytes is `factorial`.
-        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
-
-        // x0 = the WRONG module atom; x1 = advisory filename atom; x2 = beam bytes.
         process.x_regs[0] = Term::atom(erly_symbols::Atom::from_utf8(b"wrong_name").unwrap());
         process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"factorial.beam").unwrap());
-        process.x_regs[2] = Term::binary(beam_bytes);
+        process.x_regs[2] =
+            Term::binary(dreamvm_test_fixtures::fixture_bytes("factorial").to_vec());
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
-        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.code_path = Some(Arc::clone(&code_path));
 
         let result = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
-
-        let Some(Ok(term)) = result else {
-            panic!("dispatch_code_bif must intercept load_binary/3, got {result:?}");
-        };
-
-        // Expect `{error, badfile}` (OTP), not `{error, badarg}`.
-        let ReprOwned::Tuple(elems) = term.into_repr_owned() else {
-            panic!("load_binary/3 mismatch must return a 2-tuple");
-        };
-        assert_eq!(elems.len(), 2, "expected {{error, badfile}}");
-        let ReprOwned::Atom(tag) = elems[0].clone().into_repr_owned() else {
-            panic!("first element must be the `error` atom");
-        };
-        let ReprOwned::Atom(reason) = elems[1].clone().into_repr_owned() else {
-            panic!("second element must be the reason atom");
-        };
-        assert_eq!(tag.atom().as_str(), "error");
-        assert_eq!(
-            reason.atom().as_str(),
-            "badfile",
-            "module-name mismatch must be {{error, badfile}} (OTP 29.0.5), not badarg"
-        );
-
-        // The wrong-named module must NOT have been registered.
+        assert!(result.is_none(), "valid mutation must bypass the fallback");
         assert!(
-            !code_server
+            !activation
+                .server
                 .lock()
                 .unwrap()
                 .is_loaded(&erly_symbols::Atom::from_utf8(b"wrong_name").unwrap()),
-            "a mismatched load_binary must not register the module"
+            "fallback must not publish code"
         );
     }
 
@@ -55874,46 +58035,40 @@ mod tests {
     // wrongly reported `non_existing`. Differential-verified on OTP 29.0.5:
     //   code:which(<load_binary'd Mod>) => its recorded filename.
     //
-    // Driven through a REAL OTP-compiled fixture (`factorial.beam`) loaded via
-    // `load_binary/3` with the recorded advisory filename `"fact_fake.beam"`,
-    // never placed on the (empty) code path.
+    // The activation-aware helper publishes a REAL OTP-compiled fixture with
+    // the recorded advisory filename `"fact_fake.beam"`, never placed on the
+    // empty code path.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn dispatch_code_bif_which_of_load_binary_module_returns_recorded_file() {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_code_server::{CodePath, LoadedFilename};
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let atom_table = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
 
-        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        let (module, info) = load_module_with_info("factorial", &atom_table, &bif_resolver);
+        activation.publish(
+            module,
+            info,
+            Some(LoadedFilename::Path(std::path::PathBuf::from(
+                "fact_fake.beam",
+            ))),
+        );
         let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
-        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
-
-        // load_binary(factorial, "fact_fake.beam", <bytes>) -> {module, factorial}.
-        // The filename is a *charlist* (a path), so which/1 returns it as a
-        // charlist verbatim. (An atom filename -- the cover tool's
-        // `cover_compiled` -- is covered separately by the dreamvm-sched
-        // `code_load_binary_atom_filename_round_trips_verbatim` integration test.)
-        process.x_regs[0] = Term::atom(factorial.clone());
-        process.x_regs[1] = charlist_from_str("fact_fake.beam");
-        process.x_regs[2] = Term::binary(beam_bytes);
-        let loaded = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
-        assert!(
-            matches!(loaded, Some(Ok(_))),
-            "load_binary of the real fixture must succeed, got {loaded:?}"
-        );
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.code_path = Some(Arc::clone(&code_path));
 
         // which(factorial) -- the module is loaded but NOT on the code path.
         process.x_regs[0] = Term::atom(factorial);
@@ -55964,34 +58119,32 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn dispatch_code_bif_delete_moves_loaded_filename_with_old_generation() {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer, LoadedFilename};
+        use dreamvm_code_server::{CodePath, LoadedFilename};
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let atom_table = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(resident_test_pid(&process_table, &caller));
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
         let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+        let (module, info) = load_module_with_info("factorial", &atom_table, &bif_resolver);
+        activation.publish(
+            module,
+            info,
+            Some(LoadedFilename::Atom("cover_compiled".to_string())),
+        );
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_server = Some(Arc::clone(&activation.server));
         ctx.code_path = Some(code_path);
-
-        process.x_regs[0] = Term::atom(factorial.clone());
-        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"cover_compiled").unwrap());
-        process.x_regs[2] =
-            Term::binary(dreamvm_test_fixtures::fixture_bytes("factorial").to_vec());
-        assert!(matches!(
-            dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver),
-            Some(Ok(_))
-        ));
 
         process.x_regs[0] = Term::atom(factorial.clone());
         assert!(matches!(
@@ -55999,7 +58152,7 @@ mod tests {
             Some(Ok(_))
         ));
 
-        let guard = code_server.lock().unwrap();
+        let guard = activation.server.lock().unwrap();
         let entry = guard
             .entry(&factorial)
             .expect("deleted module remains as old code");
@@ -56018,36 +58171,35 @@ mod tests {
     // module set on `code:which(Module) =:= cover_compiled`; coercing the atom to
     // a string breaks `cover:modules/0` and `cover:is_compiled/1`. OTP records
     // `File` verbatim in `?moddb` (`code_server.erl:55`).
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
     fn dispatch_code_bif_which_of_atom_filename_returns_atom_verbatim() {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_code_server::{CodePath, LoadedFilename};
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let atom_table = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
 
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
         let bif_resolver = BifTable::new();
 
-        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        let (module, info) = load_module_with_info("factorial", &atom_table, &bif_resolver);
+        activation.publish(
+            module,
+            info,
+            Some(LoadedFilename::Atom("cover_compiled".to_string())),
+        );
         let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
-        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
-
-        // load_binary(factorial, cover_compiled, <bytes>) -- atom filename.
-        process.x_regs[0] = Term::atom(factorial.clone());
-        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"cover_compiled").unwrap());
-        process.x_regs[2] = Term::binary(beam_bytes);
-        let loaded = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
-        assert!(matches!(loaded, Some(Ok(_))), "load_binary must succeed");
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.code_path = Some(Arc::clone(&code_path));
 
         // which(factorial) must be the atom `cover_compiled`, not a charlist.
         process.x_regs[0] = Term::atom(factorial.clone());
@@ -56090,210 +58242,32 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // code:ensure_modules_loaded/1 -- plural list form (escript/io_lib unblock).
-    //
-    // B2 (escript-verify io_lib:format/2 finding):
-    // calls `code:ensure_modules_loaded([io_lib_format, io_lib_pretty, string,
-    // unicode])` on every invocation.  Without this intercept the call falls
-    // through to code.beam which tries to contact the code_server gen_server
-    // (not running in DREAM's single-shot path) and raises `undef`.
-    //
-    // OTP source: lib/kernel/src/code.erl:1319-1347 (ensure_modules_loaded/1).
-    // -----------------------------------------------------------------------
-
-    // Successful case: all listed modules are on the code path -> `ok`.
-    //
-    // Uses `factorial` and `arith` fixtures (both in the test-fixtures dir).
-    // The `arith` module is listed twice to verify the OTP behaviour that
-    // already-loaded modules are silently skipped rather than counted as
-    // errors.
+    // Valid plural loads are scheduler-owned CodeService operations. The
+    // fallback sees them only when service submission is unavailable and must
+    // never load either module synchronously.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[test]
-    fn dispatch_code_bif_ensure_modules_loaded_success_promotes_staged_etf_entry() {
-        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
-        use dreamvm_process::{ProcessTable, SpawnOpts};
-
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
-        let export_registry = Arc::new(ExportRegistry::new());
-        process_table.set_export_lookup(export_registry.clone());
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid);
-
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
-        let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
-            .parent()
-            .expect("fixture dir")
-            .to_path_buf();
-        code_path.write().unwrap().add_pathz(fixture_dir);
-        let bif_resolver = BifTable::new();
-        let init_args = InitArgs::new();
-
-        // Build the argument: [factorial, arith, arith] -- arith repeated to
-        // exercise the already-loaded short-circuit on the second occurrence.
-        let mk_atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap());
-        let nil = Term::nil();
-        let list = Term::cons(
-            mk_atom("factorial"),
-            Term::cons(mk_atom("arith"), Term::cons(mk_atom("arith"), nil)),
-        );
-
-        process.x_regs[0] = list;
-        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
-        let staged_function = erly_symbols::Atom::from_utf8(b"success").unwrap();
-        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
-        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
-        ctx.init_args = Some(Arc::new(init_args));
-
-        let result = dispatch_code_bif(
-            &mut process,
-            &mut ctx,
-            "ensure_modules_loaded",
-            1,
-            &bif_resolver,
-        );
-
-        let Some(Ok(term)) = result else {
-            panic!("dispatch_code_bif must intercept ensure_modules_loaded/1, got {result:?}");
-        };
-        assert!(
-            matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "ensure_modules_loaded with known modules must return ok, got {term:?}"
-        );
-        assert!(export_registry.is_etf_entry_active(&staged_module, &staged_function, 0));
-    }
-
-    // Error case: list contains a module not on the code path -> {error, [{ghost_module, nofile}]}.
-    //
-    // Already-loaded modules before the ghost are loaded successfully; the
-    // ghost (non-existent) produces a `nofile` entry in the error list; the
-    // return value is `{error, [{ghost_module, nofile}]}`.
-    #[test]
-    fn dispatch_code_bif_ensure_modules_loaded_partial_success_promotes_before_later_error() {
-        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
-        use dreamvm_process::{ProcessTable, SpawnOpts};
-
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
-        let export_registry = Arc::new(ExportRegistry::new());
-        process_table.set_export_lookup(export_registry.clone());
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid);
-
-        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
-        let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
-            .parent()
-            .expect("fixture dir")
-            .to_path_buf();
-        code_path.write().unwrap().add_pathz(fixture_dir);
-        let bif_resolver = BifTable::new();
-        let init_args = InitArgs::new();
-
-        // [factorial, ghost_module_does_not_exist] -- first loads, second fails.
-        let mk_atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap());
-        let nil = Term::nil();
-        let list = Term::cons(
-            mk_atom("factorial"),
-            Term::cons(mk_atom("ghost_module_does_not_exist"), nil),
-        );
-
-        process.x_regs[0] = list;
-        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
-        let staged_function = erly_symbols::Atom::from_utf8(b"partial_success").unwrap();
-        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
-        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
-        ctx.init_args = Some(Arc::new(init_args));
-
-        let result = dispatch_code_bif(
-            &mut process,
-            &mut ctx,
-            "ensure_modules_loaded",
-            1,
-            &bif_resolver,
-        );
-
-        let Some(Ok(term)) = result else {
-            panic!("dispatch_code_bif must intercept ensure_modules_loaded/1, got {result:?}");
-        };
-
-        // Expect {error, [{ghost_module_does_not_exist, nofile}]}.
-        let ReprView::Tuple(elems) = term.view() else {
-            panic!("expected {{error, [...]}} tuple, got {term:?}");
-        };
-        assert_eq!(elems.len(), 2, "expected 2-tuple");
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
-            "first element must be error atom"
-        );
-        // The error list must contain exactly one entry: {ghost_module_does_not_exist, nofile}.
-        let ReprView::Cons(cell_h, cell_t) = elems[1].view() else {
-            panic!("error list must be non-empty, got {:?}", elems[1]);
-        };
-        let ReprView::Tuple(err_pair) = cell_h.view() else {
-            panic!("error entry must be a tuple, got {:?}", cell_h);
-        };
-        assert_eq!(err_pair.len(), 2, "error entry must be a 2-tuple");
-        assert!(
-            matches!(err_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ghost_module_does_not_exist"),
-            "error entry module must be ghost_module_does_not_exist"
-        );
-        assert!(
-            matches!(err_pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "nofile"),
-            "error entry reason must be nofile"
-        );
-        // The tail of the error list must be nil (exactly one error).
-        assert!(
-            matches!(cell_t.view(), ReprView::Nil),
-            "error list must have exactly one entry"
-        );
-        assert!(
-            export_registry.is_etf_entry_active(&staged_module, &staged_function, 0),
-            "factorial's successful producer flip precedes the later nofile"
-        );
-    }
-
-    #[test]
-    fn dispatch_code_bif_ensure_modules_loaded_missing_only_keeps_etf_stub_staged() {
-        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
-        use dreamvm_code_server::{CodePath, CodeServer};
+    fn dispatch_code_bif_valid_ensure_modules_loaded_requires_code_service() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::CodePath;
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
         let atom_table = Arc::new(make_atom_table());
+        let activation = TestCodeActivation::new(Arc::clone(&atom_table));
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let export_registry = Arc::new(ExportRegistry::new());
-        process_table.set_export_lookup(export_registry.clone());
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
+        let caller = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid);
-        let code_server = Arc::new(std::sync::Mutex::new(CodeServer::new()));
-        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let mut process = Process::new(resident_test_pid(&process_table, &caller));
         let bif_resolver = BifTable::new();
 
-        let missing = erly_symbols::Atom::from_utf8(b"ensure_many_only_missing").unwrap();
-        process.x_regs[0] = Term::cons(Term::atom(missing), Term::nil());
-        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
-        let staged_function = erly_symbols::Atom::from_utf8(b"missing_only").unwrap();
-        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
+        let atom = |name: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
+        };
+        process.x_regs[0] = Term::cons(atom("factorial"), Term::cons(atom("arith"), Term::nil()));
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(code_server);
-        ctx.code_path = Some(code_path);
-        ctx.init_args = Some(Arc::new(InitArgs::new()));
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.code_path = Some(Arc::new(std::sync::RwLock::new(CodePath::new())));
         let result = dispatch_code_bif(
             &mut process,
             &mut ctx,
@@ -56301,13 +58275,7 @@ mod tests {
             1,
             &bif_resolver,
         );
-
-        let Some(Ok(term)) = result else {
-            panic!("ensure_modules_loaded/1 missing-only result was {result:?}");
-        };
-        assert!(matches!(term.view(), ReprView::Tuple(parts) if
-            matches!(parts[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "error")));
-        assert!(!export_registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        assert!(result.is_none(), "valid mutation must bypass the fallback");
     }
 
     // -----------------------------------------------------------------------
@@ -58389,37 +60357,6 @@ mod tests {
         assert!(
             matches!(term.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true"),
             "code:is_sticky(erlang) must be true after preloaded registration"
-        );
-    }
-
-    /// `AtomTableLowerer::try_lower_atom` -- the fallible entry the `code:*` /
-    /// `apply_fun` inline-load IR-lowering path uses -- surfaces a cap-exceeded
-    /// atom table as a typed `IrError::AtomLowering` rather than panicking.
-    ///
-    /// resilience.md: a malformed `.beam` is user data on a format boundary, so
-    /// a typed load error beats a crashing VM. Mirrors the `TableLowerer` /
-    /// `SchedAtomLowerer` overrides in the loader-path wrappers.
-    #[test]
-    fn atom_table_lowerer_try_lower_atom_caps_to_typed_error() {
-        use dreamvm_ir::IrError;
-
-        // A cap of 1 holds exactly one atom; a second distinct atom overflows.
-        let table = AtomTable::new(1);
-        let lowerer = AtomTableLowerer(&table);
-
-        let first = erly_symbols::Atom::from_utf8(b"first").expect("valid atom");
-        assert!(
-            lowerer.try_lower_atom(&first).is_ok(),
-            "first atom must intern within the cap"
-        );
-
-        let second = erly_symbols::Atom::from_utf8(b"second").expect("valid atom");
-        let err = lowerer
-            .try_lower_atom(&second)
-            .expect_err("a distinct atom past the cap must error, not panic");
-        assert!(
-            matches!(err, IrError::AtomLowering { .. }),
-            "overflow must surface as IrError::AtomLowering, got {err:?}"
         );
     }
 

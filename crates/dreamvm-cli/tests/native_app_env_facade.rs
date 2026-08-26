@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_native::bif::{Term, bif};
 use dreamvm_native::config::{AppEnvError, app_env};
 use dreamvm_native::env::EnvOps;
@@ -41,14 +41,6 @@ fn configured_pool_size(env: &mut dyn EnvOps) -> Term {
         Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
         Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
         Err(AppEnvError::Lookup { .. }) => Term::atom(Atom::known("config_unavailable")),
-    }
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
     }
 }
 
@@ -131,12 +123,8 @@ fn generated_accessor_reads_changes_from_the_live_application_controller() {
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("native_app_env_facade_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse app-env probe fixture");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower app-env probe fixture");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower app-env probe fixture");
     scheduler.register_module(Arc::new(module.clone()));
 
     let run = scheduler.atom_table().intern("run").expect("intern run");

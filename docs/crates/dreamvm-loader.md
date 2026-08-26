@@ -12,6 +12,8 @@ crates behind one small DREAM-facing API.
 - `load_beam(path)` reads a file synchronously, then delegates to
   `parse_beam`.
 - `ModuleRepr` owns the decoded module data needed by lowering.
+- `PortableModuleLiteralImage` owns the decoded `LitT` roots in exact source
+  order before any runtime VM identity exists.
 - `LoadedModuleInfo` is the small, durable subset that an installed code
   generation retains after lowering: its canonical module name, OTP module
   MD5, and optional compiler-emitted `on_load` MFA.
@@ -25,11 +27,13 @@ crates behind one small DREAM-facing API.
 - export, import, and local-function tables, plus the complete ordered `FunT`
   declarations including unused rows;
 - decoded functions and their source locations;
-- literals, attributes, compile information, and line information;
+- the exact portable `LitT` image, attributes, compile information, and line
+  information;
 - the `Type` chunk version used by IR lowering's trust decision;
 - a typed SHA-256 identity of the exact complete accepted `.beam` byte stream;
 - the module digest used by `beam_lib:md5/1` and `code:module_md5/1`;
-- OTP 29 native-record definitions from the `Recs` chunk.
+- OTP 29 native-record definitions from the `Recs` chunk, including the exact
+  `LitT` index selected by each table-backed default.
 
 Lowering carries the complete ordered import table into the top-level
 `DreamModule::imports` field, including declared imports that no instruction
@@ -38,9 +42,35 @@ linkage and ETF export-entry visibility do not depend on reflection metadata or
 on scanning lowered call sites.
 
 The complete `FunT` table crosses this boundary once from
-`erly-beam-disasm`. `dreamvm-ir` validates every row and builds the installed
-canonical projection; the loader does not decode the chunk again or own a
-runtime resolver.
+`erly-beam-disasm`. `dreamvm-ir` validates every row and builds the canonical
+projection; the loader does not decode the chunk again or own a runtime
+resolver.
+
+### Portable literal provenance
+
+`ModuleRepr::literal_image` is one immutable
+`PortableModuleLiteralImage`. Its root namespace is the decoded `LitT` table
+in exact source order. Equal values at different table positions remain
+different roots; this boundary never searches by value or replaces one
+occurrence with an equal entry.
+
+Every decoded `z=4` instruction occurrence retains its module-relative
+`LiteralIndex` beside the resolved `erly_etf::Term`, including occurrences
+nested inside operand lists and select tables. The index constructor itself
+does not prove membership in a particular image. Disassembly validates the
+source reference, and IR lowering checks that the retained value still agrees
+with the exact image entry before admitting the occurrence.
+
+The `Recs` decoder preserves the same law independently. A table-backed record
+default is `RawRecordDefault::Literal { index, value }`; it checks the source
+index against `LitT` before narrowing it to `LiteralIndex`. Inline integer and
+atom defaults remain portable ETF values and do not invent a source index.
+
+The loader owns only portable decoded data. The literal image contains no
+DREAM `Term`, process heap, Fragment, VM identity, or installed-generation
+authority. `dreamvm-ir` may share the source image and extend its own complete
+portable image, but runtime qualification, storage, and generation lifetime
+belong above this crate.
 
 Atom operands use one-based wire indices while the public atom vector is
 zero-based. `ModuleRepr::atom_at` is the safe bridge between those conventions:
@@ -124,6 +154,9 @@ integers that cannot be a fixnum are additionally required to be normalized,
 matching the corrupt-file rejection in OTP's `marshal_integer`. An
 extended-length size prefix may nest, and the chain is walked iteratively, so a
 chain long enough to exhaust a native stack still returns a typed error.
+For a `z=4` field default, the decoder resolves and bounds-checks the exact
+`LitT` position before constructing its `LiteralIndex`; equal defaults at
+different positions retain different indices.
 
 Malformed bytes are returned as typed errors. The loader does not try to
 salvage a partially decoded module.
@@ -184,7 +217,9 @@ heuristic, so a term has exactly one spelling. `cargo xtask
 gen-loader-oracle` is the authoritative way to refresh that projection.
 
 Constructed inputs cover container errors, disassembly errors, the obsolete
-atom-table policy, and native-record structural invariants.
+atom-table policy, and native-record structural invariants. Focused record
+tests prove that equal `LitT` values selected by different defaults preserve
+their distinct source indices.
 
 The fuzz target under `crates/dreamvm-loader/fuzz` calls `parse_beam` with
 arbitrary bytes. Any panic is a bug; malformed input should return an error.
@@ -194,8 +229,8 @@ arbitrary bytes. Any panic is a bug; malformed input should return an error.
 - `erly-beam-format`: IFF and structural-chunk parsing, decoded metadata, and
   the module digest.
 - `erly-beam-disasm`: instruction decoding and the public instruction types.
-- `erly-etf`: terms stored in literals, attributes, compile information, and
-  native-record defaults.
+- `erly-etf`: portable values stored in literals, attributes, compile
+  information, and native-record defaults.
 - `erly-symbols`: canonical atom identity.
 - `sha2`: exact complete-input source identity.
 - `thiserror`: typed error reporting.

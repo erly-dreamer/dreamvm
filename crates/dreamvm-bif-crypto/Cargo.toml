@@ -6,6 +6,21 @@ publish.workspace = true
 license.workspace = true
 description = "DREAM's native crypto and public_key BIF implementations"
 
+[features]
+default = []
+# Temporary selected non-owning term-kernel completion boundary. Expensive
+# native work carries typed host data and constructs its BEAM result only
+# after rejoining the exact destination process.
+term-heap-kernel-migration = [
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+# Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
+# toolchain at build time. Purely additive: it only fills sites that return
+# `notsup` in the default build. ADR 0026.
+c-openssl = ["dep:openssl"]
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
@@ -129,14 +144,8 @@ ml-dsa = { workspace = true }
 # upstream), so this crate keeps `unsafe_code = "forbid"`. See src/backend.rs.
 openssl = { version = "0.10", optional = true }
 
-[features]
-# Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
-# toolchain at build time. Purely additive: it only fills sites that return
-# `notsup` in the default build. ADR 0026.
-c-openssl = ["dep:openssl"]
-
 [dev-dependencies]
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 serde = { workspace = true }
 toml = { workspace = true }

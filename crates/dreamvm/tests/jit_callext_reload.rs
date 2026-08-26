@@ -33,17 +33,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -74,12 +67,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 fn lower_beam(sched: &Scheduler, beam: &Path) -> DreamModule {
     let bytes = std::fs::read(beam).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module")
+    lower(&repr, &dreamvm::build_bif_table()).expect("lower module")
 }
 
 /// Drive `reload_driver:run(NewBin)` to completion and return its exit value: the

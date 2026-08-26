@@ -15,7 +15,7 @@ use dreamvm_fiber::{
     CallError, DEFAULT_STACK_BYTES, EvalError as FiberEvalError, Fiber, FiberBuild, FiberFuture,
     FiberOutcome, Timeout, normal_result_term,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{
@@ -54,13 +54,6 @@ impl Request for Ping {
 
 // --- harness (mirrors fiber_integration.rs) ---------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// A scheduler with `fairness_balanced:spin/1` loaded as the co-runner. The
 /// fiber tier is baked into every `Scheduler` at construction.
 fn build_fiber_sched() -> (Scheduler, DreamModule) {
@@ -72,13 +65,11 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
-    let sibling: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_balanced");
+    let sibling: DreamModule = lower(&repr, &bif_table).expect("lower fairness_balanced");
     let eval_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("node_eval_probe"))
             .expect("parse node_eval_probe");
-    let eval_probe: DreamModule =
-        lower(&eval_repr, &TableLowerer(&atom_table), &bif_table).expect("lower node_eval_probe");
+    let eval_probe: DreamModule = lower(&eval_repr, &bif_table).expect("lower node_eval_probe");
     let mut sched = Scheduler::new(atom_table, bif_table);
     if let Some(node) = node {
         let token = sched
@@ -836,7 +827,7 @@ fn fiber_links_monitors_and_demonitors_processes() {
 
 #[test]
 fn fiber_remote_lifecycle_effects_use_distribution_queues() {
-    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("local@host"));
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-lifecycle@host"));
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -916,7 +907,7 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
 
 #[test]
 fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
-    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded@host"));
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded-lifecycle@host"));
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -954,7 +945,7 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
 
     assert_eq!(
         sched.test_with_resident_ops(|residents| residents.local_node()),
-        erly_symbols::Atom::known("embedded@host")
+        erly_symbols::Atom::known("embedded-lifecycle@host")
     );
     let (links, unlinks, monitors, demonitors) = {
         let mut outbox = sched.dist_outbox();
@@ -975,8 +966,8 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
 
 #[test]
 fn fiber_treats_its_embedded_wire_pid_as_local() {
-    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded@host"));
-    let assigned = erly_symbols::Atom::known("embedded@host");
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("embedded-local@host"));
+    let assigned = erly_symbols::Atom::known("embedded-local@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let target = sched.test_admit_resident(SpawnOpts::default());
     let from_wire = erly_symbols::Pid::new(assigned, target.id(), target.serial(), 0);
@@ -1105,7 +1096,7 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
 
 #[test]
 fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
-    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("local@host"));
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("monitor-nodes@host"));
     let _guard = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 

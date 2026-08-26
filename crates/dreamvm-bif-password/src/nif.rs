@@ -34,8 +34,18 @@ use std::sync::OnceLock;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::Engine;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, ResumeContext,
+    ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe, StackTrace,
+};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelToken;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    BuiltTerm, OwnedBinaryBytes, OwnedTerm, OwnedTermCohort, RegionSetTermBuildRejection,
+    TermBuilder,
+};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -61,6 +71,7 @@ fn rust_panic() -> Exception {
     ))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rust_panic_dead() -> Result<Term, Exception> {
     Err(rust_panic())
 }
@@ -87,6 +98,7 @@ fn finish_password_work<T>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_password_work<T, Op, Build>(op: Op, build: Build) -> Result<NativeOutcome, Exception>
 where
     T: Send + 'static,
@@ -98,6 +110,155 @@ where
         move |result| finish_password_work(result, build),
         rust_panic_dead,
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn run_password_work<T, Op, OffSlot, Build>(
+    op: Op,
+    off_slot: OffSlot,
+    build: Build,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    Op: FnOnce(CancelToken) -> PasswordWork<T> + Send + 'static,
+    OffSlot: FnOnce(T) -> Term + Send + 'static,
+    Build: FnOnce(T) -> PasswordResumeResult + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_resume_with(
+        op,
+        move |result| finish_password_work(result, off_slot),
+        move |result| Box::new(PasswordResumeRecipe::from_work(result, build)),
+        || Box::new(PasswordResumeRecipe::worker_dead()),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PasswordResumeResult {
+    Binary(Vec<u8>),
+    Integer(i64),
+    Argon2Hash(Argon2HashOutcome),
+    Exception(PasswordResumeException),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PasswordResumeException {
+    Badarg,
+    RustPanic,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PasswordResumeRecipe {
+    result: PasswordResumeResult,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PasswordResumeRecipe {
+    fn from_work<T>(
+        result: PasswordWork<T>,
+        build: impl FnOnce(T) -> PasswordResumeResult,
+    ) -> Self {
+        let result = match result {
+            Ok(value) => build(value),
+            Err(PasswordWorkError::Badarg) => {
+                PasswordResumeResult::Exception(PasswordResumeException::Badarg)
+            }
+            Err(PasswordWorkError::Cancelled) => {
+                PasswordResumeResult::Exception(PasswordResumeException::RustPanic)
+            }
+        };
+        Self { result }
+    }
+
+    fn worker_dead() -> Self {
+        Self {
+            result: PasswordResumeResult::Exception(PasswordResumeException::RustPanic),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resume_build_failure() -> ResumeFailure {
+    ResumeFailure::new(ResumeFailureKind::Build, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn owned_generic_error(atom: Atom) -> Result<OwnedException, ResumeFailure> {
+    let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+        .map_err(|_| resume_build_failure())?;
+    let terms = OwnedTermCohort::new(vec![OwnedTerm::portable_atom(atom)])
+        .map_err(|_| resume_build_failure())?;
+    OwnedException::from_term_cohort(
+        Class::Error,
+        ExceptionFlags::generic_error(),
+        StackTrace::empty(),
+        false,
+        layout,
+        terms,
+    )
+    .map_err(|_| resume_build_failure())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_charlist<'build>(
+    builder: &mut TermBuilder<'build>,
+    bytes: Vec<u8>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for byte in bytes.into_iter().rev() {
+        let head = builder.small(i64::from(byte))?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for PasswordResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.result {
+            PasswordResumeResult::Binary(bytes) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                builder.select_result(binary)
+            }),
+            PasswordResumeResult::Integer(value) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let integer = builder.small(value)?;
+                builder.select_result(integer)
+            }),
+            PasswordResumeResult::Argon2Hash(outcome) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                match outcome {
+                    Argon2HashOutcome::Success(result) => {
+                        let hash = match result.raw_hex {
+                            Some(bytes) => build_charlist(builder, bytes)?,
+                            None => builder.nil()?,
+                        };
+                        let encoded = build_charlist(builder, result.encoded)?;
+                        let tuple = builder.tuple(&[hash, encoded])?;
+                        builder.select_result(tuple)
+                    }
+                    Argon2HashOutcome::Error(code) => {
+                        let integer = builder.small(code)?;
+                        builder.select_result(integer)
+                    }
+                }
+            }),
+            PasswordResumeResult::Exception(reason) => {
+                let atom = match reason {
+                    PasswordResumeException::Badarg => {
+                        Atom::from_utf8(b"badarg").expect("badarg is valid ASCII")
+                    }
+                    PasswordResumeException::RustPanic => {
+                        Atom::from_utf8(b"rust_panic").expect("rust_panic is valid ASCII")
+                    }
+                };
+                context.raise_owned_exception(owned_generic_error(atom)?)
+            }
+        }
+    }
 }
 
 fn run_uninterruptible<T>(
@@ -321,16 +482,21 @@ pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome
     } else {
         bcrypt::Version::TwoB
     };
-    run_password_work(
-        move |cancel| {
-            run_uninterruptible(cancel, || {
-                bcrypt::hash_with_salt(&password, cost, raw_salt)
-                    .map(|parts| parts.format_for_version(version).into_bytes())
-                    .map_err(|_| PasswordWorkError::Badarg)
-            })
-        },
-        Term::binary,
-    )
+    let op = move |cancel| {
+        run_uninterruptible(cancel, || {
+            bcrypt::hash_with_salt(&password, cost, raw_salt)
+                .map(|parts| parts.format_for_version(version).into_bytes())
+                .map_err(|_| PasswordWorkError::Badarg)
+        })
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        run_password_work(op, Term::binary)
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        run_password_work(op, Term::binary, PasswordResumeResult::Binary)
+    }
 }
 
 /// `Elixir.Bcrypt.Base:checkpass_nif/2`.
@@ -361,14 +527,23 @@ pub fn bif_bcrypt_checkpass_nif_2(
     // The C NIF returns -1 on any hash failure (e.g. malformed stored hash),
     // never raises; mirror that (a malformed stored hash is a non-match).
     let stored = stored_str.to_owned();
-    run_password_work(
-        move |cancel| {
-            run_uninterruptible(cancel, || {
-                Ok(crate::verify_bcrypt(&password, &stored).unwrap_or(false))
-            })
-        },
-        |matched| Term::int(if matched { 0 } else { -1 }),
-    )
+    let op = move |cancel| {
+        run_uninterruptible(cancel, || {
+            Ok(crate::verify_bcrypt(&password, &stored).unwrap_or(false))
+        })
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        run_password_work(op, |matched| Term::int(if matched { 0 } else { -1 }))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        run_password_work(
+            op,
+            |matched| Term::int(if matched { 0 } else { -1 }),
+            |matched| PasswordResumeResult::Integer(if matched { 0 } else { -1 }),
+        )
+    }
 }
 
 /// Parse a 29-byte bcrypt salt string `$2{minor}${NN}${22-char-b64}` into
@@ -455,111 +630,104 @@ pub fn bif_argon2_hash_nif_10(
     };
     let algo = argon2_algo(type_int);
 
-    run_password_work(
-        move |cancel| {
-            run_uninterruptible(cancel, || {
-                if let Some(code) = validation {
-                    return Ok(Argon2HashOutcome::Error(code));
-                }
-                let algo = algo.expect("validated Argon2 type");
-                let ver = if effective_version == 0x10 {
-                    Version::V0x10
-                } else {
-                    Version::V0x13
-                };
-                let params = Params::new(m_cost, t_cost, parallelism, Some(hashlen as usize))
-                    .expect("reference-compatible Argon2 params were validated");
-                let block_count = params.block_count();
-                let hasher = Argon2::new(algo, ver, params);
-                let mut raw_out = match try_default_vec(hashlen as usize) {
-                    Ok(output) => output,
-                    Err(()) => {
-                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
-                    }
-                };
-                let mut memory = match try_default_vec::<Block>(block_count) {
-                    Ok(memory) => memory,
-                    Err(()) => {
-                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
-                    }
-                };
-                if let Err(error) = hasher.hash_password_into_with_memory(
-                    &password,
-                    &salt,
-                    &mut raw_out,
-                    &mut memory,
-                ) {
-                    return Ok(Argon2HashOutcome::Error(argon2_compute_error(error)));
-                }
-
-                let encoded = if encodedlen == 0 {
-                    Vec::new()
-                } else {
-                    let salt_b64 = match encode_argon2_base64(&salt) {
-                        Ok(encoded) => encoded,
-                        Err(code) => return Ok(Argon2HashOutcome::Error(code)),
-                    };
-                    let hash_b64 = match encode_argon2_base64(&raw_out) {
-                        Ok(encoded) => encoded,
-                        Err(code) => return Ok(Argon2HashOutcome::Error(code)),
-                    };
-                    let prefix = format!(
-                        "${}$v={}$m={},t={},p={}$",
-                        algo.ident(),
-                        effective_version,
-                        m_cost,
-                        t_cost,
-                        parallelism,
-                    );
-                    let required = prefix
-                        .len()
-                        .saturating_add(salt_b64.len())
-                        .saturating_add(1)
-                        .saturating_add(hash_b64.len())
-                        .saturating_add(1);
-                    if required > encodedlen as usize {
-                        return Ok(Argon2HashOutcome::Error(ARGON2_ENCODING_FAIL));
-                    }
-                    let mut encoded = match try_empty_vec(encodedlen as usize) {
-                        Ok(encoded) => encoded,
-                        Err(()) => {
-                            return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
-                        }
-                    };
-                    encoded.extend_from_slice(prefix.as_bytes());
-                    encoded.extend_from_slice(&salt_b64);
-                    encoded.push(b'$');
-                    encoded.extend_from_slice(&hash_b64);
-                    encoded
-                };
-
-                let raw_hex = if raw != 0 {
-                    match hex_lower(&raw_out) {
-                        Ok(hex) => Some(hex),
-                        Err(()) => {
-                            return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
-                        }
-                    }
-                } else {
-                    None
-                };
-                Ok(Argon2HashOutcome::Success(Argon2HashResult {
-                    raw_hex,
-                    encoded,
-                }))
-            })
-        },
-        |outcome| match outcome {
-            Argon2HashOutcome::Success(result) => {
-                let hash_elem = result
-                    .raw_hex
-                    .as_deref()
-                    .map_or_else(Term::nil, charlist_of);
-                Term::tuple(vec![hash_elem, charlist_of(&result.encoded)])
+    let op = move |cancel| {
+        run_uninterruptible(cancel, || {
+            if let Some(code) = validation {
+                return Ok(Argon2HashOutcome::Error(code));
             }
-            Argon2HashOutcome::Error(code) => Term::int(code),
-        },
-    )
+            let algo = algo.expect("validated Argon2 type");
+            let ver = if effective_version == 0x10 {
+                Version::V0x10
+            } else {
+                Version::V0x13
+            };
+            let params = Params::new(m_cost, t_cost, parallelism, Some(hashlen as usize))
+                .expect("reference-compatible Argon2 params were validated");
+            let block_count = params.block_count();
+            let hasher = Argon2::new(algo, ver, params);
+            let mut raw_out = match try_default_vec(hashlen as usize) {
+                Ok(output) => output,
+                Err(()) => {
+                    return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                }
+            };
+            let mut memory = match try_default_vec::<Block>(block_count) {
+                Ok(memory) => memory,
+                Err(()) => {
+                    return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                }
+            };
+            if let Err(error) =
+                hasher.hash_password_into_with_memory(&password, &salt, &mut raw_out, &mut memory)
+            {
+                return Ok(Argon2HashOutcome::Error(argon2_compute_error(error)));
+            }
+
+            let encoded = if encodedlen == 0 {
+                Vec::new()
+            } else {
+                let salt_b64 = match encode_argon2_base64(&salt) {
+                    Ok(encoded) => encoded,
+                    Err(code) => return Ok(Argon2HashOutcome::Error(code)),
+                };
+                let hash_b64 = match encode_argon2_base64(&raw_out) {
+                    Ok(encoded) => encoded,
+                    Err(code) => return Ok(Argon2HashOutcome::Error(code)),
+                };
+                let prefix = format!(
+                    "${}$v={}$m={},t={},p={}$",
+                    algo.ident(),
+                    effective_version,
+                    m_cost,
+                    t_cost,
+                    parallelism,
+                );
+                let required = prefix
+                    .len()
+                    .saturating_add(salt_b64.len())
+                    .saturating_add(1)
+                    .saturating_add(hash_b64.len())
+                    .saturating_add(1);
+                if required > encodedlen as usize {
+                    return Ok(Argon2HashOutcome::Error(ARGON2_ENCODING_FAIL));
+                }
+                let mut encoded = match try_empty_vec(encodedlen as usize) {
+                    Ok(encoded) => encoded,
+                    Err(()) => {
+                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                    }
+                };
+                encoded.extend_from_slice(prefix.as_bytes());
+                encoded.extend_from_slice(&salt_b64);
+                encoded.push(b'$');
+                encoded.extend_from_slice(&hash_b64);
+                encoded
+            };
+
+            let raw_hex = if raw != 0 {
+                match hex_lower(&raw_out) {
+                    Ok(hex) => Some(hex),
+                    Err(()) => {
+                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Argon2HashOutcome::Success(Argon2HashResult {
+                raw_hex,
+                encoded,
+            }))
+        })
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        run_password_work(op, argon2_hash_term)
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        run_password_work(op, argon2_hash_term, PasswordResumeResult::Argon2Hash)
+    }
 }
 
 enum Argon2HashOutcome {
@@ -570,6 +738,19 @@ enum Argon2HashOutcome {
 struct Argon2HashResult {
     raw_hex: Option<Vec<u8>>,
     encoded: Vec<u8>,
+}
+
+fn argon2_hash_term(outcome: Argon2HashOutcome) -> Term {
+    match outcome {
+        Argon2HashOutcome::Success(result) => {
+            let hash_elem = result
+                .raw_hex
+                .as_deref()
+                .map_or_else(Term::nil, charlist_of);
+            Term::tuple(vec![hash_elem, charlist_of(&result.encoded)])
+        }
+        Argon2HashOutcome::Error(code) => Term::int(code),
+    }
 }
 
 /// `Elixir.Argon2.Base:verify_nif/3`.
@@ -606,52 +787,57 @@ pub fn bif_argon2_verify_nif_3(
         Ok(stored) => stored,
         Err(_) => return Ok(NativeOutcome::Return(Term::int(ARGON2_DECODING_FAIL))),
     };
-    run_password_work(
-        move |cancel| {
-            run_uninterruptible(cancel, || {
-                let parsed = match parse_argon2_phc(&stored, algo, password.len()) {
-                    Ok(parsed) => parsed,
-                    Err(code) => return Ok(code),
-                };
-                let params = Params::new(
-                    parsed.m_cost,
-                    parsed.t_cost,
-                    parsed.parallelism,
-                    Some(parsed.expected.len()),
-                )
-                .expect("reference-compatible Argon2 PHC params were validated");
-                let block_count = params.block_count();
-                let version = if parsed.version == 0x10 {
-                    Version::V0x10
-                } else {
-                    Version::V0x13
-                };
-                let hasher = Argon2::new(algo, version, params);
-                let mut computed = match try_default_vec(parsed.expected.len()) {
-                    Ok(output) => output,
-                    Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
-                };
-                let mut memory = match try_default_vec::<Block>(block_count) {
-                    Ok(memory) => memory,
-                    Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
-                };
-                if let Err(error) = hasher.hash_password_into_with_memory(
-                    &password,
-                    &parsed.salt,
-                    &mut computed,
-                    &mut memory,
-                ) {
-                    return Ok(argon2_compute_error(error));
-                }
-                Ok(if constant_time_eq(&computed, &parsed.expected) {
-                    0
-                } else {
-                    ARGON2_VERIFY_MISMATCH
-                })
+    let op = move |cancel| {
+        run_uninterruptible(cancel, || {
+            let parsed = match parse_argon2_phc(&stored, algo, password.len()) {
+                Ok(parsed) => parsed,
+                Err(code) => return Ok(code),
+            };
+            let params = Params::new(
+                parsed.m_cost,
+                parsed.t_cost,
+                parsed.parallelism,
+                Some(parsed.expected.len()),
+            )
+            .expect("reference-compatible Argon2 PHC params were validated");
+            let block_count = params.block_count();
+            let version = if parsed.version == 0x10 {
+                Version::V0x10
+            } else {
+                Version::V0x13
+            };
+            let hasher = Argon2::new(algo, version, params);
+            let mut computed = match try_default_vec(parsed.expected.len()) {
+                Ok(output) => output,
+                Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
+            };
+            let mut memory = match try_default_vec::<Block>(block_count) {
+                Ok(memory) => memory,
+                Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
+            };
+            if let Err(error) = hasher.hash_password_into_with_memory(
+                &password,
+                &parsed.salt,
+                &mut computed,
+                &mut memory,
+            ) {
+                return Ok(argon2_compute_error(error));
+            }
+            Ok(if constant_time_eq(&computed, &parsed.expected) {
+                0
+            } else {
+                ARGON2_VERIFY_MISMATCH
             })
-        },
-        Term::int,
-    )
+        })
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        run_password_work(op, Term::int)
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        run_password_work(op, Term::int, PasswordResumeResult::Integer)
+    }
 }
 
 /// Error codes from the argon2 reference enum used by `argon2_elixir`.
@@ -1026,6 +1212,52 @@ fn argon2_error_message(code: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_error::{ResumeContextTerminal, ResumeDestination};
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[derive(Default)]
+    struct ResumeProbe {
+        returns: usize,
+        raises: usize,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl ResumeDestination for ResumeProbe {
+        fn install_return_term(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.returns += 1;
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: OwnedException,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resume_recipe(recipe: PasswordResumeRecipe) -> (ResumeContextTerminal, ResumeProbe) {
+        let mut destination = ResumeProbe::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let _disposition = Box::new(recipe).resume(&mut context).unwrap();
+        let terminal = context.into_terminal();
+        (terminal, destination)
+    }
 
     fn cl(s: &[u8]) -> Term {
         charlist_of(s)
@@ -1085,6 +1317,87 @@ mod tests {
     fn fallible_argon2_buffer_helper_surfaces_reservation_failure() {
         let result = try_default_vec_with::<Block>(8, |_values, _additional| Err(()));
         assert!(result.is_err());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_recipe_exhausts_binary_integer_and_argon2_return_shapes() {
+        for recipe in [
+            PasswordResumeRecipe::from_work(Ok(vec![0x42; 60]), PasswordResumeResult::Binary),
+            PasswordResumeRecipe::from_work(Ok(-35_i64), PasswordResumeResult::Integer),
+            PasswordResumeRecipe::from_work(
+                Ok(Argon2HashOutcome::Success(Argon2HashResult {
+                    raw_hex: Some(b"0123".to_vec()),
+                    encoded: b"$argon2id$v=19$fixture".to_vec(),
+                })),
+                PasswordResumeResult::Argon2Hash,
+            ),
+            PasswordResumeRecipe::from_work(
+                Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR)),
+                PasswordResumeResult::Argon2Hash,
+            ),
+        ] {
+            let (terminal, destination) = resume_recipe(recipe);
+            assert_eq!(terminal, ResumeContextTerminal::Returned);
+            assert_eq!(destination.returns, 1);
+            assert_eq!(destination.raises, 0);
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_recipe_routes_badarg_cancel_and_worker_death_to_owned_exceptions() {
+        let badarg =
+            PasswordResumeRecipe::from_work(Err::<u8, _>(PasswordWorkError::Badarg), |_| {
+                unreachable!("a rejected worker result has no value")
+            });
+        let cancelled =
+            PasswordResumeRecipe::from_work(Err::<u8, _>(PasswordWorkError::Cancelled), |_| {
+                unreachable!("a cancelled worker result has no value")
+            });
+        for recipe in [badarg, cancelled, PasswordResumeRecipe::worker_dead()] {
+            let (terminal, destination) = resume_recipe(recipe);
+            assert_eq!(terminal, ResumeContextTerminal::Raised);
+            assert_eq!(destination.returns, 0);
+            assert_eq!(destination.raises, 1);
+        }
+    }
+
+    #[test]
+    fn selected_password_source_keeps_legacy_traps_out_of_the_selected_boundary() {
+        let source = include_str!("nif.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production password source");
+        assert_eq!(production.matches("trap_blocking_resume_with(").count(), 1);
+        assert_eq!(production.matches("trap_blocking_with(").count(), 1);
+        assert!(production.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn run_password_work"
+        ));
+        let recipe = production
+            .split("struct PasswordResumeRecipe")
+            .nth(1)
+            .and_then(|tail| tail.split("fn run_uninterruptible").next())
+            .expect("selected recipe source section");
+        for forbidden in [
+            "Term::atom",
+            "Term::binary",
+            "Term::cons",
+            "Term::int",
+            "Term::nil",
+            "Term::tuple",
+            "&Term",
+            ": Term",
+            "OffHeapTerm",
+            "ExecutionWord",
+            "ProcessTermScope",
+        ] {
+            assert!(
+                !recipe.contains(forbidden),
+                "selected recipe retained forbidden authority: {forbidden}"
+            );
+        }
     }
 
     // -- bcrypt -------------------------------------------------------------

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, BsMatchProofGap, BsMatchRemainingProof, DreamModule, FunctionIr, Instruction,
+    BsMatchProofGap, BsMatchRemainingProof, DreamModule, FunctionIr, Instruction,
     InstructionOffset, InstructionSubsite, InternalSiteProofGap, Label, LabelOffsets,
     StatepointReason, StatepointRoots, UnresolvedOutcomeProof, lower,
 };
@@ -29,17 +29,9 @@ use dreamvm_term::Term;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern fixture atom")
-    }
-}
-
 fn fixture_module(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
-    lower(&repr, &TableLowerer(atoms), bifs).expect("lower fixture BEAM")
+    lower(&repr, bifs).expect("lower fixture BEAM")
 }
 
 fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtifactKey {

@@ -4,8 +4,8 @@
 //! for the `get_module_info` arms, and tested directly from the lib.rs test
 //! module. `extract_prepared_code_bytes` is a helper for `finish_loading/1`.
 
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
-use dreamvm_ir::DreamModule;
 use dreamvm_term::{ReprView, Term};
 
 /// Compute the answer for `erlang:get_module_info/{1,2}` against a loaded
@@ -41,11 +41,12 @@ use dreamvm_term::{ReprView, Term};
 /// `module_info(unknown_key)` raises BADARG).
 pub(crate) fn module_info_answer(
     module_atom: &erly_symbols::Atom,
-    module: &DreamModule,
+    owner: &ActivatedExecutionModule,
     stripped: bool,
     arity: u32,
     key_arg: Option<&Term>,
 ) -> Result<Term, Exception> {
+    let module = owner.module();
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     let exports_list = || -> Term {
@@ -56,7 +57,12 @@ pub(crate) fn module_info_answer(
             .rev()
             .fold(Term::nil(), |list, (name, arity)| {
                 let pair = Term::tuple(vec![
-                    Term::atom(name.atom().clone()),
+                    Term::atom_indexed(
+                        owner
+                            .atom(*name)
+                            .expect("an export name was activated with its module")
+                            .clone(),
+                    ),
                     Term::from(i64::from(*arity)),
                 ]);
                 Term::cons(pair, list)
@@ -70,7 +76,12 @@ pub(crate) fn module_info_answer(
             .rev()
             .fold(Term::nil(), |list, function| {
                 let pair = Term::tuple(vec![
-                    Term::atom(function.name.atom().clone()),
+                    Term::atom_indexed(
+                        owner
+                            .atom(function.name)
+                            .expect("a function name was activated with its module")
+                            .clone(),
+                    ),
                     Term::from(i64::from(function.arity)),
                 ]);
                 Term::cons(pair, list)

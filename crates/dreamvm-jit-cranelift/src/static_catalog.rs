@@ -794,7 +794,7 @@ pub(crate) mod tests {
 
     use cranelift_object::object::{self, Object as _, ObjectSection as _, ObjectSymbol as _};
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{
         ArtifactEntryOrdinal, ArtifactManifest, CodeCtx, NativeFrame, PersistentArtifactKey,
@@ -862,14 +862,6 @@ pub(crate) mod tests {
                 legacy_hash_string(hasher, value);
             }
             None => hasher.update([0]),
-        }
-    }
-
-    struct TableLowerer<'a>(&'a AtomTable);
-
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0.intern(atom.as_str()).expect("test atom interns")
         }
     }
 
@@ -976,7 +968,7 @@ pub(crate) mod tests {
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .unwrap_or_else(|error| panic!("{fixture} fixture parses: {error}"));
-        let module = lower(&repr, &TableLowerer(&atoms), &bif_table)
+        let module = lower(&repr, &bif_table)
             .unwrap_or_else(|error| panic!("{fixture} fixture lowers: {error}"));
         let live_bif = static_bif_abi_fingerprint(&bif_table).expect("dense fixture BIF table");
         let key: PersistentArtifactKey = crate::compiler::static_artifact_key(
@@ -1425,8 +1417,7 @@ pub(crate) mod tests {
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("compare"))
             .expect("different fixture parses");
-        let other =
-            lower(&repr, &TableLowerer(&atoms), &bif_table).expect("different fixture lowers");
+        let other = lower(&repr, &bif_table).expect("different fixture lowers");
         assert!(matches!(
             catalog.bind_entry(
                 &other,
@@ -1561,7 +1552,6 @@ pub(crate) mod tests {
                 "delete_reload_target_v2",
             ))
             .expect("replacement fixture parses"),
-            &TableLowerer(&atoms),
             &bif_table,
         )
         .expect("replacement fixture lowers");

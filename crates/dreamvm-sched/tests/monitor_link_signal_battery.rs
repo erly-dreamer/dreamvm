@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::ReprView;
@@ -72,13 +72,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 const BATTERY_SRC: &str = include_str!("fixtures_src/monitor_link_signal_battery.erl");
 
 fn run_fixture_entry(function: &str, expected: &str) {
@@ -103,8 +96,7 @@ fn run_fixture_entry(function: &str, expected: &str) {
     let bytes =
         std::fs::read(dir.join("monitor_link_signal_battery.beam")).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse fixture");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower fixture");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern(function).expect("intern entry");

@@ -51,6 +51,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::inbox::{NifSendReservation, StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
@@ -61,6 +62,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::{
     ExportLookup, LocalPidDomain, NativeSpawner, TraceCodeBarrier, TraceMatchSpecValidator,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
@@ -92,6 +94,7 @@ pub type ReceiveTraceHook = fn(&mut crate::ResidentOps<'_>, &Pid, &Term);
 /// live `Process`/table state, not a mailbox), plus the `Wake` hint (the wakeup
 /// half of the
 /// split), are NOT mailbox-ordered and keep the per-scheduler-inbox transport.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
     matches!(
         signal,
@@ -109,12 +112,14 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum CrossSchedRouteOutcome {
     NotRouted,
     TransferHandoff,
     HandledWithoutTransfer,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl CrossSchedRouteOutcome {
     const fn handled(self) -> bool {
         !matches!(self, Self::NotRouted)
@@ -124,6 +129,8 @@ use dreamvm_term::{
     AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, OffHeapTerm, Pid, Port as DreamPort,
     Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{SchedulerTermLease, TermDomainOwner, VmIdentityRuntimeOwner};
 use dreamvm_timer::{TimerRootAuthority, TimerWheel};
 use erly_symbols::NodeName;
 
@@ -140,16 +147,23 @@ use crate::pid_directory::{
     ResolvedPidRoute, ResolvedPidRouteState,
 };
 use crate::pid_gen::PidGenerator;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::process::ProcessAdmission;
 use crate::process::{
-    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, OutgoingMonitorTarget,
-    PendingIntrospect, PidRegistrySet, PortRegistryMap, PreparedSpawnParent, Process,
-    ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts,
-    TrapFuture, process_status_atom_name,
+    ExitStatusReason, FiberPark, OutgoingMonitorTarget, PendingIntrospect, PidRegistrySet,
+    PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore, SpawnIntent,
+    SpawnOpts, TrapFuture, process_status_atom_name,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::process::{FiberCallTarget, MsgToken, PreparedSpawnParent, SeqTraceToken};
 use crate::process_services::{self, ProcessServices};
 use crate::resident_owner::ResidentOwner;
-use crate::signal_queue::{Signal, SystemTaskKind};
-use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
+use crate::signal_queue::Signal;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::signal_queue::SystemTaskKind;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::signals::ExitReason;
+use crate::signals::{MonitorRef, SignalDispatch};
 
 /// The node name of an un-distributed VM (OTP's `nonode@nohost`). `local_node()`
 /// equals this iff distribution has never been started -- so there are no
@@ -181,6 +195,7 @@ impl std::error::Error for SpawnLimitError {}
 /// detached [`SpawnIntent`] first and remain
 /// [`ProcessStatus::Created`] until the scheduler turns that intent into the
 /// process's task.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum InitialExecution {
     Runnable,
     PendingSpawn(SpawnIntent),
@@ -672,10 +687,12 @@ pub enum SendError {
 /// With the snapshot collector, `copy_into` is behaviorally a clone of the
 /// already heap-independent term.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn detach_remote_msg(msg: &Term) -> dreamvm_term::OffHeapTerm {
     dreamvm_term::OffHeapTerm::detach(msg)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pending_gen_call_matches(
     send: &PendingDistSend,
     caller: &Pid,
@@ -782,6 +799,7 @@ fn trace_send(caller: &Pid, to: &Term, local_node: &erly_symbols::Atom) {
 /// OTP reference: `erts_dsig_send_msg` in `dist.c` -- `send_token` is
 /// set when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true, then the
 /// `_TT` opcode is selected.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone)]
 pub struct PendingDistSend {
     /// Routing target on the remote node.
@@ -798,6 +816,7 @@ pub struct PendingDistSend {
     trace_token: Option<SeqTraceToken>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PendingDistSend {
     /// Park an outbound send with every payload detached from process heaps.
     ///
@@ -2100,11 +2119,13 @@ pub enum FastSend {
 /// [`ProcessTable::deliver_send`] for BEAM send semantics or the public native
 /// process messaging APIs.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct PreparedNifSend {
     target: Pid,
     route: PreparedNifSendRoute,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PreparedNifSendRoute {
     Resident,
     Sibling {
@@ -2113,6 +2134,7 @@ enum PreparedNifSendRoute {
     },
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PreparedNifSend {
     /// Bind one resident target after the scheduler's exact store lookup won
     /// liveness admission.
@@ -2140,6 +2162,7 @@ impl PreparedNifSend {
     /// commit ordering without opening the opaque reservation.
     #[doc(hidden)]
     #[must_use]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_trace(&self, tracer: &Pid, event: &Term) -> bool {
         let PreparedNifSendRoute::Sibling { reservation, .. } = &self.route else {
             return false;
@@ -2166,10 +2189,15 @@ impl PreparedNifSend {
 /// against the table's VM domain before deriving this key.
 #[derive(Default)]
 struct LocalPidMap {
-    inner: HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>>,
+    inner: HashMap<u64, StoredProcess, std::hash::BuildHasherDefault<LocalPidHasher>>,
     #[cfg(feature = "test-observability")]
     observation: crate::authority_observation::ResidentLookupCounters,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type StoredProcess = ProcessAdmission;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type StoredProcess = Process;
 
 impl LocalPidMap {
     fn assert_gc_field_contract(&self) {
@@ -2178,10 +2206,11 @@ impl LocalPidMap {
             #[cfg(feature = "test-observability")]
             observation,
         } = self;
-        let _: &HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>> = inner;
+        let _: &HashMap<u64, StoredProcess, std::hash::BuildHasherDefault<LocalPidHasher>> = inner;
         #[cfg(feature = "test-observability")]
         let _: &crate::authority_observation::ResidentLookupCounters = observation;
         let _: fn(&LocalPidHasher) = LocalPidHasher::assert_gc_field_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: for<'a> fn(&'a mut Process) -> crate::process::ProcessGcRootParts<'a> =
             Process::split_gc_roots;
     }
@@ -2204,7 +2233,7 @@ impl LocalPidMap {
 
     #[inline]
     fn get_by_key(&self, key: PackedLocalPidKey) -> Option<&Process> {
-        let result = self.inner.get(&key.0);
+        let result = self.inner.get(&key.0).map(stored_process);
         #[cfg(feature = "test-observability")]
         self.observation.record_read(result.is_some());
         result
@@ -2214,7 +2243,7 @@ impl LocalPidMap {
     fn get_mut_by_key(&mut self, key: PackedLocalPidKey) -> Option<&mut Process> {
         #[cfg(feature = "test-observability")]
         let observation = &self.observation;
-        let result = self.inner.get_mut(&key.0);
+        let result = self.inner.get_mut(&key.0).map(stored_process_mut);
         #[cfg(feature = "test-observability")]
         observation.record_writes(usize::from(result.is_some()), 1);
         result
@@ -2229,13 +2258,17 @@ impl LocalPidMap {
         debug_assert_ne!(a, b, "duplicate PackedLocalPidKey must use get_mut_by_key");
         #[cfg(feature = "test-observability")]
         let observation = &self.observation;
-        let result = self.inner.get_disjoint_mut([&a.0, &b.0]);
+        let [first, second] = self.inner.get_disjoint_mut([&a.0, &b.0]);
+        let result = [
+            first.map(stored_process_mut),
+            second.map(stored_process_mut),
+        ];
         #[cfg(feature = "test-observability")]
         observation.record_writes(result.iter().filter(|entry| entry.is_some()).count(), 2);
         result
     }
 
-    fn insert(&mut self, key: PackedLocalPidKey, proc: Process) -> Option<Process> {
+    fn insert(&mut self, key: PackedLocalPidKey, proc: StoredProcess) -> Option<StoredProcess> {
         self.inner.insert(key.0, proc)
     }
 
@@ -2243,7 +2276,7 @@ impl LocalPidMap {
         self.inner.try_reserve(additional)
     }
 
-    fn remove_by_key(&mut self, key: PackedLocalPidKey) -> Option<Process> {
+    fn remove_by_key(&mut self, key: PackedLocalPidKey) -> Option<StoredProcess> {
         self.inner.remove(&key.0)
     }
 
@@ -2256,20 +2289,55 @@ impl LocalPidMap {
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Process> {
-        self.inner.values_mut()
+        self.inner.values_mut().map(stored_process_mut)
     }
 
     /// Retain the provenance-bearing PID stored by every process.
     fn pids(&self) -> impl Iterator<Item = Pid> + '_ {
-        self.inner.values().map(|process| process.pid.clone())
+        self.inner
+            .values()
+            .map(|process| stored_process(process).pid.clone())
     }
 
     /// Iterate `(Pid, &Process)`; the packed map key carries no domain.
     fn iter(&self) -> impl Iterator<Item = (Pid, &Process)> + '_ {
-        self.inner
-            .values()
-            .map(|process| (process.pid.clone(), process))
+        self.inner.values().map(|process| {
+            let process = stored_process(process);
+            (process.pid.clone(), process)
+        })
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn heap_observation(&self, pid: &Pid) -> Option<crate::process::ProcessHeapObservation> {
+        self.inner
+            .get(&Self::key(pid.id(), pid.serial()))
+            .map(stored_heap_observation)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn stored_process(stored: &StoredProcess) -> &Process {
+    stored.process()
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn stored_process(stored: &StoredProcess) -> &Process {
+    stored
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn stored_process_mut(stored: &mut StoredProcess) -> &mut Process {
+    stored.process_mut()
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn stored_process_mut(stored: &mut StoredProcess) -> &mut Process {
+    stored
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn stored_heap_observation(stored: &StoredProcess) -> crate::process::ProcessHeapObservation {
+    stored.heap_observation()
 }
 
 #[derive(Default)]
@@ -2519,6 +2587,7 @@ pub struct ProcessState {
     /// queue; the scheduler drains it at slot end via
     /// [`ProcessTable::take_pending_dist_sends`]; the daemon's run loop
     /// routes each entry via `DreamNode::send` / `send_reg`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_dist_sends: Vec<PendingDistSend>,
 
     /// Pending outbound `DOP_MONITOR_P` requests accumulated by
@@ -2768,6 +2837,18 @@ pub struct ProcessState {
     /// Caller-thread message counters read only after this table's drive stops.
     #[cfg(feature = "test-observability")]
     message_observation: MessageCounters,
+
+    /// Non-cloneable lifetime of this scheduler's complete process heaps.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    term_domain_lease: SchedulerTermLease,
+
+    /// Owner retained only by standalone process-state compositions.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _standalone_term_domain_owner: Option<TermDomainOwner>,
+
+    /// Identity runtime owner retained only by standalone compositions.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _standalone_identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
 }
 
 /// Detached-state half of one exact resident close transaction.
@@ -2920,6 +3001,7 @@ impl ProcessState {
     /// Reserve one sibling-owned NIF send after the resident store proved an
     /// exact physical miss.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_nonresident_nif_send(&self, target: &Pid) -> Option<PreparedNifSend> {
         target.local_parts(&self.identity_domain)?;
         self.inbox_directory.as_ref()?;
@@ -2939,6 +3021,7 @@ impl ProcessState {
     /// Commit the sibling half of one prepared NIF send and post its paired
     /// exact-route wake.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn commit_nonresident_nif_send(&self, prepared: PreparedNifSend, message: &Term) {
         let PreparedNifSendRoute::Sibling { route, reservation } = prepared.route else {
             panic!("a resident NIF admission cannot enter the sibling commit");
@@ -2972,7 +3055,74 @@ impl ProcessState {
         let identity_domain = VmIdentityDomain::new();
         let pid_directory =
             PidDirectory::new(identity_domain.clone(), pid_gen, process_limit.get());
-        Self::with_pid_directory_and_defaults_in_domain(
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let identity_runtime_owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
+            let (term_domain_owner, term_domain_lease) = identity_runtime_owner
+                .claim_term_domain_owner()
+                .expect("a standalone process state claims one fresh term domain");
+            Self::with_pid_directory_and_term_domain(
+                pid_directory,
+                atom_table,
+                spawn_defaults,
+                pending_work_defaults,
+                identity_domain,
+                term_domain_lease,
+                Some(term_domain_owner),
+                Some(identity_runtime_owner),
+            )
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Self::with_pid_directory_and_defaults_in_domain(
+                pid_directory,
+                atom_table,
+                spawn_defaults,
+                pending_work_defaults,
+                identity_domain,
+            )
+        }
+    }
+
+    /// Construct scheduler state inside one already-owned VM and term domain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn new_with_runtime_limits_in_term_domain(
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        process_limit: crate::ProcessLimit,
+        identity_domain: VmIdentityDomain,
+        term_domain_lease: SchedulerTermLease,
+    ) -> Self {
+        let pid_directory = PidDirectory::new(
+            identity_domain.clone(),
+            Arc::new(PidGenerator::new()),
+            process_limit.get(),
+        );
+        Self::with_pid_directory_and_term_domain(
+            pid_directory,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            identity_domain,
+            term_domain_lease,
+            None,
+            None,
+        )
+    }
+
+    /// Construct sibling scheduler state under one established PID directory.
+    #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn with_pid_directory_and_defaults_in_domain(
+        pid_directory: Arc<PidDirectory>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
+        Self::with_pid_directory_and_term_domain(
             pid_directory,
             atom_table,
             spawn_defaults,
@@ -2981,7 +3131,8 @@ impl ProcessState {
         )
     }
 
-    /// Construct sibling scheduler state under one established PID directory.
+    /// Construct sibling scheduler state under one exact term-domain lease.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn with_pid_directory_and_defaults_in_domain(
         pid_directory: Arc<PidDirectory>,
@@ -2989,10 +3140,42 @@ impl ProcessState {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
         identity_domain: VmIdentityDomain,
+        term_domain_lease: SchedulerTermLease,
+    ) -> Self {
+        Self::with_pid_directory_and_term_domain(
+            pid_directory,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            identity_domain,
+            term_domain_lease,
+            None,
+            None,
+        )
+    }
+
+    fn with_pid_directory_and_term_domain(
+        pid_directory: Arc<PidDirectory>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        identity_domain: VmIdentityDomain,
+        #[cfg(feature = "term-heap-kernel-migration")] term_domain_lease: SchedulerTermLease,
+        #[cfg(feature = "term-heap-kernel-migration")] standalone_term_domain_owner: Option<
+            TermDomainOwner,
+        >,
+        #[cfg(feature = "term-heap-kernel-migration")] standalone_identity_runtime_owner: Option<
+            VmIdentityRuntimeOwner,
+        >,
     ) -> Self {
         assert!(
             pid_directory.belongs_to_vm(&identity_domain),
             "process state and its PID directory must share one VM identity"
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(
+            term_domain_lease.belongs_to_vm(&identity_domain),
+            "process state and its scheduler term lease must share one VM identity"
         );
         let timers = TimerWheel::new_in_domain(identity_domain.clone());
         let dist_port_suspends = PortRegistryMap::new(identity_domain.clone());
@@ -3008,6 +3191,7 @@ impl ProcessState {
                 identity_domain.clone(),
             )),
             dist_port_suspends,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_off_vm_remote_channel_monitors: Vec::new(),
@@ -3039,7 +3223,21 @@ impl ProcessState {
             receive_trace_hook: None,
             #[cfg(feature = "test-observability")]
             message_observation: MessageCounters::default(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_domain_lease,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _standalone_term_domain_owner: standalone_term_domain_owner,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _standalone_identity_runtime_owner: standalone_identity_runtime_owner,
         }
+    }
+
+    /// Borrow the exact scheduler term-domain lease for process construction
+    /// and stopped heap operations.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn term_domain_lease(&self) -> &SchedulerTermLease {
+        &self.term_domain_lease
     }
 
     /// Return this state's canonical VM identity domain.
@@ -3054,6 +3252,13 @@ impl ProcessState {
     #[must_use]
     pub fn pid_directory_handle(&self) -> Arc<PidDirectory> {
         Arc::clone(&self.pid_directory)
+    }
+
+    /// Observe the shared `+P` release epoch without acquiring admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn process_capacity_epoch(&self) -> u64 {
+        self.pid_directory.process_capacity_epoch()
     }
 
     /// Configure this scheduler's final physical home before any resident
@@ -3325,8 +3530,8 @@ impl ProcessState {
     }
 
     #[doc(hidden)]
-    pub fn set_max_processes(&self, limit: u32) {
-        self.pid_directory.set_limit(limit);
+    pub fn set_max_processes(&self, limit: u32) -> bool {
+        self.pid_directory.set_limit(limit)
     }
 
     #[doc(hidden)]
@@ -3401,9 +3606,31 @@ impl ProcessState {
     /// before the scheduler seats the mailbox. Publication remains armed and
     /// private until the scheduler's concrete ResidentStore transaction.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn bind_fresh_runtime_process(
         &mut self,
         process: Process,
+        reservation: FreshPidReservation,
+        resident_home: usize,
+    ) -> Result<ReservedProcess, SpawnLimitError> {
+        self.bind_fresh_runtime_process_inner(process, reservation, resident_home)
+    }
+
+    /// Bind one migration admission seat to a fresh runtime reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn bind_fresh_runtime_process(
+        &mut self,
+        process: ProcessAdmission,
+        reservation: FreshPidReservation,
+        resident_home: usize,
+    ) -> Result<ReservedProcess, SpawnLimitError> {
+        self.bind_fresh_runtime_process_inner(process, reservation, resident_home)
+    }
+
+    fn bind_fresh_runtime_process_inner(
+        &mut self,
+        process: StoredProcess,
         mut reservation: FreshPidReservation,
         resident_home: usize,
     ) -> Result<ReservedProcess, SpawnLimitError> {
@@ -3413,15 +3640,15 @@ impl ProcessState {
             None => self.configure_resident_home(resident_home),
         }
         if !reservation.belongs_to(&self.pid_directory)
-            || reservation.pid() != &process.pid
-            || process.status != ProcessStatus::Created
+            || reservation.pid() != &stored_process(&process).pid
+            || stored_process(&process).status != ProcessStatus::Created
         {
             return Err(SpawnLimitError);
         }
         let route = self
             .inbox_directory
             .as_ref()
-            .map(|_| (resident_home, process.inbox.producer()));
+            .map(|_| (resident_home, stored_process(&process).inbox.producer()));
         let routed_home = route.as_ref().map(|(home, _)| *home);
         let producer = route.as_ref().map(|(_, producer)| Arc::clone(producer));
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
@@ -3462,15 +3689,25 @@ impl ProcessState {
             .map_err(|_| SpawnLimitError)?;
         let pid = reservation.pid().clone();
         let defaults = self.spawn_defaults.get();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let process =
             Process::new_with_defaults(self.identity_domain.clone(), pid, opts, &defaults);
-        debug_assert_eq!(process.status, ProcessStatus::Created);
-        debug_assert!(process.spawn_intent.is_none());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let process = Process::new_with_defaults_in_term_domain(
+            self.identity_domain.clone(),
+            pid,
+            opts,
+            &defaults,
+            &self.term_domain_lease,
+        )
+        .map_err(|_| SpawnLimitError)?;
+        debug_assert_eq!(stored_process(&process).status, ProcessStatus::Created);
+        debug_assert!(stored_process(&process).spawn_intent.is_none());
 
         let route = self
             .inbox_directory
             .as_ref()
-            .map(|_| (resident_home, process.inbox.producer()));
+            .map(|_| (resident_home, stored_process(&process).inbox.producer()));
         let routed_home = route.as_ref().map(|(home, _)| *home);
         let producer = route.as_ref().map(|(_, producer)| Arc::clone(producer));
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
@@ -3494,6 +3731,7 @@ impl ProcessState {
     }
 
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn queue_dist_send(&mut self, pending: PendingDistSend) {
         self.pending_dist_sends.push(pending);
     }
@@ -3593,6 +3831,7 @@ impl ProcessState {
 
     /// Observe outbound sends awaiting distribution transport.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn pending_dist_sends(&self) -> &[PendingDistSend] {
         &self.pending_dist_sends
     }
@@ -3629,6 +3868,7 @@ impl ProcessState {
 
     /// Drain outbound sends awaiting distribution transport.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_pending_dist_sends(&mut self) -> Vec<PendingDistSend> {
         std::mem::take(&mut self.pending_dist_sends)
     }
@@ -3894,6 +4134,7 @@ impl ProcessState {
     /// Once a worker has handed the entry to its distribution coordinator the
     /// queue no longer contains it; watcher cleanup must then enqueue the
     /// matching demonitor behind the published setup instead.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn cancel_pending_dist_monitor(
         &mut self,
         watcher: &Pid,
@@ -3911,6 +4152,7 @@ impl ProcessState {
     /// Returns `true` when the matching monitor was still pending and removes
     /// both that monitor and its correlated request send. Once the monitor has
     /// drained, the caller must use the ordinary distributed demonitor path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn cancel_pending_dist_gen_call(
         &mut self,
         caller: &Pid,
@@ -4332,6 +4574,7 @@ impl ProcessState {
     /// Remove every detached outbound record from a retired dist incarnation.
     #[doc(hidden)]
     pub fn clear_pending_distribution_incarnation(&mut self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_sends.clear();
         self.pending_dist_monitors.clear();
         self.pending_off_vm_remote_channel_monitors.clear();
@@ -5436,10 +5679,12 @@ impl crate::ResidentOwner for ProcessTable {
         Self::home_is_local(self, target)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         Self::try_route_cross_sched(self, signal)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_send(
         &mut self,
         caller: &Pid,
@@ -5450,18 +5695,22 @@ impl crate::ResidentOwner for ProcessTable {
         Self::deliver_send(self, caller, to, msg, wake_target_on_success)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest(&mut self, pid: &Pid) {
         Self::ingest(self, pid);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn close_inbox_and_ingest(&mut self, pid: &Pid) -> bool {
         Self::close_inbox_and_ingest(self, pid)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term) {
         Self::trace_message_enqueued(self, target, msg);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_or_deliver_introspect_reply(
         &self,
         requester: &Pid,
@@ -5492,6 +5741,7 @@ impl crate::ResidentOwner for ProcessTable {
         Self::pids_with_spawn_intents(self)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_local_delivery(
         &mut self,
         target: Pid,
@@ -5511,6 +5761,7 @@ impl crate::ResidentOwner for ProcessTable {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn admit_boundary_beam_child(
         &mut self,
         opts: SpawnOpts,
@@ -5526,14 +5777,17 @@ impl crate::ResidentOwner for ProcessTable {
         self.monitor_tags.insert(monitor_ref, tag);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
         Self::deliver_external(self, target, msg)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
         Self::deliver_off_vm_send(self, target, message)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_msg_token_prio(
         &mut self,
         target: &Pid,
@@ -5544,10 +5798,12 @@ impl crate::ResidentOwner for ProcessTable {
         Self::send_msg_token_prio(self, target, msg, token, priority)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_user(&mut self, target: &Pid, msg: Term, wire_token: Option<Term>) -> bool {
         Self::deliver_external_user(self, target, msg, wire_token)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_alias(
         &mut self,
         alias: &DreamRef,
@@ -5590,7 +5846,7 @@ impl ProcessTable {
 }
 
 fn drop_resident_then_finish_close(
-    process: Process,
+    process: StoredProcess,
     closing: ResidentCloseClaim,
     invariant: &'static str,
 ) -> std::thread::Result<()> {
@@ -5678,7 +5934,7 @@ impl From<PublicationPhase> for RuntimeResidentPhase {
 #[doc(hidden)]
 #[must_use = "dropping a runtime resident candidate publishes no process"]
 pub struct RuntimeResidentCandidate {
-    process: Process,
+    process: StoredProcess,
     directory: Arc<PidDirectory>,
     generation: DirectoryGeneration,
     phase: RuntimeResidentPhase,
@@ -5691,7 +5947,7 @@ pub struct RuntimeResidentCandidate {
 impl RuntimeResidentCandidate {
     #[doc(hidden)]
     pub fn pid(&self) -> &Pid {
-        &self.process.pid
+        &stored_process(&self.process).pid
     }
 
     #[doc(hidden)]
@@ -5721,12 +5977,14 @@ impl RuntimeResidentCandidate {
 
     #[doc(hidden)]
     pub fn priority(&self) -> ProcessPriority {
-        self.process.flags.priority
+        stored_process(&self.process).flags.priority
     }
 
     #[doc(hidden)]
     pub fn has_pending_work_limits(&self) -> bool {
-        !self.process.pending_work_limits().is_empty()
+        !stored_process(&self.process)
+            .pending_work_limits()
+            .is_empty()
     }
 
     #[doc(hidden)]
@@ -5740,6 +5998,7 @@ impl RuntimeResidentCandidate {
     /// mutation has retained link capacity but changes no parent semantics
     /// until the scheduler has installed the concrete resident seat.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_beam_child(
         &mut self,
         parent: &mut Process,
@@ -5751,16 +6010,16 @@ impl RuntimeResidentCandidate {
             "a BEAM child uses one pending-spawn publication"
         );
         if linked {
-            self.process
+            stored_process_mut(&mut self.process)
                 .rare_mut()
                 .links
                 .try_reserve(1)
                 .map_err(|_| SpawnLimitError)?;
         }
         let prepared = parent
-            .prepare_spawn_parent(&self.process.pid, linked)
+            .prepare_spawn_parent(&stored_process(&self.process).pid, linked)
             .map_err(|_| SpawnLimitError)?;
-        prepared.configure_child(&mut self.process);
+        prepared.configure_child(stored_process_mut(&mut self.process));
         Ok(prepared)
     }
 
@@ -5769,12 +6028,27 @@ impl RuntimeResidentCandidate {
     /// A workspace source guard restricts this layer-boundary operation to the
     /// concrete scheduler resident transaction.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_process(
         self,
         publication: &RuntimePidPublication,
     ) -> Result<Process, RuntimeAdmissionMismatch> {
         if publication.matches_candidate(&self) {
             Ok(self.process)
+        } else {
+            Err(RuntimeAdmissionMismatch)
+        }
+    }
+
+    /// Consume the physical process seat only when paired with its publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn into_process_parts(
+        self,
+        publication: &RuntimePidPublication,
+    ) -> Result<(Process, dreamvm_gc::ProcessHeap), RuntimeAdmissionMismatch> {
+        if publication.matches_candidate(&self) {
+            Ok(self.process.into_parts())
         } else {
             Err(RuntimeAdmissionMismatch)
         }
@@ -5804,10 +6078,13 @@ impl RuntimePidPublication {
     fn matches_candidate(&self, candidate: &RuntimeResidentCandidate) -> bool {
         let process_producer_matches = match &candidate.producer {
             None => true,
-            Some(producer) => Arc::ptr_eq(producer, &candidate.process.inbox.producer()),
+            Some(producer) => Arc::ptr_eq(
+                producer,
+                &stored_process(&candidate.process).inbox.producer(),
+            ),
         };
         Arc::ptr_eq(&self.directory, &candidate.directory)
-            && self.pid == candidate.process.pid
+            && self.pid == stored_process(&candidate.process).pid
             && self.generation == candidate.generation
             && self.phase == candidate.phase
             && self.resident_home == candidate.resident_home
@@ -5883,7 +6160,7 @@ pub struct RuntimeAdmissionMismatch;
 #[doc(hidden)]
 #[must_use = "dropping a reserved process returns admission and publishes nothing"]
 pub struct ReservedProcess {
-    process: Process,
+    process: StoredProcess,
     reservation: FreshPidReservation,
     directory: Arc<PidDirectory>,
     generation: DirectoryGeneration,
@@ -5898,7 +6175,22 @@ pub struct ReservedProcess {
 impl ReservedProcess {
     /// The exact VM-domain pid owned by this still-private candidate.
     pub fn pid(&self) -> &Pid {
-        &self.process.pid
+        &stored_process(&self.process).pid
+    }
+
+    /// Run one prepublication operation under this process's exact term scope.
+    ///
+    /// The higher-ranked callback prevents the scope or any owner borrow from
+    /// escaping the still-private admission. This is the construction seam
+    /// used to initialize resident execution holders before the process and
+    /// task publish together.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_initial_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(dreamvm_gc::ProcessTermScope<'scope>) -> R,
+    ) -> R {
+        self.process.heap.with_term_scope(run)
     }
 
     /// Configure an exact native child before its first shared publication.
@@ -5909,12 +6201,13 @@ impl ReservedProcess {
         trap_exit: bool,
         native_type: &'static str,
     ) {
-        self.process.flags.message_queue_data_off_heap = true;
-        self.process.flags.trap_exit = trap_exit;
+        let process = stored_process_mut(&mut self.process);
+        process.flags.message_queue_data_off_heap = true;
+        process.flags.trap_exit = trap_exit;
         if let Some(tracker) = tracker {
-            self.process.install_pending_message_tracker(tracker);
+            process.install_pending_message_tracker(tracker);
         }
-        self.process.initial_call = Some((
+        process.initial_call = Some((
             AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
             AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
             0,
@@ -5929,15 +6222,17 @@ impl ReservedProcess {
     /// received the pending child.
     #[doc(hidden)]
     pub fn prepare_pending_native_fiber(&mut self) {
-        self.process.flags.message_queue_data_off_heap = true;
-        self.process.flags.is_fiber = true;
+        let process = stored_process_mut(&mut self.process);
+        process.flags.message_queue_data_off_heap = true;
+        process.flags.is_fiber = true;
     }
 
     /// Mark one still-private interpreter admission as a BEAM fiber.
     #[doc(hidden)]
     pub fn prepare_beam_fiber(&mut self) {
-        self.process.flags.message_queue_data_off_heap = true;
-        self.process.flags.is_fiber = true;
+        let process = stored_process_mut(&mut self.process);
+        process.flags.message_queue_data_off_heap = true;
+        process.flags.is_fiber = true;
     }
 
     /// Configure the embedded BEAM boot driver before its first publication.
@@ -5953,8 +6248,9 @@ impl ReservedProcess {
         initial_call: Option<(AtomIndex, AtomIndex)>,
         group_leader: Option<Pid>,
     ) {
-        self.process.initial_call = initial_call.map(|(module, function)| (module, function, 2));
-        self.process.group_leader = group_leader;
+        let process = stored_process_mut(&mut self.process);
+        process.initial_call = initial_call.map(|(module, function)| (module, function, 2));
+        process.group_leader = group_leader;
     }
 
     /// Exact private directory generation retained by this admission.
@@ -5988,7 +6284,7 @@ impl ReservedProcess {
             publication_phase,
             table_seat_authority: _,
         } = self;
-        let pid = process.pid.clone();
+        let pid = stored_process(&process).pid.clone();
         let phase = RuntimeResidentPhase::from(publication_phase);
         let candidate = RuntimeResidentCandidate {
             process,
@@ -6061,20 +6357,20 @@ impl ReservedProcess {
         // publishes. Runtime Store admission owns any execution-specific
         // status transition.
         debug_assert_eq!(
-            process.status,
+            stored_process(&process).status,
             ProcessStatus::Created,
             "a reserved process publishes from its private Created status"
         );
         debug_assert!(
-            process.spawn_intent.is_none(),
+            stored_process(&process).spawn_intent.is_none(),
             "a reserved process carries no spawn intent before publication"
         );
-        process.status = match publication_phase {
+        stored_process_mut(&mut process).status = match publication_phase {
             PublicationPhase::Active => ProcessStatus::Runnable,
             PublicationPhase::PendingSpawn => ProcessStatus::Created,
         };
-        let pid = process.pid.clone();
-        let tracks_pending_limits = !process.pending_work_limits().is_empty();
+        let pid = stored_process(&process).pid.clone();
+        let tracks_pending_limits = !stored_process(&process).pending_work_limits().is_empty();
         let replaced = table.processes.insert(key, process);
         assert!(
             replaced.is_none(),
@@ -6240,6 +6536,7 @@ impl ProcessState {
     /// Stage one process-alias signal after the resident store proved that the
     /// exact owner is not local to this scheduler.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_stage_nonresident_alias(
         &mut self,
         owner: Pid,
@@ -6361,6 +6658,7 @@ impl ProcessState {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_route_nonresident_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         self.route_nonresident_cross_sched(signal).handled()
     }
@@ -6421,6 +6719,7 @@ impl ProcessState {
         Some(parent)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_nonresident_cross_sched(&self, signal: CrossSchedSignal) -> CrossSchedRouteOutcome {
         let Some(outbox) = &self.cross_sched else {
             return CrossSchedRouteOutcome::NotRouted;
@@ -6453,6 +6752,7 @@ impl ProcessState {
         CrossSchedRouteOutcome::TransferHandoff
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_nonresident_via_producer(
         &self,
         outbox: &CrossSchedOutbox,
@@ -6653,6 +6953,7 @@ impl ProcessState {
         CrossSchedRouteOutcome::TransferHandoff
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_nonresident_noproc_down(
         &self,
         outbox: &CrossSchedOutbox,
@@ -6706,6 +7007,7 @@ impl ProcessState {
             pending_work_defaults_cache,
             os_signal_inbox,
             dist_port_suspends,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_dist_sends,
             pending_dist_monitors,
             pending_off_vm_remote_channel_monitors,
@@ -6737,6 +7039,12 @@ impl ProcessState {
             receive_trace_hook,
             #[cfg(feature = "test-observability")]
             message_observation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_domain_lease,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _standalone_term_domain_owner,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _standalone_identity_runtime_owner,
         } = self;
         let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
         let _: &Arc<PidDirectory> = pid_directory;
@@ -6747,6 +7055,7 @@ impl ProcessState {
         let _: &Cell<PendingWorkDefaultsCache> = pending_work_defaults_cache;
         let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
         let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<PendingDistSend> = pending_dist_sends;
         let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
         let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
@@ -6779,7 +7088,14 @@ impl ProcessState {
         let _: &Option<ReceiveTraceHook> = receive_trace_hook;
         #[cfg(feature = "test-observability")]
         let _: &MessageCounters = message_observation;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &SchedulerTermLease = term_domain_lease;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<TermDomainOwner> = _standalone_term_domain_owner;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<VmIdentityRuntimeOwner> = _standalone_identity_runtime_owner;
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&PendingDistSend) = PendingDistSend::assert_detached_root_contract;
         let _: fn(&PendingDistDemonitor) = PendingDistDemonitor::assert_detached_root_contract;
         let _: fn(&PendingDistMonitor) = PendingDistMonitor::assert_detached_root_contract;
@@ -7006,13 +7322,20 @@ impl ProcessTable {
     /// inbox use this after releasing their process borrow.
     #[doc(hidden)]
     pub fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term) {
-        if let Some(hook) = self.receive_trace_hook
-            && let Some(target) = self.get(target).map(|process| process.pid.clone())
-        {
+        if let Some(prepared) = self.prepare_receive_trace(target) {
             // The resident table hit is the authority proof for this
             // source-erased delivery key.
-            hook(&mut crate::ResidentOps::bind(self, None), &target, msg);
+            prepared.invoke(&mut crate::ResidentOps::bind(self, None), msg);
         }
+    }
+
+    pub(crate) fn prepare_receive_trace(
+        &self,
+        target: &Pid,
+    ) -> Option<crate::resident_ops::PreparedReceiveTrace> {
+        let hook = self.receive_trace_hook?;
+        let target = self.get(target)?.pid.clone();
+        Some(crate::resident_ops::PreparedReceiveTrace::new(hook, target))
     }
 
     /// Create a table with shared PID state inside an established VM domain.
@@ -7083,6 +7406,7 @@ impl ProcessTable {
             pid_directory.belongs_to_vm(&identity_domain),
             "a process table and PID directory must share one VM identity"
         );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let state = ProcessState::with_pid_directory_and_defaults_in_domain(
             pid_directory,
             atom_table,
@@ -7090,6 +7414,23 @@ impl ProcessTable {
             pending_work_defaults,
             identity_domain,
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let state = {
+            let identity_runtime_owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
+            let (term_domain_owner, term_domain_lease) = identity_runtime_owner
+                .claim_term_domain_owner()
+                .expect("a standalone process table claims one fresh term domain");
+            ProcessState::with_pid_directory_and_term_domain(
+                pid_directory,
+                atom_table,
+                spawn_defaults,
+                pending_work_defaults,
+                identity_domain,
+                term_domain_lease,
+                Some(term_domain_owner),
+                Some(identity_runtime_owner),
+            )
+        };
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
@@ -7110,7 +7451,7 @@ impl ProcessTable {
     /// Must be called before the first `try_spawn`; changing it after processes
     /// exist is safe but the limit takes effect on the next spawn attempt.
     pub fn set_max_processes(&self, limit: u32) {
-        self.pid_directory.set_limit(limit);
+        let _ = self.pid_directory.set_limit(limit);
     }
 
     /// The configured process limit.
@@ -7343,6 +7684,7 @@ impl ProcessTable {
     /// incarnation.
     #[doc(hidden)]
     pub fn clear_pending_distribution_incarnation(&mut self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.pending_dist_sends.clear();
         self.pending_dist_monitors.clear();
         self.pending_off_vm_remote_channel_monitors.clear();
@@ -7589,6 +7931,7 @@ impl ProcessTable {
     /// # Panics
     ///
     /// Never in practice; the seam's documentation carries the two invariants.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn apply_dist_spawn_reply(&mut self, reply: DistSpawnReplyInput) -> DistSpawnReplyOutcome {
         // The body lives on the owner seam, so both physical owners run it.
         crate::ResidentOwner::apply_dist_spawn_reply(self, reply)
@@ -7633,6 +7976,7 @@ impl ProcessTable {
 
     /// Resolve every live request pending on a disconnected peer as
     /// `{Tag, Ref, error, noconnection}` and retire its reply state.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn resolve_dist_spawn_nodedown(&mut self, node: &NodeName) {
         self.pending_dist_spawn_requests
             .retain(|request| &request.target_node != node);
@@ -7860,6 +8204,7 @@ impl ProcessTable {
     /// [`Self::deliver_send`] for BEAM send semantics or the public native
     /// process messaging APIs.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_nif_send(&mut self, caller: &Pid, target: &Pid) -> Option<PreparedNifSend> {
         let caller_can_send = self.get(caller).is_some_and(|process| {
             !matches!(
@@ -7921,6 +8266,7 @@ impl ProcessTable {
     /// Rustler compatibility seam. This is intentionally distinct from both
     /// BEAM send and process-bound [`Self::prepare_nif_send`].
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
         target.local_parts(&self.identity_domain)?;
         let exact_target = target.clone();
@@ -7971,6 +8317,7 @@ impl ProcessTable {
     /// plumbing should stage this event; native callers should use ordinary
     /// send and trace paths.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_prepared_nif_send_trace(
         &self,
         prepared: &PreparedNifSend,
@@ -7997,6 +8344,7 @@ impl ProcessTable {
     /// [`Self::deliver_send`] for BEAM send semantics or the public native
     /// process messaging APIs.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
         match prepared.route {
             PreparedNifSendRoute::Resident => {
@@ -8063,6 +8411,7 @@ impl ProcessTable {
     /// Returns [`SendError::BadTarget`] when `to` is none of the four
     /// recognised send-target shapes (pid, bare atom, `{Name, Node}` tuple,
     /// or process-alias ref), so the caller can raise `badarg`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_send(
         &mut self,
         caller: &Pid,
@@ -8090,6 +8439,7 @@ impl ProcessTable {
     ///   which is flipped to `Runnable` here (under the borrow that appended the
     ///   message) with its scheduler priority read out, so the drain enqueues it
     ///   with no second table lookup.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_deliver_local_pid_user_fast(
         &mut self,
         caller: &Pid,
@@ -8189,6 +8539,7 @@ impl ProcessTable {
     /// is invoked only from the BIF / `!`-operator dispatch path for the
     /// currently-executing process, which is by construction resident in
     /// its own scheduler's table for the duration of the call.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_send_prio(
         &mut self,
         caller: &Pid,
@@ -8447,6 +8798,7 @@ impl ProcessTable {
     ///
     /// At N=1 every local PID is resident in this table, so this is the bare
     /// `send_with_token` path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_to_local_pid_routed(
         &mut self,
         target: Pid,
@@ -8578,6 +8930,7 @@ impl ProcessTable {
     /// `None` when the owner is genuinely gone, absent from this table and the
     /// exact directory. At N=1 every owner
     /// is resident, so this is a bare `push_signal`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_alias_msg_routed(
         &mut self,
         owner: Pid,
@@ -8981,6 +9334,7 @@ impl ProcessTable {
     /// typed wake; coordination records use the raw scheduler lane. At N=1 no
     /// outbox is installed, so this always returns `false` and the send stays on
     /// the resident path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         self.route_cross_sched(signal).handled()
     }
@@ -9004,6 +9358,7 @@ impl ProcessTable {
         posted
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_cross_sched(&self, signal: CrossSchedSignal) -> CrossSchedRouteOutcome {
         let Some(outbox) = &self.cross_sched else {
             return CrossSchedRouteOutcome::NotRouted;
@@ -9074,6 +9429,7 @@ impl ProcessTable {
     /// needs no further detach. This helper borrows the move-only envelope and
     /// clones only those detached identity, term, and operation fields that the
     /// producer takes into ownership.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_cross_sched_via_producer(
         &self,
         outbox: &CrossSchedOutbox,
@@ -9297,6 +9653,7 @@ impl ProcessTable {
     /// directory; stage the `Signal::Down` + `Wake` its home. `noproc` is an
     /// immediate atom (no process-local heap), so it crosses without detaching.
     /// Returns whether that local transfer was admitted and paired with a wake.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_noproc_down(
         &self,
         outbox: &CrossSchedOutbox,
@@ -9358,6 +9715,7 @@ impl ProcessTable {
     /// producer, the empty path performs one Acquire load and avoids the producer
     /// mutex. At `+S 1`, the producer slot remains uninitialized, so
     /// `Inbox::take_staged` bypasses `InboxProducer::take_staged` entirely.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ingest(&mut self, pid: &Pid) {
         let staged = match self.get(pid) {
             Some(proc) => proc.inbox.take_staged(),
@@ -9367,6 +9725,7 @@ impl ProcessTable {
     }
 
     /// Close relationship admission, then fold every delivery admitted first.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn close_inbox_and_ingest(&mut self, pid: &Pid) -> bool {
         let staged = match self.get(pid) {
             Some(proc) => proc.inbox.close_and_take_staged(),
@@ -9376,6 +9735,7 @@ impl ProcessTable {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fold_staged(&mut self, pid: &Pid, staged: Vec<StagedEntry>) -> bool {
         let ingested = !staged.is_empty();
         for entry in staged {
@@ -9415,6 +9775,7 @@ impl ProcessTable {
     /// This is the current-process receive fast lane. Empty ingests avoid the
     /// `ErlPid` node check and full-key recomputation while preserving the same
     /// routed message semantics as [`Self::ingest`] whenever staged work exists.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ingest_by_local_key(&mut self, key: &LocalPidKey) {
         let Some(packed) = key.packed_for(&self.identity_domain) else {
             return;
@@ -9453,6 +9814,7 @@ impl ProcessTable {
     /// has pending signals after the fold. In the common case (no staged
     /// entries), this is a single read-only table lookup that also checks
     /// the signal queue, saving a separate lookup.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ingest_by_local_key_and_check(&mut self, key: &LocalPidKey) -> bool {
         let Some(packed) = key.packed_for(&self.identity_domain) else {
             return false;
@@ -9489,6 +9851,7 @@ impl ProcessTable {
     }
 
     /// Combined [`Self::ingest`] + signal check, the full-pid variant.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ingest_and_check(&mut self, pid: &Pid) -> bool {
         let Some(key) = self.packed_local_pid_key(pid) else {
             return false;
@@ -9524,6 +9887,7 @@ impl ProcessTable {
     ///
     /// The `result` is `clone`d only on the cross-scheduler path (the inbox needs
     /// an owned value); the local path moves it into the cell.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn route_or_deliver_introspect_reply(
         &self,
         requester: &Pid,
@@ -9572,24 +9936,55 @@ impl ProcessTable {
     /// This acquires a fresh VM-wide admission slot and publishes the process
     /// only after admission succeeds.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_install_process(&mut self, process: Process) -> Result<(), SpawnLimitError> {
+        self.try_install_process_inner(process)
+    }
+
+    /// Install one migration process seat at an existing pid.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn try_install_process(
+        &mut self,
+        process: ProcessAdmission,
+    ) -> Result<(), SpawnLimitError> {
+        self.try_install_process_inner(process)
+    }
+
+    fn try_install_process_inner(&mut self, process: StoredProcess) -> Result<(), SpawnLimitError> {
         let reservation = self
             .pid_directory
-            .reserve_existing(process.pid.clone())
+            .reserve_existing(stored_process(&process).pid.clone())
             .map_err(|_| SpawnLimitError)?;
-        self.install_reserved_process(process, reservation);
+        self.install_reserved_process_inner(process, reservation);
         Ok(())
     }
 
     /// Install a runtime-helper process whose VM slot was reserved before its
     /// pid became observable.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn install_reserved_process(&mut self, process: Process, reservation: FreshPidReservation) {
+        self.install_reserved_process_inner(process, reservation);
+    }
+
+    /// Install one migration process seat under an existing reservation.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn install_reserved_process(
         &mut self,
-        process: Process,
+        process: ProcessAdmission,
+        reservation: FreshPidReservation,
+    ) {
+        self.install_reserved_process_inner(process, reservation);
+    }
+
+    fn install_reserved_process_inner(
+        &mut self,
+        process: StoredProcess,
         mut reservation: FreshPidReservation,
     ) {
-        let pid = process.pid.clone();
+        let pid = stored_process(&process).pid.clone();
         let key = self
             .packed_local_pid_key(&pid)
             .expect("an installed process must retain this VM's PID authority");
@@ -9603,14 +9998,14 @@ impl ProcessTable {
             let home = self
                 .cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home");
-            (home, process.inbox.producer())
+            (home, stored_process(&process).inbox.producer())
         });
         reservation
             .prepare_publication(route, PublicationPhase::Active)
             .unwrap_or_else(|error| {
                 panic!("a reserved process requires a fresh publication slot: {error:?}")
             });
-        if !process.pending_work_limits().is_empty() {
+        if !stored_process(&process).pending_work_limits().is_empty() {
             self.pending_work_limited_processes.insert(key);
         }
         self.processes.insert(key, process);
@@ -9769,6 +10164,7 @@ impl ProcessTable {
     ///
     /// Panics when the `+P` process limit is reached ([`SpawnLimitError`]).
     /// Use [`Self::try_spawn`] to handle that case instead of crashing.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn spawn(&mut self, opts: SpawnOpts) -> Pid {
         self.spawn_impl(None, opts, false, InitialExecution::Runnable)
             .expect("ProcessTable::spawn: +P process limit reached; use try_spawn to handle SpawnLimitError")
@@ -9785,6 +10181,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<Pid, SpawnLimitError> {
         self.spawn_impl(None, opts, false, InitialExecution::Runnable)
     }
@@ -9799,6 +10196,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn_beam(
         &mut self,
         opts: SpawnOpts,
@@ -9826,6 +10224,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn_from(
         &mut self,
         parent_pid: &Pid,
@@ -9848,6 +10247,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn_beam_from(
         &mut self,
         parent_pid: &Pid,
@@ -9875,6 +10275,7 @@ impl ProcessTable {
     /// OTP: `erlang:spawn_link/1,3` internally calls `erts_internal:create_process`
     /// with the `link` flag set so the link is established atomically at PCB
     /// creation time.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn spawn_link(&mut self, parent_pid: &Pid, opts: SpawnOpts) -> Option<Pid> {
         self.resident_pid(parent_pid)?;
         let child_pid = self
@@ -9897,6 +10298,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn_link(
         &mut self,
         parent_pid: &Pid,
@@ -9925,6 +10327,7 @@ impl ProcessTable {
     /// # Errors
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_spawn_beam_link(
         &mut self,
         parent_pid: &Pid,
@@ -10005,6 +10408,7 @@ impl ProcessTable {
     /// this table.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn apply_dist_spawn_request(
         &mut self,
         remote_parent: &Pid,
@@ -10031,6 +10435,7 @@ impl ProcessTable {
     /// Internal spawn: issues PID, creates process, optionally links to parent.
     ///
     /// Returns a typed error before allocating a pid or publishing state.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_impl(
         &mut self,
         parent: Option<Pid>,
@@ -10054,24 +10459,40 @@ impl ProcessTable {
             .expect("a PID-directory reservation belongs to this VM");
         let local_key = PackedLocalPidKey::from_parts(id, serial);
         let defaults = self.spawn_defaults.get();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut process =
             Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
-        process.parent = parent.clone();
-        let pending_spawn = match initial_execution {
-            InitialExecution::Runnable => {
-                process.status = ProcessStatus::Runnable;
-                false
-            }
-            InitialExecution::PendingSpawn(intent) => {
-                process.status = ProcessStatus::Created;
-                process.spawn_intent = Some(intent);
-                true
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut process = Process::new_with_defaults_in_term_domain(
+            self.identity_domain.clone(),
+            pid.clone(),
+            opts,
+            &defaults,
+            &self.term_domain_lease,
+        )
+        .map_err(|_| SpawnLimitError)?;
+        let pending_spawn = {
+            let process = stored_process_mut(&mut process);
+            process.parent = parent.clone();
+            match initial_execution {
+                InitialExecution::Runnable => {
+                    process.status = ProcessStatus::Runnable;
+                    false
+                }
+                InitialExecution::PendingSpawn(intent) => {
+                    process.status = ProcessStatus::Created;
+                    process.spawn_intent = Some(intent);
+                    true
+                }
             }
         };
 
         if link_to_parent && let Some(ref p_pid) = parent {
             // Add the link from child to parent before inserting.
-            process.rare_mut().links.insert(p_pid.clone());
+            stored_process_mut(&mut process)
+                .rare_mut()
+                .links
+                .insert(p_pid.clone());
         }
 
         // Configure the already-private directory cell before installing local
@@ -10081,7 +10502,7 @@ impl ProcessTable {
             let home = self
                 .cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home");
-            (home, process.inbox.producer())
+            (home, stored_process(&process).inbox.producer())
         });
         reservation
             .prepare_publication(
@@ -10663,6 +11084,7 @@ impl ProcessTable {
     /// `seq_trace_token = NIL`, zeroing `seq_trace_clock` / `seq_trace_lastcnt`,
     /// and calling `erts_proc_sig_clear_seq_trace_tokens` to drop the tokens
     /// queued on in-flight messages.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn clear_all_seq_trace_tokens(&mut self) {
         for proc in self.processes.values_mut() {
             proc.reset_seq_trace_state();
@@ -10689,6 +11111,7 @@ impl ProcessTable {
     ///
     /// Use [`Self::send_with_token`] when the caller has a live seq_trace token
     /// (i.e. from `deliver_send` / `bif_send` paths).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send(&mut self, target: &Pid, msg: Term) -> bool {
         let trace_msg = if let Some(proc) = self.get_mut(target) {
             let trace = proc.flags.trace_flags != 0;
@@ -10726,6 +11149,7 @@ impl ProcessTable {
     /// as async timer replies and `system_profile/2` events. Returns `false` only
     /// for a genuinely dead target (BEAM's silent drop). At N=1 (no outbox) this
     /// is the byte-identical local delivery.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_routed(&mut self, target: &Pid, msg: Term) -> bool {
         self.deliver_to_local_pid_routed(target.clone(), &msg, MsgToken::Undefined, true, false)
             .is_some()
@@ -10743,6 +11167,7 @@ impl ProcessTable {
     /// Ordinary BEAM and native-process sends continue to use
     /// [`Self::deliver_send`], which requires a resident executing sender.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
         self.deliver_to_local_pid_routed(
             target.clone(),
@@ -10791,6 +11216,7 @@ impl ProcessTable {
     /// `lib/kernel/src/inet.erl` implements `tcp_sync_input` and
     /// `udp_sync_input` as self-mailbox `receive ... after 0` drains during
     /// `controlling_process/2` handoff.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn sweep_self_mailbox<D>(&mut self, who: &Pid, decide: D) -> (usize, usize)
     where
         D: FnMut(&Term) -> SweepAction<Pid>,
@@ -10841,6 +11267,7 @@ impl ProcessTable {
     ///
     /// OTP analogue: `erts_queue_message` with `ERL_MESSAGE_TOKEN(mp)` set to
     /// the sender's token copy.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_with_token(
         &mut self,
         target: &Pid,
@@ -10864,6 +11291,7 @@ impl ProcessTable {
     /// otherwise it tail-appends. `priority` is set only by the `erlang:send/3
     /// [priority]` path once the destination has resolved to an active priority
     /// alias, so every other caller keeps the ordinary tail-append behaviour.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_msg_token_prio(
         &mut self,
         target: &Pid,
@@ -11047,6 +11475,7 @@ impl ProcessTable {
     /// "send + wake" lets in-slot paths build their own wakeup story
     /// (`op_send`'s `ctx.wakeups`) while external paths use the
     /// unified delivery shape.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
         self.deliver_external_with_token(target, msg, None)
     }
@@ -11067,6 +11496,7 @@ impl ProcessTable {
     ///
     /// OTP: `dist.c::monitor_node` (arming) and
     /// `erl_proc_sig_queue.c::convert_to_nodedown_messages` (the emit).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
         let armed: Vec<(Pid, usize)> = self
             .iter_pids()
@@ -11129,6 +11559,7 @@ impl ProcessTable {
     /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag, token,
     /// prio)`, whose `token` argument is this parameter.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_external_alias(
         &mut self,
         alias: &DreamRef,
@@ -11178,6 +11609,7 @@ impl ProcessTable {
     /// or op-37 TOKEN-flagged control tuple) INSTALLs, `None` (the tokenless
     /// forms OTP queues with a `NIL` token) RESETs. A user message never
     /// preserves.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_external_user_prio(
         &mut self,
         target: &Pid,
@@ -11202,6 +11634,7 @@ impl ProcessTable {
     /// owner a redundant wake nomination. The resident store's membership
     /// transition is idempotent, but avoiding the nomination saves the extra
     /// lookup. Shared by every `deliver_external*` door.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn wake_external_delivery(&mut self, target: &Pid) {
         let Some(key) = self.packed_local_pid_key(target) else {
             return;
@@ -11235,6 +11668,7 @@ impl ProcessTable {
     /// Status flips + run-queue re-enqueue are the caller's responsibility (the
     /// interp `port_close` intercept pushes the returned pid onto `ctx.wakeups`),
     /// mirroring the `deliver_send(_, wake_target_on_success = false)` contract.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_exit_reset(&mut self, target: &Pid, msg: Term) -> Option<Pid> {
         let key = self.packed_local_pid_key(target)?;
         let trace_receive = {
@@ -11262,6 +11696,7 @@ impl ProcessTable {
     ///
     /// OTP analogue: `erts_queue_dist_message(rp, locks, edep, ede_hfrag, token, from)`
     /// in `dist.c` -- the `token` arg maps to our `token` parameter here.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_external_with_token(
         &mut self,
         target: &Pid,
@@ -11303,6 +11738,7 @@ impl ProcessTable {
     ///
     /// Returns `false` when the target pid is unknown (dead or already exited):
     /// the OTP silent drop for an inbound send to a gone process.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_external_user(
         &mut self,
         target: &Pid,
@@ -11587,6 +12023,7 @@ impl ProcessTable {
     /// DOWN message needs to intern `DOWN` or `process` and the VM's
     /// per-scheduler atom table is already at capacity; see
     /// [`crate::signal_queue::down_message_with_object`]'s `# Panics`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_immediate_named_down(
         &mut self,
         observer_pid: &Pid,
@@ -11650,6 +12087,7 @@ impl ProcessTable {
     /// the DOWN message needs to intern `DOWN` or `process` and the VM's
     /// per-scheduler atom table is already at capacity; see
     /// [`crate::signal_queue::down_message_with_object`]'s `# Panics`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_immediate_pid_down(
         &mut self,
         observer_pid: &Pid,
@@ -11678,6 +12116,7 @@ impl ProcessTable {
     /// Panics if `reason` is longer than 255 Unicode codepoints, or if building
     /// the DOWN message needs to intern protocol atoms after the scheduler's
     /// atom table has reached capacity.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_immediate_pid_down_reason(
         &mut self,
         observer_pid: &Pid,
@@ -11721,6 +12160,7 @@ impl ProcessTable {
     /// Never in practice: `b"badsig"` is a fixed, valid, well-under-255-
     /// codepoint literal, so [`erly_symbols::Atom::from_utf8`] cannot fail
     /// on it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
         let badsig_atom = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig atom");
         let reason = ExitReason::Abnormal(Term::atom_indexed(AtomIndex::pack(badsig_atom, 0, 0)));
@@ -11814,6 +12254,7 @@ impl ProcessTable {
     /// The target-side cleanup is a no-op when the target is already
     /// gone; OTP returns the same observer-side outcome whether the
     /// target lived or not.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn demonitor(
         &mut self,
         observer_pid: &Pid,
@@ -11886,6 +12327,7 @@ impl ProcessTable {
     /// Remote registered-name monitors use this path: their connection-side
     /// cleanup is queued by the caller, while this method retires the
     /// process-owned origin entry and optional queued DOWN.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn demonitor_without_pid(
         &mut self,
         observer_pid: &Pid,
@@ -11910,6 +12352,7 @@ impl ProcessTable {
     }
 
     /// Cancel one typed outgoing monitor target.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn demonitor_target(
         &mut self,
         observer_pid: &Pid,
@@ -11923,6 +12366,7 @@ impl ProcessTable {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn clear_observer_monitor(observer: &mut Process, mref: &MonitorRef, flush: bool) -> bool {
         let monitor_ref = &mref.0;
         let removed = {
@@ -11948,6 +12392,7 @@ impl ProcessTable {
     /// Shared by the dead-target arm of [`ProcessTable::demonitor`] and by
     /// [`ProcessTable::flush_down`] (the fired-monitor arm in the
     /// `erlang:demonitor/2` BIF, where the monitor entry is already gone).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn scrub_down(observer: &mut Process, monitor_ref: &DreamRef) {
         crate::signals::flush_down_message(observer, monitor_ref);
         observer.inbox.flush_down_signal(monitor_ref);
@@ -11961,6 +12406,7 @@ impl ProcessTable {
     /// message exists. DREAM's stable producer is that outer queue:
     /// scanning only the scheduler-owned inbox would let an already-staged
     /// sibling `DOWN` reappear after the flush returns.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest_staged_for_down_scrub(&mut self, observer_pid: &Pid) {
         self.ingest(observer_pid);
     }
@@ -11980,6 +12426,7 @@ impl ProcessTable {
     /// receive. The mailbox match follows OTP's
     /// `erts_internal:flush_monitor_messages/3` pattern `{_, Ref, _, _, _}`, so
     /// custom monitor tags are covered too.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn flush_down(&mut self, observer_pid: &Pid, monitor_ref: &DreamRef) {
         if monitor_ref.local_parts(&self.identity_domain).is_none() {
             return;
@@ -12021,6 +12468,7 @@ impl ProcessTable {
     /// table, so none can carry a foreign domain. It also reconstructs a
     /// reply-tag atom for each failed system task from a `&'static str`
     /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn exit_process(&mut self, pid: &Pid, reason: ExitReason) {
         if let Some(retirement) = exit_process(self, pid, reason) {
             self.complete_resident_retirement(retirement);
@@ -12078,6 +12526,7 @@ impl ProcessTable {
     /// (e.g. tests exercising the GC-shrink path in isolation).
     ///
     /// Returns `false` if the PID is not in the table.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn hibernate(
         &mut self,
         pid: &Pid,
@@ -12539,7 +12988,14 @@ impl ProcessTable {
             // snapshot time even if a GC is in flight (single-threaded at
             // v0.6; the snapshot always runs from the same thread that owns
             // the heap).
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let stack_heap_words = (proc.heap.young_len() + proc.heap.old_len()) as u64;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let stack_heap_words = self
+                .processes
+                .heap_observation(&proc.pid)
+                .expect("a table process retains its physical heap seat")
+                .live_words as u64;
 
             out.push(ProcessSnapshot {
                 pid: format!("{}", proc.pid),
@@ -12572,6 +13028,11 @@ impl ProcessTable {
     /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
     pub(crate) fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
         let proc = self.get(pid)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let heap = self
+            .processes
+            .heap_observation(pid)
+            .expect("a table process retains its physical heap seat");
         let pending_work_limits = self
             .pending_work_defaults
             .effective(proc.pending_work_limits());
@@ -12588,7 +13049,10 @@ impl ProcessTable {
             pending_signal_limit: pending_work_limits
                 .pending_signals()
                 .map(PendingWorkLimit::get),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             heap_words: proc.heap.young_len() + proc.heap.old_len(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            heap_words: heap.live_words,
             reductions: proc.reductions,
             initial_call: proc
                 .initial_call
@@ -12596,6 +13060,60 @@ impl ProcessTable {
                 .map(|(m, f, a)| (m.atom().clone(), f.atom().clone(), *a)),
             trap_exit: proc.flags.trap_exit,
         })
+    }
+
+    pub(crate) fn process_heap_observation(
+        &self,
+        pid: &Pid,
+    ) -> Option<crate::process::ProcessHeapObservation> {
+        let key = self.packed_local_pid_key(pid)?;
+        let stored = self.processes.inner.get(&key.0)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            Some(stored.heap_observation())
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            Some(crate::process::ProcessHeapObservation::from_heap(
+                &stored.heap,
+            ))
+        }
+    }
+
+    pub(crate) fn set_process_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {
+        let key = self.packed_local_pid_key(pid)?;
+        let stored = self.processes.inner.get_mut(&key.0)?;
+        let process = stored_process_mut(stored);
+        let prior = process.flags.fullsweep_after.unwrap_or(u16::MAX as u32);
+        process.flags.fullsweep_after = Some(value);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        stored
+            .heap
+            .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        process
+            .heap
+            .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+        Some(prior)
+    }
+
+    pub(crate) fn set_process_min_bin_vheap_size(
+        &mut self,
+        pid: &Pid,
+        value: usize,
+        vm_floor: usize,
+    ) -> Option<usize> {
+        let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
+        let key = self.packed_local_pid_key(pid)?;
+        let stored = self.processes.inner.get_mut(&key.0)?;
+        let process = stored_process_mut(stored);
+        let prior = process.flags.min_bin_vheap_size;
+        process.flags.min_bin_vheap_size = rounded;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        stored.heap.set_min_bin_vheap_size(rounded);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        process.heap.set_min_bin_vheap_size(rounded);
+        Some(prior)
     }
 
     /// Node-wide, process-tier memory aggregates
@@ -12608,7 +13126,18 @@ impl ProcessTable {
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;
         for (_pid, proc) in self.processes.iter() {
-            total_heap_words += proc.heap.young_len() + proc.heap.old_len();
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                total_heap_words += proc.heap.young_len() + proc.heap.old_len();
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                total_heap_words += self
+                    .processes
+                    .heap_observation(&proc.pid)
+                    .expect("a table process retains its physical heap seat")
+                    .live_words;
+            }
             total_message_queue_len += proc.inbox.message_len();
         }
         dreamvm_bif_traits::MemoryStats {
@@ -12694,6 +13223,7 @@ impl ProcessTable {
     /// OTP: mirrors the timer-service callback in `erl_hl_timer.c`
     /// (`tmr->btm.message` is enqueued to the destination on expiry, then the
     /// destination is scheduled via the normal message-arrival path).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn expire_timers(&mut self, now: u64) -> usize {
         // The body lives on the owner seam, so both physical owners run it.
         crate::ResidentOwner::expire_timers(self, now)
@@ -12818,6 +13348,7 @@ impl ProcessTable {
 // ExitReason From<Term> helper for the signal propagation path
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl From<Term> for ExitReason {
     /// Wrap an arbitrary term as an abnormal exit reason.
     fn from(t: Term) -> Self {
@@ -12864,7 +13395,15 @@ pub fn remove_process_halted(
 ) -> Option<ResidentRetirement> {
     let exact_pid = owner.resident_pid(pid)?;
     queue_fiber_apply_cancel(owner, pid);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     resolve_pending_introspect_on_exit(owner, pid);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    owner.with_resident_mut(pid, |process| {
+        drop(process.drain_pending_introspect());
+        if let Some(rare) = process.rare_opt_mut() {
+            drop(rare.introspect_reply_waiters.drain());
+        }
+    });
     let (monitors_out, monitors_in, suspended_by) = owner.with_resident_mut(pid, |proc| {
         proc.transition_to_exiting(ExitStatusReason { is_normal: true });
         // The monitor/link cluster lives behind the lazy rare box. A
@@ -13004,6 +13543,7 @@ pub fn remove_process_halted(
 /// owner, so none can carry a foreign domain. It also reconstructs a
 /// reply-tag atom for each failed system task from a `&'static str`
 /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn exit_process(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
@@ -13851,6 +14391,7 @@ pub fn exit_process(
 /// the exiting process's relationship snapshots. `Signal::Link` and
 /// `Signal::Monitor` carries registered-name identity when local setup used a
 /// name. Priority state remains on the observer/source half.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn clean_up_exit_relationship_signals(owner: &mut impl ResidentOwner, pid: &Pid) {
     let dying_pid = owner.resident_pid(pid).unwrap_or_else(|| pid.clone());
     let signals: Vec<Signal> = owner
@@ -14073,10 +14614,16 @@ pub(crate) fn release_remote_suspends_by(owner: &mut impl ResidentOwner, suspend
         // scheduler, which applies it under its own authority at its next
         // slot. If routing fails (target raced away entirely) the target is
         // already gone -- nothing to release.
-        owner.try_route_cross_sched(CrossSchedSignal::ReleaseSuspend {
-            target,
-            suspender: suspender.clone(),
-        });
+        let Some(home) = owner.state().coordination_owner_home(&target) else {
+            continue;
+        };
+        owner.state().route_control_to_home(
+            home,
+            CrossSchedSignal::ReleaseSuspend {
+                target,
+                suspender: suspender.clone(),
+            },
+        );
     }
 }
 
@@ -14134,6 +14681,7 @@ pub(crate) fn release_dist_parks_of(owner: &mut impl ResidentOwner, sender: &Pid
 /// completed cannot retain a live old-code frame, so its result is `false`.
 /// Route through the same local-cell/cross-scheduler reply seam as an
 /// ordinary served request so every accepted variant completes exactly once.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner, pid: &Pid) {
     let pending = owner
         .with_resident_mut(pid, Process::drain_pending_introspect)
@@ -14158,7 +14706,7 @@ pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner,
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::inbox::InboxProducer;

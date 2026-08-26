@@ -102,8 +102,8 @@ impl CompilerExecutionIr {
                 entry: self.source.entry,
             })?;
         let module_function = Mfa::new(
-            module.name.atom().clone(),
-            function.name.atom().clone(),
+            module.own_atom(module.name).clone(),
+            module.own_atom(function.name).clone(),
             function.arity,
         );
         if self.function != module_function {
@@ -540,22 +540,27 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_term::{AtomIndex, BifRef};
+    use dreamvm_term::BifRef;
     use erly_symbols::{Atom, Mfa};
 
     use super::*;
     use crate::{
         BeamSourceIdentity, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FunctionIr,
-        Instruction, Label, LabelOffsets, RawBeamSha256,
+        Instruction, Label, LabelOffsets, PortableModuleAtomImage, RawBeamSha256,
     };
 
     fn module_bound_to(bif: BifRef, module_index: u32, function_index: u32) -> DreamModule {
-        let module_name =
-            AtomIndex::pack("compiler_binding".parse::<Atom>().unwrap(), module_index, 0);
-        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), function_index, 0);
+        let _ = (module_index, function_index);
+        let module_atom = "compiler_binding".parse::<Atom>().unwrap();
+        let function_atom = "entry".parse::<Atom>().unwrap();
+        let atom_image =
+            PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()]).unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let function_name = atom_image.locus_of(&function_atom).unwrap();
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
         let mut module = DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,
@@ -591,22 +596,31 @@ mod tests {
         target_module_index: u32,
         target_function_index: u32,
     ) -> DreamModule {
-        let module_name =
-            AtomIndex::pack("compiler_caller".parse::<Atom>().unwrap(), module_index, 0);
-        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), function_index, 0);
-        let target_module = AtomIndex::pack(
-            "target_module".parse::<Atom>().unwrap(),
+        let _ = (
+            module_index,
+            function_index,
             target_module_index,
-            0,
-        );
-        let target_function = AtomIndex::pack(
-            "target_function".parse::<Atom>().unwrap(),
             target_function_index,
-            0,
         );
+        let module_atom = "compiler_caller".parse::<Atom>().unwrap();
+        let function_atom = "entry".parse::<Atom>().unwrap();
+        let target_module_atom = "target_module".parse::<Atom>().unwrap();
+        let target_function_atom = "target_function".parse::<Atom>().unwrap();
+        let atom_image = PortableModuleAtomImage::new(vec![
+            module_atom.clone(),
+            function_atom.clone(),
+            target_module_atom.clone(),
+            target_function_atom.clone(),
+        ])
+        .unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let function_name = atom_image.locus_of(&function_atom).unwrap();
+        let target_module = atom_image.locus_of(&target_module_atom).unwrap();
+        let target_function = atom_image.locus_of(&target_function_atom).unwrap();
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
         let mut module = DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,
@@ -631,13 +645,10 @@ mod tests {
     fn source_stable_view_rebinds_to_each_vm_local_module() {
         let first_module = module_bound_to(BifRef::new(7), 3, 5);
         let second_module = module_bound_to(BifRef::new(41), 103, 205);
+        assert_ne!(first_module.name, second_module.name);
         assert_ne!(
-            first_module.name.as_packed(),
-            second_module.name.as_packed()
-        );
-        assert_ne!(
-            first_module.functions[0].name.as_packed(),
-            second_module.functions[0].name.as_packed()
+            first_module.functions[0].name,
+            second_module.functions[0].name
         );
 
         let first = first_module
@@ -786,12 +797,17 @@ mod tests {
 
     #[test]
     fn statepoint_fact_join_rejects_a_disagreeing_action_source() {
-        let module_name = AtomIndex::pack("site_join".parse::<Atom>().unwrap(), 0, 0);
-        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), 1, 0);
+        let module_atom = "site_join".parse::<Atom>().unwrap();
+        let function_atom = "entry".parse::<Atom>().unwrap();
+        let atom_image =
+            PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()]).unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let function_name = atom_image.locus_of(&function_atom).unwrap();
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
         labels.insert(Label(2), 6);
         let module = DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,

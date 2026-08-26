@@ -29,7 +29,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult};
-use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label, lower};
+use dreamvm_ir::{DreamModule, FunctionIr, Label, lower};
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, parse_beam};
 use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
@@ -40,14 +40,6 @@ use erly_symbols::Atom;
 
 fn make_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid ascii atom")
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("test atom table cap")
-    }
 }
 
 fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -65,9 +57,7 @@ fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let repr = parse_beam(bytes).expect("fixture variant parses");
     let info = repr.loaded_info();
     let atoms = AtomTable::default();
-    let module = Arc::new(
-        lower(&repr, &TableLowerer(&atoms), &BifTable::new()).expect("fixture variant lowers"),
-    );
+    let module = Arc::new(lower(&repr, &BifTable::new()).expect("fixture variant lowers"));
     (module, info)
 }
 

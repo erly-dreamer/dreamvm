@@ -8,28 +8,15 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, home_index};
 use dreamvm_term::Term;
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn spawn_burst_module(scheduler: &Scheduler) -> (DreamModule, dreamvm_term::AtomIndex) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse fairness_spawn_burst.beam");
-    let module = lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower fairness_spawn_burst.beam");
+    let module = lower(&repr, &BifTable::new()).expect("lower fairness_spawn_burst.beam");
     let run = scheduler.atom_table().intern("run").expect("intern run");
     (module, run)
 }

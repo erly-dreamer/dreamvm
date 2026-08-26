@@ -9,21 +9,11 @@ use std::sync::atomic::Ordering;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register, lower,
-};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register, lower};
 use dreamvm_process::ProcessStatus;
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("fixture atom cap")
-    }
-}
 
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     let module_name = atoms
@@ -238,12 +228,7 @@ fn reported_offline_resident_can_admit_a_local_child() {
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst"))
             .expect("parse fairness_spawn_burst");
-    let module = lower(
-        &repr,
-        &TableLowerer(schedulers[1].atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower fairness_spawn_burst");
+    let module = lower(&repr, &BifTable::new()).expect("lower fairness_spawn_burst");
     schedulers[1].register_module(std::sync::Arc::new(module.clone()));
     let baseline = schedulers[1].test_resident_pids();
     let function = schedulers[1]

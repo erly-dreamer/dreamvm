@@ -16,17 +16,28 @@
 )]
 
 use dreamvm_gc::{ProcessHeap, Rootset};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_interp::PendingExceptionClassZeroRootAuthority;
 use dreamvm_interp::{
-    HibernateContinuation, InterpreterRootAuthorities, LatencyPolicy,
+    HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
+    InterpreterExecutionRootRole, InterpreterRootAuthorities, LatencyPolicy,
     NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
-    OpaqueProcessRootAuthority, OutboundDistributionRootAuthority, Process, ProcessRareState,
-    ProcessStateDetachedRootAuthority, SeqTraceToken,
+    OpaqueProcessRootAuthority, ProcessRareState, SeqTraceToken,
 };
-use dreamvm_term::Term;
+use dreamvm_process::{
+    OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{ProcessExecutionRootAuthority, ProcessExecutionRootKind};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::ExecutionWord as RootWord;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term as RootWord;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     ExecutionWord, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
@@ -69,7 +80,7 @@ macro_rules! define_root_categories {
             $($category),+
         }
 
-        impl RootCategory {
+impl RootCategory {
             // Cardinality and enumeration share this declaration, but COUNT
             // does not derive from ALL. Adding a category therefore changes
             // the array type and cannot leave an undersized backing table.
@@ -110,7 +121,9 @@ define_root_categories! {
     PendingExceptionClass => (MutableSlots, "pending_exception_class"),
     PendingExceptionValue => (MutableSlots, "pending_exception_value"),
     PendingApply => (MutableSlots, "pending_apply"),
+    ModuleActivationRetry => (MutableSlots, "module_activation_retry"),
     YieldingBif => (MutableSlots, "yielding_bif"),
+    ResidentOperand => (MutableSlots, "resident_operand"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
@@ -129,6 +142,14 @@ define_root_categories! {
     SchedulerTaskBoundary => (TypedZero, "scheduler_task_boundary"),
     NativeFiberResume => (TypedZero, "native_fiber_resume"),
     OpaqueNativeExecutionOwner => (TypedZero, "opaque_native_execution_owner"),
+}
+
+const fn selected_root_category_disposition(category: RootCategory) -> RootCategoryDisposition {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if matches!(category, RootCategory::PendingExceptionClass) {
+        return RootCategoryDisposition::TypedZero;
+    }
+    category.disposition()
 }
 
 /// Exact category counts produced by one schema traversal.
@@ -350,17 +371,18 @@ struct VerifiedRootCategorySeal<'roots, Word> {
     report: RootReport,
 }
 
-/// Adapter from the verified semantic seal to the collector's current API.
+/// Adapter from the verified semantic seal to the collector rootset.
 ///
-/// Slice 5b deletes this Term-only consumer. The representation-neutral seal
-/// remains the root inventory's production classification and placement law.
-pub(crate) struct LegacyRootsetAdapter<'roots> {
+/// The selected and legacy collectors consume the same category seal through
+/// their feature-selected root word. No scheduler caller can bypass category
+/// verification by constructing a rootset directly.
+pub(crate) struct CollectorRootsetAdapter<'roots> {
     roots: Rootset<'roots>,
 }
 
-impl<'roots> LegacyRootsetAdapter<'roots> {
+impl<'roots> CollectorRootsetAdapter<'roots> {
     fn from_verified(
-        seal: VerifiedRootCategorySeal<'roots, Term>,
+        seal: VerifiedRootCategorySeal<'roots, RootWord>,
     ) -> (Self, RootCategoryRanges, RootReport) {
         let VerifiedRootCategorySeal {
             slots,
@@ -378,18 +400,29 @@ impl<'roots> LegacyRootsetAdapter<'roots> {
         &mut self.roots
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_rootset(self) -> Rootset<'roots> {
+        self.roots
+    }
+
     #[cfg(not(feature = "unsafe-arena"))]
     pub(crate) fn rootset(&self) -> &Rootset<'roots> {
         &self.roots
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct ProcessRootScope<'roots> {
     inbox: &'roots mut Inbox,
     active_seq_trace_token: &'roots mut Option<SeqTraceToken>,
     rare: &'roots mut Option<Box<ProcessRareState>>,
     opaque: OpaqueProcessRootAuthority<'roots>,
     detached: DetachedProcessRootAuthority,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessRootScope<'roots> {
+    process: &'roots mut Process,
 }
 
 struct TableZeroRoots<'scope> {
@@ -416,6 +449,8 @@ impl StoreZeroRoots<'_> {
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointZeroReservation,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_exception_class: PendingExceptionClassZeroRootAuthority,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
@@ -518,23 +553,36 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         task: &'roots TaskDetachedRootAuthority,
         native_owner: TaskNativeOwnerAuthority<'roots>,
     ) -> Self {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let (public_call, native_statepoint, parked_parent) = authorities.into_parts();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (public_call, native_statepoint, parked_parent, pending_exception_class) =
+            authorities.into_parts();
         Self {
             public_call,
             native_statepoint: NativeStatepointZeroReservation {
                 current: native_statepoint,
                 parked_parent,
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_exception_class,
             task,
             native_owner,
         }
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct ProcessZeroRoots<'roots> {
     opaque: OpaqueProcessRootAuthority<'roots>,
     detached: DetachedProcessRootAuthority,
     attached_fragment: InboxFragmentRootAuthority,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessZeroRoots<'roots> {
+    complete: ProcessExecutionRootAuthority,
+    _scope: core::marker::PhantomData<&'roots mut Process>,
 }
 
 enum ExecutionZeroRoots<'roots> {
@@ -547,7 +595,7 @@ enum ExecutionZeroRoots<'roots> {
 /// These values are deliberately not acknowledged and discarded during
 /// enumeration. Their owner borrows remain live beside the mutable slots until
 /// the inventory and collector view are dropped.
-struct RetainedZeroRoots<'roots> {
+pub(crate) struct RetainedZeroRoots<'roots> {
     process: ProcessZeroRoots<'roots>,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
@@ -583,7 +631,7 @@ impl RootZeroCategorySet {
     fn current_contract() -> Self {
         let mut categories = Self::empty();
         for category in RootCategory::ALL {
-            if category.disposition() == RootCategoryDisposition::TypedZero {
+            if selected_root_category_disposition(category) == RootCategoryDisposition::TypedZero {
                 categories.insert(category);
             }
         }
@@ -594,17 +642,29 @@ impl RootZeroCategorySet {
 impl RetainedZeroRoots<'_> {
     fn categories(&self) -> RootZeroCategorySet {
         let mut categories = RootZeroCategorySet::empty();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let ProcessZeroRoots {
             opaque,
             detached: process_detached,
             attached_fragment,
         } = &self.process;
-        let _: &OpaqueProcessRootAuthority<'_> = opaque;
-        let _: &DetachedProcessRootAuthority = process_detached;
-        let _: &InboxFragmentRootAuthority = attached_fragment;
-        opaque.retain_current_owning_contract();
-        process_detached.retain();
-        attached_fragment.retain();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _: &OpaqueProcessRootAuthority<'_> = opaque;
+            let _: &DetachedProcessRootAuthority = process_detached;
+            let _: &InboxFragmentRootAuthority = attached_fragment;
+            opaque.retain_current_owning_contract();
+            process_detached.retain();
+            attached_fragment.retain();
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let ProcessZeroRoots {
+                complete,
+                _scope: _,
+            } = &self.process;
+            complete.retain();
+        }
         categories.insert(RootCategory::OpaqueTrapCapture);
         categories.insert(RootCategory::OpaqueMailboxAwaitCapture);
         categories.insert(RootCategory::AttachedFragment);
@@ -614,6 +674,8 @@ impl RetainedZeroRoots<'_> {
                 let InterpreterZeroRoots {
                     public_call,
                     native_statepoint,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    pending_exception_class,
                     task,
                     native_owner,
                 } = zero;
@@ -623,6 +685,8 @@ impl RetainedZeroRoots<'_> {
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
                 native_statepoint.retain();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pending_exception_class.retain();
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
@@ -630,6 +694,8 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                categories.insert(RootCategory::PendingExceptionClass);
             }
             ExecutionZeroRoots::Taskless(native_owner) => {
                 let _: &TasklessNativeOwnerAuthority<'_> = native_owner;
@@ -680,6 +746,7 @@ pub(crate) struct RootScope<'roots> {
 }
 
 impl<'roots> RootScope<'roots> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn split_running(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
@@ -710,6 +777,34 @@ impl<'roots> RootScope<'roots> {
         )
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn split_running(
+        process: &'roots mut Process,
+        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
+        native_owner: TaskNativeOwnerAuthority<'roots>,
+        x_extent: usize,
+        y_extent: usize,
+        table: BeamResidentRootAuthorities<'roots>,
+    ) -> Self {
+        let zero = InterpreterZeroRoots::new(
+            task.interp.gc_root_authorities(),
+            &task.detached,
+            native_owner,
+        );
+        let interp = &mut *task.interp;
+        Self {
+            process: split_process(process),
+            execution: ExecutionRoots::Running {
+                interp,
+                x_extent,
+                y_extent,
+                zero,
+            },
+            table: table.into(),
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn split_hibernate(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
@@ -747,6 +842,41 @@ impl<'roots> RootScope<'roots> {
         )
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn split_hibernate(
+        process: &'roots mut Process,
+        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
+        native_owner: TaskNativeOwnerAuthority<'roots>,
+        continuation: HibernateContinuation,
+        table: BeamResidentRootAuthorities<'roots>,
+    ) -> Self {
+        let zero = InterpreterZeroRoots::new(
+            task.interp.gc_root_authorities(),
+            &task.detached,
+            native_owner,
+        );
+        let interp = &mut *task.interp;
+        let execution = match continuation {
+            HibernateContinuation::ResumeCaller { .. } => ExecutionRoots::Hibernate0 {
+                interp,
+                continuation,
+                zero,
+            },
+            HibernateContinuation::ResumeMfa { arity, .. } => ExecutionRoots::Hibernate3 {
+                interp,
+                continuation,
+                arity,
+                zero,
+            },
+        };
+        Self {
+            process: split_process(process),
+            execution,
+            table: table.into(),
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn split_taskless(
         process: &'roots mut Process,
         table: TasklessResidentRootAuthorities<'roots>,
@@ -763,13 +893,27 @@ impl<'roots> RootScope<'roots> {
         )
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn split_taskless(
+        process: &'roots mut Process,
+        table: TasklessResidentRootAuthorities<'roots>,
+        native_owner: TasklessNativeOwnerAuthority<'roots>,
+    ) -> Self {
+        Self {
+            process: split_process(process),
+            execution: ExecutionRoots::Taskless { native_owner },
+            table: table.into(),
+        }
+    }
+
     fn metadata(&self) -> (RootLifecycle, usize, usize) {
         match &self.execution {
             ExecutionRoots::Running {
                 x_extent, y_extent, ..
             } => (RootLifecycle::Running, *x_extent, *y_extent),
             ExecutionRoots::Hibernate0 { interp, .. } => {
-                (RootLifecycle::Hibernate0, 1, interp.y_stack.len())
+                let (_, y_extent) = interp.suspended_execution_root_extents();
+                (RootLifecycle::Hibernate0, 1, y_extent)
             }
             ExecutionRoots::Hibernate3 { arity, .. } => (RootLifecycle::Hibernate3, *arity, 0),
             ExecutionRoots::Taskless { .. } => (RootLifecycle::Taskless, 0, 0),
@@ -777,6 +921,7 @@ impl<'roots> RootScope<'roots> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn split_process(process: &mut Process) -> (&mut ProcessHeap, ProcessRootScope<'_>) {
     let parts = process.split_gc_roots();
     (
@@ -789,6 +934,11 @@ fn split_process(process: &mut Process) -> (&mut ProcessHeap, ProcessRootScope<'
             detached: parts.detached,
         },
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn split_process(process: &mut Process) -> ProcessRootScope<'_> {
+    ProcessRootScope { process }
 }
 
 #[derive(Clone, Copy)]
@@ -914,7 +1064,7 @@ impl RootCountPlan {
     fn new(lifecycle: RootLifecycle, x_extent: usize, y_extent: usize) -> Self {
         let mut counts = RootCategoryCounts::default();
         for category in RootCategory::ALL {
-            match category.disposition() {
+            match selected_root_category_disposition(category) {
                 RootCategoryDisposition::MutableSlots => counts.classify_slots(category),
                 RootCategoryDisposition::TypedZero => counts.classify_zero(category),
             }
@@ -939,117 +1089,130 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         lifecycle: ExecutionLifecycle,
     ) {
-        let (x_extent, y_extent) = match lifecycle {
-            ExecutionLifecycle::Running { x_extent, y_extent } => (x_extent, y_extent),
-            ExecutionLifecycle::Hibernate0 => (1, interp.y_stack.len()),
-            ExecutionLifecycle::Hibernate3 { arity } => (arity, 0),
+        let lifecycle = match lifecycle {
+            ExecutionLifecycle::Running { x_extent, y_extent } => {
+                InterpreterExecutionRootLifecycle::Running { x_extent, y_extent }
+            }
+            ExecutionLifecycle::Hibernate0 => InterpreterExecutionRootLifecycle::Hibernate0,
+            ExecutionLifecycle::Hibernate3 { arity } => {
+                InterpreterExecutionRootLifecycle::Hibernate3 { arity }
+            }
         };
-        assert!(
-            x_extent <= interp.x_regs.len(),
-            "GC X-register extent exceeds allocated storage"
-        );
-        assert!(
-            y_extent <= interp.y_stack.len(),
-            "GC Y-stack extent exceeds allocated storage"
-        );
-        self.counts.record_n(
-            RootCategory::XRegister,
-            interp.x_regs[..x_extent]
-                .iter()
-                .filter(|slot| admit_execution_slot::<HEAP_BEARING_ONLY>(slot))
-                .count(),
-        );
-        self.counts.record_n(
-            RootCategory::YStack,
-            interp.y_stack[..y_extent]
-                .iter()
-                .filter(|slot| admit_execution_slot::<HEAP_BEARING_ONLY>(slot))
-                .count(),
-        );
-        self.counts
-            .record_n(RootCategory::ProcessDictionaryKey, interp.pdict.len());
-        self.counts
-            .record_n(RootCategory::ProcessDictionaryValue, interp.pdict.len());
-        self.counts.record(RootCategory::CaughtStacktrace);
+        let counts = interp.execution_root_counts(lifecycle, HEAP_BEARING_ONLY);
+        self.record_interpreter_execution_counts(counts);
+    }
 
-        match lifecycle {
-            ExecutionLifecycle::Running { .. } => {
-                if let Some(exception) = &interp.exception {
-                    self.counts
-                        .record_n(RootCategory::Exception, exception.term_root_count());
-                }
-                self.counts.record_n(
-                    RootCategory::PendingExceptionClass,
-                    interp.pending_exception_from.len(),
-                );
-                self.counts.record_n(
-                    RootCategory::PendingExceptionValue,
-                    interp.pending_exception_from.len(),
-                );
-                if let Some(continuation) = &interp.yielding_bif {
-                    self.counts
-                        .record_n(RootCategory::YieldingBif, continuation.term_root_count());
-                }
-            }
-            ExecutionLifecycle::Hibernate0 | ExecutionLifecycle::Hibernate3 { .. } => {
-                assert!(
-                    interp.exception.is_none(),
-                    "hibernate root scope excludes an in-flight exception"
-                );
-                assert!(
-                    interp.pending_exception_from.is_empty(),
-                    "hibernate root scope excludes pending exception trace events"
-                );
-                assert!(
-                    interp.yielding_bif.is_none(),
-                    "hibernate root scope excludes yielding native work"
-                );
-            }
-        }
-
-        match lifecycle {
-            ExecutionLifecycle::Running { .. } | ExecutionLifecycle::Hibernate0 => {
-                let count = interp
-                    .pending_apply_fun
-                    .iter()
-                    .map(dreamvm_process::PendingApplyFun::term_root_count)
-                    .try_fold(0usize, usize::checked_add)
-                    .expect("pending apply root count overflowed")
-                    .checked_add(interp.pending_callable_admission_root_count())
-                    .expect("callable admission root count overflowed");
-                self.counts.record_n(RootCategory::PendingApply, count);
-            }
-            ExecutionLifecycle::Hibernate3 { .. } => assert!(
-                interp.pending_apply_fun.is_empty(),
-                "hibernate/3 root scope excludes the abandoned caller continuation"
+    fn record_interpreter_execution_counts(&mut self, counts: InterpreterExecutionRootCounts) {
+        for (role, category) in [
+            (
+                InterpreterExecutionRootRole::XRegister,
+                RootCategory::XRegister,
             ),
+            (InterpreterExecutionRootRole::YStack, RootCategory::YStack),
+            (
+                InterpreterExecutionRootRole::ProcessDictionaryKey,
+                RootCategory::ProcessDictionaryKey,
+            ),
+            (
+                InterpreterExecutionRootRole::ProcessDictionaryValue,
+                RootCategory::ProcessDictionaryValue,
+            ),
+            (
+                InterpreterExecutionRootRole::CaughtStacktrace,
+                RootCategory::CaughtStacktrace,
+            ),
+            (
+                InterpreterExecutionRootRole::Exception,
+                RootCategory::Exception,
+            ),
+            (
+                InterpreterExecutionRootRole::PendingExceptionValue,
+                RootCategory::PendingExceptionValue,
+            ),
+            (
+                InterpreterExecutionRootRole::YieldingBif,
+                RootCategory::YieldingBif,
+            ),
+            (
+                InterpreterExecutionRootRole::PendingApply,
+                RootCategory::PendingApply,
+            ),
+            (
+                InterpreterExecutionRootRole::ModuleActivationRetry,
+                RootCategory::ModuleActivationRetry,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentOperand,
+                RootCategory::ResidentOperand,
+            ),
+        ] {
+            self.counts.record_n(category, counts.get(role));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.counts.record_n(
+            RootCategory::PendingExceptionClass,
+            counts.get(InterpreterExecutionRootRole::PendingExceptionClass),
+        );
     }
 
     fn count_process(&mut self, process: &Process) {
-        if process.flags.seq_trace_token.is_some() {
-            self.counts.record(RootCategory::ActiveSeqTraceLabel);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let counts = process.execution_root_counts();
+            for (kind, category) in [
+                (
+                    ProcessExecutionRootKind::ActiveSeqTraceLabel,
+                    RootCategory::ActiveSeqTraceLabel,
+                ),
+                (
+                    ProcessExecutionRootKind::DeferredMessage,
+                    RootCategory::DeferredMessage,
+                ),
+                (
+                    ProcessExecutionRootKind::PendingProcessDictionaryKey,
+                    RootCategory::PendingProcessDictionaryKey,
+                ),
+                (
+                    ProcessExecutionRootKind::PendingProcessDictionaryValue,
+                    RootCategory::PendingProcessDictionaryValue,
+                ),
+                (ProcessExecutionRootKind::IoOption, RootCategory::IoOption),
+            ] {
+                self.counts.record_n(category, counts.get(kind));
+            }
+            self.inbox_roots = counts
+                .get(ProcessExecutionRootKind::InboxMessage)
+                .checked_add(counts.get(ProcessExecutionRootKind::InboxSeqTraceLabel))
+                .expect("process inbox root count overflowed");
+            debug_assert_eq!(counts.total(), process.execution_root_capacity_hint());
+            return;
         }
-        self.inbox_roots = process.inbox.gc_root_capacity_hint();
-        if let Some(rare) = process.rare_opt() {
-            let deferred = rare
-                .deferred_message_builders
-                .values()
-                .map(|builder| builder.term_root_count())
-                .try_fold(0usize, usize::checked_add)
-                .expect("deferred message root count overflowed");
-            self.counts
-                .record_n(RootCategory::DeferredMessage, deferred);
-            self.counts.record_n(
-                RootCategory::PendingProcessDictionaryKey,
-                rare.pending_pdict_writes.len(),
-            );
-            self.counts.record_n(
-                RootCategory::PendingProcessDictionaryValue,
-                rare.pending_pdict_writes.len(),
-            );
-            self.counts
-                .record_n(RootCategory::IoOption, rare.io_opts.len());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            if process.flags.seq_trace_token.is_some() {
+                self.counts.record(RootCategory::ActiveSeqTraceLabel);
+            }
+            self.inbox_roots = process.inbox.gc_root_capacity_hint();
+            if let Some(rare) = process.rare_opt() {
+                let deferred = rare
+                    .deferred_message_builders
+                    .values()
+                    .map(|builder| builder.term_root_count())
+                    .try_fold(0usize, usize::checked_add)
+                    .expect("deferred message root count overflowed");
+                self.counts
+                    .record_n(RootCategory::DeferredMessage, deferred);
+                self.counts.record_n(
+                    RootCategory::PendingProcessDictionaryKey,
+                    rare.pending_pdict_writes.len(),
+                );
+                self.counts.record_n(
+                    RootCategory::PendingProcessDictionaryValue,
+                    rare.pending_pdict_writes.len(),
+                );
+                self.counts
+                    .record_n(RootCategory::IoOption, rare.io_opts.len());
+            }
         }
     }
 
@@ -1279,7 +1442,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
 
         let mut counts = self.plan.counts;
         for category in RootCategory::ALL {
-            if category.disposition() == RootCategoryDisposition::MutableSlots {
+            if selected_root_category_disposition(category) == RootCategoryDisposition::MutableSlots
+            {
                 counts.set_slot_count(category, self.observed[category.index()]);
             }
         }
@@ -1360,9 +1524,9 @@ impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
 
 /// One root inventory and its legacy collector adapter.
 pub(crate) struct RootInventory<'roots> {
-    adapter: LegacyRootsetAdapter<'roots>,
+    adapter: CollectorRootsetAdapter<'roots>,
     _zero_roots: RetainedZeroRoots<'roots>,
-    #[cfg(feature = "unsafe-arena")]
+    #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
     ranges: RootCategoryRanges,
     #[cfg(any(test, feature = "test-observability"))]
     report: RootReport,
@@ -1393,15 +1557,15 @@ impl<'roots> RootInventory<'roots> {
         let zero_roots = visit_scope::<HEAP_BEARING_ONLY>(scope, &mut seal);
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
-        let (adapter, ranges, report) = LegacyRootsetAdapter::from_verified(verified);
-        #[cfg(not(feature = "unsafe-arena"))]
+        let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
+        #[cfg(not(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration")))]
         let _ = ranges;
         #[cfg(not(any(test, feature = "test-observability")))]
         let _ = report;
         Ok(Self {
             adapter,
             _zero_roots: zero_roots,
-            #[cfg(feature = "unsafe-arena")]
+            #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
             ranges,
             #[cfg(any(test, feature = "test-observability"))]
             report,
@@ -1413,7 +1577,10 @@ impl<'roots> RootInventory<'roots> {
     /// This keeps the poison diagnostic inside the same withdrawn-resident
     /// proof as the collection. It must not mint a second, unkeyed authority.
     #[cfg(feature = "unsafe-arena")]
-    pub(crate) fn diagnose_retained(&self, mut callback: impl FnMut(RootCategory, usize, &Term)) {
+    pub(crate) fn diagnose_retained(
+        &self,
+        mut callback: impl FnMut(RootCategory, usize, &RootWord),
+    ) {
         for category in RootCategory::ALL {
             let range = self.ranges.ranges[category.index()];
             for (ordinal, slot) in self
@@ -1431,6 +1598,76 @@ impl<'roots> RootInventory<'roots> {
 
     pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
         self.adapter.rootset_mut()
+    }
+
+    /// Map one continuation-local category cohort into the complete verified
+    /// inventory namespace used by direct RegionSet construction.
+    ///
+    /// The opaque continuation IDs have already been validated and translated
+    /// to category ordinals by their ProcessImpl slab. This method proves each
+    /// ordinal lies in the verified YieldingBif range, then delegates the
+    /// complete-namespace injectivity check to [`TermBuildRootMap`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn term_build_root_map(
+        &self,
+        category: RootCategory,
+        category_ordinals: Box<[usize]>,
+    ) -> Result<dreamvm_term::TermBuildRootMap, dreamvm_term::TermBuildRootMapRejection> {
+        let category_ordinals = self.complete_root_ordinals(category, category_ordinals)?;
+        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+            self.adapter.roots.len(),
+            category_ordinals,
+        )
+    }
+
+    /// Translate one verified category-local cohort into complete-inventory
+    /// ordinals without exposing any root value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_root_ordinals(
+        &self,
+        category: RootCategory,
+        mut category_ordinals: Box<[usize]>,
+    ) -> Result<Box<[usize]>, dreamvm_term::TermBuildRootMapRejection> {
+        let range = self.ranges.ranges[category.index()];
+        for (local_ordinal, category_ordinal) in category_ordinals.iter_mut().enumerate() {
+            let relative_ordinal = *category_ordinal;
+            if relative_ordinal >= range.len {
+                return Err(dreamvm_term::TermBuildRootMapRejection::OutOfRange {
+                    local_ordinal,
+                    complete_ordinal: relative_ordinal,
+                    complete_root_count: range.len,
+                });
+            }
+            *category_ordinal = range.start.checked_add(relative_ordinal).ok_or(
+                dreamvm_term::TermBuildRootMapRejection::OutOfRange {
+                    local_ordinal,
+                    complete_ordinal: relative_ordinal,
+                    complete_root_count: range.len,
+                },
+            )?;
+        }
+        Ok(category_ordinals)
+    }
+
+    /// Consume the exact mutable slots while retaining every typed-zero owner.
+    ///
+    /// The scheduler keeps the second value live beside the one-shot
+    /// ProcessHeap installer. This prevents a typed-zero owner borrow from
+    /// ending before the RegionSet candidate has either committed or rolled
+    /// back.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn into_process_region_install_parts(
+        self,
+    ) -> (Rootset<'roots>, RetainedZeroRoots<'roots>) {
+        let Self {
+            adapter,
+            _zero_roots,
+            #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
+                ranges: _,
+            #[cfg(any(test, feature = "test-observability"))]
+                report: _,
+        } = self;
+        (adapter.into_rootset(), _zero_roots)
     }
 
     #[cfg(not(feature = "unsafe-arena"))]
@@ -1745,11 +1982,11 @@ impl<'roots, 'owner, 'scan> CompatibilityRootScanSession<'roots, 'owner, 'scan> 
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct CompatibilityLegacyClassificationSink;
+struct CompatibilityClassificationSink;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl<'roots> RootSink<'roots, Term> for CompatibilityLegacyClassificationSink {
-    fn root(&mut self, _category: RootCategory, _slot: &'roots mut Term) {}
+impl<'roots> RootSink<'roots, RootWord> for CompatibilityClassificationSink {
+    fn root(&mut self, _category: RootCategory, _slot: &'roots mut RootWord) {}
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1764,8 +2001,8 @@ impl<'roots> RootScope<'roots> {
     ) -> Result<R, TermDomainClockRejection> {
         let (lifecycle, x_extent, y_extent) = self.metadata();
         let identity = owner.root_scan_identity(lease)?;
-        let mut legacy = CompatibilityLegacyClassificationSink;
-        let zero_roots = visit_scope::<false>(self, &mut legacy);
+        let mut classification = CompatibilityClassificationSink;
+        let zero_roots = visit_scope::<false>(self, &mut classification);
         let grant = CompatibilityRootScanGrant {
             identity: identity.clone(),
             _invariant: core::marker::PhantomData,
@@ -1795,7 +2032,7 @@ impl<'roots> RootScope<'roots> {
 
 fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     scope: RootScope<'roots>,
-    sink: &mut impl RootSink<'roots, Term>,
+    sink: &mut impl RootSink<'roots, RootWord>,
 ) -> RetainedZeroRoots<'roots> {
     let RootScope {
         process,
@@ -1854,102 +2091,69 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
 fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     interp: &'roots mut InterpreterProcess,
     lifecycle: ExecutionLifecycle,
-    sink: &mut impl RootSink<'roots, Term>,
+    sink: &mut impl RootSink<'roots, RootWord>,
 ) {
-    let (x_extent, y_extent) = match lifecycle {
-        ExecutionLifecycle::Running { x_extent, y_extent } => (x_extent, y_extent),
-        ExecutionLifecycle::Hibernate0 => (1, interp.y_stack.len()),
-        ExecutionLifecycle::Hibernate3 { arity } => (arity, 0),
+    let lifecycle = match lifecycle {
+        ExecutionLifecycle::Running { x_extent, y_extent } => {
+            InterpreterExecutionRootLifecycle::Running { x_extent, y_extent }
+        }
+        ExecutionLifecycle::Hibernate0 => InterpreterExecutionRootLifecycle::Hibernate0,
+        ExecutionLifecycle::Hibernate3 { arity } => {
+            InterpreterExecutionRootLifecycle::Hibernate3 { arity }
+        }
     };
-    assert!(
-        x_extent <= interp.x_regs.len(),
-        "GC X-register extent exceeds allocated storage"
-    );
-    assert!(
-        y_extent <= interp.y_stack.len(),
-        "GC Y-stack extent exceeds allocated storage"
-    );
-
-    for slot in &mut interp.x_regs[..x_extent] {
-        if admit_execution_slot::<HEAP_BEARING_ONLY>(slot) {
-            sink.root(RootCategory::XRegister, slot);
-        }
-    }
-    for slot in &mut interp.y_stack[..y_extent] {
-        if admit_execution_slot::<HEAP_BEARING_ONLY>(slot) {
-            sink.root(RootCategory::YStack, slot);
-        }
-    }
-    for (key, value) in &mut interp.pdict {
-        sink.root(RootCategory::ProcessDictionaryKey, key);
-        sink.root(RootCategory::ProcessDictionaryValue, value);
-    }
-    sink.root(
-        RootCategory::CaughtStacktrace,
-        &mut interp.caught_stacktrace,
-    );
-
-    match lifecycle {
-        ExecutionLifecycle::Running { .. } => {
-            if let Some(exception) = interp.exception.as_mut() {
-                for slot in exception.term_roots_mut() {
-                    sink.root(RootCategory::Exception, slot);
-                }
+    interp.visit_execution_roots_mut(lifecycle, |role, slot| {
+        let category = match role {
+            InterpreterExecutionRootRole::XRegister => RootCategory::XRegister,
+            InterpreterExecutionRootRole::YStack => RootCategory::YStack,
+            InterpreterExecutionRootRole::ProcessDictionaryKey => {
+                RootCategory::ProcessDictionaryKey
             }
-            for event in &mut interp.pending_exception_from {
-                sink.root(RootCategory::PendingExceptionClass, &mut event.class);
-                sink.root(RootCategory::PendingExceptionValue, &mut event.value);
+            InterpreterExecutionRootRole::ProcessDictionaryValue => {
+                RootCategory::ProcessDictionaryValue
             }
-            if let Some(continuation) = interp.yielding_bif.as_mut() {
-                for slot in continuation.term_roots_mut() {
-                    sink.root(RootCategory::YieldingBif, slot);
-                }
+            InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
+            InterpreterExecutionRootRole::Exception => RootCategory::Exception,
+            InterpreterExecutionRootRole::PendingExceptionClass => {
+                RootCategory::PendingExceptionClass
             }
-        }
-        ExecutionLifecycle::Hibernate0 | ExecutionLifecycle::Hibernate3 { .. } => {
-            assert!(
-                interp.exception.is_none(),
-                "hibernate root scope excludes an in-flight exception"
-            );
-            assert!(
-                interp.pending_exception_from.is_empty(),
-                "hibernate root scope excludes pending exception trace events"
-            );
-            assert!(
-                interp.yielding_bif.is_none(),
-                "hibernate root scope excludes yielding native work"
-            );
-        }
-    }
-
-    match lifecycle {
-        ExecutionLifecycle::Running { .. } | ExecutionLifecycle::Hibernate0 => {
-            for pending in &mut interp.pending_apply_fun {
-                pending.visit_term_roots_mut(|slot| {
-                    sink.root(RootCategory::PendingApply, slot);
-                });
+            InterpreterExecutionRootRole::PendingExceptionValue => {
+                RootCategory::PendingExceptionValue
             }
-            if let Some(slot) = interp.pending_callable_admission_root.as_mut() {
-                sink.root(RootCategory::PendingApply, slot);
+            InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
+            InterpreterExecutionRootRole::PendingApply => RootCategory::PendingApply,
+            InterpreterExecutionRootRole::ModuleActivationRetry => {
+                RootCategory::ModuleActivationRetry
             }
+            InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
+        };
+        if !matches!(
+            role,
+            InterpreterExecutionRootRole::XRegister | InterpreterExecutionRootRole::YStack
+        ) || admit_execution_slot::<HEAP_BEARING_ONLY>(slot)
+        {
+            sink.root(category, slot);
         }
-        ExecutionLifecycle::Hibernate3 { .. } => {
-            assert!(
-                interp.pending_apply_fun.is_empty(),
-                "hibernate/3 root scope excludes the abandoned caller continuation"
-            );
-        }
-    }
+    });
 }
 
 #[inline]
-fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &Term) -> bool {
-    !HEAP_BEARING_ONLY || !slot.is_immediate()
+fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &RootWord) -> bool {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        !HEAP_BEARING_ONLY || !slot.is_immediate()
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let _ = (HEAP_BEARING_ONLY, slot);
+        true
+    }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
-    sink: &mut impl RootSink<'roots, Term>,
+    sink: &mut impl RootSink<'roots, RootWord>,
 ) -> ProcessZeroRoots<'roots> {
     let ProcessRootScope {
         inbox,
@@ -1989,6 +2193,33 @@ fn visit_process<'roots>(
         opaque,
         detached,
         attached_fragment: fragment_authority,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn visit_process<'roots>(
+    process: ProcessRootScope<'roots>,
+    sink: &mut impl RootSink<'roots, RootWord>,
+) -> ProcessZeroRoots<'roots> {
+    let complete = process.process.visit_execution_roots_mut(|kind, slot| {
+        let category = match kind {
+            ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
+            ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
+            ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,
+            ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
+            ProcessExecutionRootKind::PendingProcessDictionaryKey => {
+                RootCategory::PendingProcessDictionaryKey
+            }
+            ProcessExecutionRootKind::PendingProcessDictionaryValue => {
+                RootCategory::PendingProcessDictionaryValue
+            }
+            ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
+        };
+        sink.root(category, slot);
+    });
+    ProcessZeroRoots {
+        complete,
+        _scope: core::marker::PhantomData,
     }
 }
 
@@ -2347,7 +2578,10 @@ mod tests {
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
         assert_eq!(RootCategory::COUNT, 28);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_eq!(RootZeroCategorySet::current_contract().len(), 12);
         assert_eq!(RootCategory::ALL.len(), RootCategory::COUNT);
         let mut seen = [false; RootCategory::COUNT];
 
@@ -2522,7 +2756,7 @@ mod tests {
             assert!(plan.counts.is_classified(category), "{category:?}");
             assert_eq!(
                 plan.counts.has_zero_contract(category),
-                category.disposition() == RootCategoryDisposition::TypedZero,
+                selected_root_category_disposition(category) == RootCategoryDisposition::TypedZero,
                 "{category:?}"
             );
         }

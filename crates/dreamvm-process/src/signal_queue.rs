@@ -16,10 +16,41 @@
 //! Distributed producers route the same typed values through scheduler and
 //! process-table seams; the network transport remains above this crate.
 
-use dreamvm_term::{AtomIndex, Pid, Port, Ref, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::ExecutionWord;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::{AtomIndex, Pid, Port, Ref};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::inbox::{ResidentInboxMsgToken, ResidentSeqTraceToken};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::process::{MsgToken, SeqTraceToken};
 use crate::signals::ExitReason;
+
+/// Opaque resident slot retained by one accepted process signal.
+///
+/// The word has no public projection or constructor. The future destination
+/// installer may mint this wrapper only after the exact ProcessHeap commit;
+/// signal constructors outside this crate therefore cannot manufacture an
+/// unrooted resident address.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentSignalRoot {
+    word: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalRoot {
+    pub(crate) fn unpublished(word: ExecutionWord) -> Self {
+        Self { word }
+    }
+
+    fn word_mut(&mut self) -> &mut ExecutionWord {
+        &mut self.word
+    }
+}
 
 /// The object reported in a process monitor's `DOWN` message.
 ///
@@ -76,6 +107,7 @@ impl MonitorObject {
     }
 
     /// Convert the stored monitor object into its BEAM term shape.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_term(self) -> Term {
         match self {
             Self::Pid(pid) => Term::pid(pid),
@@ -143,7 +175,8 @@ impl SystemTaskKind {
 /// A direct kill (`Signal::Exit { reason: Kill, link_exit: false }`) is
 /// placed in `SignalQueue`'s high-priority queue and is drained before any
 /// normal-priority signal. All other variants use the normal FIFO queue.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum Signal {
     /// An exit signal sent directly via `erlang:exit/2` or propagated from
     /// a dying linked process.
@@ -183,7 +216,11 @@ pub enum Signal {
         /// message, this token is attached to the message envelope via
         /// `push_with_token`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
         /// `DOP_EXIT_TT`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         trace_token: Option<SeqTraceToken>,
+        /// Resident sequential-trace token installed in the receiver heap.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        trace_token: Option<ResidentSeqTraceToken>,
         /// EEP-76 priority delivery flag. `true` only for a `[priority]` exit
         /// routed through an active *priority alias*
         /// (`exit(PrioAlias, R, [priority])` where `alias([priority])` minted the
@@ -233,7 +270,11 @@ pub enum Signal {
         /// The creation-time monitor object.
         object: MonitorObject,
         /// The exit reason of the monitored process.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Term,
+        /// Resident monitor-down reason.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: ResidentSignalRoot,
     },
 
     /// An incoming monitor request: another process wants to monitor this one.
@@ -336,7 +377,11 @@ pub enum Signal {
     /// entry point in `erts_internal`.
     SystemTask {
         /// The request identifier (an opaque term, usually a `Ref`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         request_id: Term,
+        /// Resident opaque request identifier.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        request_id: ResidentSignalRoot,
         /// The PID that receives the tagged result tuple.
         requester: Pid,
         /// The kind of system task being requested.
@@ -381,11 +426,19 @@ pub enum Signal {
         /// node-global alias table at drain to decide convert-or-drop.
         alias: dreamvm_term::Ref,
         /// The message term to deliver if the alias is still active.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: Term,
+        /// Resident alias message payload.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: ResidentSignalRoot,
         /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
         /// applied to the converted mailbox message exactly as the resident
         /// mailbox push would have (`MsgToken::from_user_send`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         token: MsgToken,
+        /// Resident three-state token installed beside the payload.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        token: ResidentInboxMsgToken,
         /// EEP-76 priority-alias delivery. `true` only when the `[priority]`
         /// option was passed AND the alias resolved to an active *priority
         /// alias* at send time (a priority alias loses its priority flag only by
@@ -405,9 +458,22 @@ pub enum Signal {
     DeferredMessage { id: u64 },
 }
 
+/// Resident term roles retained by one accepted process signal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalExecutionRootKind {
+    ExitReason,
+    SeqTraceLabel,
+    DownReason,
+    SystemTaskRequestId,
+    AliasMessage,
+    AliasSeqTraceLabel,
+}
+
 impl Signal {
     /// Compile-time ownership contract for every signal field retained by an
-    /// inbox. Term-bearing arms are detached before enqueue.
+    /// inbox. Legacy arms are detached before enqueue; migration arms retain
+    /// opaque resident roots visited through the owning inbox.
     pub(crate) fn assert_detached_root_contract(&self) {
         match self {
             Self::Exit {
@@ -422,7 +488,10 @@ impl Signal {
                 let _: &ExitReason = reason;
                 let _: &bool = link_exit;
                 let _: &bool = normal_kills;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Option<SeqTraceToken> = trace_token;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &Option<ResidentSeqTraceToken> = trace_token;
                 let _: &bool = priority;
             }
             Self::PortExit { from, reason } => {
@@ -436,7 +505,10 @@ impl Signal {
             } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = reason;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentSignalRoot = reason;
             }
             Self::Monitor {
                 ref_id,
@@ -465,7 +537,10 @@ impl Signal {
                 requester,
                 kind,
             } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = request_id;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentSignalRoot = request_id;
                 let _: &Pid = requester;
                 let _: &SystemTaskKind = kind;
             }
@@ -476,8 +551,14 @@ impl Signal {
                 priority,
             } => {
                 let _: &Ref = alias;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = msg;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentSignalRoot = msg;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &MsgToken = token;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentInboxMsgToken = token;
                 let _: &bool = priority;
             }
             Self::DeferredMessage { id } => {
@@ -485,14 +566,109 @@ impl Signal {
             }
         }
         let _: fn(&ExitReason) = ExitReason::assert_gc_field_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
         let _: fn(&MonitorObject) = MonitorObject::assert_gc_field_contract;
         let _: fn(&SystemTaskKind) = SystemTaskKind::assert_gc_field_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&MsgToken) = MsgToken::assert_gc_field_contract;
     }
 
+    /// Count every resident execution-word role owned by this signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn execution_root_count(&self, mut count: impl FnMut(SignalExecutionRootKind)) {
+        match self {
+            Self::Exit {
+                reason,
+                trace_token,
+                ..
+            } => {
+                if matches!(reason, ExitReason::Abnormal(_)) {
+                    count(SignalExecutionRootKind::ExitReason);
+                }
+                if trace_token.is_some() {
+                    count(SignalExecutionRootKind::SeqTraceLabel);
+                }
+            }
+            Self::PortExit { reason, .. } => {
+                if matches!(reason, ExitReason::Abnormal(_)) {
+                    count(SignalExecutionRootKind::ExitReason);
+                }
+            }
+            Self::Down { .. } => count(SignalExecutionRootKind::DownReason),
+            Self::SystemTask { .. } => count(SignalExecutionRootKind::SystemTaskRequestId),
+            Self::AliasMsg { token, .. } => {
+                count(SignalExecutionRootKind::AliasMessage);
+                if matches!(token, ResidentInboxMsgToken::Token(_)) {
+                    count(SignalExecutionRootKind::AliasSeqTraceLabel);
+                }
+            }
+            Self::Monitor { .. }
+            | Self::Demonitor { .. }
+            | Self::Link { .. }
+            | Self::Unlink { .. }
+            | Self::UnlinkAck { .. }
+            | Self::SetGroupLeader { .. }
+            | Self::DeferredMessage { .. } => {}
+        }
+    }
+
+    /// Visit every resident execution-word role owned by this signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn visit_execution_roots_mut(
+        &mut self,
+        mut visit: impl FnMut(SignalExecutionRootKind, &mut ExecutionWord),
+    ) {
+        match self {
+            Self::Exit {
+                reason,
+                trace_token,
+                ..
+            } => {
+                if let ExitReason::Abnormal(reason) = reason {
+                    visit(SignalExecutionRootKind::ExitReason, reason.word_mut());
+                }
+                if let Some(token) = trace_token {
+                    token.metadata.retain_scalar_contract();
+                    visit(SignalExecutionRootKind::SeqTraceLabel, &mut token.label);
+                }
+            }
+            Self::PortExit { reason, .. } => {
+                if let ExitReason::Abnormal(reason) = reason {
+                    visit(SignalExecutionRootKind::ExitReason, reason.word_mut());
+                }
+            }
+            Self::Down { reason, .. } => {
+                visit(SignalExecutionRootKind::DownReason, reason.word_mut());
+            }
+            Self::SystemTask { request_id, .. } => {
+                visit(
+                    SignalExecutionRootKind::SystemTaskRequestId,
+                    request_id.word_mut(),
+                );
+            }
+            Self::AliasMsg { msg, token, .. } => {
+                visit(SignalExecutionRootKind::AliasMessage, msg.word_mut());
+                if let ResidentInboxMsgToken::Token(token) = token {
+                    token.metadata.retain_scalar_contract();
+                    visit(
+                        SignalExecutionRootKind::AliasSeqTraceLabel,
+                        &mut token.label,
+                    );
+                }
+            }
+            Self::Monitor { .. }
+            | Self::Demonitor { .. }
+            | Self::Link { .. }
+            | Self::Unlink { .. }
+            | Self::UnlinkAck { .. }
+            | Self::SetGroupLeader { .. }
+            | Self::DeferredMessage { .. } => {}
+        }
+    }
+
     /// Detach every term payload before the signal enters cross-thread storage.
-    #[cfg(feature = "unsafe-arena")]
+    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn detach_for_transfer(&mut self) {
         fn detach(term: &mut Term) {
             *term = dreamvm_term::OffHeapTerm::detach(term).into_term();
@@ -558,7 +734,7 @@ impl Signal {
     /// term heap-independent -- the same cross-boundary escape the message-send
     /// (`push_with_token`), ETS, and exception boundaries already use. Idempotent
     /// (off-heap copy of an already-off-heap term is a no-op-shaped deep copy).
-    #[cfg(feature = "unsafe-arena")]
+    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
     pub fn detach_terms(&mut self) {
         self.detach_for_transfer();
     }
@@ -765,6 +941,7 @@ pub(crate) fn is_high_priority(signal: &Signal) -> bool {
 ///
 /// Called by the interpreter's signal-drain loop when it converts a
 /// `Signal::Down` into a mailbox message.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn down_message(
     ref_id: &Ref,
     pid: &Pid,
@@ -797,6 +974,7 @@ pub fn down_message(
 /// says DREAM is meant to report this bound to the runtime caller as
 /// `system_limit` rather than abort; this call site does not yet do that
 /// (see the inline comment at the `intern` call).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn down_message_with_object(
     ref_id: &Ref,
     object: Term,
@@ -836,6 +1014,7 @@ pub fn down_message_with_object(
 /// under the same atom-table-exhaustion condition documented on
 /// [`down_message_with_object`] (see that function's `# Panics` for the
 /// full explanation, which applies here unchanged).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn down_message_with_object_tagged(
     ref_id: &Ref,
     tag: Term,
@@ -866,6 +1045,7 @@ pub fn down_message_with_object_tagged(
 /// (`erl_proc_sig_queue.c::handle_monitor_down`, the `mdp->u.name` branch),
 /// both on the synchronous noproc DOWN (unregistered name) and on the DOWN
 /// fired when the resolved pid later exits.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn name_node_object(name: &AtomIndex, node: &erly_symbols::Atom) -> Term {
     let node_idx = AtomIndex::pack(node.clone(), 0, 0);
     Term::tuple(vec![
@@ -878,7 +1058,7 @@ pub fn name_node_object(name: &AtomIndex, node: &erly_symbols::Atom) -> Term {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;

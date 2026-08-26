@@ -6,7 +6,12 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
+[features]
+default = []
+term-heap-kernel-migration = ["dreamvm-term/term-heap-kernel-migration"]
+
 [dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
@@ -40,8 +45,7 @@ tempfile = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Real on-disk loading tests lower a resolved ModuleRepr to a DreamModule;

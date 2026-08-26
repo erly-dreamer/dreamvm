@@ -31,9 +31,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
-};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
@@ -682,16 +680,9 @@ fn jit_inlined_callee_charges_the_spliced_body() {
 // fix (restore the flat `iter_cost`-per-call charge) and `assert_eq!` FAILS.
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
 fn load_fixture(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+    lower(&repr, bif).expect("lower")
 }
 
 /// A JIT'd NON-TAIL RECURSION charges EXACTLY the interpreter's reductions when it

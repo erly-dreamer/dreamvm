@@ -11,7 +11,7 @@ use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprOwned, ReprView, Term};
@@ -58,13 +58,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// Build a scheduler with `dir` on the code path, lower + register
 /// `<caller>.beam` against the scheduler's atom table, spawn `caller:run()`,
 /// and drive to completion. Returns the entry pid's exit value.
@@ -82,8 +75,7 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -125,8 +117,7 @@ fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) 
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -153,8 +144,7 @@ fn install_module(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule 
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse module");
-    let module =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower module");
+    let module = lower(&repr, &BifTable::new()).expect("lower module");
     sched.register_module(std::sync::Arc::new(module.clone()));
     module
 }
@@ -214,8 +204,7 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -259,8 +248,7 @@ fn drive_caller_with_shared_process_limit(
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(primary.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     primary.register_module(std::sync::Arc::new(module.clone()));
 
     let set = SchedulerSet::build_with_home_of(
@@ -318,8 +306,7 @@ fn drive_caller_with_scheduler_counts(dir: &Path, caller: &str, total: u32, onli
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -2991,8 +2978,7 @@ fn system_info_creation_distributed_returns_seeded_value() {
 
     let bytes = std::fs::read(dir.join("si_creation_dist.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

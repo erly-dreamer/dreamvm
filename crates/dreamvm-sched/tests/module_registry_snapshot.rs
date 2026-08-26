@@ -21,23 +21,16 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn lower_fixture(name: &str, sched: &Scheduler) -> Arc<DreamModule> {
     let bytes = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("parse_beam({name}) failed: {e:?}"));
-    let dm = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .unwrap_or_else(|e| panic!("lower({name}) failed: {e:?}"));
+    let dm =
+        lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower({name}) failed: {e:?}"));
     Arc::new(dm)
 }
 

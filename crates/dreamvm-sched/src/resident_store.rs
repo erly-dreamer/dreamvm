@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_gc::{ProcessHeap, ProcessTermScope};
 use dreamvm_process::{
     DirectoryGeneration, PidDirectory, PidMigrationError, PidRouteRelation, Process,
     ProcessPriority, ProcessStatus, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteState,
@@ -636,8 +638,11 @@ pub(crate) struct ResidentBody {
     pending_self_gc: bool,
     pending_self_system_task: bool,
     pending_self_signal_drain: bool,
-    /// The heap-owning process is deliberately the final dropped field.
+    /// The nonheap lifecycle record follows every execution-word holder.
     pub(crate) process: Process,
+    /// The sole process heap is deliberately the final dropped field.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    heap: ProcessHeap,
 }
 
 #[cfg(test)]
@@ -651,6 +656,44 @@ impl Drop for ResidentDropProbe {
 }
 
 impl ResidentBody {
+    fn heap_observation(&self) -> dreamvm_process::ProcessHeapObservation {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation())
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            dreamvm_process::ProcessHeapObservation::from_heap(&self.process.heap)
+        }
+    }
+
+    fn set_fullsweep_after(&mut self, value: u32) -> u32 {
+        let prior = self
+            .process
+            .flags
+            .fullsweep_after
+            .replace(value)
+            .unwrap_or(u16::MAX as u32);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.heap
+            .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.process
+            .heap
+            .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+        prior
+    }
+
+    fn set_min_bin_vheap_size(&mut self, value: usize, vm_floor: usize) -> usize {
+        let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
+        let prior = std::mem::replace(&mut self.process.flags.min_bin_vheap_size, rounded);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.heap.set_min_bin_vheap_size(rounded);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.process.heap.set_min_bin_vheap_size(rounded);
+        prior
+    }
+
     #[cfg(feature = "beam")]
     fn assert_gc_field_contract(&self) {
         let Self {
@@ -666,6 +709,8 @@ impl ResidentBody {
             pending_self_system_task,
             pending_self_signal_drain,
             process,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                heap: _,
         } = self;
         #[cfg(test)]
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
@@ -679,6 +724,8 @@ impl ResidentBody {
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
         let _: &Process = process;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &ProcessHeap = heap;
         let _: fn(&ResidentExecution) = ResidentExecution::assert_gc_field_contract;
         let _: fn(&ExactChildCleanup) = ExactChildCleanup::assert_gc_field_contract;
         let _: fn(&ChildDriveGate) = ChildDriveGate::assert_gc_field_contract;
@@ -686,7 +733,11 @@ impl ResidentBody {
             Process::split_gc_roots;
     }
 
-    pub(crate) fn new(process: Process, mut execution: ResidentExecution) -> Box<Self> {
+    pub(crate) fn new(
+        process: Process,
+        #[cfg(feature = "term-heap-kernel-migration")] heap: ProcessHeap,
+        mut execution: ResidentExecution,
+    ) -> Box<Self> {
         let (startup_cleanup, startup_drive_gate) = match &mut execution {
             #[cfg(feature = "beam")]
             ResidentExecution::PendingSpawn(PendingPlan::BeamFiber {
@@ -733,6 +784,8 @@ impl ResidentBody {
             pending_self_system_task: false,
             pending_self_signal_drain: false,
             process,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            heap,
         })
     }
 
@@ -1025,8 +1078,13 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             enqueue,
             pending_spawn,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut process = candidate
             .into_process(publication)
+            .expect("a prepared runtime seat retains its exact candidate");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (mut process, heap) = candidate
+            .into_process_parts(publication)
             .expect("a prepared runtime seat retains its exact candidate");
         process.status = match (&execution, publication.phase()) {
             (
@@ -1044,7 +1102,12 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             }
             _ => unreachable!("a prepared runtime seat validated its phase"),
         };
-        let body = ResidentBody::new(process, execution);
+        let body = ResidentBody::new(
+            process,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            heap,
+            execution,
+        );
         let PreparedResidentSeat {
             store,
             #[cfg(test)]
@@ -1645,12 +1708,27 @@ impl ResidentStore {
             return false;
         }
         let defaults = state.spawn_defaults().get();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let process = Process::new_with_defaults(
             state.identity_domain().clone(),
             pid.clone(),
             SpawnOpts::default(),
             &defaults,
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let process = match Process::new_with_defaults_in_term_domain(
+            state.identity_domain().clone(),
+            pid.clone(),
+            SpawnOpts::default(),
+            &defaults,
+            state.term_domain_lease(),
+        ) {
+            Ok(process) => process,
+            Err(_) => {
+                drop(reservation);
+                return false;
+            }
+        };
         let home = self.home();
         let Ok(reserved) = state.bind_fresh_runtime_process(process, reservation, home) else {
             return false;
@@ -2108,26 +2186,6 @@ impl ResidentStore {
             .count()
     }
 
-    /// Find a module retained by an active BEAM resident.
-    ///
-    /// The shared dispatch table remains authoritative. This stopped-owner
-    /// fallback exists for low-level schedulers whose direct module was never
-    /// registered there.
-    #[cfg(feature = "beam")]
-    pub(crate) fn beam_module_named(
-        &self,
-        name: &dreamvm_term::AtomIndex,
-    ) -> Option<Arc<dreamvm_ir::DreamModule>> {
-        self.arena.iter().find_map(|slot| {
-            let body = slot.body.as_deref()?;
-            let ResidentExecution::Active(ActiveExecution::Beam(execution)) = &body.execution
-            else {
-                return None;
-            };
-            (&execution.module.name == name).then(|| Arc::clone(&execution.module))
-        })
-    }
-
     /// Activate one exact pending BEAM resident and publish its first lane
     /// token only after the caller publishes external directory state.
     ///
@@ -2415,6 +2473,43 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
+    /// Observe heap scalars for one parked resident without exposing its heap.
+    pub(crate) fn process_heap_observation(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.resident_body(address).heap_observation()))
+    }
+
+    /// Update one parked resident's full-sweep policy and exact heap together.
+    pub(crate) fn set_process_fullsweep_after(
+        &mut self,
+        pid: &Pid,
+        value: u32,
+    ) -> Result<Option<u32>, ResidentSeatError> {
+        self.with_resident_body_disposed(pid, |body| {
+            (body.set_fullsweep_after(value), PeerDisposition::Restore)
+        })
+    }
+
+    /// Update one parked resident's binary-vheap floor and exact heap together.
+    pub(crate) fn set_process_min_bin_vheap_size(
+        &mut self,
+        pid: &Pid,
+        value: usize,
+        vm_floor: usize,
+    ) -> Result<Option<usize>, ResidentSeatError> {
+        self.with_resident_body_disposed(pid, |body| {
+            (
+                body.set_min_bin_vheap_size(value, vm_floor),
+                PeerDisposition::Restore,
+            )
+        })
+    }
+
     /// Mutate two residents as one operation, with no lease held.
     ///
     /// The first resident is leased and the second withdrawn beneath it, so
@@ -2463,6 +2558,22 @@ impl ResidentStore {
         for slot in &self.arena {
             if let Some(body) = slot.body.as_deref() {
                 visit(&body.process);
+            }
+        }
+    }
+
+    /// Visit every parked nonheap record beside its owned heap census.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn visit_residents_with_heap_observation(
+        &self,
+        mut visit: impl for<'resident> FnMut(
+            &'resident Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        for slot in &self.arena {
+            if let Some(body) = slot.body.as_deref() {
+                visit(&body.process, Some(body.heap_observation()));
             }
         }
     }
@@ -3482,6 +3593,8 @@ impl<'store> RunLease<'store> {
             pending_self_system_task,
             pending_self_signal_drain,
             process: _,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                heap: _,
         } = self.body();
         #[cfg(test)]
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
@@ -3546,6 +3659,8 @@ impl<'store> RunLease<'store> {
             pending_self_system_task,
             pending_self_signal_drain,
             process,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            heap,
         } = self
             .body
             .as_deref_mut()
@@ -3558,6 +3673,33 @@ impl<'store> RunLease<'store> {
             .is_fiber
             .then_some(crate::spawn_child::ChildExecutionKind::BeamFiber);
 
+        #[cfg(feature = "term-heap-kernel-migration")]
+        return Ok(heap.with_term_scope(|term_scope| {
+            run(ActiveBeamLeaseScope {
+                task: execution.as_mut(),
+                heap_scope: term_scope,
+                store_roots: BeamResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+                resident: ActiveBeamResidentScope {
+                    execution_kind: ResidentExecutionKind::Beam,
+                    startup_child_kind,
+                    terminal_attachment: ResidentTerminalAttachment::None,
+                    monitor_tags,
+                    startup_cleanup,
+                    pending_self_gc,
+                    pending_self_system_task,
+                    pending_self_signal_drain,
+                    process,
+                    store,
+                    address,
+                    lease_generation,
+                    origin,
+                    _thread_bound: PhantomData,
+                },
+            })
+        }));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Ok(run(ActiveBeamLeaseScope {
             task: execution.as_mut(),
             store_roots: BeamResidentStoreRootAuthority {
@@ -3584,7 +3726,38 @@ impl<'store> RunLease<'store> {
 
     /// Consume one exact taskless GC scope without letting its Store proof
     /// outlive the withdrawn resident body.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn with_taskless_gc_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()?;
+        if self.body().execution.kind() != ResidentExecutionKind::Taskless {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
+            ));
+        }
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its body");
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                TasklessResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+            )
+        }))
+    }
+
+    /// Consume one exact legacy taskless GC scope.
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn with_taskless_gc_scope<R>(
         &mut self,
         run: impl for<'scope> FnOnce(
@@ -3598,12 +3771,12 @@ impl<'store> RunLease<'store> {
                 self.body().execution.kind(),
             ));
         }
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its body");
         Ok(run(
-            &mut self
-                .body
-                .as_deref_mut()
-                .expect("an armed lease owns its body")
-                .process,
+            &mut body.process,
             TasklessResidentStoreRootAuthority {
                 _scope: PhantomData,
             },
@@ -3617,6 +3790,7 @@ impl<'store> RunLease<'store> {
     /// same current-resident callback binding as an interpreter slice. This
     /// consuming fresh scope lends no execution payload and therefore cannot
     /// drive or replace the resident's concrete execution owner.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn with_exact_resident<R>(
         &mut self,
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>) -> R,
@@ -3673,6 +3847,77 @@ impl<'store> RunLease<'store> {
             lease_generation,
             origin,
             _thread_bound: PhantomData,
+        })
+    }
+
+    /// Project exact resident semantics beside its sole process heap scope.
+    ///
+    /// The two borrows come from one withdrawn resident body. The higher-ranked
+    /// continuation cannot retain either half or recover the body after the
+    /// lease returns to its Store membership.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_exact_resident<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
+    ) -> R {
+        self.prevalidate();
+        let execution_kind = self.body().execution.kind();
+        let terminal_attachment = self.body().execution.terminal_attachment();
+        let address = self.address;
+        let lease_generation = self.lease_generation;
+        let origin = &mut self.origin;
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("an armed lease retains its resident store");
+        let ResidentBody {
+            #[cfg(test)]
+                terminal_status_drop_probe: _,
+            #[cfg(test)]
+                drop_probe: _,
+            #[cfg(feature = "beam")]
+            execution,
+            #[cfg(not(feature = "beam"))]
+                execution: _,
+            monitor_tags,
+            #[cfg(feature = "beam")]
+            startup_cleanup,
+            #[cfg(not(feature = "beam"))]
+                startup_cleanup: _,
+            startup_drive_gate: _,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            process,
+            heap,
+        } = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its resident body");
+        #[cfg(feature = "beam")]
+        let startup_child_kind = execution.startup_child_kind(process);
+        heap.with_term_scope(|heap_scope| {
+            run(
+                ActiveBeamResidentScope {
+                    execution_kind,
+                    #[cfg(feature = "beam")]
+                    startup_child_kind,
+                    terminal_attachment,
+                    monitor_tags,
+                    #[cfg(feature = "beam")]
+                    startup_cleanup,
+                    pending_self_gc,
+                    pending_self_system_task,
+                    pending_self_signal_drain,
+                    process,
+                    store,
+                    address,
+                    lease_generation,
+                    origin,
+                    _thread_bound: PhantomData,
+                },
+                heap_scope,
+            )
         })
     }
 
@@ -4496,12 +4741,33 @@ pub(crate) struct CurrentResidentProjection<'scope> {
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamLeaseScope<'scope> {
     task: &'scope mut Task<crate::LatencyPolicy>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    heap_scope: ProcessTermScope<'scope>,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
     resident: ActiveBeamResidentScope<'scope>,
 }
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamLeaseScope<'scope> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        &'scope mut Task<crate::LatencyPolicy>,
+        ProcessTermScope<'scope>,
+        BeamResidentStoreRootAuthority<'scope>,
+        ActiveBeamResidentScope<'scope>,
+    ) {
+        let Self {
+            task,
+            heap_scope,
+            store_roots,
+            resident,
+        } = self;
+        (task, heap_scope, store_roots, resident)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -4543,6 +4809,76 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 }
 
 impl ActiveBeamResidentScope<'_> {
+    pub(crate) fn process_heap_observation(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
+        if self.addresses_pid(pid) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            return Ok(Some(dreamvm_process::ProcessHeapObservation::from_heap(
+                &self.process.heap,
+            )));
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return Ok(None);
+        }
+        let Some(address) = self.address_by_pid(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.read_peer_body(address).heap_observation()))
+    }
+
+    pub(crate) fn set_process_fullsweep_after(
+        &mut self,
+        pid: &Pid,
+        value: u32,
+    ) -> Result<Option<u32>, ResidentSeatError> {
+        if self.addresses_pid(pid) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let prior = self
+                    .process
+                    .flags
+                    .fullsweep_after
+                    .replace(value)
+                    .unwrap_or(u16::MAX as u32);
+                self.process
+                    .heap
+                    .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+                return Ok(Some(prior));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return Ok(None);
+        }
+        self.with_peer_body_mut(pid, |_, peer| {
+            (peer.set_fullsweep_after(value), PeerDisposition::Restore)
+        })
+    }
+
+    pub(crate) fn set_process_min_bin_vheap_size(
+        &mut self,
+        pid: &Pid,
+        value: usize,
+        vm_floor: usize,
+    ) -> Result<Option<usize>, ResidentSeatError> {
+        if self.addresses_pid(pid) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
+                let prior = std::mem::replace(&mut self.process.flags.min_bin_vheap_size, rounded);
+                self.process.heap.set_min_bin_vheap_size(rounded);
+                return Ok(Some(prior));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            return Ok(None);
+        }
+        self.with_peer_body_mut(pid, |_, peer| {
+            (
+                peer.set_min_bin_vheap_size(value, vm_floor),
+                PeerDisposition::Restore,
+            )
+        })
+    }
+
     pub(crate) fn resident_execution_kind(
         &self,
         pid: &Pid,
@@ -4813,6 +5149,29 @@ impl ActiveBeamResidentScope<'_> {
                 && let Some(body) = slot.body.as_deref()
             {
                 visit(&body.process);
+            }
+        }
+    }
+
+    /// Visit the current nonheap record and parked peers with scalar heaps.
+    ///
+    /// The current heap is lent separately by the active slot controller, so
+    /// its observation is deliberately `None`. Parked peers retain their heap
+    /// inside the Store body and provide the owned scalar census here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn visit_residents_with_heap_observation(
+        &self,
+        mut visit: impl for<'resident> FnMut(
+            &'resident Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        visit(self.process, None);
+        for (index, slot) in self.store.arena.iter().enumerate() {
+            if index != self.address.slot.index()
+                && let Some(body) = slot.body.as_deref()
+            {
+                visit(&body.process, Some(body.heap_observation()));
             }
         }
     }
@@ -5734,6 +6093,8 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         pending_self_system_task: _,
         pending_self_signal_drain: _,
         process,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        heap,
     } = *body;
     let mut first = None;
     #[cfg(test)]
@@ -5757,6 +6118,8 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
     catch_terminal_drop(startup_cleanup, &mut first);
     catch_terminal_drop(startup_drive_gate, &mut first);
     catch_terminal_drop(process, &mut first);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    catch_terminal_drop(heap, &mut first);
     first.map_or(Ok(()), Err)
 }
 

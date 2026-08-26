@@ -9,6 +9,7 @@
 //! - `pending_dist_replies`: pending `DOP_MONITOR_P_EXIT(noproc)` wire replies.
 //! - `pending_halt`: pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
 //! - `pending_node_termination`: node-down surfaced by auxiliary exit cleanup.
+//! - `module_load_intents`: exact host and spawn continuations parked on autoload.
 //!
 //! Host ingress, native hosts, process queries, and reply capabilities live in
 //! `ProcessKernel`. `SchedulerIo` retains only BEAM-engine I/O state.
@@ -26,7 +27,7 @@ use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
 use crate::NoprocReply;
-use crate::autoload::AutoloadPrepared;
+use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
 
 pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
@@ -242,6 +243,17 @@ pub struct SchedulerIo {
     /// scheduler-local registries cannot be separated. Empty for every scheduler with no
     /// in-flight eval.
     pub eval_runners: HashMap<Vec<u32>, DreamPid>,
+
+    /// Monotonic local identity source for scheduler-owned operations parked
+    /// on the VM-wide autoload transaction.
+    pub(crate) next_module_load_intent: u64,
+
+    /// Exact host-apply and pending-spawn operations parked while their target
+    /// module loads. VM-wide coordination retains only the opaque key.
+    pub(crate) module_load_intents: HashMap<ModuleLoadIntentId, PendingModuleLoadOperation>,
+
+    /// Direct index from a Store-owned pending spawn to its parked operation.
+    pub(crate) spawn_module_load_intents: HashMap<(u32, u32), ModuleLoadIntentId>,
 }
 
 /// A one-shot route recorded when a transient applier is spawned: on the
@@ -296,6 +308,31 @@ pub enum ApplyResultRoute {
         /// The channel-alias ref the reply routes through AND the eval was keyed
         /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
         alias: DreamRef,
+    },
+}
+
+/// One scheduler-owned operation whose exact continuation waits for module
+/// autoload. Terms are detached because the operation can span process slots.
+pub(crate) enum PendingModuleLoadOperation {
+    HostApply(PendingHostApply),
+    SpawnIntent {
+        pid: DreamPid,
+        module: dreamvm_term::AtomIndex,
+        completion: Option<AutoloadCompletion>,
+    },
+}
+
+pub(crate) enum PendingHostApply {
+    Mfa {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<OffHeapTerm>,
+        route: ApplyResultRoute,
+    },
+    Fun {
+        fun: OffHeapTerm,
+        args: Vec<OffHeapTerm>,
+        route: ApplyResultRoute,
     },
 }
 
@@ -395,6 +432,9 @@ impl SchedulerIo {
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             eval_runners: HashMap::new(),
+            next_module_load_intent: 1,
+            module_load_intents: HashMap::new(),
+            spawn_module_load_intents: HashMap::new(),
         }
     }
 }

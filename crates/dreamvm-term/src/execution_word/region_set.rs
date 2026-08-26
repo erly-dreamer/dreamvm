@@ -25,7 +25,65 @@ use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermS
 )]
 mod storage;
 
-pub use storage::RegionSetOwner;
+pub use storage::{
+    BuiltTerm, OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
+    PreparedTermBuild, PreparedTermBuildPlan, RegionSetCollectionCommit, RegionSetCollectionKind,
+    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
+    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
+    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
+    RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
+    RegionSetFragmentInstallVHeapBase, RegionSetOwnedTermCohortInstallCommit, RegionSetOwner,
+    RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
+    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
+    RegionSetResidentListCell, RegionSetTermBuildCommit, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+};
+
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative capability proof"
+)]
+fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <RegionSetTermRef<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <TermBuilder<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <OwnedBinaryBytes as AmbiguousIfClone<_>>::check;
+    let _ = <OwnedBitstringBytes as AmbiguousIfClone<_>>::check;
+    let _ = <PreparedTermBuildPlan as AmbiguousIfClone<_>>::check;
+    let _ = <TermBuildRootMap as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <RegionSetTermRef<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <TermBuilder<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <PreparedTermBuildPlan as AmbiguousIfSend<_>>::check;
+    let _ = <TermBuildRootMap as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <RegionSetTermRef<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <TermBuilder<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <PreparedTermBuildPlan as AmbiguousIfSync<_>>::check;
+    let _ = <TermBuildRootMap as AmbiguousIfSync<_>>::check;
+}
 
 /// Why the canonical RegionSet owner could not be built.
 ///
@@ -35,6 +93,8 @@ pub use storage::RegionSetOwner;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionSetOwnerBuildRejection {
+    /// The scheduler lease and requested VM identity are from different VMs.
+    VmDomainMismatch,
     /// The exact scheduler lease cannot mint another owner in its term domain.
     TermDomain(TermDomainClockRejection),
     /// The selected B5 allocation could not be obtained.
@@ -46,6 +106,9 @@ pub enum RegionSetOwnerBuildRejection {
 impl core::fmt::Display for RegionSetOwnerBuildRejection {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::VmDomainMismatch => {
+                formatter.write_str("RegionSet scheduler lease belongs to a different VM")
+            }
             Self::TermDomain(rejection) => rejection.fmt(formatter),
             Self::AllocationFailure => formatter.write_str("RegionSet allocation failed"),
             Self::EmptyLayoutInvariant => {
@@ -59,7 +122,7 @@ impl std::error::Error for RegionSetOwnerBuildRejection {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::TermDomain(rejection) => Some(rejection),
-            Self::AllocationFailure | Self::EmptyLayoutInvariant => None,
+            Self::VmDomainMismatch | Self::AllocationFailure | Self::EmptyLayoutInvariant => None,
         }
     }
 }

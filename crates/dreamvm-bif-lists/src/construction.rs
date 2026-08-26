@@ -3,14 +3,20 @@
 //! `last/1`, `nth/2`, `nthtail/2`, `prefix/2`, `suffix/2`,
 //! `subtract/2`, `delete/2`, `droplast/1`, `duplicate/2`.
 
+use std::collections::HashMap;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
 };
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::extra_reductions::charge_extra_reductions;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
+    YieldingBifSeed, YieldingBifStart, YieldingEquality, YieldingListCell, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{
     ReprOwned, ReprView, Term, bigint_to_f64 as otp_bigint_to_f64, format_float_scientific,
@@ -234,6 +240,7 @@ const REVERSE_CELLS_PER_REDUCTION: usize = 40;
 const REVERSE_REDUCTIONS_PER_SLICE: usize = 4_000;
 const REVERSE_CELLS_PER_SLICE: usize = REVERSE_CELLS_PER_REDUCTION * REVERSE_REDUCTIONS_PER_SLICE;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_reverse(list: Term, acc: Term) -> NativeOutcome {
     let mut continuation = Box::new(ReverseContinuation { list, acc });
     match continuation.resume() {
@@ -251,11 +258,13 @@ fn start_reverse(list: Term, acc: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct ReverseContinuation {
     list: Term,
     acc: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ReverseContinuation {
     fn reductions_for(cells: usize) -> u32 {
         (cells / REVERSE_CELLS_PER_REDUCTION)
@@ -264,6 +273,7 @@ impl ReverseContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for ReverseContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         for scanned in 0..REVERSE_CELLS_PER_SLICE {
@@ -312,6 +322,140 @@ impl YieldingBifContinuation for ReverseContinuation {
 
     fn term_root_count(&self) -> usize {
         2
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_reverse(_list: Term, _acc: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(ReverseSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ReverseSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for ReverseSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
+            .get(index)
+            .copied()
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [list, acc] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(ReverseContinuation {
+            list: *list,
+            acc: *acc,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ReverseContinuation {
+    list: YieldingRootId,
+    acc: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ReverseContinuation {
+    fn reductions_for(cells: usize) -> u32 {
+        (cells / REVERSE_CELLS_PER_REDUCTION)
+            .try_into()
+            .expect("one reverse slice is bounded")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bool_atom(value: bool) -> erly_symbols::Atom {
+    use std::sync::OnceLock;
+    static TRUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    static FALSE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    if value {
+        TRUE.get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("true is an ASCII atom"))
+            .clone()
+    } else {
+        FALSE
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"false").expect("false is an ASCII atom")
+            })
+            .clone()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_return_bool(
+    context: &mut YieldingResumeContext<'_>,
+    value: bool,
+) -> Result<(), YieldingResumeFailure> {
+    context.return_term(&[], |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let value = builder.atom(selected_bool_atom(value))?;
+        builder.select_result(value)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_cons_onto(
+    context: &mut YieldingResumeContext<'_>,
+    target: YieldingRootId,
+    head: YieldingRootId,
+) -> Result<(), YieldingResumeFailure> {
+    context.replace_root(target, &[head, target], |builder, roots| {
+        let head = builder.existing(
+            roots
+                .get(0)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let tail = builder.existing(
+            roots
+                .get(1)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let list = builder.cons(head, tail)?;
+        builder.select_result(list)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for ReverseContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        for scanned in 0..REVERSE_CELLS_PER_SLICE {
+            match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => {
+                    context.return_root(self.acc)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions_for(scanned),
+                    });
+                }
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions_for(scanned),
+                    });
+                }
+                YieldingListCell::Cons { head } => {
+                    selected_cons_onto(context, self.acc, head)?;
+                    context.release_root(head)?;
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded {
+            reductions: REVERSE_REDUCTIONS_PER_SLICE as u32,
+        })
     }
 }
 
@@ -855,6 +999,7 @@ const SUFFIX_CELLS_PER_REDUCTION: usize = 16;
 const SUFFIX_REDUCTIONS_PER_SLICE: usize = 4_000;
 const SUFFIX_CELLS_PER_SLICE: usize = SUFFIX_CELLS_PER_REDUCTION * SUFFIX_REDUCTIONS_PER_SLICE;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_suffix(suffix: Term, list: Term) -> NativeOutcome {
     let mut continuation = Box::new(SuffixContinuation {
         stage: SuffixStage::ReverseList,
@@ -885,6 +1030,7 @@ enum SuffixStage {
     Compare,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct SuffixContinuation {
     stage: SuffixStage,
     list: Term,
@@ -893,6 +1039,7 @@ struct SuffixContinuation {
     reversed_suffix: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl SuffixContinuation {
     fn complete(result: Result<Term, Exception>, cells: usize) -> YieldingBifStep {
         YieldingBifStep::Complete {
@@ -912,6 +1059,7 @@ impl SuffixContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for SuffixContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut cells = 0;
@@ -994,6 +1142,171 @@ impl YieldingBifContinuation for SuffixContinuation {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_suffix(_suffix: Term, _list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(SuffixSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SuffixSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SuffixSeed {
+    fn root_seed_count(&self) -> usize {
+        4
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [
+            YieldingRootSeed::Argument(1),
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Nil,
+            YieldingRootSeed::Nil,
+        ]
+        .get(index)
+        .copied()
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [list, suffix, reversed_list, reversed_suffix] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(SuffixContinuation {
+            stage: SuffixStage::ReverseList,
+            list: *list,
+            suffix: *suffix,
+            reversed_list: *reversed_list,
+            reversed_suffix: *reversed_suffix,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SuffixContinuation {
+    stage: SuffixStage,
+    list: YieldingRootId,
+    suffix: YieldingRootId,
+    reversed_list: YieldingRootId,
+    reversed_suffix: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SuffixContinuation {
+    fn complete(
+        context: &mut YieldingResumeContext<'_>,
+        value: bool,
+        cells: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        selected_return_bool(context, value)?;
+        Ok(YieldingBifStep::Complete {
+            reductions: (cells / SUFFIX_CELLS_PER_REDUCTION) as u32,
+        })
+    }
+
+    fn reverse_one(
+        context: &mut YieldingResumeContext<'_>,
+        cursor: YieldingRootId,
+        reversed: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> {
+        let cell = context.pop_list_root(cursor)?;
+        if let YieldingListCell::Cons { head } = cell {
+            selected_cons_onto(context, reversed, head)?;
+            context.release_root(head)?;
+        }
+        Ok(cell)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SuffixContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut cells = 0;
+        loop {
+            match self.stage {
+                SuffixStage::ReverseList => {
+                    match Self::reverse_one(context, self.list, self.reversed_list)? {
+                        YieldingListCell::Nil => self.stage = SuffixStage::ReverseSuffix,
+                        YieldingListCell::Cons { .. } if cells == SUFFIX_CELLS_PER_SLICE => {
+                            unreachable!()
+                        }
+                        YieldingListCell::Cons { .. } => {
+                            cells += 1;
+                            if cells == SUFFIX_CELLS_PER_SLICE {
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                                });
+                            }
+                        }
+                        YieldingListCell::Improper => {
+                            context.raise_badarg()?;
+                            return Ok(YieldingBifStep::Complete {
+                                reductions: (cells / SUFFIX_CELLS_PER_REDUCTION) as u32,
+                            });
+                        }
+                    }
+                }
+                SuffixStage::ReverseSuffix => {
+                    match Self::reverse_one(context, self.suffix, self.reversed_suffix)? {
+                        YieldingListCell::Nil => self.stage = SuffixStage::Compare,
+                        YieldingListCell::Cons { .. } => {
+                            cells += 1;
+                            if cells == SUFFIX_CELLS_PER_SLICE {
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                                });
+                            }
+                        }
+                        YieldingListCell::Improper => {
+                            context.raise_badarg()?;
+                            return Ok(YieldingBifStep::Complete {
+                                reductions: (cells / SUFFIX_CELLS_PER_REDUCTION) as u32,
+                            });
+                        }
+                    }
+                }
+                SuffixStage::Compare => match context.pop_list_root(self.reversed_suffix)? {
+                    YieldingListCell::Nil => return Self::complete(context, true, cells),
+                    YieldingListCell::Improper => unreachable!("a built reversed suffix is proper"),
+                    YieldingListCell::Cons { head: suffix_head } => {
+                        match context.pop_list_root(self.reversed_list)? {
+                            YieldingListCell::Cons { head: list_head } => {
+                                let equal = context.roots_equal(
+                                    suffix_head,
+                                    list_head,
+                                    YieldingEquality::Exact,
+                                )?;
+                                context.release_root(suffix_head)?;
+                                context.release_root(list_head)?;
+                                cells += 1;
+                                if !equal {
+                                    return Self::complete(context, false, cells);
+                                }
+                                if cells == SUFFIX_CELLS_PER_SLICE {
+                                    return Ok(YieldingBifStep::Yielded {
+                                        reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                                    });
+                                }
+                            }
+                            YieldingListCell::Nil | YieldingListCell::Improper => {
+                                context.release_root(suffix_head)?;
+                                return Self::complete(context, false, cells);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // lists:subtract/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
@@ -1051,6 +1364,7 @@ struct RemovalEntry {
     remaining: usize,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct SubtractContinuation {
     stage: SubtractStage,
     lhs_original: Term,
@@ -1064,6 +1378,7 @@ struct SubtractContinuation {
     result: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_subtract(lhs: Term, rhs: Term) -> NativeOutcome {
     let mut continuation = Box::new(SubtractContinuation {
         stage: SubtractStage::ValidateLhs,
@@ -1092,12 +1407,14 @@ fn start_subtract(lhs: Term, rhs: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn subtract_term_hash(term: &Term) -> u64 {
     let mut hasher = DefaultHasher::new();
     term.hash(&mut hasher);
     hasher.finish()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl SubtractContinuation {
     fn operation_limit(reductions: usize, operations_per_reduction: usize) -> usize {
         (SUBTRACT_REDUCTIONS_PER_SLICE - reductions) * operations_per_reduction
@@ -1134,6 +1451,7 @@ impl SubtractContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for SubtractContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut reductions = 0usize;
@@ -1388,6 +1706,357 @@ impl YieldingBifContinuation for SubtractContinuation {
 
     fn term_root_count(&self) -> usize {
         4 + self.rhs_values.len() + self.kept.len()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_subtract(_lhs: Term, _rhs: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(SubtractSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SubtractSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SubtractSeed {
+    fn root_seed_count(&self) -> usize {
+        4
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(1),
+            YieldingRootSeed::Nil,
+        ]
+        .get(index)
+        .copied()
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [lhs_original, lhs_cursor, rhs_cursor, result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(SubtractContinuation {
+            stage: SubtractStage::ValidateLhs,
+            lhs_original: *lhs_original,
+            lhs_cursor: *lhs_cursor,
+            rhs_cursor: *rhs_cursor,
+            rhs_values: Vec::new(),
+            removals: HashMap::new(),
+            build_index: 0,
+            removals_remaining: 0,
+            kept: Vec::new(),
+            result: *result,
+            lhs_was_empty: true,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SubtractContinuation {
+    stage: SubtractStage,
+    lhs_original: YieldingRootId,
+    lhs_cursor: YieldingRootId,
+    rhs_cursor: YieldingRootId,
+    rhs_values: Vec<YieldingRootId>,
+    removals: HashMap<u64, Vec<RemovalEntry>>,
+    build_index: usize,
+    removals_remaining: usize,
+    kept: Vec<YieldingRootId>,
+    result: YieldingRootId,
+    lhs_was_empty: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SubtractContinuation {
+    fn operation_limit(reductions: usize, operations_per_reduction: usize) -> usize {
+        (SUBTRACT_REDUCTIONS_PER_SLICE - reductions) * operations_per_reduction
+    }
+    fn charge(reductions: &mut usize, operations: usize, operations_per_reduction: usize) {
+        *reductions += operations / operations_per_reduction;
+    }
+    fn yielded(reductions: usize) -> YieldingBifStep {
+        YieldingBifStep::Yielded {
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded"),
+        }
+    }
+    fn failed(
+        context: &mut YieldingResumeContext<'_>,
+        reductions: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded"),
+        })
+    }
+    fn completed(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_root(self.result)?;
+        Ok(YieldingBifStep::Complete {
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded"),
+        })
+    }
+    fn replace_with(
+        context: &mut YieldingResumeContext<'_>,
+        target: YieldingRootId,
+        source: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        context.replace_root(target, &[source], |builder, roots| {
+            let value = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            builder.select_result(value)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SubtractContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut reductions = 0usize;
+        loop {
+            match self.stage {
+                SubtractStage::ValidateLhs => {
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    let mut scanned = 0;
+                    while scanned < limit {
+                        match context.pop_list_root(self.lhs_cursor)? {
+                            YieldingListCell::Cons { head } => {
+                                self.lhs_was_empty = false;
+                                context.release_root(head)?;
+                                scanned += 1;
+                            }
+                            YieldingListCell::Nil => break,
+                            YieldingListCell::Improper => {
+                                Self::charge(
+                                    &mut reductions,
+                                    scanned,
+                                    SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                                );
+                                return Self::failed(context, reductions);
+                            }
+                        }
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        scanned,
+                        SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                    );
+                    if scanned < limit {
+                        self.stage = SubtractStage::CollectRhs;
+                    } else {
+                        return Ok(Self::yielded(reductions));
+                    }
+                }
+                SubtractStage::CollectRhs => {
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    let mut scanned = 0;
+                    while scanned < limit {
+                        self.rhs_values
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        match context.pop_list_root(self.rhs_cursor)? {
+                            YieldingListCell::Cons { head } => {
+                                self.rhs_values.push(head);
+                                scanned += 1;
+                            }
+                            YieldingListCell::Nil => break,
+                            YieldingListCell::Improper => {
+                                Self::charge(
+                                    &mut reductions,
+                                    scanned,
+                                    SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                                );
+                                return Self::failed(context, reductions);
+                            }
+                        }
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        scanned,
+                        SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                    );
+                    if scanned == limit {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    if self.rhs_values.is_empty() || self.lhs_was_empty {
+                        Self::replace_with(context, self.result, self.lhs_original)?;
+                        return self.completed(context, reductions);
+                    }
+                    self.removals_remaining = self.rhs_values.len();
+                    self.stage = SubtractStage::BuildRemovals;
+                }
+                SubtractStage::BuildRemovals => {
+                    if self.build_index == self.rhs_values.len() {
+                        Self::replace_with(context, self.lhs_cursor, self.lhs_original)?;
+                        self.stage = SubtractStage::SweepLhs;
+                        continue;
+                    }
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_INSERTIONS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    let end = self
+                        .build_index
+                        .saturating_add(limit)
+                        .min(self.rhs_values.len());
+                    let start = self.build_index;
+                    while self.build_index < end {
+                        let rhs_index = self.build_index;
+                        let value = self.rhs_values[rhs_index];
+                        let hash = context.root_hash(value)?;
+                        self.removals
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        let bucket = self.removals.entry(hash).or_default();
+                        bucket
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        let mut found = false;
+                        for entry in bucket.iter_mut() {
+                            if context.roots_equal(
+                                self.rhs_values[entry.rhs_index],
+                                value,
+                                YieldingEquality::Exact,
+                            )? {
+                                entry.remaining += 1;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            bucket.push(RemovalEntry {
+                                rhs_index,
+                                remaining: 1,
+                            });
+                        }
+                        self.build_index += 1;
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        self.build_index - start,
+                        SUBTRACT_INSERTIONS_PER_REDUCTION,
+                    );
+                    if self.build_index < self.rhs_values.len() {
+                        return Ok(Self::yielded(reductions));
+                    }
+                }
+                SubtractStage::SweepLhs => {
+                    if self.removals_remaining == 0 {
+                        Self::replace_with(context, self.result, self.lhs_cursor)?;
+                        self.stage = SubtractStage::BuildResult;
+                        continue;
+                    }
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_SWEEP_CHECKS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    let mut checked = 0;
+                    let mut ended = false;
+                    while checked < limit && self.removals_remaining > 0 {
+                        self.kept
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        let head = match context.pop_list_root(self.lhs_cursor)? {
+                            YieldingListCell::Cons { head } => head,
+                            YieldingListCell::Nil => {
+                                ended = true;
+                                break;
+                            }
+                            YieldingListCell::Improper => return Self::failed(context, reductions),
+                        };
+                        let hash = context.root_hash(head)?;
+                        let mut removed = false;
+                        if let Some(bucket) = self.removals.get_mut(&hash) {
+                            for entry in bucket {
+                                if entry.remaining > 0
+                                    && context.roots_equal(
+                                        self.rhs_values[entry.rhs_index],
+                                        head,
+                                        YieldingEquality::Exact,
+                                    )?
+                                {
+                                    entry.remaining -= 1;
+                                    self.removals_remaining -= 1;
+                                    removed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if removed {
+                            context.release_root(head)?;
+                        } else {
+                            self.kept.push(head);
+                        }
+                        checked += 1;
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        checked,
+                        SUBTRACT_SWEEP_CHECKS_PER_REDUCTION,
+                    );
+                    if self.removals_remaining == 0 {
+                        Self::replace_with(context, self.result, self.lhs_cursor)?;
+                        self.stage = SubtractStage::BuildResult;
+                    } else if ended {
+                        self.stage = SubtractStage::BuildResult;
+                    } else {
+                        return Ok(Self::yielded(reductions));
+                    }
+                }
+                SubtractStage::BuildResult => {
+                    if self.kept.is_empty() {
+                        return self.completed(context, reductions);
+                    }
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_RESULT_CELLS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Ok(Self::yielded(reductions));
+                    }
+                    let built = limit.min(self.kept.len());
+                    for _ in 0..built {
+                        let head = self.kept.pop().expect("subtract kept prefix is non-empty");
+                        selected_cons_onto(context, self.result, head)?;
+                        context.release_root(head)?;
+                    }
+                    Self::charge(&mut reductions, built, SUBTRACT_RESULT_CELLS_PER_REDUCTION);
+                    if !self.kept.is_empty() {
+                        return Ok(Self::yielded(reductions));
+                    }
+                }
+            }
+        }
     }
 }
 

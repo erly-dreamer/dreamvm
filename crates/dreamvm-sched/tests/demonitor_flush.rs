@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::ReprView;
@@ -57,13 +57,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&p).expect("mkdir");
     p
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
 }
 
 /// The proc_lib sync_start shape: the child acks and exits normal before
@@ -110,8 +103,7 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
 
     let bytes = std::fs::read(dir.join("demonitor_flush_fired.beam")).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

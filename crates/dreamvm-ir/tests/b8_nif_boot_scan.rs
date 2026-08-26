@@ -20,23 +20,12 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, Instruction, lower};
+use dreamvm_ir::{Instruction, lower};
 use dreamvm_loader::{Opcode, Operand as DisasmOperand};
-use dreamvm_term::{AtomIndex, BifRef, BifResolver};
+use dreamvm_term::{BifRef, BifResolver};
 use erly_beam_disasm::{Function, Instruction as DisasmInstruction};
 use erly_symbols::Atom;
-
-// --- minimal lowering harness (mirrors lower_tests.rs) ---------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn opcode(name: &'static str, num: u8, arity: u8) -> Opcode {
     Opcode {
@@ -165,7 +154,7 @@ fn nif_plus_fillers(n_fillers: usize) -> dreamvm_loader::ModuleRepr {
         functions,
         lambdas: vec![],
         type_chunk_version: None,
-        literals: vec![],
+        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
         line_table: None,
         attributes: None,
         compile_info: None,
@@ -176,14 +165,11 @@ fn nif_plus_fillers(n_fillers: usize) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn nif_intercept_consult_count_is_independent_of_module_size() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
-
     let mut counts = Vec::new();
     for n_fillers in [1usize, 8, 64, 512] {
         let resolver = CountingResolver::new();
         let module = nif_plus_fillers(n_fillers);
-        let dm = lower(&module, &lowerer, &resolver).expect("lower must succeed");
+        let dm = lower(&module, &resolver).expect("lower must succeed");
 
         // Functional: the single NIF function was intercepted (proves the
         // resolve_bif consult actually happened and fired the rewrite).
@@ -209,10 +195,8 @@ fn nif_intercept_consult_count_is_independent_of_module_size() {
 
 #[test]
 fn local_nif_binding_does_not_require_external_mfa_visibility() {
-    let table = AtomTable::default();
     let module = nif_plus_fillers(0);
-    let dm = lower(&module, &TableLowerer(&table), &PrivateNifResolver)
-        .expect("private local NIF must lower");
+    let dm = lower(&module, &PrivateNifResolver).expect("private local NIF must lower");
 
     assert!(matches!(
         dm.instructions.get(3),

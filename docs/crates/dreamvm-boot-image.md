@@ -42,7 +42,7 @@ for:
 - a schema-versioned `BootImage` envelope;
 - exact runtime-archive identities and normalized source-entry locators;
 - per-module raw BEAM identity, `LoadedModuleInfo`, source type-fact version,
-  atom-admission plan, and opaque relocatable IR payload;
+  portable atom-image plan, and opaque relocatable IR payload;
 - deterministic canonical encoding and bounded decoding;
 - structural and integrity validation with typed errors; and
 - applicability results that distinguish an accepted image from a reason to
@@ -92,7 +92,7 @@ Runtime admission can first use `SourceModuleExpectation` to check the exact
 selected archive, entry, and raw BEAM digest without parsing that fallback.
 The selected symbolic payload must then prove that its name, MD5, `on_load`
 identity, and atom plan agree with the checksum-covered directory metadata
-before live binding. `ModuleExpectation` remains the fuller check for callers
+before later CodeServer activation. `ModuleExpectation` remains the fuller check for callers
 that already possess loader-projected metadata. `dreamvm-code-server` consumes
 the narrow path only after ordinary resolution selects the exact paired
 embedded runtime archive.
@@ -113,7 +113,7 @@ Related owners remain separate:
 | --- | --- |
 | BEAM parsing, raw SHA-256, and `LoadedModuleInfo` | `dreamvm-loader` |
 | Exhaustive relocatable `DreamModule`/`Instruction` codec | `dreamvm-ir` |
-| Atom admission and BIF/NIF rebinding | The VM binder using atom and BIF owners |
+| Atom activation and BIF/NIF rebinding | The CodeServer and destination VM owners |
 | Code-path precedence and exact source selection | `dreamvm-code-server` |
 | Pending/current/old generations, `on_load`, reload, and purge | `dreamvm-code-server` and `dreamvm-sched` |
 | Runtime ZIP production and generated executable assembly | `dreamvm-cli` build and assembly support |
@@ -128,17 +128,17 @@ same-layer edge.
 ## Binding contract
 
 The artifact stores atom names and BIF MFAs, never their numeric runtime
-handles. Its atom plan is captured from the real lowering traversal rather
-than inferred from finished IR. The runtime validates a symbolic module and
-required BIF bindings before mutation, replays only that module's atoms in the
-recorded order, and decodes through already-bound identities.
+handles. Its atom plan is the identity-free projection of the complete
+portable atom image retained by the finished IR. Runtime admission validates
+the symbolic module, complete atom closure, and required destination BIF
+resolutions before later CodeServer activation.
 
 A boot image is optional pre-lowered data attached to one exact embedded
 archive. It is considered only
 after the ordinary code path selects the matching archive entry. Rejection
 falls back to that entry's raw BEAM bytes; it never advances to a different
-source. Atom-cap exhaustion after replay starts remains a module-load failure,
-not an artifact retry.
+source. Image preparation and destination BIF resolution do not mutate the VM
+atom table, so failure may safely retry the exact selected raw BEAM.
 
 The whole BIF inventory and dynamic reduction costs are not image identity.
 Required direct calls bind by MFA, external-call caches and NIF interception

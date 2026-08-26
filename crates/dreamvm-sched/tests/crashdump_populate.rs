@@ -37,18 +37,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
 use dreamvm_term::Term;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Run `factorial:fact(10)` to completion and return the scheduler so the
 /// caller can inspect its crashdump state.
@@ -58,8 +51,7 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
 
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower factorial");
+    let module: DreamModule = lower(&repr, &bif_table).expect("lower factorial");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     let arc_mod = Arc::new(module.clone());
@@ -95,8 +87,7 @@ fn scheduler_with_park_entry() -> (Scheduler, DreamModule, dreamvm_term::AtomInd
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let module =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower purge_live_frame");
+    let module = lower(&repr, &bif_table).expect("lower purge_live_frame");
     let mut scheduler = Scheduler::new(atom_table, bif_table);
     scheduler.register_module(Arc::new(module.clone()));
     let park = scheduler.atom_table().intern("park").expect("intern park");

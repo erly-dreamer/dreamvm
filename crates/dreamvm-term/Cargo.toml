@@ -25,7 +25,7 @@ term-address-tournament = []
 # ProcessHeap until the atomic slice 5b replacement.
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
-term-heap-kernel-migration = []
+term-heap-kernel-migration = ["dep:triomphe"]
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
 # convergence point, so it rejects this witness when the temporary migration
@@ -43,6 +43,7 @@ unsafe-arena = []
 
 [dependencies]
 erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-term-hash = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
@@ -51,6 +52,7 @@ smallvec = { version = "1", features = ["union"] }
 arc-swap = { workspace = true }
 bytes = { workspace = true }
 yoke = { workspace = true }
+triomphe = { version = "0.1.16", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

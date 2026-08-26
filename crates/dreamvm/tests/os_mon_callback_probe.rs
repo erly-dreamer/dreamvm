@@ -47,7 +47,7 @@ use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcess
 use dreamvm_host_runtime::{
     SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule};
+use dreamvm_ir::DreamModule;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, Scheduler, kernel_app_keys_from_code_path,
@@ -73,15 +73,9 @@ fn atom(s: &str) -> Atom {
 /// boot_executor probes); DREAM resolves BIF calls dynamically at dispatch
 /// time against the full table the scheduler holds.
 fn lower_bytes(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
-    struct L<'a>(&'a AtomTable);
-    impl AtomLowerer for L<'_> {
-        fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(a.as_str()).expect("atom table cap")
-        }
-    }
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
-    dreamvm_ir::lower(&repr, &L(sched.atom_table()), &BifTable::new())
+    dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"))
 }
 

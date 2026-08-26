@@ -7459,6 +7459,9 @@ fn run_erl_shim_flags_scaled(
                             continue;
                         }
                         match result {
+                            RunResult::ProcessCapacityWait(wait) => {
+                                sib.park_for_process_capacity(wait);
+                            }
                             RunResult::Drained => {
                                 if forced_scheduler_stop_requested(&stop_sib, &sib) {
                                     break;
@@ -10351,8 +10354,13 @@ where
     loop {
         tokio::task::block_in_place(|| {
             for _ in 0..256 {
-                if matches!(scheduler.run_one(), dreamvm_sched::RunResult::Drained) {
-                    break;
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
+                    dreamvm_sched::RunResult::Drained => break,
+                    _ => {}
                 }
             }
         });
@@ -10367,6 +10375,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServeRunObservation {
     Drained,
+    ProcessCapacityWait(dreamvm_sched::ProcessCapacityWait),
     Continue,
     Stop(u8),
 }
@@ -10380,6 +10389,7 @@ fn observe_serve_run_result(
     use dreamvm_sched::RunResult;
 
     match result {
+        RunResult::ProcessCapacityWait(wait) => ServeRunObservation::ProcessCapacityWait(wait),
         RunResult::Drained => ServeRunObservation::Drained,
         RunResult::NodeTerminated(reason) => {
             daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
@@ -10422,6 +10432,10 @@ where
         let stop_code = tokio::task::block_in_place(|| {
             for _ in 0..256 {
                 match observe_serve_run_result(scheduler.run_one(), shim_runner) {
+                    ServeRunObservation::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
                     ServeRunObservation::Drained => break,
                     ServeRunObservation::Continue => {}
                     ServeRunObservation::Stop(code) => return Some(code),
@@ -10887,6 +10901,10 @@ async fn drive_scheduler_until_signal(
                 let result = scheduler.run_one();
                 dynamic_dist_cadence.complete_primary_slot();
                 match result {
+                    RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
                     RunResult::Drained => {
                         // Primary-local runnable work is empty. Teardown is
                         // complete only after the shared live-set watch proves
@@ -11000,6 +11018,9 @@ async fn drive_scheduler_until_signal(
                         // every physical worker. `schedulers_online` remains
                         // reporting state until complete owner transfer exists.
                         match sib.run_one() {
+                            RunResult::ProcessCapacityWait(wait) => {
+                                sib.park_for_process_capacity(wait);
+                            }
                             // Drained: no runnable work. Park briefly waiting for
                             // a cross-scheduler signal or a stop. The bounded park
                             // is the wakeup backstop (a missed poke costs one
@@ -11323,6 +11344,9 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
         let mut batch_drained = false;
         for _ in 0..1024 {
             match scheduler.run_one() {
+                RunResult::ProcessCapacityWait(wait) => {
+                    scheduler.park_for_process_capacity(wait);
+                }
                 RunResult::Drained => {
                     // Primary-local work is empty. A sibling application
                     // master may still be waiting on its own timer or ingress,
@@ -11510,6 +11534,10 @@ async fn run_until_signal(
             let mut stop_code: Option<u8> = None;
             for _ in 0..SLOT_BATCH {
                 match observe_serve_run_result(scheduler.run_one(), &mut shim_runner) {
+                    ServeRunObservation::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
                     ServeRunObservation::Drained => {
                         drained = true;
                         break;
@@ -11893,8 +11921,12 @@ fn finish_on_demand_dist(
                         format!("distribution worker quiescence drain failed: {error}"),
                     );
                 }
-                if matches!(scheduler.run_one(), RunResult::Drained) {
-                    std::thread::yield_now();
+                match scheduler.run_one() {
+                    RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                    }
+                    RunResult::Drained => std::thread::yield_now(),
+                    _ => {}
                 }
             }
         }
@@ -11951,7 +11983,13 @@ fn stop_on_demand_dist(
                             format!("distribution worker quiescence drain failed: {error}"),
                         );
                     }
-                    let _ = scheduler.run_one();
+                    match scheduler.run_one() {
+                        RunResult::ProcessCapacityWait(wait) => {
+                            scheduler.park_for_process_capacity(wait);
+                        }
+                        RunResult::Drained => std::thread::yield_now(),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -19080,7 +19118,7 @@ mod tests {
 
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
-        use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+        use dreamvm_ir::{DreamModule, lower};
         use dreamvm_node::DreamNode;
         use dreamvm_sched::Scheduler;
 
@@ -19140,18 +19178,10 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
         assert!(status.success(), "erlc failed for my_epmd");
         let beam = std::fs::read(dir.path().join("my_epmd.beam")).expect("read .beam");
 
-        struct TableLowerer<'a>(&'a AtomTable);
-        impl AtomLowerer for TableLowerer<'_> {
-            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-                self.0.intern(atom.as_str()).expect("atom table cap")
-            }
-        }
-
         let build_scheduler = |beam: &[u8]| -> Scheduler {
             let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
             let repr = dreamvm_loader::parse_beam(beam).expect("parse .beam");
-            let lowered: DreamModule =
-                lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+            let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
             sched.register_module(Arc::new(lowered));
             sched
         };

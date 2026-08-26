@@ -73,6 +73,370 @@ fn resident_ops_has_no_raw_storage_escape_surface() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn migration_upper_term_producer_boundary_is_explicit() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let residents = read(manifest.join("src/resident_ops.rs"));
+    let owner = read(manifest.join("src/resident_owner.rs"));
+
+    assert!(residents.contains("an explicit paired scheduler conversion boundary"));
+    assert!(owner.contains("an explicit upper\n//! conversion boundary"));
+    for required in [
+        "fn deliver_send(",
+        "fn route_local_delivery(",
+        "fn send_msg_token_prio(",
+        "fn deliver_external_user(",
+        "fn route_or_deliver_introspect_reply(",
+        "fn take_monitor_tag(",
+        "fn insert_monitor_tag_of(",
+    ] {
+        assert!(
+            owner.contains(required),
+            "the paired ResidentOwner conversion boundary changed: {required}"
+        );
+    }
+    for required in [
+        "pub fn send(&mut self, target: &Pid, msg: Term)",
+        "pub fn deliver_external(&mut self, target: &Pid, msg: Term)",
+        "pub fn io_option(&self, pid: &Pid, key: &AtomIndex) -> Option<Term>",
+        "pub fn queue_process_dictionary_write(&mut self, pid: &Pid, key: Term, value: Term)",
+        "pub fn seq_trace_token(&self, pid: &Pid) -> Option<SeqTraceToken>",
+        "pub fn trace_message_enqueued(&mut self, target: &Pid, message: &Term)",
+    ] {
+        assert!(
+            residents.contains(required),
+            "the paired ResidentOps conversion boundary changed: {required}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
+    let root = workspace_root();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inbox = read(manifest.join("src/inbox.rs"));
+    let process = read(manifest.join("src/process.rs"));
+    let residents = read(manifest.join("src/resident_ops.rs"));
+    let scheduler = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+
+    assert!(!inbox.contains("*const Inbox"));
+    assert!(!inbox.contains("std::ptr::from_ref(self)"));
+    assert!(!inbox.contains("InstalledResidentInboxPublication"));
+    assert!(!inbox.contains("InstalledResidentSignalPublication"));
+    for required in [
+        "struct InboxPublicationIdentity",
+        "issued_epoch: AtomicU64",
+        "active_epoch: AtomicU64",
+        "epoch.checked_add(1)",
+        "struct InboxPublicationSnapshot",
+        "entries_capacity: usize",
+        "priority_messages_capacity: usize",
+        "high_prio_capacity: usize",
+        "save_ptr: usize",
+        "priority_save_ptr: usize",
+        "message_counts: u64",
+        "signal_count: usize",
+        "signal_floor: usize",
+        "removals: u64",
+    ] {
+        assert!(
+            inbox.contains(required),
+            "the safe exact inbox credit lost required state: {required}"
+        );
+    }
+    assert!(inbox.contains("pub struct SchedulerResidentInboxPostcommitPublication"));
+    assert!(!inbox.contains("impl Clone for SchedulerResidentInboxPostcommitPublication"));
+    assert!(!inbox.contains("impl Drop for SchedulerResidentInboxPostcommitPublication"));
+    assert!(inbox.contains("enum PreparedSignalTarget"));
+    for required in ["Zero {", "One {", "Two {"] {
+        assert!(
+            inbox.contains(required),
+            "the fixed signal target lost an exact arity: {required}"
+        );
+    }
+    let publication = function_body(
+        &inbox,
+        "pub(crate) fn publish_scheduler_resident_inbox_postcommit(",
+    );
+    for forbidden in [
+        ".expect(",
+        "assert!(",
+        "assert_eq!(",
+        "debug_assert",
+        ".insert(",
+        "compare_exchange",
+    ] {
+        assert!(
+            !publication.contains(forbidden),
+            "postcommit inbox publication regained a fallible tail: {forbidden}"
+        );
+    }
+    assert!(publication.contains("self.priority_messages.push_back(entry)"));
+    assert!(publication.contains("self.entries.push_back(entry)"));
+    assert!(inbox.contains("self.identity.active_epoch.store(0, Ordering::Release)"));
+    assert!(residents.contains("pub fn prepare_exact_current_resident_message("));
+    assert!(residents.contains("pub fn prepare_exact_current_resident_signal("));
+    assert!(!residents.contains("publish_exact_current_resident_message"));
+    assert!(!residents.contains("publish_exact_current_resident_signal"));
+
+    let terminal = function_body(&scheduler, "fn install_and_publish_running_resident_inbox(");
+    let prevalidate = terminal
+        .find("prevalidate_scheduler_resident_message")
+        .expect("the terminal validates credit before root inventory");
+    let inventory = terminal
+        .find(".with_running_root_inventory(")
+        .expect("the terminal enters the complete running inventory");
+    let install = terminal
+        .find("install_for_scheduler_terminal(")
+        .expect("the terminal performs the purpose-specific heap install");
+    let publish = terminal
+        .find("publish_scheduler_resident_inbox_postcommit(postcommit)")
+        .expect("the same terminal consumes the postcommit token");
+    let success = terminal
+        .rfind("Ok(retirement_incident)")
+        .expect("only the postpublication incident escapes");
+    assert!(
+        prevalidate < inventory && inventory < install && install < publish && publish < success
+    );
+    assert_eq!(
+        scheduler
+            .matches("publish_scheduler_resident_inbox_postcommit(postcommit)")
+            .count(),
+        1,
+        "one private scheduler terminal owns postcommit publication"
+    );
+    assert_eq!(
+        scheduler
+            .matches(".install_for_scheduler_terminal(")
+            .count(),
+        2,
+        "only the message and signal arms of the private terminal may install"
+    );
+    assert_eq!(
+        terminal.matches("install_for_scheduler_terminal(").count(),
+        2,
+        "both purpose arms remain inside the same mandatory terminal"
+    );
+    assert_eq!(
+        process
+            .matches("pub fn publish_scheduler_resident_inbox_postcommit(")
+            .count(),
+        1,
+        "the process owner exposes only the purpose-specific terminal"
+    );
+}
+
+#[test]
+fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inbox = read(manifest.join("src/inbox.rs"));
+    let process = read(manifest.join("src/process.rs"));
+    let residents = read(manifest.join("src/resident_ops.rs"));
+    let signals = read(manifest.join("src/signal_queue.rs"));
+
+    let inner_entry = function_body(&inbox, "pub enum InboxEntry");
+    for required in [
+        "term: ExecutionWord",
+        "token: ResidentInboxMsgToken",
+        "off_heap: bool",
+    ] {
+        assert!(
+            inner_entry.contains(required),
+            "the inner mailbox must retain its feature-selected root shape: {required}"
+        );
+    }
+    assert_eq!(
+        inner_entry.matches("off_heap: bool").count(),
+        1,
+        "only the legacy mailbox entry may retain an off-heap residency arm"
+    );
+    assert!(
+        inner_entry.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        off_heap: bool"
+        )
+    );
+
+    let staged_entry = function_body(&inbox, "pub enum StagedEntry");
+    assert!(staged_entry.contains("ResidentMessage(ResidentStagedMessage)"));
+    assert!(!staged_entry.contains("ExecutionWord"));
+    let staged_message = function_body(&inbox, "pub struct ResidentStagedMessage");
+    for required in [
+        "cohort: dreamvm_term::RegionSetDetachedMailboxCohort",
+        "token: ResidentStagedSeqTrace",
+        "priority: bool",
+    ] {
+        assert!(
+            staged_message.contains(required),
+            "one opaque staged message must couple every role: {required}"
+        );
+    }
+
+    assert!(!inbox.contains("ResidentMessageTokenPlan"));
+    assert!(!inbox.contains("detach_exact_source"));
+    let heap_detach = function_body(&residents, "fn detach_exact_current_message(");
+    assert!(heap_detach.contains("process.with_prepared_resident_seq_trace_for_send("));
+    let token_transaction = function_body(
+        &process,
+        "pub(crate) fn with_prepared_resident_seq_trace_for_send",
+    );
+    assert!(token_transaction.contains("let output = use_token(Some(&prepared))?;"));
+    assert!(token_transaction.contains("self.rare_mut().seq_trace_clock = clock;"));
+    assert!(token_transaction.contains("self.flags.seq_trace_token = Some(prepared);"));
+    assert!(
+        token_transaction
+            .find("let output = use_token(Some(&prepared))?;")
+            .expect("fallible detach must remain")
+            < token_transaction
+                .find("self.rare_mut().seq_trace_clock = clock;")
+                .expect("clock commit must remain"),
+        "the seq-trace clock must commit only after detachment succeeds"
+    );
+    assert_eq!(
+        heap_detach
+            .matches("self.detach_message_root_batch(")
+            .count(),
+        1
+    );
+    assert!(residents.contains("pub fn detach_exact_current_user_message("));
+    assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
+    assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
+    assert!(!heap_detach.contains("MsgToken"));
+    assert!(inbox.contains(
+        "pub fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool"
+    ));
+    let stage = function_body(&inbox, "pub fn stage_resident_message_batch(");
+    assert!(!stage.contains("MsgToken"));
+    assert!(!stage.contains("ProcessDetachedMessageRootBatch"));
+
+    let prepared = function_body(&inbox, "pub struct PreparedResidentInboxPublication");
+    assert!(prepared.contains("cohort: dreamvm_term::RegionSetDetachedMailboxCohort"));
+    assert!(!inbox.contains("pub fn with_unpublished_roots"));
+    assert!(!inbox.contains("pub fn new(\n        credit: ResidentInboxPublicationCredit"));
+
+    let signal_recipe = function_body(&inbox, "pub struct ResidentSignalPublicationRecipe");
+    assert!(signal_recipe.contains("roots: Option<OwnedTermCohort>"));
+    assert!(!signal_recipe.contains("ExecutionWord"));
+    let signal_draft = function_body(&inbox, "pub struct ResidentSignalPublicationDraft");
+    assert!(signal_draft.contains("roots: Option<OwnedTermCohort>"));
+    assert!(signal_draft.contains("kind: ResidentSignalRecipeKind"));
+    let signal_rejection = function_body(&inbox, "pub enum ResidentSignalRecipeRejection");
+    assert!(signal_rejection.contains("draft: ResidentSignalPublicationDraft"));
+    assert!(!signal_rejection.contains("roots: OwnedTermCohort"));
+    let signal_prepared = function_body(&inbox, "pub struct PreparedResidentSignalPublication");
+    assert!(signal_prepared.contains("roots: Option<OwnedTermCohort>"));
+    assert!(signal_prepared.contains("target: PreparedSignalTarget"));
+    assert!(!signal_prepared.contains("[ExecutionWord; 2]"));
+    assert_eq!(
+        signals.matches("ResidentSignalRoot::unpublished(").count(),
+        0,
+        "the root mint remains private to the process signal planner"
+    );
+    assert_eq!(
+        inbox.matches("ResidentSignalRoot::unpublished(").count(),
+        7,
+        "only the fixed one-root and two-root purpose constructors mint installed roles"
+    );
+    assert!(!inbox.contains("pub fn resident_signal_roots"));
+    assert!(!inbox.contains("pub fn resident_signal_roots_mut"));
+    assert!(!inbox.contains("pub fn with_resident_signal_roots"));
+
+    for required in [
+        "pub type IoReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "pub fn execution_root_counts(&self) -> ProcessExecutionRootCounts",
+        "pub fn visit_execution_roots_mut(",
+    ] {
+        assert!(
+            process.contains(required),
+            "the process owner must retain its opaque migration seam: {required}"
+        );
+    }
+
+    let take = function_body(&residents, "pub fn take_io_reply_waiter(");
+    let register = function_body(&residents, "pub fn register_io_reply_waiter(");
+    assert!(residents.contains(") -> Option<IoReplyCell> {"));
+    assert!(residents.contains("slot: IoReplyCell,"));
+    assert!(take.contains("take_io_reply_waiter_for_resident_down"));
+    assert!(!take.contains("Arc<Mutex") && !register.contains("Arc<Mutex"));
+}
+
+#[test]
+fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inbox = read(manifest.join("src/inbox.rs"));
+    let process = read(manifest.join("src/process.rs"));
+    let signals = read(manifest.join("src/signal_queue.rs"));
+
+    let signal = function_body(&signals, "pub enum Signal");
+    for required in [
+        "reason: ResidentSignalRoot",
+        "request_id: ResidentSignalRoot",
+        "msg: ResidentSignalRoot",
+        "trace_token: Option<ResidentSeqTraceToken>",
+        "token: ResidentInboxMsgToken",
+    ] {
+        assert!(
+            signal.contains(required),
+            "accepted migration signals must retain opaque resident roles: {required}"
+        );
+    }
+    assert!(!signal.contains("reason: ExecutionWord"));
+    assert!(!signal.contains("request_id: ExecutionWord"));
+    assert!(!signal.contains("msg: ExecutionWord"));
+
+    let resident_root = function_body(&signals, "pub struct ResidentSignalRoot");
+    assert_eq!(resident_root.matches("word: ExecutionWord").count(), 1);
+    assert!(!resident_root.contains("pub word:"));
+    assert!(!signals.contains("pub fn from_installed"));
+
+    let staged_signal = function_body(&inbox, "enum StagedSignalKind");
+    assert!(staged_signal.contains("Resident(ResidentSignalPublicationRecipe)"));
+    assert!(!staged_signal.contains("DetachedTerm"));
+    assert!(!staged_signal.contains("ExecutionWord"));
+    assert!(!inbox.contains("DetachedTerm"));
+    assert!(
+        inbox.contains(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn from_identity_signal"
+        )
+    );
+    assert!(
+        inbox.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn into_signal"
+        )
+    );
+    assert!(!inbox.contains("pub fn from_identity_signal"));
+
+    let public_surface = read(manifest.join("src/lib.rs"));
+    assert!(public_surface.contains(
+        "pub use process::{MailboxAwaitResolution, MailboxAwaitState, MsgToken, SeqTraceToken};"
+    ));
+    assert_eq!(
+        public_surface
+            .matches("pub use process::{MailboxAwaitResolution")
+            .count(),
+        1,
+        "legacy token and mailbox-await projections must stay behind one cfg-gated export"
+    );
+
+    for required in [
+        "pub type IoReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "pub type IntrospectReplyCell = Arc<Mutex<Option<DetachedTerm>>>;",
+        "replies: Vec<(usize, DetachedTerm)>",
+        "server_down: Vec<(usize, DetachedTerm)>",
+        "exception: dreamvm_error::OwnedException",
+        "args: OwnedTermCohort",
+        "closure: OwnedTerm",
+        "tuple: OwnedTerm",
+        "pub request_id: DetachedTerm",
+    ] {
+        assert!(
+            process.contains(required),
+            "cold process holders must use typed migration ownership: {required}"
+        );
+    }
+}
+
+#[test]
 fn resident_ops_uses_one_private_allocation_free_backend_shape() {
     let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resident_ops.rs"));
     for required in [

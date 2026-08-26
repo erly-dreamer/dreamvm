@@ -12,28 +12,6 @@ use std::path::{Path, PathBuf};
 
 use build_support::{OtpZipPolicy, archive_stamp, inspect_archive, pack_tree};
 
-#[cfg(feature = "embedded-otp")]
-struct RuntimeLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
-
-#[cfg(feature = "embedded-otp")]
-impl dreamvm_ir::AtomLowerer for RuntimeLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("test atom capacity")
-    }
-
-    fn try_lower_atom(
-        &self,
-        atom: &erly_symbols::Atom,
-    ) -> Result<dreamvm_term::AtomIndex, dreamvm_ir::IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|error| dreamvm_ir::IrError::AtomLowering {
-                atom: atom.as_str().to_owned(),
-                reason: error.to_string(),
-            })
-    }
-}
-
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().expect("fixture file has a parent")).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -587,7 +565,6 @@ fn produced_image_is_admitted_only_when_explicitly_attached() {
     } else {
         RuntimeProfile::Otp
     };
-    let atoms = dreamvm_atom_table::AtomTable::default();
     let bifs = dreamvm_cli::build_bif_table();
 
     let production =
@@ -597,13 +574,8 @@ fn produced_image_is_admitted_only_when_explicitly_attached() {
     production.install(&mut production_path);
     let production_resolved = production_path.resolve_module(&module).unwrap().unwrap();
     assert_eq!(production_resolved.bytes, source.bytes);
-    let production_prepared = prepare_resolved_module(
-        &module,
-        &production_resolved,
-        &RuntimeLowerer(&atoms),
-        &bifs,
-    )
-    .unwrap();
+    let production_prepared =
+        prepare_resolved_module(&module, &production_resolved, &bifs).unwrap();
     assert!(matches!(
         production_prepared.admission,
         BootImageAdmission::NotConsidered
@@ -618,13 +590,8 @@ fn produced_image_is_admitted_only_when_explicitly_attached() {
     let mut comparison_path = CodePath::new();
     comparison.install(&mut comparison_path);
     let comparison_resolved = comparison_path.resolve_module(&module).unwrap().unwrap();
-    let comparison_prepared = prepare_resolved_module(
-        &module,
-        &comparison_resolved,
-        &RuntimeLowerer(&atoms),
-        &bifs,
-    )
-    .unwrap();
+    let comparison_prepared =
+        prepare_resolved_module(&module, &comparison_resolved, &bifs).unwrap();
     assert!(matches!(
         comparison_prepared.admission,
         BootImageAdmission::Accepted

@@ -688,6 +688,9 @@ impl SchedulerRuntime {
                             }
                             return;
                         }
+                        if park_for_process_capacity_if_needed(&result, &mut sibling) {
+                            continue;
+                        }
                         if matches!(result, RunResult::Drained)
                             && !scheduler_has_pollable_traps(&sibling)
                         {
@@ -840,6 +843,9 @@ impl SchedulerRuntime {
                     let result = run_scheduler_once(&mut scheduler);
                     if let Some(service) = service.as_mut() {
                         service.drive(&mut scheduler, &drive_handle);
+                    }
+                    if park_for_process_capacity_if_needed(&result, &mut scheduler) {
+                        continue;
                     }
                     if matches!(result, RunResult::Drained)
                         && !scheduler_has_pollable_traps(&scheduler)
@@ -1224,6 +1230,9 @@ fn drive_until_terminal(
         if let Some(service) = service.as_deref_mut() {
             service.drive(scheduler, runtime);
         }
+        if park_for_process_capacity_if_needed(&result, scheduler) {
+            continue;
+        }
         if shutdown_run_is_terminal(&result, scheduler, wait_for_managed_shutdown) {
             // The service cycle may have admitted scheduler work after the
             // slot reported `Drained`. Recheck once before declaring the whole
@@ -1272,10 +1281,27 @@ fn shutdown_run_is_terminal(
 fn drain_to_quiescence(scheduler: &mut Scheduler) {
     loop {
         let result = scheduler.run_one();
+        if park_for_process_capacity_if_needed(&result, scheduler) {
+            continue;
+        }
         if run_is_terminal(result) && !scheduler_has_pollable_traps(scheduler) {
             return;
         }
     }
+}
+
+#[cfg(feature = "beam")]
+fn park_for_process_capacity_if_needed(result: &RunResult, scheduler: &mut Scheduler) -> bool {
+    let RunResult::ProcessCapacityWait(wait) = result else {
+        return false;
+    };
+    scheduler.park_for_process_capacity(*wait);
+    true
+}
+
+#[cfg(not(feature = "beam"))]
+fn park_for_process_capacity_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
+    false
 }
 
 #[cfg(feature = "beam")]

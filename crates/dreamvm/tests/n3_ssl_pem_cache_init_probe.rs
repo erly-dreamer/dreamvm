@@ -27,17 +27,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn otp_root() -> Option<PathBuf> {
     support::otp_root(file!())
@@ -110,12 +102,7 @@ fn run_probe(name: &str, src: &str) -> String {
 
     let beam_bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe .beam");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

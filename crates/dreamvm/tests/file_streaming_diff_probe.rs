@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -83,14 +83,6 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
                 args: vec![EtfTerm::Atom(atom("kernel"))],
             }),
         ],
-    }
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
     }
 }
 
@@ -358,12 +350,8 @@ fn file_streaming_surface_matches_otp_inner() {
     let beam_bytes =
         std::fs::read(dir.join("file_streaming_diff_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower probe module");
     sched.register_module(Arc::new(module.clone()));
 
     let run_atom = sched.atom_table().intern("run").expect("intern run");

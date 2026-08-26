@@ -21,7 +21,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{ProcessHandle, ProcessSpec, SchedulerRuntime, spawn_gen_server};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
@@ -39,25 +39,12 @@ fn pid_term(handle: &ProcessHandle) -> Term {
     Term::pid(handle.pid().clone())
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn scheduler_with_trace_fixture() -> Scheduler {
     let mut scheduler =
         common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("parse trace_events fixture");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower trace_events fixture");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower trace_events fixture");
     scheduler.register_module(Arc::new(module));
     scheduler
 }

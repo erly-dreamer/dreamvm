@@ -23,8 +23,8 @@ num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# A real `.beam` candidate to stage/commit, plus an IR lowerer for the commit
-# leg (BifTable supplies the BifResolver; AtomTable the AtomLowerer).
+# A real `.beam` candidate to stage/commit, plus the IR lowerer and BIF resolver
+# used by the commit leg.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }

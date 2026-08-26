@@ -65,7 +65,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -78,14 +78,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 // Helpers (same shape as beam_lib_chunks_probe.rs)
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -405,12 +397,8 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
     let probe_bytes =
         std::fs::read(dir.join("dialyzer_debug_info_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse probe .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower probe module");
     sched.register_module(Arc::new(module.clone()));
 
     // Helper: build the {Tag, FileCharlist} arg tuple.

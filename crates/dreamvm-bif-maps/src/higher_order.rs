@@ -569,6 +569,7 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
 /// Raises `error:badarg` when `Map` is not a map or `Fun` is not a 2-arity
 /// fun. As with the atom-order form of `iterator/2`, a non-map raises `badarg`
 /// (every clause guards on `is_map(Map)`) rather than `{badmap, M}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -1000,6 +1001,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Fun-order iterator returns `[SortedKeys | Map]`, keys sorted by the fun.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn iterator_2_fun_sorts_keys_and_returns_key_list_path() {
         let mut proc = StubProcess;
@@ -1018,6 +1020,7 @@ mod tests {
 
     /// Fun-order iterator on a non-map raises badarg rather than badmap: iterator/2
     /// clauses guard on is_map(M).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn iterator_2_fun_non_map_raises_badarg() {
         let mut proc = StubProcess;
@@ -1026,6 +1029,7 @@ mod tests {
     }
 
     /// Fun-order iterator with a wrong-arity comparator raises badarg.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn iterator_2_fun_wrong_arity_raises_badarg() {
         let mut proc = StubProcess;

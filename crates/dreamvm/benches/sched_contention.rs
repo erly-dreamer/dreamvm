@@ -192,6 +192,9 @@ fn drive_fixed_slots(schedulers: Vec<Scheduler>, slots: usize) {
                 let mut ran = 0usize;
                 while ran < slots {
                     match sched.run_one() {
+                        RunResult::ProcessCapacityWait(wait) => {
+                            sched.park_for_process_capacity(wait);
+                        }
                         RunResult::Drained => {
                             // Idle: brief park (also wakes on a routed signal).
                             sched.park_for_io_public(1);

@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -75,14 +75,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 // Helpers (same shape as net_adm_host_file_probe.rs / file_io_server_probe.rs)
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -252,12 +244,7 @@ fn get_supervised_procs_enumerates_file_server_2() {
     let bytes = std::fs::read(dir.join("get_supervised_procs_probe.beam"))
         .expect("read get_supervised_procs_probe.beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

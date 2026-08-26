@@ -335,6 +335,54 @@ impl FragmentStorageWord {
         ))
     }
 
+    /// Encode one source RegionSet immediate for the private detach path.
+    pub(super) fn from_region_set_immediate(
+        word: ExecutionWord,
+    ) -> Result<Self, FragmentStorageWordError> {
+        match word.decode()? {
+            DecodedExecutionWord::Small(value) => Self::small(value),
+            DecodedExecutionWord::Atom(index) => Self::atom(index),
+            DecodedExecutionWord::Nil => Ok(Self::nil()),
+            DecodedExecutionWord::NonValue => {
+                Err(FragmentStorageWordError::InternalNonValueForbidden)
+            }
+            DecodedExecutionWord::Direct(reference) => Err(
+                FragmentStorageWordError::DirectReferenceForbidden(match reference.kind() {
+                    super::DirectKind::Boxed => FragmentReferenceKind::Boxed,
+                    super::DirectKind::Cons => FragmentReferenceKind::Cons,
+                }),
+            ),
+            DecodedExecutionWord::External(reference) => Err(
+                FragmentStorageWordError::DirectReferenceForbidden(match reference.kind() {
+                    super::ExternalKind::Boxed => FragmentReferenceKind::Boxed,
+                    super::ExternalKind::Cons => FragmentReferenceKind::Cons,
+                }),
+            ),
+        }
+    }
+
+    /// Encode one exact source RegionSet edge for the private detach path.
+    pub(super) const fn from_region_set_local(
+        kind: FragmentReferenceKind,
+        segment: SegmentId,
+        word_offset: WordOffset,
+    ) -> Self {
+        Self::local(kind, segment, word_offset)
+    }
+
+    /// Encode one source RegionSet header for the private detach path.
+    pub(super) fn from_region_set_header(
+        kind: ObjectKind,
+        payload_words: u64,
+    ) -> Result<Self, FragmentStorageWordError> {
+        Self::header(kind, payload_words)
+    }
+
+    /// Encode one scanner-owned scalar for the private RegionSet detach path.
+    pub(super) const fn from_region_set_scalar(raw: u64) -> Self {
+        Self::scalar_payload(raw)
+    }
+
     /// Retain one scanner-owned scalar payload word.
     ///
     /// The enclosing object's exact immutable scanner, not the low tag bits,

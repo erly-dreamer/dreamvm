@@ -43,6 +43,7 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
+use crate::ber_document::{BerDecodeFailure, BerDocument, BerForm};
 use crate::iolist::flatten_iolist;
 
 // ---------------------------------------------------------------------------
@@ -58,46 +59,16 @@ use crate::iolist::flatten_iolist;
 // Erlang wrapper `asn1rt_nif.erl:97-103`.
 // ---------------------------------------------------------------------------
 
-/// A BER decode error: the OTP reason atom plus the byte position.
-struct DecodeError {
-    reason: &'static str,
-    pos: usize,
-}
-
-impl DecodeError {
-    fn tag(pos: usize) -> Self {
-        DecodeError {
-            reason: "invalid_tag",
-            pos,
-        }
-    }
-    fn length(pos: usize) -> Self {
-        DecodeError {
-            reason: "invalid_length",
-            pos,
-        }
-    }
-    fn value(pos: usize) -> Self {
-        DecodeError {
-            reason: "invalid_value",
-            pos,
-        }
-    }
-    /// The recursion-bound case. OTP maps a stack-depth overflow to the
-    /// `unknown` reason atom.
-    fn unknown(pos: usize) -> Self {
-        DecodeError {
-            reason: "unknown",
-            pos,
-        }
-    }
-}
-
 /// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises
 /// from a decode error.
-fn decode_exit(err: DecodeError) -> Exception {
-    let reason_atom = Term::atom(err.reason.parse().expect("static atom literal"));
-    let pos_int = Term::int(err.pos as i64);
+fn decode_exit(err: BerDecodeFailure) -> Exception {
+    let reason_atom = Term::atom(
+        err.reason()
+            .otp_atom()
+            .parse()
+            .expect("static atom literal"),
+    );
+    let pos_int = Term::int(err.position() as i64);
     let reason_pos = Term::tuple(vec![reason_atom, pos_int]);
     let asn1_atom = Term::atom("asn1".parse().expect("static atom literal"));
     let inner = Term::tuple(vec![asn1_atom, reason_pos]);
@@ -106,189 +77,38 @@ fn decode_exit(err: DecodeError) -> Exception {
     Exception::exit(outer)
 }
 
-// ---------------------------------------------------------------------------
-// Tag decode
-// ---------------------------------------------------------------------------
-
-/// Decode the BER tag field, advancing `ib_index`. Returns `(tag_uint, form)`
-/// where `form` is `true` for constructed.
-fn decode_tag(buf: &[u8], ib_index: &mut usize) -> Result<(u32, bool), DecodeError> {
-    let first = buf[*ib_index];
-    let class_bits = (first & 0xC0) as u32;
-    let constructed = (first & 0x20) != 0;
-    let tag_num_raw = (first & 0x1F) as u32;
-
-    if tag_num_raw < 31 {
-        // Short form. OTP lines 905-907.
-        let tag_uint = (class_bits << 10) | tag_num_raw;
-        *ib_index += 1;
-        Ok((tag_uint, constructed))
-    } else {
-        // Long form. OTP lines 908-937: needs at least 3 bytes total.
-        if *ib_index + 3 > buf.len() {
-            return Err(DecodeError::value(*ib_index));
-        }
-        *ib_index += 1;
-        let mut tag_no: u32 = class_bits << 10;
-        // First continuation byte: high bit signals a second continuation.
-        // OTP lines 926-929.
-        let tmp = buf[*ib_index] as u32;
-        if tmp >= 128 {
-            tag_no |= (tmp & 0x7F) << 7;
-            *ib_index += 1;
-        }
-        // Final continuation byte: high bit must be clear. OTP lines 930-935.
-        let tmp = buf[*ib_index] as u32;
-        if tmp >= 128 {
-            return Err(DecodeError::tag(*ib_index)); // tag number > 16K
-        }
-        tag_no |= tmp;
-        *ib_index += 1;
-        Ok((tag_no, constructed))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Value decode
-// ---------------------------------------------------------------------------
-
-/// Decode the BER length and value fields, advancing `ib_index`. `depth`
-/// bounds recursion; exceeding it yields the `unknown` reason, matching
-/// OTP's stack-depth overflow behaviour.
-fn decode_value(
-    buf: &[u8],
-    ib_index: &mut usize,
-    constructed: bool,
-    depth: usize,
-    buf_len: usize,
-) -> Result<Term, DecodeError> {
-    // Recursion bound. OTP guards against deep nesting with a C-stack-distance
-    // heuristic (`abs((char*)value - (char*)ib_index) >= sizeof(void*) * 8192`,
-    // lines 954-958) and returns a bare ASN1_ERROR (-1), which
-    // `make_ber_error_term` maps to the `unknown` reason. The exact firing
-    // depth and the reported byte position are a function of OTP's C
-    // stack-frame size for `ber_decode_value` -- implementation-defined, not
-    // part of the BER contract, and not portably reproducible. DREAM uses a
-    // flat depth cap (well beyond any real DER structure) and matches OTP's
-    // reproducible behaviour: the `unknown` reason atom. The reported position
-    // is DREAM's cursor, not OTP's stack-derived value.
-    if depth > 1024 {
-        return Err(DecodeError::unknown(*ib_index));
-    }
-
-    let len_byte = buf[*ib_index];
-
-    if len_byte & 0x80 == 0 {
-        // Short definite length. OTP lines 960-961, 993-995.
-        let len = len_byte as usize;
-        // OTP line 993: len > buf_len - (ib_index + 1) -> VALUE_ERROR, BEFORE
-        // advancing past the length byte.
-        if len > buf_len.saturating_sub(*ib_index + 1) {
-            return Err(DecodeError::value(*ib_index));
-        }
-        *ib_index += 1;
-        decode_definite(buf, ib_index, constructed, len, depth, buf_len)
-    } else if len_byte == 0x80 {
-        // Indefinite length. OTP lines 962-980.
-        *ib_index += 1;
-        // OTP line 965: ib_index+1 >= buf_len OR primitive -> INDEF_LEN_ERROR.
-        if *ib_index + 1 >= buf_len || !constructed {
-            return Err(DecodeError::length(*ib_index));
-        }
-        let mut items: Vec<Term> = Vec::new();
-        // OTP line 968: loop while not (buf[i]==0 && buf[i+1]==0).
-        while !(buf[*ib_index] == 0 && buf[*ib_index + 1] == 0) {
-            let tlv = decode_tlv(buf, ib_index, depth + 1, buf_len)?;
-            items.push(tlv);
-            // OTP line 974.
-            if *ib_index + 1 >= buf_len {
-                return Err(DecodeError::length(*ib_index));
+/// Render a Term-free BER document into OTP's nested `{Tag, Value}` shape.
+fn render_document(document: &BerDocument) -> Term {
+    let mut rendered = vec![None; document.nodes().len()];
+    for (id, node) in document.nodes().rev() {
+        let value = match node.form() {
+            BerForm::Primitive => Term::binary(
+                document
+                    .content(id)
+                    .expect("document node content range is valid")
+                    .to_vec(),
+            ),
+            BerForm::Constructed => {
+                let children = node
+                    .children()
+                    .iter()
+                    .map(|child| {
+                        rendered[child.index()]
+                            .take()
+                            .expect("preorder child is rendered before its parent")
+                    })
+                    .collect();
+                vec_to_list(children)
             }
-        }
-        *ib_index += 2; // skip 0x00 0x00 end-of-contents
-        Ok(vec_to_list(items))
-    } else {
-        // Long definite length. OTP lines 981-995.
-        let lenoflen = (len_byte & 0x7F) as usize;
-        // OTP line 983: lenoflen > buf_len - (ib_index + 1) -> LEN_ERROR.
-        if lenoflen > buf_len.saturating_sub(*ib_index + 1) {
-            return Err(DecodeError::length(*ib_index));
-        }
-        // OTP lines 986-991: read lenoflen bytes, advancing ib_index first.
-        // The overflow guard `len < (1 << 24)` (OTP's `sizeof(len)-1` quirk,
-        // line 988) is reproduced exactly for byte-position fidelity.
-        let mut len: u32 = 0;
-        for _ in 0..lenoflen {
-            *ib_index += 1;
-            if len >= (1u32 << 24) {
-                return Err(DecodeError::length(*ib_index));
-            }
-            len = (len << 8) + buf[*ib_index] as u32;
-        }
-        let len = len as usize;
-        // OTP line 993: same value-length check.
-        if len > buf_len.saturating_sub(*ib_index + 1) {
-            return Err(DecodeError::value(*ib_index));
-        }
-        *ib_index += 1;
-        decode_definite(buf, ib_index, constructed, len, depth, buf_len)
+        };
+        rendered[id.index()] = Some(Term::tuple(vec![
+            Term::int(i64::from(node.otp_tag_uint())),
+            value,
+        ]));
     }
-}
-
-/// Decode a definite-length value. The caller has already performed the
-/// value-length check and advanced past the length byte.
-fn decode_definite(
-    buf: &[u8],
-    ib_index: &mut usize,
-    constructed: bool,
-    len: usize,
-    depth: usize,
-    buf_len: usize,
-) -> Result<Term, DecodeError> {
-    if constructed {
-        // OTP lines 996-1009.
-        let end_index = *ib_index + len;
-        if end_index > buf_len {
-            return Err(DecodeError::length(*ib_index));
-        }
-        let mut items: Vec<Term> = Vec::new();
-        while *ib_index < end_index {
-            // OTP passes `end_index` as the buffer bound for children.
-            let tlv = decode_tlv(buf, ib_index, depth + 1, end_index)?;
-            items.push(tlv);
-        }
-        Ok(vec_to_list(items))
-    } else {
-        // OTP lines 1010-1016.
-        if *ib_index + len > buf_len {
-            return Err(DecodeError::length(*ib_index));
-        }
-        let bytes = buf[*ib_index..*ib_index + len].to_vec();
-        *ib_index += len;
-        Ok(Term::binary(bytes))
-    }
-}
-
-/// Decode one TLV element, advancing `ib_index`. `buf_len` is the active
-/// buffer bound: the whole input, or a constructed value's `end_index`.
-fn decode_tlv(
-    buf: &[u8],
-    ib_index: &mut usize,
-    depth: usize,
-    buf_len: usize,
-) -> Result<Term, DecodeError> {
-    // OTP line 870: buffer must hold at least two bytes.
-    if *ib_index + 2 > buf_len {
-        return Err(DecodeError::value(*ib_index));
-    }
-    let (tag_uint, constructed) = decode_tag(buf, ib_index)?;
-    // OTP line 877: after the tag, at least one length byte must remain.
-    if *ib_index >= buf_len {
-        return Err(DecodeError::tag(*ib_index));
-    }
-    let value = decode_value(buf, ib_index, constructed, depth, buf_len)?;
-    let tag_term = Term::int(tag_uint as i64);
-    Ok(Term::tuple(vec![tag_term, value]))
+    rendered[document.root().index()]
+        .take()
+        .expect("document root is rendered")
 }
 
 // ---------------------------------------------------------------------------
@@ -315,12 +135,10 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
         // OTP: enif_inspect_iolist_as_binary false -> badarg (line 1266).
         None => return Err(Exception::badarg_no_interner()),
     };
-    let buf = bytes.as_slice();
-    let buf_len = buf.len();
-    let mut ib_index: usize = 0;
-    match decode_tlv(buf, &mut ib_index, 0, buf_len) {
-        Ok(tlv) => {
-            let rest = buf[ib_index..].to_vec();
+    match BerDocument::decode(bytes) {
+        Ok(document) => {
+            let tlv = render_document(&document);
+            let rest = document.rest().to_vec();
             Ok(Term::tuple(vec![tlv, Term::binary(rest)]))
         }
         Err(e) => Err(decode_exit(e)),

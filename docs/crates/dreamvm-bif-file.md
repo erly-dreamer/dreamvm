@@ -259,9 +259,47 @@ boundary. Tokio-backed drives use Tokio's blocking pool.
 No-runtime drives share four reusable standard workers per VM and a bounded
 waiting queue; saturation raises `error:system_limit` instead of creating an
 unbounded number of host threads. Both runtime flavors share cancellation,
-completion wakeups, detached-term handoff, and per-VM blocking-pool accounting.
-A direct call outside a scheduler slot stays synchronous because there is no
-process to park and resume.
+completion wakeups, and per-VM blocking-pool accounting. Their result carrier
+depends on whether that operation has joined the selected destination-build
+boundary. A direct call outside a scheduler slot stays synchronous because
+there is no process to park and resume.
+
+### Selected sync and datasync resume
+
+Under `term-heap-kernel-migration`, `prim_file:sync/1` and
+`prim_file:datasync/1` are the first file operations on the destination-scoped
+resume path. Descriptor validation and `File::try_clone` happen before worker
+admission. A malformed descriptor still raises `function_clause`, and an
+already closed descriptor still returns `{error, einval}` without parking.
+
+An attributed scheduler call sends only the cloned file handle and plain
+`Result<(), rustix::io::Errno>` worker result across the blocking boundary. The
+future retains cancellation and a constructor for one move-only
+`SyncResumeRecipe`; it contains no DREAM `Term`, execution word, root handle,
+or process-heap borrow. A worker that terminates without publishing its result
+selects the operation's dead recipe, which resumes as `{error, closed}`.
+
+The scheduler consumes the recipe under one `ResumeContext`. Success builds
+the `ok` atom. An operating-system error builds `{error, Reason}` from the
+canonical POSIX atom. Worker death builds `{error, closed}`. All three use the
+destination `TermBuilder` and one `PreparedTermBuildPlan`, then publish X0 only
+after the complete root inventory and destination install succeed. Build,
+atom-resolution, stale or dead destination, and install rejection leave no
+partially published result. The shared trap terminal converts a consumed
+failed recipe into the scheduler's defined resident failure outcome rather
+than running post-call bytecode with an empty X0.
+
+Dropping a parked trap cancels queued work and prevents later publication.
+`fsync` and `fdatasync` are single host syscalls, so cancellation does not
+claim to interrupt a syscall already executing. A call with no scheduler-slot
+attribution runs the operation and legacy term builder synchronously with a
+never-cancelled token. The trap helper rejects treating a live scheduler with
+missing attribution as that off-slot case.
+
+This is a bounded producer cut, not a claim that every file trap has migrated.
+Open, read, write, path, metadata, directory, copy, sendfile, and the remaining
+manual file producers retain their existing result paths until each complete
+producer and consumer boundary joins the selected resume protocol.
 
 The portable `copy` and `sendfile` write loops retry short writes but require
 each successful write to consume at least one byte. A non-empty zero-progress
@@ -323,6 +361,18 @@ cargo test -p dreamvm --test file_diff_oracle
 cargo test -p dreamvm-cli --test dream_prim_file_controller_diff
 just gate
 ```
+
+The `sync_datasync` unit rows pin successful `sync` and `datasync` calls and
+the closed-descriptor `{error, einval}` boundary on the off-slot path. The
+selected migration additionally compiles those operations through
+`trap_io_cancellable_resume_with`. Shared native-trap evidence proves that an
+attributed worker result carries only a `ResumeRecipe`, cancellation retires
+the parked owner, and an empty or dead worker selects the caller's dead recipe.
+Shared `ResumeContext` and scheduler destination evidence covers one-shot
+terminal latching, build and install rejection, stale or dead destinations,
+complete root inventory, atomic X0 publication, and retirement after process
+exit. Those shared rows prove the generic terminal law; they do not imply that
+the other file producers named above have migrated.
 
 When changing BEAM-visible behavior, verify the contract in the pinned OTP
 source and add the failing DREAM case before the fix. Prefer a real file or

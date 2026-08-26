@@ -8,19 +8,41 @@
 //! Direct kill signals have higher priority in OTP, so they use a small
 //! separate queue that is drained first. Message terms stored in the receiving
 //! process heap are exposed through [`Inbox::visit_roots_mut`] for copying GC.
-//! Signal-carried terms and messages delivered with
-//! `message_queue_data = off_heap` own heap-independent storage and are not
-//! part of that root set.
+//! Under the migration kernel, accepted signal terms are resident words in the
+//! same root inventory. Cross-owner staged signals instead retain move-only
+//! detached owners until destination installation.
 
 use std::collections::VecDeque;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::num::NonZeroU64;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use std::sync::Condvar;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_term::{Ref, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_gc::{
+    ProcessDetachedMessageRootBatch, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionOwnedTermCohortInstallPreparationFailure, ProcessTermScope, Rootset,
+};
+use dreamvm_term::Ref;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    ExecutionWord, OwnedTermCohort, RegionRootValidationRejection, RegionSetFragmentInstallFailure,
+    SchedulerTermLease,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::process::{MsgToken, SeqTraceToken};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::signal_queue::SignalExecutionRootKind;
 use crate::signal_queue::{
     MonitorObject, Signal, SystemTaskKind, has_pending_observable_exit_over,
     has_pending_trap_interrupt_exit_over, is_high_priority, pending_fatal_exit_over,
@@ -28,6 +50,7 @@ use crate::signal_queue::{
 use crate::signals::ExitReason;
 
 /// The outcome of a native selective-receive scan ([`Inbox::take_matching`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 pub enum TakeMatching {
     /// A message matched a watched ref at its fixed reply position and was
@@ -54,6 +77,7 @@ pub enum TakeMatching {
 /// element 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}` -- a monitor DOWN;
 /// `{timeout, Ref, Msg}` -- a `start_timer` timeout). Anything else never
 /// matches. No user predicate runs here.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mailbox_await_ref_match(term: &Term, refs: &[Ref]) -> bool {
     let ReprView::Tuple(elems) = term.view() else {
         return false;
@@ -87,6 +111,7 @@ fn mailbox_await_ref_match(term: &Term, refs: &[Ref]) -> bool {
 /// keeping the message-dominated hot path's per-element footprint at parity
 /// with the prior `VecDeque<Term>` mailbox. Signals are rare, so the extra box
 /// per signal is noise.
+#[derive(Debug)]
 pub enum InboxEntry {
     /// A plain message delivered by `send`, with its optional seq_trace token.
     ///
@@ -95,10 +120,19 @@ pub enum InboxEntry {
     /// `None` slot is a single null pointer.
     Message {
         /// The message term (arrival order; what `receive` scans).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         term: Term,
+        /// The process-heap word (arrival order; what `receive` scans).
+        #[cfg(feature = "term-heap-kernel-migration")]
+        term: ExecutionWord,
         /// The three-state seq_trace token attached at send time
         /// (`am_undefined` / `NIL` / tuple -- see [`MsgToken`]).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         token: MsgToken,
+        /// The resident three-state token. Its live label, when present, is a
+        /// word in the same process heap as `term`.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        token: ResidentInboxMsgToken,
         /// `true` when this message was delivered while the receiver was in
         /// `message_queue_data => off_heap` mode, so
         /// `Process::copy_message_home`
@@ -116,18 +150,1408 @@ pub enum InboxEntry {
         /// Always `false` under the flip-OFF (`--no-default-features`) reference
         /// collector, where there is no moving young region, so the rootset is
         /// byte-identical there.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         off_heap: bool,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[inline]
 fn message_gc_root_count(token: &MsgToken, off_heap: bool) -> usize {
     if off_heap {
         0
     } else {
         1 + usize::from(matches!(token, MsgToken::Token(_)))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[inline]
+fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
+    1 + usize::from(matches!(token, ResidentInboxMsgToken::Token(_)))
+}
+
+/// Scalar state of one live sequential-trace token stored beside a mailbox
+/// message.
+///
+/// The arbitrary label is deliberately absent. The owner-scoped heap install
+/// fills that label into the publication candidate's second word slot. This
+/// metadata cannot manufacture a resident value or inspect an installed word.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentSeqTraceMetadata {
+    serial_prev: i64,
+    serial_curr: i64,
+    send: bool,
+    recv: bool,
+    print: bool,
+    timestamp: bool,
+    monotonic_timestamp: bool,
+    strict_monotonic_timestamp: bool,
+    sender: Option<dreamvm_term::Pid>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceMetadata {
+    pub(crate) fn snapshot(token: &ResidentSeqTraceToken) -> Self {
+        let Self {
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        } = &token.metadata;
+        Self {
+            serial_prev: *serial_prev,
+            serial_curr: *serial_curr,
+            send: *send,
+            recv: *recv,
+            print: *print,
+            timestamp: *timestamp,
+            monotonic_timestamp: *monotonic_timestamp,
+            strict_monotonic_timestamp: *strict_monotonic_timestamp,
+            sender: sender.clone(),
+        }
+    }
+
+    pub(crate) fn retain_scalar_contract(&self) {
+        let Self {
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        } = self;
+        let _: &i64 = serial_prev;
+        let _: &i64 = serial_curr;
+        let _: &bool = send;
+        let _: &bool = recv;
+        let _: &bool = print;
+        let _: &bool = timestamp;
+        let _: &bool = monotonic_timestamp;
+        let _: &bool = strict_monotonic_timestamp;
+        let _: &Option<dreamvm_term::Pid> = sender;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentSeqTraceToken {
+    pub(crate) label: ExecutionWord,
+    pub(crate) metadata: ResidentSeqTraceMetadata,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSeqTraceToken {
+    pub(crate) fn prepared_for_send(
+        &self,
+        sender: dreamvm_term::Pid,
+        clock: i64,
+        lastcnt: i64,
+    ) -> Self {
+        let mut prepared = Self {
+            label: self.label,
+            metadata: ResidentSeqTraceMetadata::snapshot(self),
+        };
+        prepared.advance_for_send(sender, clock, lastcnt);
+        prepared
+    }
+
+    pub(crate) fn advance_for_send(&mut self, sender: dreamvm_term::Pid, clock: i64, lastcnt: i64) {
+        self.metadata.serial_curr = clock;
+        self.metadata.serial_prev = lastcnt;
+        self.metadata.sender = Some(sender);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(label: ExecutionWord, serial_prev: i64, serial_curr: i64) -> Self {
+        Self {
+            label,
+            metadata: ResidentSeqTraceMetadata {
+                serial_prev,
+                serial_curr,
+                send: true,
+                recv: false,
+                print: false,
+                timestamp: false,
+                monotonic_timestamp: false,
+                strict_monotonic_timestamp: false,
+                sender: None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serial_pair(&self) -> (i64, i64) {
+        (self.metadata.serial_prev, self.metadata.serial_curr)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentInboxMsgToken {
+    Undefined,
+    Nil,
+    Token(ResidentSeqTraceToken),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResidentMessageTokenIntent {
+    Preserve,
+    Reset,
+    User,
+}
+
+/// One detached mailbox payload, its optional live sequential-trace label, and
+/// the scalar token state that interprets that exact label.
+///
+/// This move-only plan is the sole migration staging shape. Construction
+/// consumes the complete source batch and token together, so no caller can
+/// manufacture an independent live-label bit or retain the old label owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a staged resident message must stage, publish, or retire"]
+pub struct ResidentStagedMessage {
+    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    token: ResidentStagedSeqTrace,
+    priority: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub(crate) enum ResidentStagedSeqTrace {
+    Preserve,
+    Reset,
+    Live(ResidentSeqTraceMetadata),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentStagedMessage {
+    /// Couple one source-detached payload batch to its exact scalar token state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source detacher and token disagree about whether a live
+    /// label role exists. That mismatch is an internal producer invariant.
+    #[must_use]
+    #[doc(hidden)]
+    pub(crate) fn from_exact_current_source(
+        batch: ProcessDetachedMessageRootBatch,
+        token: ResidentStagedSeqTrace,
+        priority: bool,
+    ) -> Self {
+        let cohort = batch.into_mailbox();
+        assert_eq!(
+            cohort.has_live_label(),
+            matches!(token, ResidentStagedSeqTrace::Live(_)),
+            "one staged resident message couples its exact payload, label, and token metadata"
+        );
+        Self {
+            cohort,
+            token,
+            priority,
+        }
+    }
+
+    fn root_count(&self) -> usize {
+        1 + usize::from(matches!(self.token, ResidentStagedSeqTrace::Live(_)))
+    }
+}
+
+/// Exact term-bearing recipe for one process-local resident signal.
+///
+/// The recipe owns one same-backing cohort in semantic role order. It carries
+/// no resident word and cannot publish itself. The destination inbox converts
+/// it into an allocation-complete [`PreparedResidentSignalPublication`]; the
+/// scheduler must then supply the exact ProcessTermScope and complete
+/// RootInventory transaction before publication becomes possible.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a resident signal recipe must prepare, stage, or retire"]
+pub struct ResidentSignalPublicationRecipe {
+    roots: Option<OwnedTermCohort>,
+    kind: ResidentSignalRecipeKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+enum ResidentSignalExitKind {
+    Normal,
+    Kill,
+    Abnormal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum ResidentSignalRecipeKind {
+    Exit {
+        from: dreamvm_term::Pid,
+        reason: ResidentSignalExitKind,
+        link_exit: bool,
+        normal_kills: bool,
+        trace: Option<ResidentSeqTraceMetadata>,
+        priority: bool,
+    },
+    PortExit {
+        from: dreamvm_term::Port,
+        reason: ResidentSignalExitKind,
+    },
+    Down {
+        ref_id: Ref,
+        object: MonitorObject,
+    },
+    SystemTask {
+        requester: dreamvm_term::Pid,
+        kind: StagedSystemTaskKind,
+    },
+    AliasMessage {
+        alias: Ref,
+        token: ResidentStagedSeqTrace,
+        priority: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PreparedSignalTarget {
+    Zero {
+        storage: Box<Signal>,
+        signal: Signal,
+    },
+    One {
+        storage: Box<Signal>,
+        purpose: PreparedOneRootSignal,
+    },
+    Two {
+        storage: Box<Signal>,
+        purpose: PreparedTwoRootSignal,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PreparedOneRootSignal {
+    ExitReason {
+        from: dreamvm_term::Pid,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    },
+    ExitTrace {
+        from: dreamvm_term::Pid,
+        reason: PreparedScalarExitReason,
+        link_exit: bool,
+        normal_kills: bool,
+        metadata: ResidentSeqTraceMetadata,
+        priority: bool,
+    },
+    PortExitReason {
+        from: dreamvm_term::Port,
+    },
+    Down {
+        ref_id: Ref,
+        object: MonitorObject,
+    },
+    SystemTask {
+        requester: dreamvm_term::Pid,
+        kind: StagedSystemTaskKind,
+    },
+    AliasMessage {
+        alias: Ref,
+        token: PreparedScalarMessageToken,
+        priority: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PreparedScalarExitReason {
+    Normal,
+    Kill,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PreparedScalarMessageToken {
+    Preserve,
+    Reset,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum PreparedTwoRootSignal {
+    ExitReasonAndTrace {
+        from: dreamvm_term::Pid,
+        link_exit: bool,
+        normal_kills: bool,
+        metadata: ResidentSeqTraceMetadata,
+        priority: bool,
+    },
+    AliasMessageAndTrace {
+        alias: Ref,
+        metadata: ResidentSeqTraceMetadata,
+        priority: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSignalTarget {
+    fn storage() -> Box<Signal> {
+        Box::new(Signal::DeferredMessage { id: 0 })
+    }
+
+    fn root_count(&self) -> usize {
+        match self {
+            Self::Zero { .. } => 0,
+            Self::One { .. } => 1,
+            Self::Two { .. } => 2,
+        }
+    }
+
+    fn install(self, outputs: [ExecutionWord; 2]) -> Box<Signal> {
+        let [first, second] = outputs;
+        let storage = match self {
+            Self::Zero {
+                mut storage,
+                signal,
+            } => {
+                *storage = signal;
+                storage
+            }
+            Self::One {
+                mut storage,
+                purpose,
+            } => {
+                *storage = purpose.install(first);
+                storage
+            }
+            Self::Two {
+                mut storage,
+                purpose,
+            } => {
+                *storage = purpose.install(first, second);
+                storage
+            }
+        };
+        storage
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedOneRootSignal {
+    fn install(self, root: ExecutionWord) -> Signal {
+        match self {
+            Self::ExitReason {
+                from,
+                link_exit,
+                normal_kills,
+                priority,
+            } => Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
+                    root,
+                )),
+                link_exit,
+                normal_kills,
+                trace_token: None,
+                priority,
+            },
+            Self::ExitTrace {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                metadata,
+                priority,
+            } => Signal::Exit {
+                from,
+                reason: match reason {
+                    PreparedScalarExitReason::Normal => ExitReason::Normal,
+                    PreparedScalarExitReason::Kill => ExitReason::Kill,
+                },
+                link_exit,
+                normal_kills,
+                trace_token: Some(ResidentSeqTraceToken {
+                    label: root,
+                    metadata,
+                }),
+                priority,
+            },
+            Self::PortExitReason { from } => Signal::PortExit {
+                from,
+                reason: ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
+                    root,
+                )),
+            },
+            Self::Down { ref_id, object } => Signal::Down {
+                ref_id,
+                object,
+                reason: crate::signal_queue::ResidentSignalRoot::unpublished(root),
+            },
+            Self::SystemTask { requester, kind } => Signal::SystemTask {
+                request_id: crate::signal_queue::ResidentSignalRoot::unpublished(root),
+                requester,
+                kind: match kind {
+                    StagedSystemTaskKind::GarbageCollect { mode } => {
+                        SystemTaskKind::GarbageCollect { mode }
+                    }
+                    StagedSystemTaskKind::CheckProcessCode { module } => {
+                        SystemTaskKind::CheckProcessCode { module }
+                    }
+                },
+            },
+            Self::AliasMessage {
+                alias,
+                token,
+                priority,
+            } => Signal::AliasMsg {
+                alias,
+                msg: crate::signal_queue::ResidentSignalRoot::unpublished(root),
+                token: match token {
+                    PreparedScalarMessageToken::Preserve => ResidentInboxMsgToken::Undefined,
+                    PreparedScalarMessageToken::Reset => ResidentInboxMsgToken::Nil,
+                },
+                priority,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedTwoRootSignal {
+    fn install(self, first: ExecutionWord, second: ExecutionWord) -> Signal {
+        match self {
+            Self::ExitReasonAndTrace {
+                from,
+                link_exit,
+                normal_kills,
+                metadata,
+                priority,
+            } => Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
+                    first,
+                )),
+                link_exit,
+                normal_kills,
+                trace_token: Some(ResidentSeqTraceToken {
+                    label: second,
+                    metadata,
+                }),
+                priority,
+            },
+            Self::AliasMessageAndTrace {
+                alias,
+                metadata,
+                priority,
+            } => Signal::AliasMsg {
+                alias,
+                msg: crate::signal_queue::ResidentSignalRoot::unpublished(first),
+                token: ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+                    label: second,
+                    metadata,
+                }),
+                priority,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalPublicationRecipe {
+    fn exact(
+        roots: Option<OwnedTermCohort>,
+        expected: usize,
+        kind: ResidentSignalRecipeKind,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let observed = roots.as_ref().map_or(0, OwnedTermCohort::len);
+        if observed != expected {
+            return Err(ResidentSignalRecipeRejection::RootArity {
+                expected,
+                observed,
+                draft: ResidentSignalPublicationDraft { roots, kind },
+            });
+        }
+        Ok(Self { roots, kind })
+    }
+
+    fn exit(
+        from: dreamvm_term::Pid,
+        roots: Option<OwnedTermCohort>,
+        reason: ResidentSignalExitKind,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let expected = usize::from(matches!(reason, ResidentSignalExitKind::Abnormal))
+            + usize::from(trace.is_some());
+        Self::exact(
+            roots,
+            expected,
+            ResidentSignalRecipeKind::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace,
+                priority,
+            },
+        )
+    }
+
+    /// Prepare a scalar normal exit and its optional trace label.
+    pub(crate) fn normal_exit(
+        from: dreamvm_term::Pid,
+        trace_roots: Option<OwnedTermCohort>,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exit(
+            from,
+            trace_roots,
+            ResidentSignalExitKind::Normal,
+            trace,
+            link_exit,
+            normal_kills,
+            priority,
+        )
+    }
+
+    /// Prepare a scalar kill exit and its optional trace label.
+    pub(crate) fn kill_exit(
+        from: dreamvm_term::Pid,
+        trace_roots: Option<OwnedTermCohort>,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exit(
+            from,
+            trace_roots,
+            ResidentSignalExitKind::Kill,
+            trace,
+            link_exit,
+            normal_kills,
+            priority,
+        )
+    }
+
+    /// Prepare an abnormal exit. Roots are ordered as reason, then optional
+    /// sequential-trace label.
+    pub(crate) fn abnormal_exit(
+        from: dreamvm_term::Pid,
+        roots: OwnedTermCohort,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exit(
+            from,
+            Some(roots),
+            ResidentSignalExitKind::Abnormal,
+            trace,
+            link_exit,
+            normal_kills,
+            priority,
+        )
+    }
+
+    fn port_exit(
+        from: dreamvm_term::Port,
+        roots: Option<OwnedTermCohort>,
+        reason: ResidentSignalExitKind,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let expected = usize::from(matches!(reason, ResidentSignalExitKind::Abnormal));
+        Self::exact(
+            roots,
+            expected,
+            ResidentSignalRecipeKind::PortExit { from, reason },
+        )
+    }
+
+    /// Prepare one scalar normal port exit.
+    pub(crate) fn normal_port_exit(
+        from: dreamvm_term::Port,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::port_exit(from, None, ResidentSignalExitKind::Normal)
+    }
+
+    /// Prepare one scalar kill port exit.
+    pub(crate) fn kill_port_exit(
+        from: dreamvm_term::Port,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::port_exit(from, None, ResidentSignalExitKind::Kill)
+    }
+
+    /// Prepare one abnormal port-exit reason.
+    pub(crate) fn abnormal_port_exit(
+        from: dreamvm_term::Port,
+        roots: OwnedTermCohort,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::port_exit(from, Some(roots), ResidentSignalExitKind::Abnormal)
+    }
+
+    /// Prepare one monitor DOWN reason.
+    pub(crate) fn down(
+        ref_id: Ref,
+        object: MonitorObject,
+        roots: OwnedTermCohort,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exact(
+            Some(roots),
+            1,
+            ResidentSignalRecipeKind::Down { ref_id, object },
+        )
+    }
+
+    /// Prepare one system-task request identifier.
+    pub(crate) fn system_task(
+        roots: OwnedTermCohort,
+        requester: dreamvm_term::Pid,
+        kind: StagedSystemTaskKind,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exact(
+            Some(roots),
+            1,
+            ResidentSignalRecipeKind::SystemTask { requester, kind },
+        )
+    }
+
+    /// Prepare an alias-message payload. Roots are ordered as message, then
+    /// optional live sequential-trace label.
+    pub(crate) fn alias_message(
+        alias: Ref,
+        roots: OwnedTermCohort,
+        token: ResidentStagedSeqTrace,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let expected = 1 + usize::from(matches!(token, ResidentStagedSeqTrace::Live(_)));
+        Self::exact(
+            Some(roots),
+            expected,
+            ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                token,
+                priority,
+            },
+        )
+    }
+
+    fn root_count(&self) -> usize {
+        self.roots.as_ref().map_or(0, OwnedTermCohort::len)
+    }
+
+    fn is_high_priority(&self) -> bool {
+        matches!(
+            &self.kind,
+            ResidentSignalRecipeKind::Exit {
+                reason: ResidentSignalExitKind::Kill,
+                link_exit: false,
+                ..
+            }
+        )
+    }
+
+    fn into_prepared_signal(self) -> (Option<OwnedTermCohort>, PreparedSignalTarget) {
+        let Self { roots, kind } = self;
+        let storage = PreparedSignalTarget::storage();
+        let target = match kind {
+            ResidentSignalRecipeKind::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace,
+                priority,
+            } => match (reason, trace) {
+                (ResidentSignalExitKind::Normal, None) => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::Exit {
+                        from,
+                        reason: ExitReason::Normal,
+                        link_exit,
+                        normal_kills,
+                        trace_token: None,
+                        priority,
+                    },
+                },
+                (ResidentSignalExitKind::Kill, None) => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::Exit {
+                        from,
+                        reason: ExitReason::Kill,
+                        link_exit,
+                        normal_kills,
+                        trace_token: None,
+                        priority,
+                    },
+                },
+                (ResidentSignalExitKind::Abnormal, None) => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::ExitReason {
+                        from,
+                        link_exit,
+                        normal_kills,
+                        priority,
+                    },
+                },
+                (ResidentSignalExitKind::Normal, Some(metadata)) => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::ExitTrace {
+                        from,
+                        reason: PreparedScalarExitReason::Normal,
+                        link_exit,
+                        normal_kills,
+                        metadata,
+                        priority,
+                    },
+                },
+                (ResidentSignalExitKind::Kill, Some(metadata)) => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::ExitTrace {
+                        from,
+                        reason: PreparedScalarExitReason::Kill,
+                        link_exit,
+                        normal_kills,
+                        metadata,
+                        priority,
+                    },
+                },
+                (ResidentSignalExitKind::Abnormal, Some(metadata)) => PreparedSignalTarget::Two {
+                    storage,
+                    purpose: PreparedTwoRootSignal::ExitReasonAndTrace {
+                        from,
+                        link_exit,
+                        normal_kills,
+                        metadata,
+                        priority,
+                    },
+                },
+            },
+            ResidentSignalRecipeKind::PortExit { from, reason } => match reason {
+                ResidentSignalExitKind::Normal => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::PortExit {
+                        from,
+                        reason: ExitReason::Normal,
+                    },
+                },
+                ResidentSignalExitKind::Kill => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::PortExit {
+                        from,
+                        reason: ExitReason::Kill,
+                    },
+                },
+                ResidentSignalExitKind::Abnormal => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::PortExitReason { from },
+                },
+            },
+            ResidentSignalRecipeKind::Down { ref_id, object } => PreparedSignalTarget::One {
+                storage,
+                purpose: PreparedOneRootSignal::Down { ref_id, object },
+            },
+            ResidentSignalRecipeKind::SystemTask { requester, kind } => PreparedSignalTarget::One {
+                storage,
+                purpose: PreparedOneRootSignal::SystemTask { requester, kind },
+            },
+            ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                token,
+                priority,
+            } => match token {
+                ResidentStagedSeqTrace::Preserve => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::AliasMessage {
+                        alias,
+                        token: PreparedScalarMessageToken::Preserve,
+                        priority,
+                    },
+                },
+                ResidentStagedSeqTrace::Reset => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::AliasMessage {
+                        alias,
+                        token: PreparedScalarMessageToken::Reset,
+                        priority,
+                    },
+                },
+                ResidentStagedSeqTrace::Live(metadata) => PreparedSignalTarget::Two {
+                    storage,
+                    purpose: PreparedTwoRootSignal::AliasMessageAndTrace {
+                        alias,
+                        metadata,
+                        priority,
+                    },
+                },
+            },
+        };
+        (roots, target)
+    }
+
+    fn retain_scalar_contract(&self) {
+        match &self.kind {
+            ResidentSignalRecipeKind::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace,
+                priority,
+            } => {
+                let _: &dreamvm_term::Pid = from;
+                let _: &ResidentSignalExitKind = reason;
+                let _: &bool = link_exit;
+                let _: &bool = normal_kills;
+                let _: &Option<ResidentSeqTraceMetadata> = trace;
+                let _: &bool = priority;
+            }
+            ResidentSignalRecipeKind::PortExit { from, reason } => {
+                let _: &dreamvm_term::Port = from;
+                let _: &ResidentSignalExitKind = reason;
+            }
+            ResidentSignalRecipeKind::Down { ref_id, object } => {
+                let _: &Ref = ref_id;
+                let _: &MonitorObject = object;
+            }
+            ResidentSignalRecipeKind::SystemTask { requester, kind } => {
+                let _: &dreamvm_term::Pid = requester;
+                let _: &StagedSystemTaskKind = kind;
+            }
+            ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                token,
+                priority,
+            } => {
+                let _: &Ref = alias;
+                let _: &ResidentStagedSeqTrace = token;
+                let _: &bool = priority;
+            }
+        }
+    }
+}
+
+/// Complete unvalidated signal purpose retained across typed arity rejection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentSignalPublicationDraft {
+    roots: Option<OwnedTermCohort>,
+    kind: ResidentSignalRecipeKind,
+}
+
+/// Typed mismatch between one purpose recipe and its detached root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentSignalRecipeRejection {
+    /// The cohort does not contain the exact semantic role arity.
+    RootArity {
+        /// Required role count for the purpose recipe.
+        expected: usize,
+        /// Supplied cohort length.
+        observed: usize,
+        /// Complete unconsumed purpose draft, including scalar metadata.
+        draft: ResidentSignalPublicationDraft,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalRecipeRejection {
+    /// Recover the exact unconsumed purpose draft.
+    #[must_use]
+    pub fn into_draft(self) -> ResidentSignalPublicationDraft {
+        match self {
+            Self::RootArity { draft, .. } => draft,
+        }
+    }
+}
+
+/// Failure to reserve one exclusive resident inbox publication epoch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentInboxPublicationReservationRejection {
+    /// Another prepared or committed publication still owns the inbox.
+    Busy,
+    /// This inbox exhausted its checked, never-reused epoch space.
+    EpochExhausted,
+}
+
+/// Precommit rejection of an exact resident inbox publication credit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentInboxPublicationCreditRejection {
+    /// The candidate was prepared by a different inbox.
+    ForeignInbox,
+    /// The candidate no longer owns the inbox's active reservation epoch.
+    StaleEpoch,
+    /// Queue structure changed after the candidate reserved its exact shape.
+    StructureChanged,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct InboxPublicationGate {
+    issued_epoch: AtomicU64,
+    active_epoch: AtomicU64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct InboxPublicationIdentity {
+    gate: Arc<InboxPublicationGate>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InboxPublicationIdentity {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(InboxPublicationGate {
+                issued_epoch: AtomicU64::new(0),
+                active_epoch: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn reserve(
+        &self,
+    ) -> Result<InboxPublicationReservation, ResidentInboxPublicationReservationRejection> {
+        if self.gate.active_epoch.load(Ordering::Acquire) != 0 {
+            return Err(ResidentInboxPublicationReservationRejection::Busy);
+        }
+        let prior = self
+            .gate
+            .issued_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .map_err(|_| ResidentInboxPublicationReservationRejection::EpochExhausted)?;
+        let epoch =
+            NonZeroU64::new(prior + 1).expect("the checked inbox publication epoch is never zero");
+        if self
+            .gate
+            .active_epoch
+            .compare_exchange(0, epoch.get(), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ResidentInboxPublicationReservationRejection::Busy);
+        }
+        Ok(InboxPublicationReservation {
+            identity: Arc::clone(&self.gate),
+            epoch,
+            snapshot: None,
+            cancel_on_drop: true,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InboxPublicationSnapshot {
+    entries_len: usize,
+    entries_capacity: usize,
+    priority_messages_len: usize,
+    priority_messages_capacity: usize,
+    high_prio_len: usize,
+    high_prio_capacity: usize,
+    save_ptr: usize,
+    priority_save_ptr: usize,
+    message_counts: u64,
+    signal_count: usize,
+    signal_floor: usize,
+    removals: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct InboxPublicationReservation {
+    identity: Arc<InboxPublicationGate>,
+    epoch: NonZeroU64,
+    snapshot: Option<InboxPublicationSnapshot>,
+    cancel_on_drop: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InboxPublicationReservation {
+    fn seal(mut self, snapshot: InboxPublicationSnapshot) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    fn validate(&self, inbox: &Inbox) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        if !Arc::ptr_eq(&self.identity, &inbox.publication_identity.gate) {
+            return Err(ResidentInboxPublicationCreditRejection::ForeignInbox);
+        }
+        if self.identity.active_epoch.load(Ordering::Acquire) != self.epoch.get() {
+            return Err(ResidentInboxPublicationCreditRejection::StaleEpoch);
+        }
+        if self.snapshot != Some(inbox.publication_snapshot()) {
+            return Err(ResidentInboxPublicationCreditRejection::StructureChanged);
+        }
+        Ok(())
+    }
+
+    fn arm_postcommit(&mut self) {
+        self.cancel_on_drop = false;
+    }
+
+    fn finish(self) {
+        self.identity.active_epoch.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for InboxPublicationReservation {
+    fn drop(&mut self) {
+        if self.cancel_on_drop {
+            let _ = self.identity.active_epoch.compare_exchange(
+                self.epoch.get(),
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
+/// Allocation-complete resident signal awaiting the scheduler-owned heap
+/// install transaction.
+///
+/// Its inert slots and recipe remain private. The future upper terminal must
+/// prepare the existing owned-term cohort installer under the complete
+/// RootInventory, fill every slot, convert the typed recipe, and only then
+/// return a publishable signal. This process-only cut intentionally exposes no
+/// raw slot or panic fallback.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a prepared resident signal must install or retire"]
+pub struct PreparedResidentSignalPublication {
+    credit: ResidentSignalPublicationCredit,
+    roots: Option<OwnedTermCohort>,
+    target: PreparedSignalTarget,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a prevalidated resident signal must install in its exact scheduler terminal"]
+pub struct PrevalidatedResidentSignalPublication {
+    credit: ResidentSignalPublicationCredit,
+    roots: Option<OwnedTermCohort>,
+    target: PreparedSignalTarget,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct ResidentSignalPublicationCredit {
+    reservation: InboxPublicationReservation,
+    lane: ResidentSignalPublicationLane,
+    after_signal_count: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+enum ResidentSignalPublicationLane {
+    Normal,
+    HighPriority,
+}
+
+/// Failure before one signal owns destination capacity or resident slots.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentSignalPublicationPreparationError {
+    /// Another candidate owns the inbox or its epoch space is exhausted.
+    Reservation {
+        /// Exact reservation rejection.
+        rejection: ResidentInboxPublicationReservationRejection,
+        /// Unconsumed purpose recipe.
+        recipe: ResidentSignalPublicationRecipe,
+    },
+    /// The selected signal deque rejected capacity.
+    Allocation {
+        /// Exact allocator rejection.
+        error: std::collections::TryReserveError,
+        /// Unconsumed purpose recipe.
+        recipe: ResidentSignalPublicationRecipe,
+    },
+    /// The process signal counter cannot represent another accepted signal.
+    CounterOverflow {
+        /// Unconsumed purpose recipe.
+        recipe: ResidentSignalPublicationRecipe,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalPublicationPreparationError {
+    /// Recover the exact unconsumed recipe.
+    #[must_use]
+    pub fn into_recipe(self) -> ResidentSignalPublicationRecipe {
+        match self {
+            Self::Reservation { recipe, .. }
+            | Self::Allocation { recipe, .. }
+            | Self::CounterOverflow { recipe } => recipe,
+        }
+    }
+}
+
+/// Allocation-complete, unpublished resident mailbox transaction.
+///
+/// The destination owner mints both inert slots through [`crate::ResidentOps`].
+/// The only operation that can fill them consumes a prepared GC installer and
+/// the coupled detached source. No raw word or mutable slot is exposed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a prepared resident mailbox publication must install or retire"]
+pub struct PreparedResidentInboxPublication {
+    credit: ResidentInboxPublicationCredit,
+    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    payload: ExecutionWord,
+    token: ResidentInboxMsgToken,
+    priority: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct ResidentInboxPublicationCredit {
+    reservation: InboxPublicationReservation,
+    after_counts: u64,
+}
+
+/// Credit-validated resident message awaiting its exact scheduler heap install.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a prevalidated resident message must install in its exact scheduler terminal"]
+pub struct PrevalidatedResidentInboxPublication {
+    credit: ResidentInboxPublicationCredit,
+    cohort: dreamvm_term::RegionSetDetachedMailboxCohort,
+    payload: ExecutionWord,
+    token: ResidentInboxMsgToken,
+    priority: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Installed inbox payload owned only by the scheduler's mandatory terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum SchedulerResidentInboxPostcommitKind {
+    Message {
+        credit: ResidentInboxPublicationCredit,
+        entry: InboxEntry,
+        priority: bool,
+    },
+    Signal {
+        credit: ResidentSignalPublicationCredit,
+        signal: Box<Signal>,
+    },
+}
+
+/// Owner-qualified postcommit carrier for one mandatory inbox publication.
+///
+/// Rust visibility requires this token to cross from `dreamvm-process` into
+/// the scheduler crate. Its sole caller is source-guarded to the private
+/// active-resident terminal. It is not cloneable and exposes no payload. Drop
+/// before publication fails closed while retaining the active inbox epoch, so
+/// no later reservation can overtake an irreversible heap commit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a committed resident inbox publication must publish before the scheduler terminal returns"]
+pub struct SchedulerResidentInboxPostcommitPublication {
+    kind: SchedulerResidentInboxPostcommitKind,
+    retirement_incident: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Precommit failure from the sole scheduler-owned resident inbox installer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentInboxPublicationInstallFailure {
+    /// The complete destination inventory could not prepare a Fragment import.
+    MessagePreparation(
+        ProcessRegionFragmentInstallPreparationFailure<RegionRootValidationRejection>,
+    ),
+    /// The complete destination inventory or owned signal cohort rejected.
+    SignalPreparation(
+        ProcessRegionOwnedTermCohortInstallPreparationFailure<
+            RegionRootValidationRejection,
+            dreamvm_atom_table::AtomTableError,
+        >,
+    ),
+    /// The prepared source rejected before the RegionSet swap.
+    Install(RegionSetFragmentInstallFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentInboxPublication {
+    /// Install the coupled payload and label under one complete root inventory.
+    pub fn install_for_scheduler_terminal(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        roots: Rootset<'_>,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationInstallFailure>
+    {
+        let Self {
+            mut credit,
+            cohort,
+            mut payload,
+            mut token,
+            priority,
+            _thread_bound: _,
+        } = self;
+        let live_label = match &mut token {
+            ResidentInboxMsgToken::Token(token) => Some(&mut token.label),
+            ResidentInboxMsgToken::Undefined | ResidentInboxMsgToken::Nil => None,
+        };
+        let installer = heap
+            .prepare_fragment_root_install(lease, |admission| {
+                for word in roots.iter().copied() {
+                    admission.admit(word)?;
+                }
+                Ok::<_, RegionRootValidationRejection>(roots)
+            })
+            .map_err(ResidentInboxPublicationInstallFailure::MessagePreparation)?;
+        let commit = installer
+            .install_prepared_mailbox_cohort(cohort, &mut payload, live_label)
+            .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry: InboxEntry::Message {
+                    term: payload,
+                    token,
+                },
+                priority,
+            },
+            retirement_incident: commit.retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrevalidatedResidentSignalPublication {
+    /// Install zero, one, or two signal roles under one complete inventory.
+    pub fn install_for_scheduler_terminal(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        roots: Rootset<'_>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationInstallFailure>
+    {
+        let Self {
+            mut credit,
+            roots: owned,
+            target,
+            _thread_bound: _,
+        } = self;
+        let root_count = target.root_count();
+        let mut retirement_incident = false;
+        let owner_nil = heap.nil();
+        let mut outputs = [owner_nil; 2];
+        if let Some(owned) = owned {
+            let installer = heap
+                .prepare_same_vm_owned_term_cohort_install(
+                    lease,
+                    owned,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    &mut outputs[..root_count],
+                    |admission| {
+                        for word in roots.iter().copied() {
+                            admission.admit(word)?;
+                        }
+                        Ok::<_, RegionRootValidationRejection>(roots)
+                    },
+                )
+                .map_err(ResidentInboxPublicationInstallFailure::SignalPreparation)?;
+            let commit = installer
+                .install()
+                .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+            retirement_incident = commit.retirement_incident;
+        } else {
+            drop(roots);
+        }
+        let signal = target.install(outputs);
+        credit.reservation.arm_postcommit();
+        Ok(SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+            retirement_incident,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Failure to make one resident mailbox publication allocation-complete.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentInboxPublicationPreparationError {
+    /// Another candidate owns the inbox or its epoch space is exhausted.
+    Reservation {
+        /// Exact reservation rejection.
+        rejection: ResidentInboxPublicationReservationRejection,
+        /// Unconsumed staged owner, available for retry or retirement.
+        message: ResidentStagedMessage,
+    },
+    /// The deque rejected capacity for the exact one-entry insertion.
+    Allocation {
+        /// Exact allocator rejection.
+        error: std::collections::TryReserveError,
+        /// Unconsumed staged owner, available for retry or retirement.
+        message: ResidentStagedMessage,
+    },
+    /// The packed message or root counter would exceed its supported bound.
+    CounterOverflow {
+        /// Unconsumed staged owner, available for retry or retirement.
+        message: ResidentStagedMessage,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentInboxPublicationPreparationError {
+    /// Recover the exact unconsumed staged owner.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn into_message(self) -> ResidentStagedMessage {
+        match self {
+            Self::Reservation { message, .. }
+            | Self::Allocation { message, .. }
+            | Self::CounterOverflow { message } => message,
+        }
     }
 }
 
@@ -158,25 +1582,20 @@ impl InboxMessageCounts {
     }
 
     fn add(&mut self, messages: usize, gc_roots: usize) {
-        let messages = self
-            .message_len()
-            .checked_add(messages)
-            .expect("inbox message count overflowed");
-        let gc_roots = self
-            .gc_root_count()
-            .checked_add(gc_roots)
-            .expect("inbox GC root count overflowed");
-        let messages = u64::try_from(messages).expect("inbox message count fits u64");
-        let gc_roots = u64::try_from(gc_roots).expect("inbox GC root count fits u64");
-        assert!(
-            messages <= Self::MESSAGE_MASK,
-            "inbox exceeded its supported message bound"
-        );
-        assert!(
-            gc_roots <= Self::ROOT_MAX,
-            "inbox exceeded its supported GC root bound"
-        );
-        self.0 = messages | (gc_roots << Self::ROOT_SHIFT);
+        *self = self
+            .checked_add(messages, gc_roots)
+            .expect("inbox message or GC root count overflowed");
+    }
+
+    fn checked_add(&self, messages: usize, gc_roots: usize) -> Option<Self> {
+        let messages = self.message_len().checked_add(messages)?;
+        let gc_roots = self.gc_root_count().checked_add(gc_roots)?;
+        let messages = u64::try_from(messages).ok()?;
+        let gc_roots = u64::try_from(gc_roots).ok()?;
+        if messages > Self::MESSAGE_MASK || gc_roots > Self::ROOT_MAX {
+            return None;
+        }
+        Some(Self(messages | (gc_roots << Self::ROOT_SHIFT)))
     }
 
     fn remove(&mut self, messages: usize, gc_roots: usize) {
@@ -205,14 +1624,45 @@ pub enum InboxRootKind {
     Message,
     /// The arbitrary label carried by a live sequential-trace token.
     SeqTraceLabel,
+    /// Abnormal exit reason retained by an accepted signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalExitReason,
+    /// Sequential-trace label retained by an accepted exit signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalSeqTraceLabel,
+    /// Monitor-down reason retained by an accepted signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalDownReason,
+    /// Opaque request identifier retained by an accepted system task.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalSystemTaskRequestId,
+    /// Alias-message payload retained by an accepted signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalAliasMessage,
+    /// Sequential-trace label retained by an accepted alias message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SignalAliasSeqTraceLabel,
 }
 
-/// Proof that one inbox traversal classified every attached-fragment slot.
+#[cfg(feature = "term-heap-kernel-migration")]
+const fn inbox_signal_root_kind(kind: SignalExecutionRootKind) -> InboxRootKind {
+    match kind {
+        SignalExecutionRootKind::ExitReason => InboxRootKind::SignalExitReason,
+        SignalExecutionRootKind::SeqTraceLabel => InboxRootKind::SignalSeqTraceLabel,
+        SignalExecutionRootKind::DownReason => InboxRootKind::SignalDownReason,
+        SignalExecutionRootKind::SystemTaskRequestId => InboxRootKind::SignalSystemTaskRequestId,
+        SignalExecutionRootKind::AliasMessage => InboxRootKind::SignalAliasMessage,
+        SignalExecutionRootKind::AliasSeqTraceLabel => InboxRootKind::SignalAliasSeqTraceLabel,
+    }
+}
+
+/// Proof that one inbox traversal classified every message holder slot.
 ///
-/// Only [`Inbox::visit_roots_mut`] can mint this token. The visitor exhaustively
-/// distinguishes on-heap message roots from off-heap message fragments and
-/// detached signals before returning it, so the scheduler cannot claim the
-/// attached-fragment category is empty without consulting the owning inbox.
+/// Only [`Inbox::visit_roots_mut`] can mint this token. The selected visitor
+/// enumerates every resident payload and live label. The legacy visitor also
+/// distinguishes detached message fragments and signals from arena roots, so
+/// neither collector can claim an empty category without consulting the owning
+/// inbox.
 #[doc(hidden)]
 pub struct InboxFragmentRootAuthority {
     _private: (),
@@ -232,16 +1682,17 @@ impl InboxFragmentRootAuthority {
 /// message. In the inner deque priority is a positional prefix
 /// (`Inbox::prio_count`) with no per-entry tag, so [`InboxEntry::Message`]
 /// carries no priority field and the message hot path stays untouched. A staged
-/// message, by contrast, has not yet been folded into the deque, so it carries
-/// its priority *intent* here; [`Inbox::ingest`] consumes the intent and routes
-/// the entry to [`Inbox::push_priority_message`] vs [`Inbox::push_message`],
-/// after which the positional prefix is authoritative again.
+/// message, by contrast, has not yet entered the deque, so it carries its
+/// priority *intent* here. The owning scheduler consumes that intent during
+/// resident publication, after which the positional prefix is authoritative
+/// again.
 ///
 /// The overwhelming common case (`stage_message`, an ordinary cross-scheduler
 /// send) sets `priority: false`; only an `erlang:send(PrioAlias, Msg,
 /// [priority])` that resolves to a sibling scheduler stages `priority: true`.
 pub enum StagedEntry {
     /// A staged message with its seq_trace token and EEP-76 priority intent.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Message {
         /// The message term (heap-independent per the producer's off-heap
         /// detach contract).
@@ -253,6 +1704,10 @@ pub enum StagedEntry {
         /// sibling); folds via [`Inbox::push_priority_message`].
         priority: bool,
     },
+    /// One opaque migration message plan. Payload, optional label, token
+    /// metadata, and priority intent have one move-only owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentMessage(ResidentStagedMessage),
     /// A staged control signal (folds verbatim, arrival-ordered).
     Signal(Box<StagedSignal>),
 }
@@ -260,6 +1715,7 @@ pub enum StagedEntry {
 /// Allocation-complete buffers for the accepted relationship and system-task
 /// signals which process exit must settle before retiring a resident.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct PreparedExitSignals {
     pub(crate) relationships: Vec<Signal>,
     pub(crate) system_tasks: Vec<Signal>,
@@ -268,6 +1724,7 @@ pub struct PreparedExitSignals {
 /// Failure to reserve the exact accepted-signal exit snapshot.
 #[derive(Debug)]
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub enum PrepareExitError {
     /// The allocator rejected a representable capacity request.
     Allocation(std::collections::TryReserveError),
@@ -275,6 +1732,7 @@ pub enum PrepareExitError {
     CapacityOverflow,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl PreparedExitSignals {
     /// Fill the preallocated buffers from the now-sealed inner signal queue.
     pub(crate) fn capture(&mut self, inbox: &Inbox) {
@@ -311,6 +1769,7 @@ impl PreparedExitSignals {
 impl StagedEntry {
     fn assert_detached_root_contract(&self) {
         match self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Message {
                 term,
                 token,
@@ -320,15 +1779,21 @@ impl StagedEntry {
                 let _: &StagedMsgToken = token;
                 let _: &bool = priority;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentMessage(message) => {
+                let _: &ResidentStagedMessage = message;
+            }
             Self::Signal(signal) => {
                 let _: *const Box<StagedSignal> = signal;
             }
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&StagedMsgToken) = StagedMsgToken::assert_detached_root_contract;
         let _: fn(&StagedSignal) = StagedSignal::assert_detached_root_contract;
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 struct StagedSeqTraceToken {
     label: dreamvm_term::OffHeapTerm,
@@ -343,6 +1808,7 @@ struct StagedSeqTraceToken {
     sender: Option<dreamvm_term::Pid>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl StagedSeqTraceToken {
     fn assert_detached_root_contract(&self) {
         let Self {
@@ -401,9 +1867,11 @@ impl StagedSeqTraceToken {
 }
 
 /// A detached seq-trace token carried by a staged message.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 pub struct StagedMsgToken(StagedMsgTokenKind);
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 enum StagedMsgTokenKind {
     Undefined,
@@ -411,6 +1879,7 @@ enum StagedMsgTokenKind {
     Token(Box<StagedSeqTraceToken>),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl StagedMsgTokenKind {
     fn assert_detached_root_contract(&self) {
         match self {
@@ -423,6 +1892,7 @@ impl StagedMsgTokenKind {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl StagedMsgToken {
     fn assert_detached_root_contract(&self) {
         let Self(kind) = self;
@@ -450,6 +1920,7 @@ impl StagedMsgToken {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 enum StagedExitReason {
     Normal,
@@ -457,6 +1928,7 @@ enum StagedExitReason {
     Kill,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl StagedExitReason {
     fn assert_detached_root_contract(&self) {
         match self {
@@ -493,7 +1965,7 @@ impl StagedExitReason {
 }
 
 #[derive(Debug)]
-enum StagedSystemTaskKind {
+pub(crate) enum StagedSystemTaskKind {
     GarbageCollect { mode: crate::GcRequest },
     CheckProcessCode { module: dreamvm_term::AtomIndex },
 }
@@ -516,8 +1988,20 @@ impl StagedSystemTaskKind {
 #[derive(Debug)]
 pub struct StagedSignal(StagedSignalKind);
 
+/// Selected receiving-owner disposition for one staged signal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentStagedSignal {
+    /// A term-bearing purpose requiring the complete heap transaction.
+    Recipe(ResidentSignalPublicationRecipe),
+    /// A term-free relationship or control signal.
+    Identity(Signal),
+}
+
 #[derive(Debug)]
 enum StagedSignalKind {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Exit {
         from: dreamvm_term::Pid,
         reason: StagedExitReason,
@@ -526,10 +2010,12 @@ enum StagedSignalKind {
         trace_token: Option<StagedSeqTraceToken>,
         priority: bool,
     },
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     PortExit {
         from: dreamvm_term::Port,
         reason: StagedExitReason,
     },
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Down {
         ref_id: Ref,
         object: MonitorObject,
@@ -557,17 +2043,21 @@ enum StagedSignalKind {
     SetGroupLeader {
         new_leader: dreamvm_term::Pid,
     },
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     SystemTask {
         request_id: dreamvm_term::OffHeapTerm,
         requester: dreamvm_term::Pid,
         kind: StagedSystemTaskKind,
     },
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     AliasMsg {
         alias: dreamvm_term::Ref,
         msg: dreamvm_term::OffHeapTerm,
         token: StagedMsgToken,
         priority: bool,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Resident(ResidentSignalPublicationRecipe),
     DeferredMessage {
         id: u64,
     },
@@ -576,6 +2066,7 @@ enum StagedSignalKind {
 impl StagedSignalKind {
     fn assert_detached_root_contract(&self) {
         match self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Exit {
                 from,
                 reason,
@@ -591,10 +2082,12 @@ impl StagedSignalKind {
                 let _: &Option<StagedSeqTraceToken> = trace_token;
                 let _: &bool = priority;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::PortExit { from, reason } => {
                 let _: &dreamvm_term::Port = from;
                 let _: &StagedExitReason = reason;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Down {
                 ref_id,
                 object,
@@ -626,6 +2119,7 @@ impl StagedSignalKind {
             Self::SetGroupLeader { new_leader } => {
                 let _: &dreamvm_term::Pid = new_leader;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::SystemTask {
                 request_id,
                 requester,
@@ -635,6 +2129,7 @@ impl StagedSignalKind {
                 let _: &dreamvm_term::Pid = requester;
                 let _: &StagedSystemTaskKind = kind;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::AliasMsg {
                 alias,
                 msg,
@@ -646,14 +2141,21 @@ impl StagedSignalKind {
                 let _: &StagedMsgToken = token;
                 let _: &bool = priority;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Resident(recipe) => {
+                let _: &ResidentSignalPublicationRecipe = recipe;
+            }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&StagedExitReason) = StagedExitReason::assert_detached_root_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&StagedSeqTraceToken) = StagedSeqTraceToken::assert_detached_root_contract;
         let _: fn(&MonitorObject) = MonitorObject::assert_gc_field_contract;
         let _: fn(&StagedSystemTaskKind) = StagedSystemTaskKind::assert_detached_root_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&StagedMsgToken) = StagedMsgToken::assert_detached_root_contract;
     }
 }
@@ -665,6 +2167,95 @@ impl StagedSignal {
         let _: fn(&StagedSignalKind) = StagedSignalKind::assert_detached_root_contract;
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn from_resident_recipe(recipe: ResidentSignalPublicationRecipe) -> Self {
+        Self(StagedSignalKind::Resident(recipe))
+    }
+
+    /// Recover one staged resident purpose without projecting its cohort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn into_resident_recipe(self) -> Result<ResidentSignalPublicationRecipe, Self> {
+        match self.0 {
+            StagedSignalKind::Resident(recipe) => Ok(recipe),
+            kind => Err(Self(kind)),
+        }
+    }
+
+    /// Recover either the opaque resident recipe or one structurally term-free
+    /// signal. The selected staging enum contains no raw term-bearing arm.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn into_resident_signal(self) -> ResidentStagedSignal {
+        match self.0 {
+            StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
+            StagedSignalKind::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => ResidentStagedSignal::Identity(Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            }),
+            StagedSignalKind::Demonitor { ref_id } => {
+                ResidentStagedSignal::Identity(Signal::Demonitor { ref_id })
+            }
+            StagedSignalKind::Link { from } => {
+                ResidentStagedSignal::Identity(Signal::Link { from })
+            }
+            StagedSignalKind::Unlink { from, id } => {
+                ResidentStagedSignal::Identity(Signal::Unlink { from, id })
+            }
+            StagedSignalKind::UnlinkAck { from, id } => {
+                ResidentStagedSignal::Identity(Signal::UnlinkAck { from, id })
+            }
+            StagedSignalKind::SetGroupLeader { new_leader } => {
+                ResidentStagedSignal::Identity(Signal::SetGroupLeader { new_leader })
+            }
+            StagedSignalKind::DeferredMessage { id } => {
+                ResidentStagedSignal::Identity(Signal::DeferredMessage { id })
+            }
+        }
+    }
+
+    /// Move one term-free relationship signal into cross-owner staging.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a term-bearing signal reaches this identity-only door. Those
+    /// signals require a typed detached cohort and destination installation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn from_identity_signal(signal: Signal) -> Self {
+        Self(match signal {
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => StagedSignalKind::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            },
+            Signal::Demonitor { ref_id } => StagedSignalKind::Demonitor { ref_id },
+            Signal::Link { from } => StagedSignalKind::Link { from },
+            Signal::Unlink { from, id } => StagedSignalKind::Unlink { from, id },
+            Signal::UnlinkAck { from, id } => StagedSignalKind::UnlinkAck { from, id },
+            Signal::SetGroupLeader { new_leader } => {
+                StagedSignalKind::SetGroupLeader { new_leader }
+            }
+            Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
+            Signal::Exit { .. }
+            | Signal::PortExit { .. }
+            | Signal::Down { .. }
+            | Signal::SystemTask { .. }
+            | Signal::AliasMsg { .. } => {
+                panic!("a term-bearing signal requires typed detached staging")
+            }
+        })
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn detach(signal: Signal) -> Self {
         Self(match signal {
             Signal::Exit {
@@ -742,6 +2333,7 @@ impl StagedSignal {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn exit_detached(
         from: dreamvm_term::Pid,
         reason: dreamvm_term::OffHeapTerm,
@@ -758,6 +2350,7 @@ impl StagedSignal {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn down_detached(
         ref_id: Ref,
         object: MonitorObject,
@@ -770,6 +2363,7 @@ impl StagedSignal {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn system_task_detached(
         request_id: dreamvm_term::OffHeapTerm,
         requester: dreamvm_term::Pid,
@@ -791,6 +2385,7 @@ impl StagedSignal {
     }
 
     /// Materialize the raw signal on the receiving owner thread.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn into_signal(self) -> Signal {
         match self.0 {
             StagedSignalKind::Exit {
@@ -889,13 +2484,13 @@ impl StagedSignal {
 /// First cut: `Mutex<Vec<InboxEntry>>` (mirroring the existing per-scheduler
 /// `cross_sched::Channel`). A lock-free MPSC swap behind this same boundary is
 /// a later, loom-gated change that needs no DREAM-side `unsafe`. The staging
-/// buffer is `Send + Sync` because every staged term is represented by
-/// [`dreamvm_term::OffHeapTerm`]; the consumer materializes raw process-local
-/// terms only after taking ownership on its scheduler thread.
+/// buffer is `Send + Sync` because every staged migration value has one
+/// move-only detached owner; the legacy path uses
+/// [`dreamvm_term::OffHeapTerm`]. The consumer may create resident words only
+/// through its exact destination heap transaction.
 ///
-/// Producers MUST off-heap-detach any heap-carried term BEFORE staging it (the
-/// same contract `ProcessTable`'s cross-sched send already honours), so the
-/// staged entry is heap-independent of the sender's arena across the hop.
+/// Producers must detach every heap-carried value before staging it, so the
+/// staged entry is independent of the sender's heap across the hop.
 pub struct InboxProducer {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
@@ -917,7 +2512,9 @@ pub struct InboxProducer {
     /// payload becomes visible without holding `staged` across trace routing
     /// (the tracer may itself be this inbox). Exit closes admission and waits
     /// for this count to reach zero before taking the staged queue.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     nif_send_reservations: AtomicUsize,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     nif_send_reservations_drained: Condvar,
 }
 
@@ -930,7 +2527,9 @@ impl InboxProducer {
             staged_messages,
             staged_signals,
             closed,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations_drained,
         } = self;
         let _: &Mutex<Vec<StagedEntry>> = staged;
@@ -938,7 +2537,9 @@ impl InboxProducer {
         let _: &AtomicUsize = staged_messages;
         let _: &AtomicUsize = staged_signals;
         let _: &AtomicBool = closed;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &AtomicUsize = nif_send_reservations;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Condvar = nif_send_reservations_drained;
         let _: fn(&StagedEntry) = StagedEntry::assert_detached_root_contract;
     }
@@ -951,7 +2552,9 @@ impl InboxProducer {
             staged_messages: AtomicUsize::new(0),
             staged_signals: AtomicUsize::new(0),
             closed: AtomicBool::new(closed),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations: AtomicUsize::new(0),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations_drained: Condvar::new(),
         })
     }
@@ -968,6 +2571,7 @@ impl InboxProducer {
     /// Stage a message for the owning process. Arrival order among concurrent
     /// producers is the lock-acquisition order (the `Mutex` serialises them),
     /// which is the order [`Inbox::ingest`] folds them into the inner deque.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
         self.stage_message_prio(term, token, false)
     }
@@ -978,6 +2582,7 @@ impl InboxProducer {
     /// a sibling scheduler; the priority intent is carried on the staged entry
     /// and honoured at [`Inbox::ingest`] fold time. Ordinary sends use
     /// [`Self::stage_message`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_priority_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
         self.stage_message_prio(term, token, true)
     }
@@ -986,6 +2591,7 @@ impl InboxProducer {
     /// among concurrent producers is the lock-acquisition order (the `Mutex`
     /// serialises them), which is the order [`Inbox::ingest`] folds them into the
     /// inner deque.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn stage_message_prio(&self, term: Term, token: Option<Box<SeqTraceToken>>, priority: bool) {
         // The boxed-`Option` staging callers carry only the installable subset
         // (`Some` -> INSTALL, `None` -> PRESERVE); project onto that two-state
@@ -1004,11 +2610,13 @@ impl InboxProducer {
     /// resets the receiver's active token exactly as the resident `N = 1` path
     /// does. Arrival order among concurrent producers is the lock-acquisition
     /// order the `Mutex` serialises.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_message_token(&self, term: Term, token: MsgToken, priority: bool) {
         let _ = self.try_stage_message_token(term, token, priority);
     }
 
     /// Stage a message and report whether owner exit admitted it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn try_stage_message_token(
         &self,
         term: Term,
@@ -1023,6 +2631,7 @@ impl InboxProducer {
     /// The caller emits its ordinary process trace after this succeeds and then
     /// commits the payload. The staging mutex is deliberately released between
     /// those steps: a process is allowed to trace to the receiver itself.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn reserve_nif_send(self: &Arc<Self>) -> Option<NifSendReservation> {
         let _guard = self
             .staged
@@ -1044,6 +2653,7 @@ impl InboxProducer {
     /// Stage a message already detached by a cross-thread transport envelope.
     ///
     /// Returns `false` when owner exit already closed admission.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn stage_detached_message_token(
         &self,
         term: dreamvm_term::OffHeapTerm,
@@ -1070,9 +2680,38 @@ impl InboxProducer {
         true
     }
 
+    /// Stage one migration mailbox cohort while owner admission remains open.
+    ///
+    /// The payload and optional live label share one move-only source owner.
+    /// Rejection drops that owner as the ordinary dead-target terminal; no
+    /// resident word or Fragment coordinate enters the producer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool {
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        guard.push(StagedEntry::ResidentMessage(message));
+        self.staged_messages.fetch_add(1, Ordering::Release);
+        self.staged_len.store(guard.len(), Ordering::Release);
+        true
+    }
+
+    /// Stage one complete resident signal purpose while owner admission is open.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn stage_resident_signal_recipe(&self, recipe: ResidentSignalPublicationRecipe) -> bool {
+        self.stage_detached_signal(StagedSignal::from_resident_recipe(recipe))
+    }
+
     /// Stage a signal for the owning process. High-priority routing (a direct
     /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
     /// at fold time, so it is identical to a directly-pushed signal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_signal(&self, signal: Signal) {
         let _ = self.try_stage_signal(signal);
     }
@@ -1082,6 +2721,7 @@ impl InboxProducer {
     /// Delivery routes use the result to preserve one accepted stage to one
     /// exact wake. Callers that intentionally treat closure as a silent drop may
     /// continue to use [`Self::stage_signal`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn try_stage_signal(&self, signal: Signal) -> bool {
         self.stage_detached_signal(StagedSignal::detach(signal))
     }
@@ -1108,7 +2748,11 @@ impl InboxProducer {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        guard.push(StagedEntry::Signal(Box::new(StagedSignal::detach(signal))));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let signal = StagedSignal::detach(signal);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let signal = StagedSignal::from_identity_signal(signal);
+        guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
         self.staged_len.store(guard.len(), Ordering::Release);
         true
@@ -1167,17 +2811,23 @@ impl InboxProducer {
     /// condition variable that releases `staged`, so trace routing back to this
     /// same inbox cannot deadlock.
     pub(crate) fn close_admission(&self) {
-        let mut guard = self
+        let guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
-        while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
-            guard = self
-                .nif_send_reservations_drained
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let mut guard = guard;
+            while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
+                guard = self
+                    .nif_send_reservations_drained
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(guard);
     }
 
     /// Close admission and take every entry admitted first.
@@ -1187,6 +2837,7 @@ impl InboxProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
             guard = self
                 .nif_send_reservations_drained
@@ -1213,12 +2864,14 @@ impl InboxProducer {
 }
 
 /// An admitted cross-scheduler NIF send whose trace must precede publication.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) struct NifSendReservation {
     producer: Arc<InboxProducer>,
     active: bool,
     trace_staged: AtomicBool,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl NifSendReservation {
     /// Stage this admitted send's process-trace event before its payload.
     ///
@@ -1226,6 +2879,7 @@ impl NifSendReservation {
     /// generic producer admission after this send won its reservation, but it
     /// waits for that reservation to publish both entries. No unrelated stale
     /// producer can use this door.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn stage_trace(&self, term: &Term) {
         debug_assert!(self.active);
         assert!(
@@ -1248,6 +2902,7 @@ impl NifSendReservation {
     }
 
     /// Publish the payload after its ordinary send trace has been emitted.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn commit(mut self, term: &Term, token: MsgToken, priority: bool) {
         // Detach before taking the shared staging lock. If allocation unwinds,
         // this reservation's Drop can still release admission without a
@@ -1282,6 +2937,7 @@ impl NifSendReservation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Drop for NifSendReservation {
     fn drop(&mut self) {
         if !self.active {
@@ -1310,8 +2966,16 @@ impl Drop for NifSendReservation {
 /// by the scan. The signal-facing API (`push_signal`, `next_signal`,
 /// `pending_fatal_exit`, ...) presents the prior `SignalQueue` behaviour.
 pub struct Inbox {
+    /// Safe owner identity and exclusive nonwrapping publication epoch.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    publication_identity: InboxPublicationIdentity,
     /// Messages and non-high-priority signals in true arrival order.
     entries: VecDeque<InboxEntry>,
+    /// Selected EEP-76 priority-message lane. It is scanned before `entries`
+    /// and preserves FIFO within the priority class without positional deque
+    /// insertion after the heap commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    priority_messages: VecDeque<InboxEntry>,
     /// High-priority signals (direct kill). Drained before `entries`; NOT part
     /// of the arrival-ordered deque (kill legitimately preempts).
     high_prio: VecDeque<Signal>,
@@ -1351,7 +3015,11 @@ pub struct Inbox {
     ///
     /// Invariant: `prio_count <= message_len()` and every entry in
     /// `entries[..prio_count]` is an `InboxEntry::Message`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     prio_count: usize,
+    /// Selected scan cursor for the independent priority-message lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    priority_save_ptr: usize,
     /// Packed count of [`InboxEntry::Message`] entries and the exact number of
     /// in-place term slots [`Self::visit_roots_mut`] will expose from on-heap
     /// messages and their live sequence-trace labels.
@@ -1417,9 +3085,16 @@ impl Inbox {
     /// Construct an empty inbox.
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            publication_identity: InboxPublicationIdentity::new(),
             entries: VecDeque::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            priority_messages: VecDeque::new(),
             high_prio: VecDeque::new(),
             save_ptr: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            priority_save_ptr: 0,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             prio_count: 0,
             message_counts: InboxMessageCounts::default(),
             signal_count: 0,
@@ -1427,6 +3102,254 @@ impl Inbox {
             removals: 0,
             producer: OnceLock::new(),
         }
+    }
+
+    /// Return the private resident entry's layout without exposing its word
+    /// fields or message variant.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn resident_entry_layout() -> (usize, usize) {
+        (
+            std::mem::size_of::<InboxEntry>(),
+            std::mem::align_of::<InboxEntry>(),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publication_snapshot(&self) -> InboxPublicationSnapshot {
+        InboxPublicationSnapshot {
+            entries_len: self.entries.len(),
+            entries_capacity: self.entries.capacity(),
+            priority_messages_len: self.priority_messages.len(),
+            priority_messages_capacity: self.priority_messages.capacity(),
+            high_prio_len: self.high_prio.len(),
+            high_prio_capacity: self.high_prio.capacity(),
+            save_ptr: self.save_ptr,
+            priority_save_ptr: self.priority_save_ptr,
+            message_counts: self.message_counts.0,
+            signal_count: self.signal_count,
+            signal_floor: self.signal_floor,
+            removals: self.removals,
+        }
+    }
+
+    /// Reserve the exact deque slot and packed counter transition for one
+    /// unpublished resident message.
+    ///
+    /// The returned credit owns no inbox borrow. The scheduler may therefore
+    /// enumerate the complete process roots and run the destination heap
+    /// install before consuming the credit in
+    /// [`Self::publish_resident_message`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation rejection or a typed packed-counter overflow
+    /// before the candidate or any detached source is consumed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prepare_resident_message_publication(
+        &mut self,
+        placeholder: ExecutionWord,
+        message: ResidentStagedMessage,
+    ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
+        let roots = message.root_count();
+        let Some(after) = self.message_counts.checked_add(1, roots) else {
+            return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
+        };
+        let reservation = match self.publication_identity.reserve() {
+            Ok(reservation) => reservation,
+            Err(rejection) => {
+                return Err(ResidentInboxPublicationPreparationError::Reservation {
+                    rejection,
+                    message,
+                });
+            }
+        };
+        let destination = if message.priority {
+            &mut self.priority_messages
+        } else {
+            &mut self.entries
+        };
+        if let Err(error) = destination.try_reserve(1) {
+            return Err(ResidentInboxPublicationPreparationError::Allocation { error, message });
+        }
+        let reservation = reservation.seal(self.publication_snapshot());
+        let ResidentStagedMessage {
+            cohort,
+            token,
+            priority,
+        } = message;
+        let token = match token {
+            ResidentStagedSeqTrace::Preserve => ResidentInboxMsgToken::Undefined,
+            ResidentStagedSeqTrace::Reset => ResidentInboxMsgToken::Nil,
+            ResidentStagedSeqTrace::Live(metadata) => {
+                ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+                    label: placeholder,
+                    metadata,
+                })
+            }
+        };
+        Ok(PreparedResidentInboxPublication {
+            credit: ResidentInboxPublicationCredit {
+                reservation,
+                after_counts: after.0,
+            },
+            cohort,
+            payload: placeholder,
+            token,
+            priority,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Reserve the exact signal-lane slot and counter transition for one
+    /// resident signal, including a zero-root scalar signal.
+    ///
+    /// The returned candidate owns inert role slots and the complete detached
+    /// recipe without exposing either. Scheduler integration must prepare its
+    /// existing owned-term cohort installer under the complete RootInventory
+    /// before this process layer can add an install and publish terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prepare_resident_signal_publication(
+        &mut self,
+        _placeholder: ExecutionWord,
+        recipe: ResidentSignalPublicationRecipe,
+    ) -> Result<PreparedResidentSignalPublication, ResidentSignalPublicationPreparationError> {
+        let Some(after_signal_count) = self.signal_count.checked_add(1) else {
+            return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
+        };
+        let reservation = match self.publication_identity.reserve() {
+            Ok(reservation) => reservation,
+            Err(rejection) => {
+                return Err(ResidentSignalPublicationPreparationError::Reservation {
+                    rejection,
+                    recipe,
+                });
+            }
+        };
+        let lane = if recipe.is_high_priority() {
+            if let Err(error) = self.high_prio.try_reserve(1) {
+                return Err(ResidentSignalPublicationPreparationError::Allocation {
+                    error,
+                    recipe,
+                });
+            }
+            ResidentSignalPublicationLane::HighPriority
+        } else {
+            if let Err(error) = self.entries.try_reserve(1) {
+                return Err(ResidentSignalPublicationPreparationError::Allocation {
+                    error,
+                    recipe,
+                });
+            }
+            ResidentSignalPublicationLane::Normal
+        };
+        let reservation = reservation.seal(self.publication_snapshot());
+        recipe.retain_scalar_contract();
+        let (roots, target) = recipe.into_prepared_signal();
+        Ok(PreparedResidentSignalPublication {
+            credit: ResidentSignalPublicationCredit {
+                reservation,
+                lane,
+                after_signal_count,
+            },
+            roots,
+            target,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Validate one message credit before any root or source enters transit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prevalidate_resident_message_publication(
+        &self,
+        publication: PreparedResidentInboxPublication,
+    ) -> Result<PrevalidatedResidentInboxPublication, ResidentInboxPublicationCreditRejection> {
+        publication.credit.reservation.validate(self)?;
+        let PreparedResidentInboxPublication {
+            credit,
+            cohort,
+            payload,
+            token,
+            priority,
+            _thread_bound: _,
+        } = publication;
+        Ok(PrevalidatedResidentInboxPublication {
+            credit,
+            cohort,
+            payload,
+            token,
+            priority,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Validate one signal credit before any root or source enters transit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn prevalidate_resident_signal_publication(
+        &self,
+        publication: PreparedResidentSignalPublication,
+    ) -> Result<PrevalidatedResidentSignalPublication, ResidentInboxPublicationCreditRejection>
+    {
+        publication.credit.reservation.validate(self)?;
+        let PreparedResidentSignalPublication {
+            credit,
+            roots,
+            target,
+            _thread_bound: _,
+        } = publication;
+        Ok(PrevalidatedResidentSignalPublication {
+            credit,
+            roots,
+            target,
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Consume the owner-qualified postcommit token into exact queue state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn publish_scheduler_resident_inbox_postcommit(
+        &mut self,
+        publication: SchedulerResidentInboxPostcommitPublication,
+    ) -> bool {
+        let SchedulerResidentInboxPostcommitPublication {
+            kind,
+            retirement_incident,
+            _thread_bound: _,
+        } = publication;
+        match kind {
+            SchedulerResidentInboxPostcommitKind::Message {
+                credit,
+                entry,
+                priority,
+            } => {
+                if priority {
+                    self.priority_messages.push_back(entry);
+                } else {
+                    self.entries.push_back(entry);
+                }
+                self.message_counts.0 = credit.after_counts;
+                credit.reservation.finish();
+            }
+            SchedulerResidentInboxPostcommitKind::Signal { credit, signal } => {
+                match credit.lane {
+                    ResidentSignalPublicationLane::Normal => {
+                        self.entries.push_back(InboxEntry::Signal(signal));
+                    }
+                    ResidentSignalPublicationLane::HighPriority => {
+                        self.high_prio.push_back(*signal);
+                    }
+                }
+                self.signal_count = credit.after_signal_count;
+                credit.reservation.finish();
+            }
+        }
+        retirement_incident
     }
 
     // -- producer / ingest (cross-scheduler delivery, ADR 0022) -------------
@@ -1476,6 +3399,7 @@ impl Inbox {
     /// No sender can publish between the capacity snapshot and the close. The
     /// caller may therefore fold the returned staged batch and fill both
     /// buffers without any later allocation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn prepare_exit_and_close(
         &mut self,
     ) -> Result<(Vec<StagedEntry>, PreparedExitSignals), PrepareExitError> {
@@ -1561,6 +3485,7 @@ impl Inbox {
     /// specially but folds signals verbatim. A staged priority message
     /// (EEP-76) folds via [`Inbox::push_priority_message`] into the front
     /// prefix; an ordinary message tail-appends.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn fold_entry(&mut self, entry: StagedEntry) {
         match entry {
             StagedEntry::Message {
@@ -1594,6 +3519,7 @@ impl Inbox {
     /// the tail never disturbs a save pointer that addresses an
     /// already-scanned-or-parked position -- exactly the invariant a direct
     /// `push_message` between receives relies on (BEAM's `m_buf` optimisation).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ingest(&mut self) {
         // With no published producer (`+S 1`), this is a no-op. Once a producer
         // exists, take the whole staged buffer, then route it lock-free.
@@ -1636,6 +3562,7 @@ impl Inbox {
 
     /// Append a message (with optional boxed token) at the tail, in arrival
     /// order relative to any signals already queued.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_message(&mut self, term: Term, token: MsgToken) {
         self.push_message_with_residency(term, token, false);
     }
@@ -1651,6 +3578,7 @@ impl Inbox {
     /// passes the same residency here, so the marker and the actual storage can
     /// never disagree. `off_heap == false` is the on-heap default every other
     /// caller (tests, the legacy [`Self::ingest`] fold) gets.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_message_with_residency(&mut self, term: Term, token: MsgToken, off_heap: bool) {
         self.add_message_counts(1, message_gc_root_count(&token, off_heap));
         self.entries.push_back(InboxEntry::Message {
@@ -1686,6 +3614,7 @@ impl Inbox {
     /// - `signal_floor` (signal-free-prefix lower bound): a message inserted
     ///   strictly below it shifts the bound right by one; it stays a valid lower
     ///   bound (the prefix remains signal-free).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_priority_message(&mut self, term: Term, token: MsgToken) {
         self.push_priority_message_with_residency(term, token, false);
     }
@@ -1694,6 +3623,7 @@ impl Inbox {
     /// [`Self::push_message_with_residency`] for the `off_heap` marker's role):
     /// an EEP-76 priority message delivered to an `off_heap`-mode receiver is
     /// still stored in an off-heap fragment and excluded from the GC rootset.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_priority_message_with_residency(
         &mut self,
         term: Term,
@@ -1724,6 +3654,7 @@ impl Inbox {
     /// message population and every entry inside it must be a message (signals
     /// append behind the prefix). Mirrors [`Self::debug_assert_signal_floor`].
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn debug_assert_prio_prefix(&self) {
         debug_assert!(
             self.prio_count <= self.message_len(),
@@ -1742,7 +3673,7 @@ impl Inbox {
     }
 
     /// Test-only: current length of the priority-message prefix.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn prio_count(&self) -> usize {
         self.prio_count
     }
@@ -1751,6 +3682,7 @@ impl Inbox {
     /// was inside it (a priority message consumed / flushed / swept). Signals
     /// live at `i >= prio_count`, so a signal drain leaves the prefix untouched.
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn shrink_prio_prefix_on_remove(&mut self, i: usize) {
         if i < self.prio_count {
             self.prio_count -= 1;
@@ -1762,11 +3694,35 @@ impl Inbox {
         self.message_counts.message_len()
     }
 
-    /// Exact O(1) capacity needed for the inbox portion of a process GC root
-    /// set. On-heap message terms and token labels count; detached signals and
-    /// off-heap message fragments do not.
+    /// Exact O(1) capacity needed for the legacy inbox portion of a process GC
+    /// root set. On-heap message terms and token labels count; detached signals
+    /// and off-heap message fragments do not.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn gc_root_capacity_hint(&self) -> usize {
         self.message_counts.gc_root_count()
+    }
+
+    /// Exact resident payload and live-label counts without exposing entries.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_root_counts(&self) -> (usize, usize) {
+        let payloads = self.message_counts.message_len();
+        let roots = self.message_counts.gc_root_count();
+        let labels = roots
+            .checked_sub(payloads)
+            .expect("resident inbox roots include every message payload");
+        (payloads, labels)
+    }
+
+    /// Count every resident signal root by its exact inbox role.
+    ///
+    /// Signals are cold relative to messages, so the immutable inventory walk
+    /// follows the accepted signal set instead of retaining a second mutable
+    /// category ledger beside the signal queue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_signal_root_counts(&self, mut count: impl FnMut(InboxRootKind)) {
+        for signal in self.signal_iter() {
+            signal.execution_root_count(|kind| count(inbox_signal_root_kind(kind)));
+        }
     }
 
     /// Messages admitted to this process across both the scheduler-owned
@@ -1791,6 +3747,10 @@ impl Inbox {
     /// one of them. A message appended after that scan sits at or beyond the
     /// save pointer and makes this return `true`; the rejected prefix does not.
     pub fn has_unscanned_message(&self) -> bool {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.priority_save_ptr < self.priority_messages.len() {
+            return true;
+        }
         self.first_message_index_from(self.save_ptr).is_some()
     }
 
@@ -1803,7 +3763,16 @@ impl Inbox {
     /// Total number of entries (messages AND signals) currently in the unified
     /// arrival-ordered deque. Diagnostics only (alias_trace timeline capture).
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.priority_messages.len()
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                0
+            }
+        }
     }
 
     /// Selective-receive scan with BEAM save-pointer semantics, over the
@@ -1824,6 +3793,7 @@ impl Inbox {
     /// entry at `i` was matched as `InboxEntry::Message` one line above, so
     /// it cannot come back as a `Signal`. Both are invariants of this
     /// function's own scan, not caller-controllable state.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_receive<F>(&mut self, matcher: F) -> RecvResult
     where
         F: Fn(&Term) -> bool,
@@ -1879,6 +3849,7 @@ impl Inbox {
     /// On no match, `new_watermark` is the current entry count -- the steady-state
     /// next scan starts there (O(new arrivals)), unless the caller observes the
     /// [`Inbox::removals`] counter moved and restarts from 0.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_matching(&mut self, refs: &[Ref], watermark: usize) -> TakeMatching {
         let start = watermark.min(self.entries.len());
         for i in start..self.entries.len() {
@@ -1903,6 +3874,7 @@ impl Inbox {
     ///
     /// Used by `loop_rec` to load the candidate into a register. Returns `None`
     /// when no message remains at or after the save pointer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn peek_current(&self) -> Option<&Term> {
         let i = self.first_message_index_from(self.save_ptr)?;
         match &self.entries[i] {
@@ -1917,6 +3889,11 @@ impl Inbox {
     /// moves to just past the current message (skipping any intervening signal
     /// entries), so the next `loop_rec` sees the following message.
     pub fn advance_save(&mut self) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.priority_save_ptr < self.priority_messages.len() {
+            self.priority_save_ptr += 1;
+            return;
+        }
         self.save_ptr = match self.first_message_index_from(self.save_ptr) {
             Some(i) => i + 1,
             None => self.entries.len(),
@@ -1939,6 +3916,7 @@ impl Inbox {
     /// which only ever returns an in-bounds index of an `InboxEntry::Message`,
     /// so the `remove` cannot miss and the entry cannot come back as a
     /// `Signal`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn consume_current_message(&mut self) -> Option<MsgToken> {
         let i = self.first_message_index_from(self.save_ptr)?;
         let InboxEntry::Message {
@@ -1952,6 +3930,7 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.shrink_prio_prefix_on_remove(i);
         Some(token)
     }
@@ -1959,17 +3938,23 @@ impl Inbox {
     /// Remove the current candidate message, discarding its token.
     ///
     /// The token-agnostic shim for callers that never carry a seq_trace token.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn consume_current(&mut self) {
         let _ = self.consume_current_message();
     }
 
     /// Reset the save pointer to the head of the queue (post-timeout rescan).
     pub fn reset_save(&mut self) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.priority_save_ptr = 0;
+        }
         self.save_ptr = 0;
     }
 
     /// Borrowing iterator over the queued message terms in arrival order
     /// (signals skipped). Non-consuming; does not touch the save pointer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn message_iter(&self) -> impl Iterator<Item = &Term> {
         self.entries.iter().filter_map(|e| match e {
             InboxEntry::Message { term, .. } => Some(term),
@@ -1980,6 +3965,7 @@ impl Inbox {
     /// Snapshot of all message terms (arrival order), heap-independent under the
     /// C4 flip so introspection callers can hold the result past the owning
     /// process's next GC. Mirrors the prior `Mailbox::peek_all`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn peek_all(&self) -> Vec<Term> {
         #[cfg(feature = "unsafe-arena")]
         {
@@ -2023,6 +4009,7 @@ impl Inbox {
     ///
     /// Panics if the packed root count has drifted from the entries visited.
     /// This indicates an internal inbox mutation invariant violation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn visit_roots_mut<'a>(
         &'a mut self,
         mut visit: impl FnMut(InboxRootKind, &'a mut Term),
@@ -2081,9 +4068,96 @@ impl Inbox {
         InboxFragmentRootAuthority { _private: () }
     }
 
+    /// Visit every resident message word and live sequential-trace label.
+    ///
+    /// The migration mailbox has no detached or `off_heap` inner arm. Every
+    /// message contributes one payload slot and a live token contributes one
+    /// additional label slot. The callback is higher-ranked at the caller and
+    /// no word reference can be retained beyond the enumeration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the packed root count has drifted from the complete entry
+    /// traversal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn visit_roots_mut(
+        &mut self,
+        mut visit: impl for<'slot> FnMut(InboxRootKind, &'slot mut ExecutionWord),
+    ) -> InboxFragmentRootAuthority {
+        let mut expected_signal_roots = 0usize;
+        self.resident_signal_root_counts(|_| {
+            expected_signal_roots = expected_signal_roots
+                .checked_add(1)
+                .expect("resident signal root count overflowed");
+        });
+        let Self {
+            publication_identity,
+            entries,
+            priority_messages,
+            high_prio,
+            save_ptr,
+            priority_save_ptr,
+            message_counts,
+            signal_count,
+            signal_floor,
+            removals,
+            producer,
+        } = self;
+        let _: &mut InboxPublicationIdentity = publication_identity;
+        let _: &mut VecDeque<InboxEntry> = entries;
+        let _: &mut VecDeque<InboxEntry> = priority_messages;
+        let _: &mut VecDeque<Signal> = high_prio;
+        let _: &mut usize = save_ptr;
+        let _: &mut usize = priority_save_ptr;
+        let _: &mut InboxMessageCounts = message_counts;
+        let _: &mut usize = signal_count;
+        let _: &mut usize = signal_floor;
+        let _: &mut u64 = removals;
+        let _: &mut OnceLock<Arc<InboxProducer>> = producer;
+        let _: fn(&Signal) = Signal::assert_detached_root_contract;
+        let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
+        let mut visited_roots = 0usize;
+        for entry in priority_messages.iter_mut().chain(entries.iter_mut()) {
+            match entry {
+                InboxEntry::Message { term, token } => {
+                    visit(InboxRootKind::Message, term);
+                    visited_roots += 1;
+                    if let ResidentInboxMsgToken::Token(token) = token {
+                        token.metadata.retain_scalar_contract();
+                        visit(InboxRootKind::SeqTraceLabel, &mut token.label);
+                        visited_roots += 1;
+                    }
+                }
+                InboxEntry::Signal(signal) => {
+                    signal.visit_execution_roots_mut(|kind, slot| {
+                        visit(inbox_signal_root_kind(kind), slot);
+                        visited_roots += 1;
+                    });
+                }
+            }
+        }
+        for signal in high_prio {
+            signal.visit_execution_roots_mut(|kind, slot| {
+                visit(inbox_signal_root_kind(kind), slot);
+                visited_roots += 1;
+            });
+        }
+        assert_eq!(
+            message_counts
+                .gc_root_count()
+                .checked_add(expected_signal_roots)
+                .expect("resident inbox root count overflowed"),
+            visited_roots,
+            "resident inbox root census drifted from the complete execution-word visitor"
+        );
+        InboxFragmentRootAuthority { _private: () }
+    }
+
     /// Drain all message terms in arrival order, consuming the message portion
     /// of the inbox. Signals (and the high-priority queue) are discarded.
     /// Process-teardown only; not a BEAM-observable operation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn drain_messages(self) -> impl Iterator<Item = Term> {
         self.entries.into_iter().filter_map(|e| match e {
             InboxEntry::Message { term, .. } => Some(term),
@@ -2097,6 +4171,7 @@ impl Inbox {
     ///
     /// Backs `demonitor(Ref, [flush])`'s already-converted-DOWN scrub. Because
     /// the token rides the entry, no parallel-queue bookkeeping is needed.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn flush_first_matching_message<F>(&mut self, pred: F) -> bool
     where
         F: Fn(&Term) -> bool,
@@ -2133,6 +4208,7 @@ impl Inbox {
     /// signals retain their relative arrival order; removed messages are
     /// returned in receive order with their chosen action. The full rewrite
     /// resets the selective-receive save pointer to the head.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn sweep<F, D>(&mut self, mut decide: D) -> Vec<SweepRemoval<F>>
     where
         D: FnMut(&Term) -> SweepAction<F>,
@@ -2190,6 +4266,7 @@ impl Inbox {
     /// The boxed token of the `n`th message (arrival order, signals skipped),
     /// or `None` if there is no such message. The outer `Option` is "is there
     /// an `n`th message", the inner is "does it carry a token".
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn message_token(&self, n: usize) -> Option<Option<&SeqTraceToken>> {
         self.message_iter_entries()
             .nth(n)
@@ -2197,6 +4274,7 @@ impl Inbox {
     }
 
     /// Iterate the per-message token slots in arrival order (signals skipped).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn message_iter_entries(&self) -> impl Iterator<Item = &MsgToken> {
         self.entries.iter().filter_map(|e| match e {
             InboxEntry::Message { token, .. } => Some(token),
@@ -2206,6 +4284,7 @@ impl Inbox {
 
     /// Clear the seq_trace token on every queued message (backs
     /// `system_flag(reset_seq_trace, true)`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn clear_message_tokens(&mut self) {
         let mut removed_roots = 0usize;
         for entry in self.entries.iter_mut() {
@@ -2255,11 +4334,16 @@ impl Inbox {
     /// mailbox save pointer).
     fn remove_entry(&mut self, i: usize) -> InboxEntry {
         let entry = self.entries.remove(i).expect("index in-bounds");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let InboxEntry::Message {
             token, off_heap, ..
         } = &entry
         {
             self.remove_message_counts(1, message_gc_root_count(token, *off_heap));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let InboxEntry::Message { token, .. } = &entry {
+            self.remove_message_counts(1, message_gc_root_count(token));
         }
         // v0.8 A5: bump the removals counter so a live mailbox-await watermark
         // (a physical index this shift-adjust does NOT reach) knows to re-scan.
@@ -2270,9 +4354,7 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
-        // Signals live at `i >= prio_count`, so this is a no-op for the signal
-        // removals `remove_entry` serves; kept for the general contract that any
-        // sub-prefix removal shrinks the priority region.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.shrink_prio_prefix_on_remove(i);
         entry
     }
@@ -2455,6 +4537,7 @@ impl Inbox {
     /// and the old pointer were already rejected by this receive and re-reject
     /// identically (match is a pure function of the term), so the redundant
     /// rescan is harmless and never double-matches.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn convert_signal_in_place(&mut self, index: usize, term: Term, token: MsgToken) {
         self.convert_signal_in_place_with_residency(index, term, token, false);
     }
@@ -2465,6 +4548,7 @@ impl Inbox {
     /// `Process::copy_message_home` path)
     /// and is excluded from the GC rootset. See
     /// [`Self::push_message_with_residency`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn convert_signal_in_place_with_residency(
         &mut self,
         index: usize,
@@ -2503,6 +4587,7 @@ impl Inbox {
     /// its active-N passive notification. The messages stay adjacent at the
     /// placeholder's original arrival position and therefore remain ahead of
     /// every later inbox entry.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn convert_signal_in_place_many(
         &mut self,
         index: usize,
@@ -2693,7 +4778,7 @@ impl Default for Inbox {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::signals::ExitReason;
@@ -4136,6 +6221,307 @@ mod tests {
                 registered_name: None,
             }),
             "a monitor cannot enter an abandoned producer after closure"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod migration_tests {
+    use super::*;
+
+    fn scalar_signal_recipe() -> ResidentSignalPublicationRecipe {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        ResidentSignalPublicationRecipe::normal_port_exit(
+            domain.mint_port(1).expect("fixture port"),
+        )
+        .expect("a normal port exit has no resident roots")
+    }
+
+    fn nil_word() -> ExecutionWord {
+        dreamvm_term::execution_word_proof().nil()
+    }
+
+    fn scalar_postcommit(inbox: &mut Inbox) -> SchedulerResidentInboxPostcommitPublication {
+        let prepared = inbox
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("reserve one scalar signal");
+        let PrevalidatedResidentSignalPublication {
+            mut credit,
+            roots,
+            target,
+            _thread_bound: _,
+        } = inbox
+            .prevalidate_resident_signal_publication(prepared)
+            .expect("the exact unchanged inbox prevalidates");
+        assert!(roots.is_none());
+        assert_eq!(target.root_count(), 0);
+        let signal = target.install([nil_word(); 2]);
+        credit.reservation.arm_postcommit();
+        SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+            retirement_incident: false,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    fn message_postcommit(
+        inbox: &mut Inbox,
+        value: i64,
+        priority: bool,
+    ) -> SchedulerResidentInboxPostcommitPublication {
+        let reservation = inbox
+            .publication_identity
+            .reserve()
+            .expect("reserve one message epoch");
+        let destination = if priority {
+            &mut inbox.priority_messages
+        } else {
+            &mut inbox.entries
+        };
+        destination
+            .try_reserve(1)
+            .expect("reserve the exact message lane");
+        let mut reservation = reservation.seal(inbox.publication_snapshot());
+        reservation.arm_postcommit();
+        let after_counts = inbox
+            .message_counts
+            .checked_add(1, 1)
+            .expect("fixture count")
+            .0;
+        SchedulerResidentInboxPostcommitPublication {
+            kind: SchedulerResidentInboxPostcommitKind::Message {
+                credit: ResidentInboxPublicationCredit {
+                    reservation,
+                    after_counts,
+                },
+                entry: InboxEntry::Message {
+                    term: dreamvm_term::execution_word_proof()
+                        .small(value)
+                        .expect("fixture small"),
+                    token: ResidentInboxMsgToken::Nil,
+                },
+                priority,
+            },
+            retirement_incident: false,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    #[test]
+    fn empty_resident_inbox_has_no_hidden_root_or_staging_authority() {
+        let mut inbox = Inbox::new();
+        assert_eq!(inbox.resident_root_counts(), (0, 0));
+        let mut signal_roles = Vec::new();
+        inbox.resident_signal_root_counts(|role| signal_roles.push(role));
+        assert!(signal_roles.is_empty());
+        let mut roles = Vec::new();
+        let authority = inbox.visit_roots_mut(|role, _slot| roles.push(role));
+        authority.retain();
+        assert!(roles.is_empty());
+    }
+
+    #[test]
+    fn selected_priority_lane_is_fifo_and_precedes_ordinary_roots() {
+        let mut inbox = Inbox::new();
+        for (value, priority) in [(10, false), (1, true), (2, true), (20, false)] {
+            let publication = message_postcommit(&mut inbox, value, priority);
+            assert!(!inbox.publish_scheduler_resident_inbox_postcommit(publication));
+        }
+
+        let mut visited = Vec::new();
+        inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                visited.push(*word);
+            }
+        });
+        let proof = dreamvm_term::execution_word_proof();
+        assert_eq!(
+            visited,
+            [1, 2, 10, 20].map(|value| proof.small(value).expect("fixture small"))
+        );
+        assert_eq!(inbox.priority_messages.len(), 2);
+        assert_eq!(inbox.entries.len(), 2);
+    }
+
+    #[test]
+    fn selected_priority_arrival_does_not_rewind_the_ordinary_save_cursor() {
+        let mut inbox = Inbox::new();
+        let ordinary = message_postcommit(&mut inbox, 10, false);
+        inbox.publish_scheduler_resident_inbox_postcommit(ordinary);
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+
+        let priority = message_postcommit(&mut inbox, 1, true);
+        inbox.publish_scheduler_resident_inbox_postcommit(priority);
+        assert_eq!(inbox.save_ptr, 1);
+        assert_eq!(inbox.priority_save_ptr, 0);
+        assert!(inbox.has_unscanned_message());
+        inbox.advance_save();
+        assert!(!inbox.has_unscanned_message());
+    }
+
+    #[test]
+    fn migration_relationship_staging_carries_no_resident_or_detached_term() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(1, 0).expect("fixture pid");
+        assert!(producer.stage_relationship_signal(Signal::Link { from }));
+        let staged = inbox.take_staged();
+        assert!(matches!(staged.as_slice(), [StagedEntry::Signal(_)]));
+    }
+
+    #[test]
+    fn resident_publication_credit_rejects_foreign_and_changed_inboxes() {
+        let mut first = Inbox::new();
+        let second = Inbox::new();
+        let prepared = first
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("the first inbox reserves one scalar signal");
+        assert_eq!(
+            second
+                .prevalidate_resident_signal_publication(prepared)
+                .expect_err("a safe inbox identity rejects a foreign destination"),
+            ResidentInboxPublicationCreditRejection::ForeignInbox
+        );
+        assert_eq!(
+            first
+                .publication_identity
+                .gate
+                .active_epoch
+                .load(Ordering::Acquire),
+            0,
+            "foreign prevalidation drops and cancels only its original credit"
+        );
+
+        let prepared = first
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("the original inbox reserves a fresh epoch");
+        first
+            .publication_identity
+            .gate
+            .active_epoch
+            .store(0, Ordering::Release);
+        assert_eq!(
+            first
+                .prevalidate_resident_signal_publication(prepared)
+                .expect_err("a retired epoch is stale even for the same inbox"),
+            ResidentInboxPublicationCreditRejection::StaleEpoch
+        );
+
+        let prepared = first
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("the original inbox may reserve again");
+        first.removals = 1;
+        assert_eq!(
+            first
+                .prevalidate_resident_signal_publication(prepared)
+                .expect_err("the complete structural snapshot detects mutation"),
+            ResidentInboxPublicationCreditRejection::StructureChanged
+        );
+    }
+
+    #[test]
+    fn candidate_drop_cancels_only_its_matching_nonwrapping_epoch() {
+        let mut inbox = Inbox::new();
+        let first = inbox
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("reserve the first epoch");
+        let first_epoch = first.credit.reservation.epoch;
+        drop(first);
+        assert_eq!(
+            inbox
+                .publication_identity
+                .gate
+                .active_epoch
+                .load(Ordering::Acquire),
+            0
+        );
+        assert!(inbox.entries.is_empty());
+        assert!(inbox.high_prio.is_empty());
+        assert_eq!(inbox.message_counts.0, 0);
+        assert_eq!(inbox.signal_count, 0);
+        assert_eq!(
+            (inbox.save_ptr, inbox.priority_save_ptr, inbox.signal_floor),
+            (0, 0, 0)
+        );
+
+        let second = inbox
+            .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())
+            .expect("cancellation permits one later reservation");
+        let second_epoch = second.credit.reservation.epoch;
+        assert!(
+            second_epoch > first_epoch,
+            "cancelled epochs are never reused"
+        );
+        let stale = InboxPublicationReservation {
+            identity: Arc::clone(&inbox.publication_identity.gate),
+            epoch: first_epoch,
+            snapshot: None,
+            cancel_on_drop: true,
+        };
+        drop(stale);
+        assert_eq!(
+            inbox
+                .publication_identity
+                .gate
+                .active_epoch
+                .load(Ordering::Acquire),
+            second_epoch.get(),
+            "a stale Drop cannot cancel the newer reservation"
+        );
+        drop(second);
+
+        inbox
+            .publication_identity
+            .gate
+            .issued_epoch
+            .store(u64::MAX, Ordering::Release);
+        assert_eq!(
+            inbox
+                .publication_identity
+                .reserve()
+                .expect_err("epochs do not wrap"),
+            ResidentInboxPublicationReservationRejection::EpochExhausted
+        );
+    }
+
+    #[test]
+    fn abandoning_a_postcommit_token_cannot_unwind_and_blocks_overtaking() {
+        let mut inbox = Inbox::new();
+        let committed = scalar_postcommit(&mut inbox);
+        let abandoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(committed);
+        }));
+        assert!(
+            abandoned.is_ok(),
+            "postcommit abandonment cannot unwind after the heap commit"
+        );
+        assert!(matches!(
+            inbox.prepare_resident_signal_publication(nil_word(), scalar_signal_recipe()),
+            Err(ResidentSignalPublicationPreparationError::Reservation {
+                rejection: ResidentInboxPublicationReservationRejection::Busy,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn postcommit_publication_finishes_before_reporting_its_incident() {
+        let mut inbox = Inbox::new();
+        let mut committed = scalar_postcommit(&mut inbox);
+        committed.retirement_incident = true;
+        assert!(inbox.publish_scheduler_resident_inbox_postcommit(committed));
+        assert_eq!(inbox.signal_count, 1);
+        assert_eq!(inbox.entries.len(), 1);
+        assert_eq!(
+            inbox
+                .publication_identity
+                .gate
+                .active_epoch
+                .load(Ordering::Acquire),
+            0,
+            "publication releases the epoch only after queue membership exists"
         );
     }
 }

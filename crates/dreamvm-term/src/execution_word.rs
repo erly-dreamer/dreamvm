@@ -33,9 +33,14 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 pub use fragment_lifecycle::{
-    FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
+    DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
     FragmentShareRejection, FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding,
-    LocalFragmentManifest, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
+    LocalFragmentManifest, OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort,
+    OwnedTermCohortAtomResolver, OwnedTermCohortIter, OwnedTermCohortPreparationRejection,
+    OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
+    OwnedTermInstallPreparationRejection, OwnedTermIter, OwnedTermPublicationRejection,
+    OwnedTermRootGroup, PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermImportBatch,
+    RootGroup, RootId, SealedUniqueFragment, SelectedUniqueFragmentRoot, SharedFragmentRoot,
     SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
     UniqueFragmentIdentity, UniqueFragmentTransferRejection,
 };
@@ -49,8 +54,23 @@ pub use persistent_map::{
     PortableImmediateRejection,
 };
 pub use region_set::{
-    RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection, RegionSetOwner,
-    RegionSetOwnerBuildRejection,
+    BuiltTerm, OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
+    PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity,
+    RegionRootValidationRejection, RegionSetCollectionCommit, RegionSetCollectionKind,
+    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
+    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
+    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
+    RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
+    RegionSetFragmentInstallVHeapBase, RegionSetOwnedTermCohortInstallCommit, RegionSetOwner,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
+    RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
+    RegionSetPersistentMapSnapshotStep, RegionSetResidentListCell, RegionSetTermBuildCommit,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, TermBuildAtomResolver, TermBuildPlanPreparationRejection,
+    TermBuildRoot, TermBuildRootCohort, TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
@@ -61,9 +81,13 @@ pub use structural_fragment::{
     ValidatedFragmentStorageProof,
 };
 pub use term_domain::{
-    RegionOwnerGeneration, SchedulerTermLease, SchedulerTermLeaseRejection,
-    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase,
-    TermScopeEpoch,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralValue, ActivatedModuleLiteralValues,
+    ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
+    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
+    ModuleLiteralValuePreparationRejection, PreparedModuleLiteralValue,
+    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, SchedulerTermLease,
+    SchedulerTermLeaseRejection, TermDomainClockRejection, TermDomainLifecycleSnapshot,
+    TermDomainOwner, TermPublicationPhase, TermScopeEpoch, TrapTuple2BuildRejection,
 };
 
 const TAG_BITS: u32 = 3;
@@ -71,6 +95,7 @@ const TAG_MASK: u64 = 0b111;
 const WORD_BYTES: u64 = 8;
 pub(super) const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
 pub(super) const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
+pub(super) const BINARY_WINDOW_ALIAS: u64 = 0x4249_4e41_5259_0003;
 
 const SPECIAL_NIL: u64 = 0;
 const SPECIAL_NON_VALUE: u64 = 1;

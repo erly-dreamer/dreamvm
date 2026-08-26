@@ -21,11 +21,22 @@
 //! [`ResidentOps`](crate::ResidentOps) while the table reaches them through
 //! its own inherent methods. The state half stays on `ProcessState` and is
 //! never absorbed into the resident surface.
+//!
+//! Term-bearing delivery, timer, spawn, and introspection methods exist only
+//! in the unselected implementation. The selected owner surface retains
+//! identity and lifecycle operations, while publication that needs a resident
+//! value belongs to the scheduler transaction holding the exact process term
+//! scope and complete root inventory.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamRef, Term};
 
-use crate::{MsgToken, Process, ProcessState, ProcessStatus, SendError, TrapFuture};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::MsgToken;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::SendError;
+use crate::{Process, ProcessState, ProcessStatus, TrapFuture};
 
 /// The owner of one scheduler's [`ProcessState`] and its resident processes.
 ///
@@ -94,6 +105,7 @@ pub trait ResidentOwner {
     /// Route one coordination or delivery signal to a sibling owner.
     ///
     /// Answers `false` when the signal stays on the resident path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool;
 
     /// Deliver a message to any recognised send target.
@@ -102,6 +114,7 @@ pub trait ResidentOwner {
     ///
     /// Returns [`SendError::BadTarget`] when `to` is none of the recognised
     /// send-target shapes, so the caller can raise `badarg`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_send(
         &mut self,
         caller: &Pid,
@@ -111,18 +124,22 @@ pub trait ResidentOwner {
     ) -> Result<Option<Pid>, SendError>;
 
     /// Fold every delivery already admitted for `pid` into its inbox.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest(&mut self, pid: &Pid);
 
     /// Close relationship admission for `pid`, then fold every delivery
     /// admitted first. Answers whether the pid named a resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn close_inbox_and_ingest(&mut self, pid: &Pid) -> bool;
 
     /// Notify the installed trace implementation that `msg` became visible in
     /// `target`'s mailbox.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term);
 
     /// Deliver an introspection reply to its requester, routing it to the
     /// requester's home owner when that is a sibling.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_or_deliver_introspect_reply(
         &self,
         requester: &Pid,
@@ -168,6 +185,7 @@ pub trait ResidentOwner {
     /// target this VM has no owner for at all, which is BEAM's silent drop.
     /// Physical residency is the complete same-owner test: only a resident
     /// miss consults the shared directory.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_local_delivery(
         &mut self,
         target: Pid,
@@ -183,6 +201,7 @@ pub trait ResidentOwner {
     /// could be read, so this is an ordinary tokenless user send: it resets the
     /// receiver's token, routes across owner boundaries, and wakes the target
     /// without pretending the synthetic wire pid is resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_off_vm_send(&mut self, target: &Pid, message: &Term) -> bool {
         self.route_local_delivery(
             target.clone(),
@@ -205,6 +224,7 @@ pub trait ResidentOwner {
     /// active token (a system delivery), `Nil` resets it (a tokenless user
     /// send), `Token` installs the carried one. `priority` inserts ahead of
     /// ordinary mailbox traffic (EEP-76). No wake: the caller owns that.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_msg_token_prio(
         &mut self,
         target: &Pid,
@@ -218,12 +238,14 @@ pub trait ResidentOwner {
     /// A user message never PRESERVES: a decodable wire token is installed and
     /// anything else resets. The delivery comes from outside any slice, so it
     /// wakes a parked receiver rather than leaving the message to rot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_user(&mut self, target: &Pid, msg: Term, wire_token: Option<Term>) -> bool;
 
     /// Deliver one inbound-distribution message to a local alias.
     ///
     /// A process alias reaches its owner's signal queue; a channel alias
     /// completes one-shot. An unresolvable alias is a silent drop.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_alias(
         &mut self,
         alias: &DreamRef,
@@ -250,6 +272,7 @@ pub trait ResidentOwner {
     ///
     /// Panics if `reason` is not a valid atom, or if building the DOWN needs
     /// to intern a protocol atom after the VM's atom table reached capacity.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_immediate_pid_down_reason(
         &mut self,
         observer: &Pid,
@@ -298,6 +321,7 @@ pub trait ResidentOwner {
     ///
     /// Returns [`SpawnLimitError`] when `+P` admission or resident
     /// publication capacity is exhausted.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn admit_boundary_beam_child(
         &mut self,
         opts: crate::SpawnOpts,
@@ -325,6 +349,7 @@ pub trait ResidentOwner {
     /// `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC, ..)` and
     /// `erts_monitor_create(ERTS_MON_TYPE_DIST_PROC, spawn_ref, ..)`.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_dist_spawn_request(
         &mut self,
         remote_parent: &Pid,
@@ -382,6 +407,7 @@ pub trait ResidentOwner {
     /// Deliver one system message to a local resident and wake it if parked.
     ///
     /// A SYSTEM delivery preserves the receiver's active seq-trace token.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool;
 
     /// Consume one requester's pending distributed-spawn reply state.
@@ -421,6 +447,7 @@ pub trait ResidentOwner {
     /// Never in practice. `abandoned` is a fixed valid atom literal, and every
     /// cleanup record carries an exit reason exactly when it is not abandoned,
     /// which is the only branch that reads one.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_dist_spawn_reply(
         &mut self,
         reply: crate::DistSpawnReplyInput,
@@ -610,6 +637,7 @@ pub trait ResidentOwner {
     /// OTP: `erl_hl_timer.c`'s callback resolves a registered name through
     /// `erts_whereis_name_to_id` at fire time and delivers through the ordinary
     /// message-send path, so the target may be on any scheduler.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn expire_timers(&mut self, now: u64) -> usize {
         let fired = self.state_mut().take_expired_timers(now);
         let count = fired.len();
@@ -640,6 +668,7 @@ pub trait ResidentOwner {
                         self.queue_wakeup(target);
                     }
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 dreamvm_timer::DeliveryKind::AwaitTimeout => {
                     let Some(target) = self.local_timer_target(&dest) else {
                         continue;
@@ -680,6 +709,8 @@ pub trait ResidentOwner {
                         self.publish_pending_trap(&target);
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                dreamvm_timer::DeliveryKind::AwaitTimeout => {}
                 dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
                     let Some(target) = self.fired_timer_destination(&dest) else {
                         continue;
@@ -798,6 +829,7 @@ pub trait ResidentOwner {
 
     /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
     /// pid target was already gone when the monitor was established.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_immediate_pid_down(&mut self, observer: &Pid, monitor_ref: &DreamRef, target: &Pid) {
         self.deliver_immediate_pid_down_reason(observer, monitor_ref, target, "noproc");
     }

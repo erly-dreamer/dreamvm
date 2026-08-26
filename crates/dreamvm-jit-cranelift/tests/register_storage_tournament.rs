@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, CompilerExecutionIr, DreamModule, Register, StatepointRoots, lower};
+use dreamvm_ir::{CompilerExecutionIr, DreamModule, Register, StatepointRoots, lower};
 use dreamvm_jit_cranelift::{
     JitCompiler, JitCurrentNativeObservationPacket, NativeDiagnosticBatch, RegisterBoundaryKind,
     RegisterBoundaryReplayPhase, RegisterDensityPopulation, RegisterDensityRelationship,
@@ -19,14 +19,6 @@ use dreamvm_native_code::{
     Fingerprint, NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
 };
 use dreamvm_term::{AtomIndex, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern fixture atom")
-    }
-}
 
 struct TournamentFixture {
     module: DreamModule,
@@ -108,7 +100,7 @@ fn fixture(name: &str, function_name: &str, arity: u32, vm_domain: u64) -> Tourn
     let atoms = AtomTable::default();
     let bifs = Arc::new(BifTable::new());
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
-    let module = lower(&repr, &TableLowerer(&atoms), bifs.as_ref()).expect("lower fixture BEAM");
+    let module = lower(&repr, bifs.as_ref()).expect("lower fixture BEAM");
     let function = module
         .functions
         .iter()

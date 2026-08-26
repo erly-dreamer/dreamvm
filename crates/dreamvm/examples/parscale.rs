@@ -145,6 +145,9 @@ fn run_scaling(n: usize, m: usize, k: i64) -> u128 {
                             break;
                         }
                         match sched.run_one() {
+                            RunResult::ProcessCapacityWait(wait) => {
+                                sched.park_for_process_capacity(wait);
+                            }
                             RunResult::Exited(..) => {
                                 let c = completed.fetch_add(1, Ordering::Relaxed) + 1;
                                 if c >= m {

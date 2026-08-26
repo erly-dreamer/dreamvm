@@ -1041,11 +1041,11 @@ impl DreamModule {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm};
+    use dreamvm_term::BifRef;
     use erly_symbols::Atom;
 
     use super::*;
-    use crate::{BsFieldFlags, ExtFunc, Label};
+    use crate::{BsFieldFlags, ExtFunc, Label, PortableModuleAtomImage};
 
     fn term_uses(instruction: &Instruction) -> Vec<Register> {
         let mut registers = Vec::new();
@@ -1071,12 +1071,16 @@ mod tests {
         registers
     }
 
-    fn atom(name: &str) -> AtomIndex {
-        AtomIndex::pack(name.parse::<Atom>().expect("test atom"), 0, 0)
-    }
-
     fn ext(arity: u32) -> ExtFunc {
-        ExtFunc::new(atom("m"), atom("f"), arity)
+        let module = "m".parse::<Atom>().expect("test module atom");
+        let function = "f".parse::<Atom>().expect("test function atom");
+        let image = PortableModuleAtomImage::new(vec![module.clone(), function.clone()])
+            .expect("unique test atom image");
+        ExtFunc::new(
+            image.locus_of(&module).expect("module locus"),
+            image.locus_of(&function).expect("function locus"),
+            arity,
+        )
     }
 
     #[test]
@@ -1373,8 +1377,8 @@ mod tests {
             src: Operand::Register(Register::X(0)),
             fail: Label(1),
             cases: vec![
-                (OffHeapTerm::detach(&crate::term_nil()), Label(2)),
-                (OffHeapTerm::detach(&crate::term_nil()), Label(3)),
+                (crate::ModuleValue::Nil, Label(2)),
+                (crate::ModuleValue::Nil, Label(3)),
             ],
         };
         let mut targets = Vec::new();

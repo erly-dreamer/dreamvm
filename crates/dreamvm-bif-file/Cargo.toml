@@ -6,6 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Native file and primitive loader operations for DREAM"
 
+[features]
+default = []
+term-heap-kernel-migration = [
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
+
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

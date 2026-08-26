@@ -1,28 +1,17 @@
 //! Relocatable IR checks over a real fixture built by the pinned BEAM toolchain.
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FactBound, FunctionIr, Instruction, Label, LabelOffsets, MakeFun3Args, Operand, OperandRole,
-    OperandTypeFact, RecordDef, RecordFieldDef, RecordingAtomLowerer, Register,
-    RelocatableDecodeLimits, TypeFactKind, decode_relocatable_module, encode_relocatable_module,
-    lower, prepare_relocatable_module,
+    AtomAdmissionPlan, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc,
+    FReg, FactBound, FunctionIr, Instruction, Label, LabelOffsets, MakeFun3Args, ModuleAtomIndex,
+    ModuleValue, Operand, OperandRole, OperandTypeFact, PortableModuleAtomImage, RecordDef,
+    RecordFieldDef, Register, RelocatableDecodeLimits, TypeFactKind, decode_relocatable_module,
+    encode_relocatable_module, lower, prepare_relocatable_module,
 };
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm, Term};
+use dreamvm_term::{BifRef, BifResolver, BifSymbolizer};
 use erly_beam_disasm::{Function as DisasmFunction, Instruction as DisasmInstruction, Lambda};
 use erly_symbols::{Atom, Mfa};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("fixture atoms fit the test table")
-    }
-}
 
 struct CorpusBifs;
 
@@ -44,15 +33,14 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid corpus atom")
 }
 
-fn indexed(name: &str, index: u32) -> AtomIndex {
-    AtomIndex::pack(atom(name), index, 0)
+fn indexed(image: &PortableModuleAtomImage, name: &str) -> ModuleAtomIndex {
+    image
+        .locus_of(&atom(name))
+        .unwrap_or_else(|| panic!("test image contains {name}"))
 }
 
-fn off(term: Term) -> OffHeapTerm {
-    OffHeapTerm::detach(&term)
-}
-
-fn schema_local_fun_declarations() -> dreamvm_ir::LocalFunDeclarations {
+fn schema_atom_image_and_local_funs() -> (PortableModuleAtomImage, dreamvm_ir::LocalFunDeclarations)
+{
     let module = atom("sample");
     let function = atom("run");
     let label = DisasmInstruction {
@@ -68,7 +56,23 @@ fn schema_local_fun_declarations() -> dreamvm_ir::LocalFunDeclarations {
     let repr = dreamvm_loader::ModuleRepr {
         source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
         name: module.clone(),
-        atoms: vec![module.clone(), function.clone()],
+        atoms: [
+            "sample",
+            "run",
+            "extmod",
+            "extfun",
+            "erlang",
+            "+",
+            "tag",
+            "literal_atom",
+            "record_name",
+            "field_name",
+            "import_mod",
+            "import_fun",
+        ]
+        .into_iter()
+        .map(atom)
+        .collect(),
         exports: Vec::new(),
         imports: Vec::new(),
         locals: Vec::new(),
@@ -89,18 +93,15 @@ fn schema_local_fun_declarations() -> dreamvm_ir::LocalFunDeclarations {
             old_uniq: 3,
         }],
         type_chunk_version: None,
-        literals: Vec::new(),
+        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
         line_table: None,
         attributes: None,
         compile_info: None,
         md5: [0; 16],
         records: Vec::new(),
     };
-    let atoms = AtomTable::default();
-    lower(&repr, &TableLowerer(&atoms), &BifTable::new())
-        .expect("lower the private schema declaration fixture")
-        .metadata
-        .local_funs
+    let module = lower(&repr, &BifTable::new()).expect("lower the private schema fixture");
+    (module.atom_image, module.metadata.local_funs)
 }
 
 /// One deliberately audited instance of every schema-bearing wire shape.
@@ -110,18 +111,18 @@ fn schema_local_fun_declarations() -> dreamvm_ir::LocalFunDeclarations {
 /// `NifStart` and `NifStartBifIntercept` deliberately share one persistent
 /// marker and have focused live-rebinding coverage in `relocatable.rs`.
 #[allow(clippy::too_many_lines)]
-fn every_instruction_variant() -> Vec<Instruction> {
-    let module = indexed("sample", 0);
-    let function = indexed("run", 1);
-    let tag = indexed("tag", 6);
+fn every_instruction_variant(image: &PortableModuleAtomImage) -> Vec<Instruction> {
+    let module = indexed(image, "sample");
+    let function = indexed(image, "run");
+    let tag = indexed(image, "tag");
     let bif = BifRef::new(7);
     let fail = Label(1);
     let x0 = Register::X(0);
     let x1 = Register::X(1);
     let y0 = Register::Y(0);
     let reg = || Operand::Register(x0);
-    let lit = || Operand::Literal(off(Term::from(17_i64)));
-    let ext = || ExtFunc::new(indexed("extmod", 2), indexed("extfun", 3), 1);
+    let lit = || Operand::Literal(Box::new(ModuleValue::Small(17)));
+    let ext = || ExtFunc::new(indexed(image, "extmod"), indexed(image, "extfun"), 1);
     let flags = BsFieldFlags {
         little: true,
         signed: true,
@@ -325,7 +326,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
         Instruction::SelectVal {
             src: reg(),
             fail,
-            cases: vec![(off(Term::from(1_i64)), fail)],
+            cases: vec![(ModuleValue::Small(1), fail)],
         },
         Instruction::PutList {
             head: lit(),
@@ -699,37 +700,27 @@ fn every_instruction_variant() -> Vec<Instruction> {
 }
 
 #[test]
-fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
+fn pinned_beam_roundtrips_deterministically_with_a_portable_atom_image() {
     let source = dreamvm_test_fixtures::fixture_bytes("factorial");
     let repr = parse_beam(source).expect("parse pinned factorial fixture");
     let source_identity = repr.source_identity;
-    let source_atoms = AtomTable::default();
-    let source_lowerer = TableLowerer(&source_atoms);
-    let recording = RecordingAtomLowerer::new(&source_lowerer);
     let bifs = BifTable::new();
-    let module = lower(&repr, &recording, &bifs).expect("lower pinned factorial fixture");
+    let module = lower(&repr, &bifs).expect("lower pinned factorial fixture");
     let source_execution = module
         .analyze_functions()
         .expect("source functions analyze")
         .iter()
         .map(|facts| facts.compiler_execution_ir())
         .collect::<Vec<_>>();
-    let plan = recording.plan();
+    let plan = AtomAdmissionPlan::for_image(&module.atom_image);
 
-    let first = encode_relocatable_module(&module, &plan, &bifs).expect("encode lowered fixture");
-    let second = encode_relocatable_module(&module, &plan, &bifs).expect("repeat encoding");
+    let first = encode_relocatable_module(&module, &bifs).expect("encode lowered fixture");
+    let second = encode_relocatable_module(&module, &bifs).expect("repeat encoding");
     assert_eq!(
         first, second,
         "encoding must be byte-for-byte deterministic"
     );
 
-    let target_atoms = AtomTable::default();
-    // Shift the target table's admission order to prove the bytes carry names,
-    // not one VM table's admission state. The process-wide registry may reuse
-    // an already assigned packed index for the same canonical atom.
-    target_atoms.intern("unrelated_before_replay").unwrap();
-    let target_lowerer = TableLowerer(&target_atoms);
-    let atoms_before_prepare = target_atoms.len();
     let prepared = prepare_relocatable_module(
         &first,
         &bifs,
@@ -738,25 +729,39 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
         RelocatableDecodeLimits::default(),
     )
     .expect("symbolically prepare fixture");
-    assert_eq!(
-        target_atoms.len(),
-        atoms_before_prepare,
-        "symbolic preparation must not touch the live atom table"
-    );
     assert_eq!(prepared.atom_plan(), &plan);
     assert_eq!(prepared.loaded_info(), &repr.loaded_info());
-    let decoded = prepared
-        .bind(&target_lowerer, &bifs)
-        .expect("bind fixture into a different atom table");
+    let decoded = prepared.bind(&bifs).expect("bind fixture BIF references");
 
-    assert_eq!(decoded.module.name.atom(), module.name.atom());
-    assert_eq!(decoded.module.functions, module.functions);
-    assert_eq!(decoded.module.instructions, module.instructions);
-    assert_eq!(decoded.module.metadata.source_identity, source_identity);
-    assert_eq!(decoded.module.metadata.md5, module.metadata.md5);
+    assert_eq!(decoded.module_name(), module.module_name());
+    assert!(
+        decoded.literal_image.iter().eq(module.literal_image.iter()),
+        "wire decoding preserves term-image content while minting a fresh identity"
+    );
+    assert_eq!(decoded.metadata.source_identity, source_identity);
+    assert_eq!(decoded.metadata.md5, module.metadata.md5);
+    assert_eq!(
+        decoded
+            .functions
+            .iter()
+            .map(|function| (
+                decoded.atom(function.name).unwrap(),
+                function.arity,
+                function.entry
+            ))
+            .collect::<Vec<_>>(),
+        module
+            .functions
+            .iter()
+            .map(|function| (
+                module.atom(function.name).unwrap(),
+                function.arity,
+                function.entry
+            ))
+            .collect::<Vec<_>>()
+    );
 
     let decoded_execution = decoded
-        .module
         .analyze_functions()
         .expect("rebound functions analyze")
         .iter()
@@ -765,15 +770,14 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     assert_eq!(decoded_execution, source_execution);
     for execution in &source_execution {
         execution
-            .bind(&decoded.module)
+            .bind(&decoded)
             .expect("source-stable compiler view binds to rebound module material");
     }
 
-    let rebound = encode_relocatable_module(&decoded.module, &decoded.atom_plan, &bifs)
-        .expect("re-encode rebound fixture");
+    let rebound = encode_relocatable_module(&decoded, &bifs).expect("re-encode rebound fixture");
     assert_eq!(
         rebound, first,
-        "packed atom indices and rebuilt caches are omitted"
+        "portable image identities and rebuilt caches are omitted"
     );
 }
 
@@ -781,27 +785,24 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
 fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
     let source = dreamvm_test_fixtures::fixture_bytes("otp/application_controller");
     let repr = parse_beam(source).expect("parse pinned application_controller fixture");
-    let source_atoms = AtomTable::default();
-    let source_lowerer = TableLowerer(&source_atoms);
-    let recording = RecordingAtomLowerer::new(&source_lowerer);
     let bifs = BifTable::new();
-    let module = lower(&repr, &recording, &bifs).expect("lower application_controller fixture");
+    let module = lower(&repr, &bifs).expect("lower application_controller fixture");
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "-load/2-fun-0-" && function.arity == 2)
+        .find(|function| {
+            module.atom(function.name).unwrap().as_str() == "-load/2-fun-0-" && function.arity == 2
+        })
         .expect("fixture contains the no-return tail-call function");
     let source_facts = module
         .analyze_function(function)
         .expect("source facts analyze");
     assert_eq!(source_facts.unresolved_outcomes().len(), 1);
 
-    let payload = encode_relocatable_module(&module, &recording.plan(), &bifs)
-        .expect("encode application_controller fixture");
-    let target_atoms = AtomTable::default();
+    let payload =
+        encode_relocatable_module(&module, &bifs).expect("encode application_controller fixture");
     let decoded = decode_relocatable_module(
         &payload,
-        &TableLowerer(&target_atoms),
         &bifs,
         repr.source_identity,
         true,
@@ -809,13 +810,13 @@ fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
     )
     .expect("decode application_controller fixture");
     let rebound_function = decoded
-        .module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "-load/2-fun-0-" && function.arity == 2)
+        .find(|function| {
+            decoded.atom(function.name).unwrap().as_str() == "-load/2-fun-0-" && function.arity == 2
+        })
         .expect("rebound function exists");
     let rebound_facts = decoded
-        .module
         .analyze_function(rebound_function)
         .expect("rebound facts analyze");
     assert_eq!(
@@ -825,19 +826,13 @@ fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
 }
 
 #[test]
-fn prepared_payload_reports_compiler_emitted_on_load_without_live_admission() {
+fn prepared_payload_reports_compiler_emitted_on_load_before_binding() {
     let source = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
     let repr = parse_beam(source).expect("parse pinned on_load fixture");
-    let atoms = AtomTable::default();
-    let lowerer = TableLowerer(&atoms);
-    let recording = RecordingAtomLowerer::new(&lowerer);
     let bifs = BifTable::new();
-    let module = lower(&repr, &recording, &bifs).expect("lower pinned on_load fixture");
-    let payload = encode_relocatable_module(&module, &recording.plan(), &bifs)
-        .expect("encode pinned on_load fixture");
+    let module = lower(&repr, &bifs).expect("lower pinned on_load fixture");
+    let payload = encode_relocatable_module(&module, &bifs).expect("encode pinned on_load fixture");
 
-    let target_atoms = AtomTable::default();
-    let before = target_atoms.len();
     let prepared = prepare_relocatable_module(
         &payload,
         &bifs,
@@ -848,12 +843,12 @@ fn prepared_payload_reports_compiler_emitted_on_load_without_live_admission() {
     .expect("symbolically prepare on_load fixture");
 
     assert_eq!(prepared.loaded_info(), &repr.loaded_info());
-    assert_eq!(target_atoms.len(), before);
 }
 
 #[test]
 fn every_schema_variant_roundtrips_with_metadata_and_facts() {
-    let instructions = every_instruction_variant();
+    let (atom_image, local_funs) = schema_atom_image_and_local_funs();
+    let instructions = every_instruction_variant(&atom_image);
     assert_eq!(
         instructions.len(),
         129,
@@ -870,22 +865,25 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     let mut labels = LabelOffsets::new();
     labels.insert(Label(1), 0);
     let mut module = DreamModule::with_defaults(
-        indexed("sample", 0),
+        atom_image.clone(),
+        indexed(&atom_image, "sample"),
         vec![FunctionIr {
-            name: indexed("run", 1),
+            name: indexed(&atom_image, "run"),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         labels,
     );
-    let literal_atom = indexed("literal_atom", 7);
-    module.imports = vec![(indexed("import_mod", 10), indexed("import_fun", 11), 3)];
-    module.metadata.exports = vec![(indexed("run", 1), 0)];
-    module.metadata.attributes = Some(off(Term::atom_indexed(literal_atom.clone())));
-    module.metadata.compile = Some(off(Term::from(29_i64)));
+    let literal_atom = atom("literal_atom");
+    module.imports = vec![(
+        indexed(&atom_image, "import_mod"),
+        indexed(&atom_image, "import_fun"),
+        3,
+    )];
+    module.metadata.exports = vec![(indexed(&atom_image, "run"), 0)];
     module.metadata.md5 = [0x5a; 16];
-    module.metadata.local_funs = schema_local_fun_declarations();
+    module.metadata.local_funs = local_funs;
     module.line_map.push(2, "sample.erl", 11);
     let facts = [
         (
@@ -925,43 +923,25 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
             .record(ip, role, OperandTypeFact { kind, low, high });
     }
     module.records.push(RecordDef {
-        name: indexed("record_name", 8),
+        name: indexed(&atom_image, "record_name"),
         is_exported: true,
         fields: vec![RecordFieldDef {
-            name: indexed("field_name", 9),
-            default: Some(off(Term::atom_indexed(literal_atom))),
+            name: indexed(&atom_image, "field_name"),
+            default: Some(ModuleValue::Atom(literal_atom)),
         }],
     });
-    let plan = dreamvm_ir::AtomAdmissionPlan::new(vec![
-        atom("sample"),
-        atom("run"),
-        atom("extmod"),
-        atom("extfun"),
-        atom("erlang"),
-        atom("+"),
-        atom("tag"),
-        atom("literal_atom"),
-        atom("record_name"),
-        atom("field_name"),
-        atom("import_mod"),
-        atom("import_fun"),
-    ])
-    .unwrap();
 
-    let mut inconsistent = module.clone();
-    inconsistent.metadata.local_funs = dreamvm_ir::LocalFunDeclarations::default();
+    let local_funs = std::mem::take(&mut module.metadata.local_funs);
     assert!(matches!(
-        encode_relocatable_module(&inconsistent, &plan, &CorpusBifs),
+        encode_relocatable_module(&module, &CorpusBifs),
         Err(dreamvm_ir::RelocatableCodecError::InvalidModule(message))
             if message == "make_fun3 key is absent from local-fun declarations"
     ));
+    module.metadata.local_funs = local_funs;
 
-    let bytes = encode_relocatable_module(&module, &plan, &CorpusBifs).unwrap();
-    let target = AtomTable::default();
-    target.intern("shift_indices").unwrap();
+    let bytes = encode_relocatable_module(&module, &CorpusBifs).unwrap();
     let decoded = decode_relocatable_module(
         &bytes,
-        &TableLowerer(&target),
         &CorpusBifs,
         dreamvm_loader::BeamSourceIdentity::Synthetic,
         true,
@@ -974,25 +954,18 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         bif: BifRef::new(7),
         arity: 0,
     };
-    assert_eq!(decoded.module.instructions, rebound_instructions);
-    assert_eq!(decoded.module.functions, module.functions);
-    assert_eq!(decoded.module.line_map, module.line_map);
-    assert_eq!(decoded.module.metadata.exports, module.metadata.exports);
-    assert_eq!(decoded.module.imports, module.imports);
-    assert_eq!(
-        decoded.module.metadata.attributes,
-        module.metadata.attributes
-    );
-    assert_eq!(decoded.module.metadata.compile, module.metadata.compile);
-    assert_eq!(decoded.module.metadata.md5, module.metadata.md5);
+    assert_eq!(decoded.line_map, module.line_map);
+    assert_eq!(decoded.metadata.attributes, module.metadata.attributes);
+    assert_eq!(decoded.metadata.compile, module.metadata.compile);
+    assert_eq!(decoded.metadata.md5, module.metadata.md5);
     for (ip, (role, kind, low, high)) in facts.into_iter().enumerate() {
         assert_eq!(
-            decoded.module.operand_type_facts.get(ip, role),
+            decoded.operand_type_facts.get(ip, role),
             Some(OperandTypeFact { kind, low, high })
         );
     }
     assert_eq!(
-        encode_relocatable_module(&decoded.module, &decoded.atom_plan, &CorpusBifs).unwrap(),
+        encode_relocatable_module(&decoded, &CorpusBifs).unwrap(),
         bytes,
         "all schema fields must re-encode identically after rebinding",
     );

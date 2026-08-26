@@ -10,49 +10,55 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AnalysisError, AtomLowerer, BsFieldFlags, BsMatchCommand, BsMatchProofGap,
-    BsMatchRemainingProof, BsStartMode, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc,
-    FReg, FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerEffect, HandlerKind,
-    HeapEffect, HeapValueKind, Instruction, InstructionFlow, InstructionOffset,
-    InstructionReachability, InstructionSubsite, InternalSiteProofGap, IrError, Label,
-    LivenessInput, MailboxEffect, Operand, OperandRole, RaiseEffect, Register, ResumeKind,
-    RuntimeCallKind, SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots,
-    TypeFactKind, UnresolvedOutcomeProof, XRegisterClobber, lower,
+    AnalysisError, BsFieldFlags, BsMatchCommand, BsMatchProofGap, BsMatchRemainingProof,
+    BsStartMode, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FReg, FactBound,
+    FloatRegisterClobber, FrameState, FrameTransfer, HandlerEffect, HandlerKind, HeapEffect,
+    HeapValueKind, Instruction, InstructionFlow, InstructionOffset, InstructionReachability,
+    InstructionSubsite, InternalSiteProofGap, IrError, Label, LivenessInput, MailboxEffect,
+    ModuleAtomIndex, ModuleValue, Operand, OperandRole, PortableModuleAtomImage,
+    PortableModuleTermRef, RaiseEffect, Register, ResumeKind, RuntimeCallKind, SemanticEffect,
+    SemanticEffectKind, StatepointReason, StatepointRoots, TypeFactKind, UnresolvedOutcomeProof,
+    XRegisterClobber, encode_relocatable_module, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
-use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
+use dreamvm_term::BifResolver;
 use erly_beam_disasm::Instruction as DisasmInstruction;
 use erly_symbols::Atom;
 
-// ---------------------------------------------------------------------------
-// Test helper: AtomLowerer wrapping AtomTable
-// ---------------------------------------------------------------------------
-
-/// Panics on cap-exceeded (tests don't hit the cap).
-struct TableLowerer<'a>(&'a AtomTable);
-
-fn off(term: Term) -> OffHeapTerm {
-    OffHeapTerm::detach(&term)
-}
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded in test")
+fn portable_etf<'a>(module: &'a DreamModule, value: &ModuleValue) -> Option<&'a erly_etf::Term> {
+    let ModuleValue::Image(index) = value else {
+        return None;
+    };
+    match module.literal_image.get(*index)? {
+        PortableModuleTermRef::Etf(term) => Some(term),
+        PortableModuleTermRef::LocalFun(_) => None,
     }
 }
 
-fn make_table() -> AtomTable {
-    AtomTable::default()
-}
-
-fn make_lowerer(table: &AtomTable) -> TableLowerer<'_> {
-    TableLowerer(table)
+fn etf_bigint(value: num_bigint::BigInt) -> erly_etf::Term {
+    let (sign, digits) = value.to_bytes_le();
+    let sign = match sign {
+        num_bigint::Sign::Minus => erly_etf::Sign::Negative,
+        num_bigint::Sign::NoSign | num_bigint::Sign::Plus => erly_etf::Sign::Positive,
+    };
+    erly_etf::Term::BigInt(erly_etf::BigInt { sign, digits })
 }
 
 fn make_bif_table() -> BifTable {
     BifTable::new()
+}
+
+fn test_atom_image(names: &[&str]) -> (PortableModuleAtomImage, Vec<ModuleAtomIndex>) {
+    let atoms = names
+        .iter()
+        .map(|name| Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
+        .collect::<Vec<_>>();
+    let image = PortableModuleAtomImage::new(atoms.clone()).expect("unique test atom image");
+    let loci = atoms
+        .iter()
+        .map(|atom| image.locus_of(atom).expect("test atom locus"))
+        .collect();
+    (image, loci)
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +96,7 @@ fn one_function_module(
         }],
         lambdas: vec![],
         type_chunk_version: None,
-        literals: vec![],
+        literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
         line_table: None,
         attributes: None,
         compile_info: None,
@@ -152,9 +158,8 @@ fn lowering_keeps_funt_table_position_distinct_from_entry_index() {
         37,
     );
     let representation = parse_beam(&patched).expect("patched FunT fixture must parse");
-    let table = make_table();
-    let module = lower(&representation, &make_lowerer(&table), &make_bif_table())
-        .expect("patched FunT fixture must lower");
+    let module =
+        lower(&representation, &make_bif_table()).expect("patched FunT fixture must lower");
     let args = module
         .instructions
         .iter()
@@ -260,8 +265,7 @@ fn complete_funt_duplicates_use_first_metadata_and_last_label_target() {
     module.functions = functions;
     module.lambdas = vec![first, last, unused];
 
-    let table = make_table();
-    let lowered = lower(&module, &make_lowerer(&table), &make_bif_table()).unwrap();
+    let lowered = lower(&module, &make_bif_table()).unwrap();
     let projections: Vec<_> = lowered
         .instructions
         .iter()
@@ -276,7 +280,91 @@ fn complete_funt_duplicates_use_first_metadata_and_last_label_target() {
         assert_eq!(args.old_index, 0);
         assert_eq!(args.old_uniq, 11);
         assert_eq!(args.fun_label, 4);
-        assert_eq!(args.function.atom().as_str(), "-last/0-fun-0-");
+        assert_eq!(
+            lowered.atom(args.function).unwrap().as_str(),
+            "-last/0-fun-0-"
+        );
+    }
+
+    let portable_fun_roots: Vec<_> = lowered
+        .literal_image
+        .iter()
+        .filter_map(|entry| match entry {
+            PortableModuleTermRef::LocalFun(fun) => Some(fun.old_index),
+            PortableModuleTermRef::Etf(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        portable_fun_roots,
+        [0, 1],
+        "each exact zero-environment FunT row owns one root even when modern identity is shared"
+    );
+}
+
+#[test]
+fn literal_occurrences_retain_exact_source_indices_without_value_deduplication() {
+    let equal = erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(41)]);
+    let literal = |index| DisasmOperand::Literal {
+        index: dreamvm_loader::LiteralIndex::new(index),
+        value: equal.clone(),
+    };
+    let mut module = one_function_module(
+        "literal_provenance",
+        "run",
+        0,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::known("literal_provenance"))),
+                    DisasmOperand::Atom(Some(Atom::known("run"))),
+                    DisasmOperand::U(0),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![literal(0), DisasmOperand::XReg(0)],
+            ),
+            instr(
+                opcode("move", 64, 2),
+                vec![literal(1), DisasmOperand::XReg(1)],
+            ),
+            instr(
+                opcode("move", 64, 2),
+                vec![literal(0), DisasmOperand::XReg(2)],
+            ),
+            instr(opcode("return", 19, 0), Vec::new()),
+        ],
+    );
+    module.literal_image =
+        dreamvm_loader::PortableModuleLiteralImage::new(vec![equal.clone(), equal.clone()]);
+
+    let lowered = lower(&module, &make_bif_table()).expect("lower literal provenance");
+    let roots: Vec<_> = lowered
+        .instructions
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Instruction::Move {
+                src: Operand::Literal(value),
+                ..
+            } => Some(value.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roots.len(), 3);
+    assert_eq!(
+        roots[0], roots[2],
+        "repeated occurrences reuse one source root"
+    );
+    assert_ne!(
+        roots[0], roots[1],
+        "equal values at distinct LitT indices remain distinct roots"
+    );
+    for root in roots {
+        assert_eq!(portable_etf(&lowered, root), Some(&equal));
     }
 }
 
@@ -287,8 +375,6 @@ fn complete_funt_duplicates_use_first_metadata_and_last_label_target() {
 #[test]
 fn xreg_operand_lowers_to_register_x() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -314,7 +400,7 @@ fn xreg_operand_lowers_to_register_x() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
@@ -333,8 +419,6 @@ fn xreg_operand_lowers_to_register_x() {
 #[test]
 fn yreg_operand_lowers_to_register_y() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -360,7 +444,7 @@ fn yreg_operand_lowers_to_register_y() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
@@ -378,8 +462,6 @@ fn yreg_operand_lowers_to_register_y() {
 #[test]
 fn integer_operand_lowers_to_literal_int() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -405,14 +487,14 @@ fn integer_operand_lowers_to_literal_int() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        assert_eq!(*src, Operand::Literal(off(Term::from(42i64))));
+        assert_eq!(*src, Operand::Literal(Box::new(ModuleValue::Small(42))));
     }
 }
 
@@ -423,8 +505,6 @@ fn integer_operand_lowers_to_literal_int() {
 #[test]
 fn atom_operand_lowers_to_literal_atom() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -453,15 +533,17 @@ fn atom_operand_lowers_to_literal_atom() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        let ok_idx = table.intern("ok").unwrap();
-        assert_eq!(*src, Operand::Literal(off(Term::from(ok_idx))));
+        assert_eq!(
+            *src,
+            Operand::Literal(Box::new(ModuleValue::Atom(Atom::from_str("ok").unwrap())))
+        );
     }
 }
 
@@ -472,8 +554,6 @@ fn atom_operand_lowers_to_literal_atom() {
 #[test]
 fn nil_atom_operand_lowers_to_literal_nil() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -499,14 +579,14 @@ fn nil_atom_operand_lowers_to_literal_nil() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        assert_eq!(*src, Operand::Literal(off(Term::nil())));
+        assert_eq!(*src, Operand::Literal(Box::new(ModuleValue::Nil)));
     }
 }
 
@@ -517,8 +597,6 @@ fn nil_atom_operand_lowers_to_literal_nil() {
 #[test]
 fn typed_reg_operand_strips_to_inner_register() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -558,7 +636,7 @@ fn typed_reg_operand_strips_to_inner_register() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let move_instr = dm
         .instructions
         .iter()
@@ -584,11 +662,9 @@ fn typed_reg_operand_strips_to_inner_register() {
 /// (`1`) and an open high bound (`+inf`) -- the half-open-range rule.
 #[test]
 fn type_facts_populated_from_real_beam_with_type_chunk() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     assert!(
         !dm.operand_type_facts.is_empty(),
@@ -641,8 +717,7 @@ fn type_facts_dropped_for_untrusted_chunk_version() {
     let mut repr = parse_beam(bytes).unwrap();
 
     // Baseline: the real v4 chunk populates facts and lowers to some stream.
-    let table = AtomTable::default();
-    let trusted = lower(&repr, &TableLowerer(&table), &make_bif_table()).unwrap();
+    let trusted = lower(&repr, &make_bif_table()).unwrap();
     assert!(
         !trusted.operand_type_facts.is_empty(),
         "factorial.beam's v4 Type chunk must populate facts (trusted baseline)"
@@ -650,18 +725,21 @@ fn type_facts_dropped_for_untrusted_chunk_version() {
 
     // Force an untrusted version. The gate drops every fact.
     repr.type_chunk_version = Some(2);
-    let table2 = AtomTable::default();
-    let untrusted = lower(&repr, &TableLowerer(&table2), &make_bif_table()).unwrap();
+    let mut untrusted = lower(&repr, &make_bif_table()).unwrap();
     assert!(
         untrusted.operand_type_facts.is_empty(),
         "v2 (OTP discards it wholesale) must not be trusted; the fact table \
          must be empty"
     );
 
-    // The lowered instruction stream is unchanged: facts are a pure overlay, so
-    // an untrusted module is byte-identical to its trusted twin minus the facts.
+    // Normalize the one expected overlay difference, then compare the complete
+    // portable wire image. Image brands are intentionally local to each lower
+    // call and therefore cannot be compared through raw instruction equality.
+    untrusted.operand_type_facts = trusted.operand_type_facts.clone();
+    let bifs = make_bif_table();
     assert_eq!(
-        trusted.instructions, untrusted.instructions,
+        encode_relocatable_module(&trusted, &bifs).unwrap(),
+        encode_relocatable_module(&untrusted, &bifs).unwrap(),
         "the version gate touches only the fact overlay, never the IR stream"
     );
 }
@@ -673,11 +751,9 @@ fn type_facts_dropped_for_untrusted_chunk_version() {
 /// are a pure overlay, never a correctness dependency.
 #[test]
 fn type_facts_empty_for_no_type_opt_build() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial_no_type_opt");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     assert!(
         dm.operand_type_facts.is_empty(),
@@ -707,8 +783,6 @@ fn type_facts_empty_for_no_type_opt_build() {
 #[test]
 fn type_facts_skips_non_actionable_typed_reg() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -745,7 +819,7 @@ fn type_facts_skips_non_actionable_typed_reg() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     assert!(
         dm.operand_type_facts.is_empty(),
         "a TypedReg with no actionable kind must not record a fact"
@@ -759,8 +833,6 @@ fn type_facts_skips_non_actionable_typed_reg() {
 #[test]
 fn label_offsets_map_to_correct_instruction_positions() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -782,7 +854,7 @@ fn label_offsets_map_to_correct_instruction_positions() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     // Label 1 is the first instruction.
     let offset1 = *dm
@@ -816,8 +888,6 @@ fn label_offsets_map_to_correct_instruction_positions() {
 #[test]
 fn is_eq_exact_lowers_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -849,7 +919,7 @@ fn is_eq_exact_lowers_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -858,7 +928,7 @@ fn is_eq_exact_lowers_correctly() {
     if let Instruction::IsEqExact { fail, a, b } = found {
         assert_eq!(*fail, Label(5));
         assert_eq!(*a, Operand::Register(Register::X(0)));
-        assert_eq!(*b, Operand::Literal(off(Term::from(0i64))));
+        assert_eq!(*b, Operand::Literal(Box::new(ModuleValue::Small(0))));
     }
 }
 
@@ -869,8 +939,6 @@ fn is_eq_exact_lowers_correctly() {
 #[test]
 fn is_integer_lowers_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -898,7 +966,7 @@ fn is_integer_lowers_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -917,8 +985,6 @@ fn is_integer_lowers_correctly() {
 #[test]
 fn is_atom_lowers_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -946,7 +1012,7 @@ fn is_atom_lowers_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -965,8 +1031,6 @@ fn is_atom_lowers_correctly() {
 #[test]
 fn allocate_and_deallocate_lower_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -993,7 +1057,7 @@ fn allocate_and_deallocate_lower_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     let alloc = dm
         .instructions
@@ -1018,8 +1082,6 @@ fn allocate_and_deallocate_lower_correctly() {
 #[test]
 fn allocate_heap_preserves_the_heap_need() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -1049,7 +1111,7 @@ fn allocate_heap_preserves_the_heap_need() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     assert!(dm.instructions.iter().any(|instruction| matches!(
         instruction,
         Instruction::AllocateHeap {
@@ -1063,8 +1125,6 @@ fn allocate_heap_preserves_the_heap_need() {
 #[test]
 fn allocate_heap_validates_the_heap_need() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -1094,7 +1154,7 @@ fn allocate_heap_validates_the_heap_need() {
         ],
     );
 
-    let err = lower(&module, &lowerer, &make_bif_table())
+    let err = lower(&module, &make_bif_table())
         .expect_err("allocate_heap heap_need must have a valid allocation shape");
     assert!(
         matches!(
@@ -1108,8 +1168,6 @@ fn allocate_heap_validates_the_heap_need() {
 #[test]
 fn discarded_operands_are_still_shape_checked() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let cases = [
         (
@@ -1169,7 +1227,7 @@ fn discarded_operands_are_still_shape_checked() {
             ],
         );
 
-        let err = lower(&module, &lowerer, &make_bif_table())
+        let err = lower(&module, &make_bif_table())
             .expect_err("discarded operands must still be validated");
         assert!(
             matches!(
@@ -1188,8 +1246,6 @@ fn discarded_operands_are_still_shape_checked() {
 #[test]
 fn call_and_call_only_lower_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -1219,7 +1275,7 @@ fn call_and_call_only_lower_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     let call = dm
         .instructions
@@ -1249,8 +1305,6 @@ fn call_and_call_only_lower_correctly() {
 #[test]
 fn call_ext_only_lowers_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let erlang = Atom::from_str("erlang").unwrap();
     let get_mod_info = Atom::from_str("get_module_info").unwrap();
@@ -1285,7 +1339,7 @@ fn call_ext_only_lowers_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -1293,10 +1347,8 @@ fn call_ext_only_lowers_correctly() {
         .unwrap();
     if let Instruction::CallExtOnly { arity, dest } = found {
         assert_eq!(*arity, 1);
-        let erlang_idx = table.intern("erlang").unwrap();
-        let gmi_idx = table.intern("get_module_info").unwrap();
-        assert_eq!(dest.module, erlang_idx);
-        assert_eq!(dest.function, gmi_idx);
+        assert_eq!(dm.atom(dest.module).unwrap().as_str(), "erlang");
+        assert_eq!(dm.atom(dest.function).unwrap().as_str(), "get_module_info");
         assert_eq!(dest.arity, 1);
     }
 }
@@ -1304,8 +1356,6 @@ fn call_ext_only_lowers_correctly() {
 #[test]
 fn call_ext_caches_process_bif_index_when_resolver_is_extended() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let erlang = Atom::from_str("erlang").unwrap();
     let self_fn = Atom::from_str("self").unwrap();
@@ -1343,7 +1393,7 @@ fn call_ext_caches_process_bif_index_when_resolver_is_extended() {
 
     let mut bif_table = make_bif_table();
     bif_table.extend_process_bif_resolver();
-    let dm = lower(&module, &lowerer, &bif_table).expect("lower must succeed");
+    let dm = lower(&module, &bif_table).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -1367,8 +1417,6 @@ fn call_ext_caches_process_bif_index_when_resolver_is_extended() {
 #[test]
 fn gc_bif2_lowers_correctly() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let erlang = Atom::from_str("erlang").unwrap();
     let times = Atom::from_str("*").unwrap();
@@ -1408,7 +1456,7 @@ fn gc_bif2_lowers_correctly() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -1438,8 +1486,6 @@ fn gc_bif2_lowers_correctly() {
 #[test]
 fn wrong_arg_count_produces_operand_mismatch_error() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -1466,8 +1512,7 @@ fn wrong_arg_count_produces_operand_mismatch_error() {
         ],
     );
 
-    let err =
-        lower(&module, &lowerer, &make_bif_table()).expect_err("must fail with malformed args");
+    let err = lower(&module, &make_bif_table()).expect_err("must fail with malformed args");
     assert!(
         matches!(err, IrError::OperandMismatch { .. }),
         "expected OperandMismatch, got {err:?}"
@@ -1481,8 +1526,6 @@ fn wrong_arg_count_produces_operand_mismatch_error() {
 #[test]
 fn unsupported_opcode_produces_unsupported_error() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     // `set_tuple_element` (opcode 67, arity 3) is a pre-OTP-29 destructive
     // tuple mutation that DREAM does not implement (zero impact on OTP-29 code;
@@ -1519,8 +1562,7 @@ fn unsupported_opcode_produces_unsupported_error() {
         ],
     );
 
-    let err =
-        lower(&module, &lowerer, &make_bif_table()).expect_err("unsupported opcode must fail");
+    let err = lower(&module, &make_bif_table()).expect_err("unsupported opcode must fail");
     assert!(
         matches!(err, IrError::UnsupportedOpcode(_)),
         "expected UnsupportedOpcode, got {err:?}"
@@ -1535,12 +1577,10 @@ fn unsupported_opcode_produces_unsupported_error() {
 fn all_five_fixtures_lower_without_error() {
     let fixtures = ["factorial", "arith", "compare", "exceptions", "guards"];
     for &name in &fixtures {
-        let table = AtomTable::default();
-        let lowerer = TableLowerer(&table);
         let bytes = dreamvm_test_fixtures::fixture_bytes(name);
         let module =
             parse_beam(bytes).unwrap_or_else(|e| panic!("{name}.beam must parse cleanly: {e}"));
-        lower(&module, &lowerer, &make_bif_table())
+        lower(&module, &make_bif_table())
             .unwrap_or_else(|e| panic!("{name}.beam must lower without error: {e:?}"));
     }
 }
@@ -1568,23 +1608,15 @@ fn all_five_fixtures_lower_without_error() {
 /// plus the compiler-appended `module_info/{0,1}`.
 #[test]
 fn module_info_exports_in_funtab_order_matches_c_beam() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("exceptions");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let got: Vec<(String, u32)> = dm
         .metadata
         .exports
         .iter()
-        .map(|(idx, arity)| {
-            let name = table
-                .by_index(idx.clone())
-                .expect("interned export atom must resolve")
-                .to_string();
-            (name, *arity)
-        })
+        .map(|(idx, arity)| (dm.atom(*idx).unwrap().to_string(), *arity))
         .collect();
 
     // The exact order C BEAM (OTP 29.0.5) returns from
@@ -1612,11 +1644,9 @@ fn module_info_exports_in_funtab_order_matches_c_beam() {
 #[test]
 fn factorial_dream_module_has_three_functions() {
     // OTP always appends module_info/0 and module_info/1.
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     assert_eq!(
         dm.functions.len(),
@@ -1628,17 +1658,15 @@ fn factorial_dream_module_has_three_functions() {
 
 #[test]
 fn factorial_function_ir_for_fact_1() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
-    let fact_idx = table.intern("fact").unwrap();
+    let fact = "fact".parse::<Atom>().unwrap();
     let fact_fn = dm
         .functions
         .iter()
-        .find(|f| f.name == fact_idx && f.arity == 1)
+        .find(|f| dm.atom(f.name) == Some(&fact) && f.arity == 1)
         .expect("must find fact/1 in FunctionIr list");
 
     // Entry label must be in the label_offsets map.
@@ -1651,11 +1679,9 @@ fn factorial_function_ir_for_fact_1() {
 
 #[test]
 fn factorial_instruction_stream_starts_with_func_info() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     // The very first non-Label instruction in the flat stream must be a
     // Label (label 1), then FuncInfo.
@@ -1673,11 +1699,9 @@ fn factorial_instruction_stream_starts_with_func_info() {
 
 #[test]
 fn factorial_contains_is_eq_exact_for_zero_case() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let found = dm.instructions.iter().any(|i| {
         matches!(
@@ -1686,7 +1710,7 @@ fn factorial_contains_is_eq_exact_for_zero_case() {
                 b: Operand::Literal(t),
                 ..
             }
-            if matches!(t.view(), ReprView::Int(0))
+            if matches!(t.as_ref(), ModuleValue::Small(0))
         )
     });
 
@@ -1698,11 +1722,9 @@ fn factorial_contains_is_eq_exact_for_zero_case() {
 
 #[test]
 fn factorial_contains_gc_bif2_for_multiplication() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let found = dm
         .instructions
@@ -1716,11 +1738,9 @@ fn factorial_contains_gc_bif2_for_multiplication() {
 
 #[test]
 fn factorial_contains_call_for_recursion() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let found = dm
         .instructions
@@ -1734,11 +1754,9 @@ fn factorial_contains_call_for_recursion() {
 
 #[test]
 fn factorial_contains_return() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let found = dm
         .instructions
@@ -1749,15 +1767,13 @@ fn factorial_contains_return() {
 
 #[test]
 fn factorial_module_name_atom_is_correct() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
-    let factorial_idx = table.intern("factorial").unwrap();
     assert_eq!(
-        dm.name, factorial_idx,
+        dm.module_name().as_str(),
+        "factorial",
         "DreamModule name must be the 'factorial' atom"
     );
 }
@@ -1766,11 +1782,9 @@ fn factorial_module_name_atom_is_correct() {
 fn factorial_dream_module_is_debug_printable() {
     // Satisfies the DoD requirement: DreamModule derives Debug and the
     // lowered module can be round-tripped through Debug without panicking.
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     let dbg = format!("{dm:?}");
     assert!(
@@ -1797,11 +1811,9 @@ fn factorial_instruction_count_is_known_value() {
     //   module_info/1: label, line, func_info, label, move, move, call_ext_only (7)
     //   Total: 32
 
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     assert_eq!(
         dm.instructions.len(),
@@ -1824,8 +1836,8 @@ fn factorial_instruction_count_is_known_value() {
 
 /// Render a `DreamModule` as a stable, process-independent snapshot string.
 ///
-/// Renders atoms as `atom("name")` instead of their full `AtomIndex::Debug`
-/// output, whose process-wide registry index depends on admission order.
+/// Renders atoms as `atom("name")` instead of module-relative loci, whose
+/// image identity is deliberately process-local.
 ///
 /// `BifRef` operands are rendered as `M:F/A` rather than the raw registry
 /// index. The index shifts every time a new entry is inserted in the middle
@@ -1833,15 +1845,10 @@ fn factorial_instruction_count_is_known_value() {
 /// every BIF addition. The name is stable across registry layout changes.
 fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> String {
     use dreamvm_ir::{Instruction, Label, Operand, Register};
-    use dreamvm_term::{ReprView, Term};
     use std::fmt::Write as _;
 
-    fn atom_str(idx: &AtomIndex, _table: &AtomTable) -> String {
-        // The AtomIndex carries the canonical atom name (ADR 0004); read it
-        // directly. Post the immediate-atom flip (task #40) a Term-atom's packed
-        // index is a process-global registry index, not this module's table
-        // index, so a by_index lookup would miss ("<stale>").
-        format!("atom({:?})", idx.atom().as_str())
+    fn atom_str(idx: ModuleAtomIndex, module: &DreamModule) -> String {
+        format!("atom({:?})", module.atom(idx).unwrap().as_str())
     }
 
     fn bif_name(bif: dreamvm_term::BifRef, bifs: &BifTable) -> String {
@@ -1862,27 +1869,48 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
         )
     }
 
-    fn operand_str(op: &Operand, table: &AtomTable) -> String {
+    fn operand_str(op: &Operand, module: &DreamModule, table: &AtomTable) -> String {
         match op {
             Operand::Register(Register::X(n)) => format!("X({n})"),
             Operand::Register(Register::Y(n)) => format!("Y({n})"),
-            Operand::Literal(t) => format!("lit({})", term_str(t, table)),
+            Operand::Literal(value) => {
+                format!("lit({})", module_value_str(value.as_ref(), module, table))
+            }
         }
     }
 
-    fn term_str(t: &Term, table: &AtomTable) -> String {
-        match t.view() {
-            ReprView::Int(n) => format!("{n}"),
-            ReprView::Float(v) => format!("{v}"),
-            ReprView::Atom(a) => atom_str(a, table),
-            ReprView::Nil => "nil".to_string(),
-            ReprView::Cons(_, _) => "cons(...)".to_string(),
-            ReprView::Tuple(elems) => {
-                let inner: Vec<_> = elems.iter().map(|e| term_str(e, table)).collect();
+    fn module_value_str(value: &ModuleValue, module: &DreamModule, table: &AtomTable) -> String {
+        match value {
+            ModuleValue::Small(value) => value.to_string(),
+            ModuleValue::Atom(atom) => format!("atom({:?})", atom.as_str()),
+            ModuleValue::Nil => "nil".to_owned(),
+            ModuleValue::Image(index) => match module.literal_image.get(*index) {
+                Some(PortableModuleTermRef::Etf(term)) => etf_str(term, table),
+                Some(PortableModuleTermRef::LocalFun(fun)) => format!(
+                    "local_fun({}:{}/{})",
+                    fun.module.as_str(),
+                    fun.function.as_str(),
+                    fun.arity
+                ),
+                None => "<invalid-image-index>".to_owned(),
+            },
+        }
+    }
+
+    fn etf_str(term: &erly_etf::Term, _table: &AtomTable) -> String {
+        match term {
+            erly_etf::Term::SmallInteger(value) => value.to_string(),
+            erly_etf::Term::Integer(value) => value.to_string(),
+            erly_etf::Term::Float(value) => value.value().to_string(),
+            erly_etf::Term::Atom(atom) => format!("atom({:?})", atom.as_str()),
+            erly_etf::Term::Nil => "nil".to_owned(),
+            erly_etf::Term::List { .. } => "cons(...)".to_owned(),
+            erly_etf::Term::Tuple(elements) => {
+                let inner: Vec<_> = elements.iter().map(|term| etf_str(term, _table)).collect();
                 format!("{{{}}}", inner.join(", "))
             }
-            ReprView::Binary(b) => format!("bin({} bytes)", b.len()),
-            _ => "?".to_string(),
+            erly_etf::Term::Binary(bytes) => format!("bin({} bytes)", bytes.len()),
+            _ => "?".to_owned(),
         }
     }
 
@@ -1897,24 +1925,24 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
         format!("L{}", l.0)
     }
 
-    fn ext_func_str(ef: &dreamvm_ir::ExtFunc, table: &AtomTable) -> String {
+    fn ext_func_str(ef: &dreamvm_ir::ExtFunc, module: &DreamModule) -> String {
         format!(
             "{}/{}/{}",
-            atom_str(&ef.module, table),
-            atom_str(&ef.function, table),
+            atom_str(ef.module, module),
+            atom_str(ef.function, module),
             ef.arity
         )
     }
 
     let mut out = String::new();
 
-    let _ = writeln!(out, "module: {}", atom_str(&dm.name, table));
+    let _ = writeln!(out, "module: {}", atom_str(dm.name, dm));
     let _ = writeln!(out, "functions ({}):", dm.functions.len());
     for f in &dm.functions {
         let _ = writeln!(
             out,
             "  {}/{} entry={}",
-            atom_str(&f.name, table),
+            atom_str(f.name, dm),
             f.arity,
             label_str(&f.entry)
         );
@@ -1932,14 +1960,14 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
             } => {
                 format!(
                     "func_info {}/{}/{}",
-                    atom_str(module, table),
-                    atom_str(function, table),
+                    atom_str(*module, dm),
+                    atom_str(*function, dm),
                     arity
                 )
             }
             Instruction::Return => "return".to_string(),
             Instruction::Move { src, dst } => {
-                format!("move {} -> {}", operand_str(src, table), reg_str(dst))
+                format!("move {} -> {}", operand_str(src, dm, table), reg_str(dst))
             }
             Instruction::Allocate { stack_need, live } => {
                 format!("allocate stack_need={stack_need} live={live}")
@@ -1952,39 +1980,39 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
                 format!("call_only arity={arity} {}", label_str(label))
             }
             Instruction::CallExt { arity, dest } => {
-                format!("call_ext arity={arity} {}", ext_func_str(dest, table))
+                format!("call_ext arity={arity} {}", ext_func_str(dest, dm))
             }
             Instruction::CallExtOnly { arity, dest } => {
-                format!("call_ext_only arity={arity} {}", ext_func_str(dest, table))
+                format!("call_ext_only arity={arity} {}", ext_func_str(dest, dm))
             }
             Instruction::IsEqExact { fail, a, b } => {
                 format!(
                     "is_eq_exact fail={} {} {}",
                     label_str(fail),
-                    operand_str(a, table),
-                    operand_str(b, table)
+                    operand_str(a, dm, table),
+                    operand_str(b, dm, table)
                 )
             }
             Instruction::IsGe { fail, a, b } => {
                 format!(
                     "is_ge fail={} {} {}",
                     label_str(fail),
-                    operand_str(a, table),
-                    operand_str(b, table)
+                    operand_str(a, dm, table),
+                    operand_str(b, dm, table)
                 )
             }
             Instruction::IsInteger { fail, src } => {
                 format!(
                     "is_integer fail={} {}",
                     label_str(fail),
-                    operand_str(src, table)
+                    operand_str(src, dm, table)
                 )
             }
             Instruction::IsAtom { fail, src } => {
                 format!(
                     "is_atom fail={} {}",
                     label_str(fail),
-                    operand_str(src, table)
+                    operand_str(src, dm, table)
                 )
             }
             Instruction::GcBif2 {
@@ -2000,8 +2028,8 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
                     label_str(fail),
                     live,
                     bif_name(*bif, bifs),
-                    operand_str(a, table),
-                    operand_str(b, table),
+                    operand_str(a, dm, table),
+                    operand_str(b, dm, table),
                     reg_str(dst)
                 )
             }
@@ -2017,7 +2045,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
                     label_str(fail),
                     live,
                     bif_name(*bif, bifs),
-                    operand_str(a, table),
+                    operand_str(a, dm, table),
                     reg_str(dst)
                 )
             }
@@ -2032,8 +2060,8 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
                     "bif2 fail={} bif={} {} {} -> {}",
                     label_str(fail),
                     bif_name(*bif, bifs),
-                    operand_str(a, table),
-                    operand_str(b, table),
+                    operand_str(a, dm, table),
+                    operand_str(b, dm, table),
                     reg_str(dst)
                 )
             }
@@ -2042,18 +2070,24 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
                     "bif1 fail={} bif={} {} -> {}",
                     label_str(fail),
                     bif_name(*bif, bifs),
-                    operand_str(a, table),
+                    operand_str(a, dm, table),
                     reg_str(dst)
                 )
             }
             Instruction::SelectVal { src, fail, cases } => {
                 let cases_str: Vec<_> = cases
                     .iter()
-                    .map(|(t, l)| format!("{}=>{}", term_str(t, table), label_str(l)))
+                    .map(|(value, label)| {
+                        format!(
+                            "{}=>{}",
+                            module_value_str(value, dm, table),
+                            label_str(label)
+                        )
+                    })
                     .collect();
                 format!(
                     "select_val {} fail={} [{}]",
-                    operand_str(src, table),
+                    operand_str(src, dm, table),
                     label_str(fail),
                     cases_str.join(", ")
                 )
@@ -2081,11 +2115,10 @@ fn factorial_ir_matches_golden_snapshot() {
     use std::path::PathBuf;
 
     let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bif_table = make_bif_table();
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &bif_table).unwrap();
+    let dm = lower(&module, &bif_table).unwrap();
 
     let snapshot = stable_snapshot(&dm, &table, &bif_table);
 
@@ -2131,11 +2164,9 @@ fn factorial_ir_matches_golden_snapshot() {
 
 #[test]
 fn lower_populates_metadata_from_real_beam_fixture() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
 
     assert_eq!(
         dm.metadata.source_identity, module.source_identity,
@@ -2158,7 +2189,8 @@ fn lower_populates_metadata_from_real_beam_fixture() {
     );
 
     let synthetic = DreamModule::with_defaults(
-        dm.name.clone(),
+        dm.atom_image.clone(),
+        dm.name,
         Vec::new(),
         Vec::new(),
         dreamvm_ir::LabelOffsets::new(),
@@ -2182,7 +2214,10 @@ fn lower_populates_metadata_from_real_beam_fixture() {
         .as_ref()
         .expect("real .beam fixtures must populate metadata.compile from CInf");
     assert!(
-        !matches!(compile.view(), ReprView::Nil),
+        !matches!(
+            dm.literal_image.get(*compile),
+            Some(PortableModuleTermRef::Etf(erly_etf::Term::Nil))
+        ),
         "factorial.beam is not stripped; metadata.compile must be a non-empty list",
     );
 
@@ -2197,7 +2232,10 @@ fn lower_populates_metadata_from_real_beam_fixture() {
          module_info/{{0,1}}); got {}",
         exports.len()
     );
-    let names: Vec<&str> = exports.iter().map(|(n, _)| n.atom().as_str()).collect();
+    let names: Vec<&str> = exports
+        .iter()
+        .map(|(name, _)| dm.atom(*name).unwrap().as_str())
+        .collect();
     assert!(
         names.contains(&"fact"),
         "exports must include the user-defined fact/1: {names:?}"
@@ -2210,7 +2248,13 @@ fn lower_populates_metadata_from_real_beam_fixture() {
     let lowered_imports: Vec<_> = dm
         .imports
         .iter()
-        .map(|(module, function, arity)| (module.atom().as_str(), function.atom().as_str(), *arity))
+        .map(|(module, function, arity)| {
+            (
+                dm.atom(*module).unwrap().as_str(),
+                dm.atom(*function).unwrap().as_str(),
+                *arity,
+            )
+        })
         .collect();
     let source_imports: Vec<_> = module
         .imports
@@ -2237,9 +2281,7 @@ fn lower_populates_metadata_from_real_beam_fixture() {
 fn real_fixture_has_canonical_function_ranges_and_resolved_targets() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).expect("factorial fixture parses");
-    let table = AtomTable::default();
-    let lowered =
-        lower(&module, &TableLowerer(&table), &make_bif_table()).expect("factorial fixture lowers");
+    let lowered = lower(&module, &make_bif_table()).expect("factorial fixture lowers");
 
     let ranges: Vec<_> = lowered
         .function_instruction_ranges()
@@ -2280,8 +2322,7 @@ fn real_fixture_has_canonical_function_ranges_and_resolved_targets() {
 fn lower_fixture(name: &str) -> DreamModule {
     let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .unwrap_or_else(|error| panic!("{name}.beam must parse: {error}"));
-    let table = AtomTable::default();
-    lower(&module, &TableLowerer(&table), &make_bif_table())
+    lower(&module, &make_bif_table())
         .unwrap_or_else(|error| panic!("{name}.beam must lower: {error}"))
 }
 
@@ -2293,7 +2334,9 @@ fn named_function<'a>(
     module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == name && function.arity == arity)
+        .find(|function| {
+            module.atom(function.name).unwrap().as_str() == name && function.arity == arity
+        })
         .unwrap_or_else(|| panic!("missing {name}/{arity}"))
 }
 
@@ -2491,8 +2534,9 @@ fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
 
 #[test]
 fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"restore_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["restore_shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -2537,6 +2581,7 @@ fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
     labels.insert(Label(2), 8);
     labels.insert(Label(3), 11);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -2705,8 +2750,9 @@ fn catch_end_fixture_reports_collector_safe_conditional_sparse_statepoints() {
 
 #[test]
 fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"nested_catch_sites").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["nested_catch_sites", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -2734,6 +2780,7 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
     labels.insert(Label(2), 7);
     labels.insert(Label(3), 5);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -3213,12 +3260,14 @@ fn constructed_bs_match_module_with_context(
     ctx: Operand,
     commands: Vec<BsMatchCommand>,
 ) -> DreamModule {
-    let module_name = AtomIndex::pack(Atom::from_utf8(name.as_bytes()).unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&[name, "run"]);
+    let module_name = loci[0];
+    let function_name = loci[1];
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     labels.insert(Label(2), 3);
     DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -3496,7 +3545,7 @@ fn bs_match_verify_live_replays_bounds_and_initialized_prefix_proof() {
 fn bs_match_literal_and_y_contexts_do_not_invent_outer_type_proof() {
     let literal = constructed_bs_match_module_with_context(
         "literal_match_context",
-        Operand::Literal(off(Term::nil())),
+        Operand::Literal(Box::new(ModuleValue::Nil)),
         vec![BsMatchCommand::GetTail {
             live: 0,
             unit: 1,
@@ -3511,12 +3560,14 @@ fn bs_match_literal_and_y_contexts_do_not_invent_outer_type_proof() {
         },
     );
 
-    let module_name = AtomIndex::pack(Atom::from_utf8(b"y_match_context").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["y_match_context", "run"]);
+    let module_name = loci[0];
+    let function_name = loci[1];
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     labels.insert(Label(2), 6);
     let y_context = DreamModule::with_defaults(
+        atom_image,
         module_name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -3856,8 +3907,9 @@ fn never_matches_has_only_a_failure_edge_and_hides_its_suffix() {
 
 #[test]
 fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"folded_utf_site").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["folded_utf_site", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::BsMatch {
@@ -3877,6 +3929,7 @@ fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
     labels.insert(Label(1), 0);
     labels.insert(Label(2), 3);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -3922,13 +3975,15 @@ fn module_semantic_identity_reuses_raw_digest_and_separates_synthetic_modules() 
     assert_eq!(raw_a.semantic_identity().synthetic_generation(), None);
 
     let synthetic_a = DreamModule::with_defaults(
-        raw_a.name.clone(),
+        raw_a.atom_image.clone(),
+        raw_a.name,
         Vec::new(),
         Vec::new(),
         dreamvm_ir::LabelOffsets::new(),
     );
     let synthetic_b = DreamModule::with_defaults(
-        raw_a.name.clone(),
+        raw_a.atom_image.clone(),
+        raw_a.name,
         Vec::new(),
         Vec::new(),
         dreamvm_ir::LabelOffsets::new(),
@@ -3947,8 +4002,9 @@ fn module_semantic_identity_reuses_raw_digest_and_separates_synthetic_modules() 
 
 #[test]
 fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -3964,6 +4020,7 @@ fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -3985,8 +4042,9 @@ fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
 
 #[test]
 fn wait_preserves_a_valid_no_frame_state() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"wait_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["wait_shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Wait { start: Label(1) },
@@ -3994,6 +4052,7 @@ fn wait_preserves_a_valid_no_frame_state() {
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -4025,8 +4084,9 @@ fn wait_preserves_a_valid_no_frame_state() {
 
 #[test]
 fn static_calls_require_a_canonical_target_with_matching_arity() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"call_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["call_shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallOnly {
@@ -4037,6 +4097,7 @@ fn static_calls_require_a_canonical_target_with_matching_arity() {
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -4060,9 +4121,10 @@ fn static_calls_require_a_canonical_target_with_matching_arity() {
 
 #[test]
 fn control_flow_rejects_labels_owned_by_another_function() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"nonlocal_shape").unwrap(), 0, 0);
-    let first_name = AtomIndex::pack(Atom::from_utf8(b"first").unwrap(), 1, 0);
-    let second_name = AtomIndex::pack(Atom::from_utf8(b"second").unwrap(), 2, 0);
+    let (atom_image, loci) = test_atom_image(&["nonlocal_shape", "first", "second"]);
+    let name = loci[0];
+    let first_name = loci[1];
+    let second_name = loci[2];
     let functions = vec![
         dreamvm_ir::FunctionIr {
             name: first_name,
@@ -4086,7 +4148,8 @@ fn control_flow_rejects_labels_owned_by_another_function() {
     jump_labels.insert(Label(1), 0);
     jump_labels.insert(Label(2), 2);
     let jump_module = DreamModule::with_defaults(
-        name.clone(),
+        atom_image.clone(),
+        name,
         functions.clone(),
         jump_instructions,
         jump_labels,
@@ -4112,8 +4175,13 @@ fn control_flow_rejects_labels_owned_by_another_function() {
     let mut branch_labels = dreamvm_ir::LabelOffsets::new();
     branch_labels.insert(Label(1), 0);
     branch_labels.insert(Label(2), 3);
-    let branch_module =
-        DreamModule::with_defaults(name, functions, branch_instructions, branch_labels);
+    let branch_module = DreamModule::with_defaults(
+        atom_image,
+        name,
+        functions,
+        branch_instructions,
+        branch_labels,
+    );
     assert!(matches!(
         branch_module.analyze_function(&branch_module.functions[0]),
         Err(AnalysisError::NonLocalControlTarget {
@@ -4125,8 +4193,9 @@ fn control_flow_rejects_labels_owned_by_another_function() {
 
 #[test]
 fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"map_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["map_shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::PutMapAssoc {
@@ -4141,6 +4210,7 @@ fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -4182,10 +4252,11 @@ fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
 
 #[test]
 fn bif0_has_no_opaque_statepoint_or_exception_outcome() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"bif0_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
-    let erlang = AtomIndex::pack(Atom::from_utf8(b"erlang").unwrap(), 2, 0);
-    let self_name = AtomIndex::pack(Atom::from_utf8(b"self").unwrap(), 3, 0);
+    let (atom_image, loci) = test_atom_image(&["bif0_shape", "run", "erlang", "self"]);
+    let name = loci[0];
+    let function_name = loci[1];
+    let erlang = loci[2];
+    let self_name = loci[3];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Bif0 {
@@ -4197,6 +4268,7 @@ fn bif0_has_no_opaque_statepoint_or_exception_outcome() {
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -4229,8 +4301,6 @@ fn bif0_has_no_opaque_statepoint_or_exception_outcome() {
 
 #[test]
 fn lowering_rejects_bif0_target_without_otp_infallibility_contract() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = one_function_module(
         "bif0_shape",
         "run",
@@ -4262,7 +4332,7 @@ fn lowering_rejects_bif0_target_without_otp_infallibility_contract() {
         ],
     );
 
-    let error = lower(&module, &lowerer, &make_bif_table())
+    let error = lower(&module, &make_bif_table())
         .expect_err("arbitrary zero-argument calls are not bif0 operations");
     assert!(
         matches!(
@@ -4276,8 +4346,6 @@ fn lowering_rejects_bif0_target_without_otp_infallibility_contract() {
 
 #[test]
 fn lowering_preserves_all_bs_start_match_modes() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = one_function_module(
         "bs_start_modes",
         "run",
@@ -4327,7 +4395,7 @@ fn lowering_preserves_all_bs_start_match_modes() {
         ],
     );
 
-    let lowered = lower(&module, &lowerer, &make_bif_table()).expect("modes lower");
+    let lowered = lower(&module, &make_bif_table()).expect("modes lower");
     assert!(matches!(
         lowered.instructions[3],
         Instruction::BsStartMatch3 {
@@ -4388,8 +4456,6 @@ fn lowering_preserves_all_bs_start_match_modes() {
 
 #[test]
 fn lowering_rejects_unknown_bs_start_match_atom() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = one_function_module(
         "bs_start_modes",
         "run",
@@ -4419,7 +4485,7 @@ fn lowering_rejects_unknown_bs_start_match_atom() {
         ],
     );
 
-    let error = lower(&module, &lowerer, &make_bif_table())
+    let error = lower(&module, &make_bif_table())
         .expect_err("unknown start-match atom must not collapse to no-fail");
     assert!(matches!(
         error,
@@ -4430,8 +4496,9 @@ fn lowering_rejects_unknown_bs_start_match_atom() {
 
 #[test]
 fn incompatible_reachable_frame_join_is_not_pruned() {
-    let name = AtomIndex::pack(Atom::from_utf8(b"join_shape").unwrap(), 0, 0);
-    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let (atom_image, loci) = test_atom_image(&["join_shape", "run"]);
+    let name = loci[0];
+    let function_name = loci[1];
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::IsInteger {
@@ -4453,6 +4520,7 @@ fn incompatible_reachable_frame_join_is_not_pruned() {
     labels.insert(Label(3), 4);
     labels.insert(Label(4), 6);
     let module = DreamModule::with_defaults(
+        atom_image,
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
@@ -4482,8 +4550,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
     for &name in dreamvm_test_fixtures::list_fixtures() {
         let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .unwrap_or_else(|error| panic!("{name}.beam must parse: {error}"));
-        let table = AtomTable::default();
-        let Ok(lowered) = lower(&module, &TableLowerer(&table), &make_bif_table()) else {
+        let Ok(lowered) = lower(&module, &make_bif_table()) else {
             continue;
         };
         analyzed_modules += 1;
@@ -4522,7 +4589,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                             } => {
                                 unresolved_bs_match.push((
                                     name,
-                                    function.name.atom().as_str().to_owned(),
+                                    lowered.atom(function.name).unwrap().as_str().to_owned(),
                                     function.arity,
                                     proof.clone(),
                                 ));
@@ -4553,7 +4620,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                         assert_eq!(dependent.term_uses(), &[Register::X(0)]);
                         unresolved_tail_calls.push((
                             name,
-                            function.name.atom().as_str().to_owned(),
+                            lowered.atom(function.name).unwrap().as_str().to_owned(),
                             function.arity,
                             proof.clone(),
                         ));
@@ -4581,7 +4648,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                         .map(|range| &lowered.instructions[range]);
                     failures.push(format!(
                         "{name}:{} / {}: {error}; instruction={instruction:?}; context={context:?}; body={function_body:?}",
-                        function.name.atom().as_str(),
+                        lowered.atom(function.name).unwrap().as_str(),
                         function.arity
                     ));
                 }
@@ -4636,8 +4703,6 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
 
 #[test]
 fn lower_preserves_an_unused_declared_import() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let mut module = one_function_module("unused_import", "run", 0, 1, Vec::new());
     module.imports.push(erly_beam_format::Import {
         module: Atom::from_utf8(b"external_module").unwrap(),
@@ -4645,10 +4710,16 @@ fn lower_preserves_an_unused_declared_import() {
         arity: 2,
     });
 
-    let lowered = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let lowered = lower(&module, &make_bif_table()).unwrap();
     assert_eq!(lowered.imports.len(), 1);
-    assert_eq!(lowered.imports[0].0.atom().as_str(), "external_module");
-    assert_eq!(lowered.imports[0].1.atom().as_str(), "never_called");
+    assert_eq!(
+        lowered.atom(lowered.imports[0].0).unwrap().as_str(),
+        "external_module"
+    );
+    assert_eq!(
+        lowered.atom(lowered.imports[0].1).unwrap().as_str(),
+        "never_called"
+    );
     assert_eq!(lowered.imports[0].2, 2);
     assert!(lowered.instructions.is_empty());
 }
@@ -4670,12 +4741,9 @@ fn ir_error_display_is_non_empty() {
     };
     assert!(!err2.to_string().is_empty());
 
-    let table = make_table();
-    let mod_idx = table.intern("erlang").unwrap();
-    let fn_idx = table.intern("no_such_bif").unwrap();
     let err3 = IrError::UnknownBif {
-        module: mod_idx,
-        function: fn_idx,
+        module: "erlang".parse().unwrap(),
+        function: "no_such_bif".parse().unwrap(),
         arity: 2,
     };
     assert!(!err3.to_string().is_empty());
@@ -4691,8 +4759,6 @@ fn ir_error_display_is_non_empty() {
 #[test]
 fn unknown_bif_produces_error() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     // Use a BIF MFA that is definitely not in BIF_REGISTRY.
     let m = Atom::from_str("erlang").unwrap();
@@ -4732,8 +4798,7 @@ fn unknown_bif_produces_error() {
         ],
     );
 
-    let err =
-        lower(&module, &lowerer, &make_bif_table()).expect_err("unknown BIF must produce error");
+    let err = lower(&module, &make_bif_table()).expect_err("unknown BIF must produce error");
     assert!(
         matches!(err, IrError::UnknownBif { .. }),
         "expected UnknownBif, got {err:?}"
@@ -4747,8 +4812,6 @@ fn unknown_bif_produces_error() {
 #[test]
 fn call_last_lowers_as_deallocate_plus_call_only() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -4778,7 +4841,7 @@ fn call_last_lowers_as_deallocate_plus_call_only() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     // Expect Deallocate { n: 1 } immediately before CallOnly.
     let instrs: Vec<_> = dm
@@ -4821,16 +4884,13 @@ fn call_last_lowers_as_deallocate_plus_call_only() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
+fn map_literal_preserves_exact_litt_root_before_activation() {
     use std::str::FromStr;
-
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     // Build a map literal with keys in reverse alphabetical order:
     //   #{zebra => 1, aardvark => 2}
-    // After lowering and sorting by BEAM term order the key vector must be
-    // [aardvark, zebra] (atom sort order is lexicographic in BEAM term_order).
+    // Portable lowering preserves this exact LitT root and its physical pair
+    // order. Runtime map activation owns semantic ordering.
     let aardvark = erly_symbols::Atom::from_str("aardvark").unwrap();
     let zebra = erly_symbols::Atom::from_str("zebra").unwrap();
 
@@ -4845,7 +4905,7 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
         ),
     ]);
 
-    let module = one_function_module(
+    let mut module = one_function_module(
         "m",
         "f",
         1,
@@ -4863,13 +4923,20 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
             instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
             instr(
                 opcode("move", 64, 2),
-                vec![DisasmOperand::Literal(etf_map), DisasmOperand::XReg(0)],
+                vec![
+                    DisasmOperand::Literal {
+                        index: dreamvm_loader::LiteralIndex::new(0),
+                        value: etf_map.clone(),
+                    },
+                    DisasmOperand::XReg(0),
+                ],
             ),
             instr(opcode("return", 19, 0), vec![]),
         ],
     );
+    module.literal_image = dreamvm_loader::PortableModuleLiteralImage::new(vec![etf_map.clone()]);
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     let move_instr = dm
         .instructions
@@ -4878,28 +4945,14 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
         .expect("must have a Move instruction");
 
     if let Instruction::Move { src, .. } = move_instr {
-        if let Operand::Literal(lit) = src
-            && let ReprView::Map(pairs) = lit.view()
-        {
-            assert_eq!(pairs.len(), 2, "map must have 2 entries");
-            // First key must be `aardvark` (lower lexicographic order).
-            let aardvark_idx = table.intern("aardvark").unwrap();
-            let zebra_idx = table.intern("zebra").unwrap();
-            assert_eq!(
-                pairs[0].0,
-                Term::atom_indexed(aardvark_idx),
-                "first key after sort must be `aardvark`, got {:?}",
-                pairs[0].0
-            );
-            assert_eq!(
-                pairs[1].0,
-                Term::atom_indexed(zebra_idx),
-                "second key after sort must be `zebra`, got {:?}",
-                pairs[1].0
-            );
-        } else {
-            panic!("Move src must be a Map literal, got {:?}", src);
-        }
+        let Operand::Literal(value) = src else {
+            panic!("Move src must be a map literal, got {src:?}");
+        };
+        assert_eq!(
+            portable_etf(&dm, value.as_ref()),
+            Some(&etf_map),
+            "lowering must preserve the exact LitT root and its physical pair order"
+        );
     }
 }
 
@@ -4909,9 +4962,8 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
 // `bignum_literal:pair/0` returns `{1 bsl 100, -(1 bsl 200)}`. That tuple is
 // too large for inline integer operands, so OTP emits it into the LitT chunk
 // as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT entries. Before the
-// `E::BigInt` arm existed in `erly_etf_term_to_dream_term`, lowering this
-// module returned `IrError::OperandMismatch` ("unsupported literal term
-// shape"); the loader rejected a valid `.beam`.
+// the portable BigInt carrier existed, lowering this module rejected the
+// valid `.beam` instead of retaining its exact LitT root.
 //
 // OTP source: erts/emulator/beam/external.c:4441-4480.
 // ---------------------------------------------------------------------------
@@ -4920,11 +4972,9 @@ fn map_literal_out_of_order_keys_are_sorted_after_lowering() {
 fn bignum_literal_fixture_lowers_with_correct_value() {
     use num_bigint::BigInt as NumBigInt;
 
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_literal");
     let module = parse_beam(bytes).expect("bignum_literal.beam must parse cleanly");
-    let dm = lower(&module, &lowerer, &make_bif_table())
+    let dm = lower(&module, &make_bif_table())
         .expect("bignum_literal.beam must lower without error (E::BigInt literal path)");
 
     // The `pair/0` body builds `{2^100, -(2^200)}` into x0 via a Move from a
@@ -4940,24 +4990,22 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
             Instruction::Move {
                 src: Operand::Literal(lit),
                 ..
-            } if matches!(lit.view(), ReprView::Tuple(e) if e.len() == 2) => {
-                let ReprView::Tuple(elems) = lit.view() else {
-                    unreachable!()
-                };
-                Some(elems.to_vec())
-            }
+            } => match portable_etf(&dm, lit.as_ref()) {
+                Some(erly_etf::Term::Tuple(elements)) if elements.len() == 2 => Some(elements),
+                _ => None,
+            },
             _ => None,
         })
         .expect("must lower a 2-tuple literal holding the two bignums");
 
     assert_eq!(
         tuple_lit[0],
-        Term::bigint(expected_a),
+        etf_bigint(expected_a),
         "first element must be 2^100"
     );
     assert_eq!(
         tuple_lit[1],
-        Term::bigint(expected_b),
+        etf_bigint(expected_b),
         "second element must be -(2^200)"
     );
 }
@@ -4966,12 +5014,10 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
 // Real fixture: INLINE wide-integer operand lowers to Repr::BigInt (v0.5 A5).
 //
 // `bignum_inline:pos/0` returns `1 bsl 100`, which OTP constant-folds into an
-// inline `{integer, 2^100}` operand of a `move`. Pre-ERLY-2 erly-beam-disasm
-// rejected inline integers wider than i64 as IntegerTooWide; now it yields
-// `Operand::BigInteger`, which `lower_operand_val`/`lower_to_term` must promote
-// to a full-precision `Repr::BigInt`. `at_max/0` returns i64::MAX, which stays
-// an in-range `Operand::Integer(i64)` and a small `Repr::Int` -- guarding the
-// eager-demote boundary. `neg/0` covers the negative-sign conversion.
+// inline `{integer, 2^100}` operand of a `move`. The disassembler yields
+// `Operand::BigInteger`, which portable lowering must append as a
+// full-precision ETF BigInt. `at_max/0` covers the resident-small boundary and
+// `neg/0` covers negative sign preservation.
 //
 // OTP source: the `i` tag is arbitrary precision (beam_asm:encode/2 ->
 // to_bytes/negative_to_bytes; beam_disasm:decode_int -> build_arg).
@@ -4981,28 +5027,33 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
 fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
     use num_bigint::BigInt as NumBigInt;
 
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_inline");
     let module = parse_beam(bytes).expect("bignum_inline.beam must parse cleanly");
-    let dm = lower(&module, &lowerer, &make_bif_table())
+    let dm = lower(&module, &make_bif_table())
         .expect("bignum_inline.beam must lower (Operand::BigInteger path)");
 
     // Every distinct integer literal moved into a register across all clauses.
-    let moved_ints: Vec<&OffHeapTerm> = dm
+    let moved_ints: Vec<&erly_etf::Term> = dm
         .instructions
         .iter()
         .filter_map(|i| match i {
             Instruction::Move {
                 src: Operand::Literal(t),
                 ..
-            } if t.is_integer() => Some(t),
+            } => portable_etf(&dm, t.as_ref()).filter(|term| {
+                matches!(
+                    term,
+                    erly_etf::Term::SmallInteger(_)
+                        | erly_etf::Term::Integer(_)
+                        | erly_etf::Term::BigInt(_)
+                )
+            }),
             _ => None,
         })
         .collect();
 
-    let pos = Term::bigint(NumBigInt::from(1u8) << 100u32); // 2^100
-    let neg = Term::bigint(-(NumBigInt::from(1u8) << 100u32)); // -(2^100)
+    let pos = etf_bigint(NumBigInt::from(1u8) << 100u32); // 2^100
+    let neg = etf_bigint(-(NumBigInt::from(1u8) << 100u32)); // -(2^100)
 
     // pos/0 and neg/0 spilled to Operand::BigInteger -> full-precision BigInt.
     assert!(
@@ -5015,7 +5066,7 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
     );
     // The 2^100 literal must NOT have demoted to a small int.
     assert!(
-        pos.is_bigint(),
+        matches!(pos, erly_etf::Term::BigInt(_)),
         "sanity: 2^100 does not fit i64, must be a BigInt term"
     );
 
@@ -5024,14 +5075,14 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
     // lowers to a value-identical boxed `BigInt` -- exactly as OTP (i60 small)
     // bignums it. The lowered VALUE is i64::MAX either way; the small/big tag is
     // not BEAM-observable.
-    let at_max = Term::from(i64::MAX);
+    let at_max = etf_bigint(NumBigInt::from(i64::MAX));
     assert!(
         moved_ints.iter().any(|t| **t == at_max),
         "i64::MAX must lower to the integer i64::MAX; got {moved_ints:?}"
     );
-    let over_max = Term::bigint(NumBigInt::from(i64::MAX) + NumBigInt::from(1u8));
+    let over_max = etf_bigint(NumBigInt::from(i64::MAX) + NumBigInt::from(1u8));
     assert!(
-        over_max.is_bigint(),
+        matches!(over_max, erly_etf::Term::BigInt(_)),
         "sanity: i64::MAX + 1 does not fit i64, must be a BigInt term"
     );
     assert!(
@@ -5044,12 +5095,10 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
 
 #[test]
 fn huge_tail_fixture_lowers_past_u64_size() {
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bytes = dreamvm_test_fixtures::fixture_bytes("bs_match_huge_tail");
     let module = parse_beam(bytes).expect("bs_match_huge_tail.beam must parse cleanly");
 
-    let lowered = lower(&module, &lowerer, &make_bif_table())
+    let lowered = lower(&module, &make_bif_table())
         .expect("a bs_match size past u64 must lower without rejecting the module");
 
     let commands = lowered
@@ -5116,8 +5165,7 @@ fn lower_constructed_bs_match_commands(
             instr(opcode("return", 19, 0), Vec::new()),
         ],
     );
-    let table = make_table();
-    let lowered = lower(&module, &make_lowerer(&table), &make_bif_table())?;
+    let lowered = lower(&module, &make_bif_table())?;
     Ok(lowered
         .instructions
         .into_iter()
@@ -5421,13 +5469,11 @@ fn float_module(body: Vec<DisasmInstruction>) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn fconv_lowers_with_freg_dst() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = float_module(vec![instr(
         opcode("fconv", 97, 2),
         vec![DisasmOperand::XReg(0), DisasmOperand::FloatReg(0)],
     )]);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -5442,20 +5488,22 @@ fn fconv_lowers_with_freg_dst() {
 #[test]
 fn fmove_into_freg_lowers_to_fmove_to_freg() {
     // fmove {float, 2.0} {fr,1}  -- the fload direction.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = float_module(vec![instr(
         opcode("fmove", 96, 2),
         vec![DisasmOperand::Float(2.0), DisasmOperand::FloatReg(1)],
     )]);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
         .find(|i| matches!(i, Instruction::FmoveToFReg { .. }))
         .expect("fmove-to-FR lowered");
     if let Instruction::FmoveToFReg { src, dst } = found {
-        assert_eq!(*src, Operand::Literal(off(Term::from(2.0f64))));
+        let expected = erly_etf::Term::Float(erly_etf::EtfFloat::try_from(2.0).unwrap());
+        let Operand::Literal(value) = src else {
+            panic!("fmove immediate source must remain a module value");
+        };
+        assert_eq!(portable_etf(&dm, value.as_ref()), Some(&expected));
         assert_eq!(*dst, FReg(1));
     }
 }
@@ -5463,13 +5511,11 @@ fn fmove_into_freg_lowers_to_fmove_to_freg() {
 #[test]
 fn fmove_from_freg_lowers_to_fmove_from_freg() {
     // fmove {fr,0} {x,0}  -- the fstore direction.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = float_module(vec![instr(
         opcode("fmove", 96, 2),
         vec![DisasmOperand::FloatReg(0), DisasmOperand::XReg(0)],
     )]);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -5483,8 +5529,6 @@ fn fmove_from_freg_lowers_to_fmove_from_freg() {
 
 #[test]
 fn float_arith_ops_lower_with_freg_operands() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = float_module(vec![
         instr(
             opcode("fadd", 98, 4),
@@ -5513,7 +5557,7 @@ fn float_arith_ops_lower_with_freg_operands() {
             ],
         ),
     ]);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     let fadd = dm
         .instructions
@@ -5564,13 +5608,11 @@ fn float_arith_ops_lower_with_freg_operands() {
 fn fmove_with_two_fregs_is_rejected() {
     // A miscompiled fmove with float registers on both sides has no valid
     // direction; lowering must reject it rather than silently pick one.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = float_module(vec![instr(
         opcode("fmove", 96, 2),
         vec![DisasmOperand::FloatReg(0), DisasmOperand::FloatReg(1)],
     )]);
-    let err = lower(&module, &lowerer, &make_bif_table()).expect_err("two-FR fmove must fail");
+    let err = lower(&module, &make_bif_table()).expect_err("two-FR fmove must fail");
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
 
@@ -5583,8 +5625,6 @@ fn fmove_with_two_fregs_is_rejected() {
 #[test]
 fn bs_init_writable_lowers_to_zero_operand_variant() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -5607,7 +5647,7 @@ fn bs_init_writable_lowers_to_zero_operand_variant() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -5661,8 +5701,6 @@ fn bs_get_binary2_module(size_arg: DisasmOperand) -> dreamvm_loader::ModuleRepr 
 #[test]
 fn bs_skip_bits2_lowers_with_fail_ms_size_unit() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -5694,7 +5732,7 @@ fn bs_skip_bits2_lowers_with_fail_ms_size_unit() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm.instructions.iter().find_map(|i| match i {
         Instruction::BsSkipBits2 { unit, .. } => Some(*unit),
         _ => None,
@@ -5708,10 +5746,8 @@ fn bs_skip_bits2_lowers_with_fail_ms_size_unit() {
 
 #[test]
 fn bs_get_binary2_fixed_size_lowers_with_size_all_false() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_binary2_module(DisasmOperand::U(4));
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm
         .instructions
         .iter()
@@ -5733,8 +5769,6 @@ fn bs_get_binary2_fixed_size_lowers_with_size_all_false() {
 #[test]
 fn bs_get_float2_lowers_with_fail_ms_size_unit_flags_dst() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -5768,7 +5802,7 @@ fn bs_get_float2_lowers_with_fail_ms_size_unit_flags_dst() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm
         .instructions
         .iter()
@@ -5787,10 +5821,8 @@ fn bs_get_float2_lowers_with_fail_ms_size_unit_flags_dst() {
 #[test]
 fn bs_get_binary2_size_all_atom_lowers_with_size_all_true() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_binary2_module(DisasmOperand::Atom(Some(Atom::from_str("all").unwrap())));
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let size_all = dm
         .instructions
         .iter()
@@ -5812,8 +5844,6 @@ fn bs_get_binary2_size_all_atom_lowers_with_size_all_true() {
 #[test]
 fn bs_get_utf8_lowers_to_fail_ms_dst_triple() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -5845,7 +5875,7 @@ fn bs_get_utf8_lowers_to_fail_ms_dst_triple() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm
         .instructions
         .iter()
@@ -5869,8 +5899,6 @@ fn bs_get_utf8_rejects_wrong_arity() {
     // The genop arity is 5; anything else is a miscompile and must fail at
     // lowering time rather than silently dropping operands.
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -5900,8 +5928,7 @@ fn bs_get_utf8_rejects_wrong_arity() {
         ],
     );
 
-    let err = lower(&module, &lowerer, &make_bif_table())
-        .expect_err("arity-3 bs_get_utf8 must be rejected");
+    let err = lower(&module, &make_bif_table()).expect_err("arity-3 bs_get_utf8 must be rejected");
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
 
@@ -5946,10 +5973,8 @@ fn bs_get_utf16_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn bs_get_utf16_default_flags_is_big_endian() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_utf16_module(0);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm
         .instructions
         .iter()
@@ -5965,10 +5990,8 @@ fn bs_get_utf16_default_flags_is_big_endian() {
 #[test]
 fn bs_get_utf16_little_flag_is_carried() {
     // BSF_LITTLE = 0x02 per erl_bits.h:461.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_utf16_module(0x02);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let little = dm
         .instructions
         .iter()
@@ -6020,10 +6043,8 @@ fn bs_get_utf32_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn bs_get_utf32_default_flags_is_big_endian() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_utf32_module(0);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let got = dm
         .instructions
         .iter()
@@ -6038,10 +6059,8 @@ fn bs_get_utf32_default_flags_is_big_endian() {
 
 #[test]
 fn bs_get_utf32_little_flag_is_carried() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_get_utf32_module(0x02);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let little = dm
         .instructions
         .iter()
@@ -6093,10 +6112,8 @@ fn bs_skip_utf16_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn bs_skip_utf16_default_flags_is_big_endian() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_skip_utf16_module(0);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let flags = dm
         .instructions
         .iter()
@@ -6111,10 +6128,8 @@ fn bs_skip_utf16_default_flags_is_big_endian() {
 #[test]
 fn bs_skip_utf16_little_flag_is_carried() {
     // BSF_LITTLE = 0x02 per erl_bits.h:461.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_skip_utf16_module(0x02);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let little = dm
         .instructions
         .iter()
@@ -6165,10 +6180,8 @@ fn bs_skip_utf32_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
 
 #[test]
 fn bs_skip_utf32_default_flags_is_big_endian() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_skip_utf32_module(0);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let flags = dm
         .instructions
         .iter()
@@ -6182,10 +6195,8 @@ fn bs_skip_utf32_default_flags_is_big_endian() {
 
 #[test]
 fn bs_skip_utf32_little_flag_is_carried() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = bs_skip_utf32_module(0x02);
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let little = dm
         .instructions
         .iter()
@@ -6202,8 +6213,6 @@ fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --
     // the genop arity is zero. Catch the regression at lowering time.
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6229,8 +6238,7 @@ fn bs_init_writable_rejects_extra_operand() {
         ],
     );
 
-    let err =
-        lower(&module, &lowerer, &make_bif_table()).expect_err("extra operand must be rejected");
+    let err = lower(&module, &make_bif_table()).expect_err("extra operand must be rejected");
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
 
@@ -6259,27 +6267,26 @@ fn bs_init_writable_rejects_extra_operand() {
 /// its operand.
 #[test]
 fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label};
 
-    let table = AtomTable::default();
-    let mod_atom = table.intern("m").unwrap();
-    let a_atom = table.intern("a").unwrap();
-    let b_atom = table.intern("b").unwrap();
+    let (atom_image, loci) = test_atom_image(&["m", "a", "b"]);
+    let mod_atom = loci[0];
+    let a_atom = loci[1];
+    let b_atom = loci[2];
 
     let instructions = vec![
         Instruction::Line { index: 0 }, // ip 0
         Instruction::FuncInfo {
-            module: mod_atom.clone(),
-            function: a_atom.clone(),
+            module: mod_atom,
+            function: a_atom,
             arity: 0,
         }, // ip 1
         Instruction::Label { n: 1 },    // ip 2
         Instruction::Return,            // ip 3
         Instruction::Line { index: 1 }, // ip 4
         Instruction::FuncInfo {
-            module: mod_atom.clone(),
-            function: b_atom.clone(),
+            module: mod_atom,
+            function: b_atom,
             arity: 0,
         }, // ip 5  <-- B's FuncInfo
         Instruction::Label { n: 2 },    // ip 6
@@ -6291,18 +6298,19 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
 
     let functions = vec![
         FunctionIr {
-            name: a_atom.clone(),
+            name: a_atom,
             arity: 0,
             entry: Label(1),
         },
         FunctionIr {
-            name: b_atom.clone(),
+            name: b_atom,
             arity: 0,
             entry: Label(2),
         },
     ];
 
-    let module = DreamModule::with_defaults(mod_atom, functions, instructions, label_offsets);
+    let module =
+        DreamModule::with_defaults(atom_image, mod_atom, functions, instructions, label_offsets);
 
     // Inside A's body: largest-entry-label heuristic agrees -- IP 3 is A.
     let inside_a = module.function_at_ip(3).expect("ip 3 resolves");
@@ -6333,8 +6341,6 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
 #[test]
 fn is_native_record_lowers_typed_operands() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6367,7 +6373,7 @@ fn is_native_record_lowers_typed_operands() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6382,8 +6388,6 @@ fn is_native_record_lowers_typed_operands() {
 #[test]
 fn get_record_elements_lowers_typed_operands() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6415,7 +6419,7 @@ fn get_record_elements_lowers_typed_operands() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6430,8 +6434,6 @@ fn get_record_elements_lowers_typed_operands() {
 #[test]
 fn is_record_accessible_lowers_typed_operands() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6463,7 +6465,7 @@ fn is_record_accessible_lowers_typed_operands() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6478,8 +6480,6 @@ fn is_record_accessible_lowers_typed_operands() {
 #[test]
 fn get_record_field_lowers_typed_operands() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6513,7 +6513,7 @@ fn get_record_field_lowers_typed_operands() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6538,8 +6538,6 @@ fn get_record_field_lowers_typed_operands() {
 #[test]
 fn put_record_nil_src_lowers_to_put_record_variant() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6579,7 +6577,7 @@ fn put_record_nil_src_lowers_to_put_record_variant() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6609,8 +6607,6 @@ fn put_record_nil_src_lowers_to_put_record_variant() {
 #[test]
 fn put_record_register_src_lowers_to_put_record_variant() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6650,7 +6646,7 @@ fn put_record_register_src_lowers_to_put_record_variant() {
         ],
     );
 
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     let found = dm
         .instructions
         .iter()
@@ -6666,8 +6662,6 @@ fn put_record_register_src_lowers_to_put_record_variant() {
 #[test]
 fn put_record_odd_updates_list_is_rejected() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6706,7 +6700,7 @@ fn put_record_odd_updates_list_is_rejected() {
     );
 
     assert!(
-        lower(&module, &lowerer, &make_bif_table()).is_err(),
+        lower(&module, &make_bif_table()).is_err(),
         "odd-length updates list must produce a lowering error"
     );
 }
@@ -6714,8 +6708,6 @@ fn put_record_odd_updates_list_is_rejected() {
 #[test]
 fn put_record_non_integer_live_operand_is_rejected() {
     use std::str::FromStr;
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
 
     let module = one_function_module(
         "m",
@@ -6748,7 +6740,7 @@ fn put_record_non_integer_live_operand_is_rejected() {
         ],
     );
 
-    let err = lower(&module, &lowerer, &make_bif_table())
+    let err = lower(&module, &make_bif_table())
         .expect_err("put_record live operand must be an unsigned integer");
     assert!(
         matches!(
@@ -6777,13 +6769,11 @@ fn put_record_non_integer_live_operand_is_rejected() {
 fn put_record_test_beam_lowers_without_error() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("put_record_test");
 
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bif_table = BifTable::new();
 
     let module = parse_beam(bytes)
         .unwrap_or_else(|e| panic!("put_record_test.beam must parse cleanly: {e}"));
-    lower(&module, &lowerer, &bif_table).unwrap_or_else(|e| {
+    lower(&module, &bif_table).unwrap_or_else(|e| {
         panic!("put_record_test.beam must lower without error (opcode 189 put_record): {e:?}")
     });
 }
@@ -6815,129 +6805,13 @@ fn user_drv_beam_lowers_without_error() {
     let bytes = std::fs::read(&beam_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", beam_path.display()));
 
-    let table = AtomTable::default();
-    let lowerer = TableLowerer(&table);
     let bif_table = BifTable::new();
 
     let module =
         parse_beam(&bytes).unwrap_or_else(|e| panic!("user_drv.beam must parse cleanly: {e}"));
-    lower(&module, &lowerer, &bif_table).unwrap_or_else(|e| {
+    lower(&module, &bif_table).unwrap_or_else(|e| {
         panic!("user_drv.beam must lower without error (opcode 139 bs_skip_utf8): {e:?}")
     });
-}
-
-// ---------------------------------------------------------------------------
-// Fallible loader-path atom lowering (resilience.md format boundary)
-//
-// `AtomLowerer::try_lower_atom` is the entry the lowering pass uses for atoms
-// sourced from loaded bytecode. When the underlying atom table cannot intern
-// (cap-exceeded / over-long name), the lowering pass must surface a typed
-// `IrError::AtomLowering` rather than panic. These tests drive a cap-bounded
-// `AtomTable` through a wrapper whose `try_lower_atom`
-// mirrors the production loader-path wrappers in `dreamvm` and `dreamvm-sched`.
-// ---------------------------------------------------------------------------
-
-/// Loader-path lowerer over a real (possibly cap-bounded) `AtomTable`.
-///
-/// `lower_atom` keeps the by-construction panic; `try_lower_atom` surfaces the
-/// table's interning error as `IrError::AtomLowering` -- the exact shape the
-/// production wrappers use on the user-bytecode path.
-struct CapBoundedLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for CapBoundedLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded (by-construction path)")
-    }
-
-    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|e| IrError::AtomLowering {
-                atom: atom.as_str().to_string(),
-                reason: e.to_string(),
-            })
-    }
-}
-
-#[test]
-fn well_formed_module_lowers_identically_via_try_lower_atom() {
-    // Test (a): a well-formed module lowers exactly as before. The lowering
-    // pass now calls `try_lower_atom` everywhere; an ample-capacity table must
-    // produce a byte-identical `DreamModule` to the infallible path.
-    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let module = parse_beam(bytes).unwrap();
-
-    let table_default = AtomTable::default();
-    let dm_default = lower(&module, &TableLowerer(&table_default), &make_bif_table())
-        .expect("default lowerer must lower factorial cleanly");
-
-    let table_ample = AtomTable::default();
-    let dm_fallible = lower(&module, &CapBoundedLowerer(&table_ample), &make_bif_table())
-        .expect("fallible lowerer must lower factorial cleanly when the table has headroom");
-
-    assert_eq!(
-        dm_default.metadata.synthetic_generation, dm_fallible.metadata.synthetic_generation,
-        "raw modules use their complete-input digest, not a fresh synthetic generation",
-    );
-
-    // Same atom-interning order on both paths => identical lowered output.
-    assert_eq!(
-        format!("{dm_default:?}"),
-        format!("{dm_fallible:?}"),
-        "fallible try_lower_atom path must produce an identical DreamModule"
-    );
-}
-
-#[test]
-fn cap_exceeded_atom_yields_typed_error_not_panic() {
-    // Test (b): a malformed atom reference on the loader path (here: the atom
-    // table is at its cap when lowering needs to intern a new name) yields a
-    // typed `IrError::AtomLowering` -- NOT a panic, NOT a silent success.
-    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let module = parse_beam(bytes).unwrap();
-
-    // A cap of 1 admits a single atom, then refuses every subsequent novel
-    // name. factorial has many distinct atoms (module name, function names,
-    // exports, ...), so lowering must hit the cap.
-    let tiny = AtomTable::new(1);
-    let lowerer = CapBoundedLowerer(&tiny);
-
-    let result = lower(&module, &lowerer, &make_bif_table());
-
-    match result {
-        Err(IrError::AtomLowering { atom, reason }) => {
-            assert!(!atom.is_empty(), "error must name the un-internable atom");
-            assert!(
-                reason.contains("cap"),
-                "reason must describe the cap failure, got: {reason}"
-            );
-        }
-        Err(other) => panic!("expected IrError::AtomLowering, got {other:?}"),
-        Ok(_) => panic!("lowering a module past the atom cap must not succeed"),
-    }
-}
-
-#[test]
-fn cap_exceeded_lowering_does_not_unwind() {
-    // Belt-and-braces proof that the cap-exceeded loader path returns rather
-    // than panics: catch_unwind must observe Ok (no unwind), and the inner
-    // closure must itself observe an Err.
-    let outcome = std::panic::catch_unwind(|| {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).unwrap();
-        let tiny = AtomTable::new(1);
-        lower(&module, &CapBoundedLowerer(&tiny), &make_bif_table()).is_err()
-    });
-
-    match outcome {
-        Ok(saw_err) => assert!(
-            saw_err,
-            "cap-exceeded lowering must return Err, not Ok and not panic"
-        ),
-        Err(_) => panic!("cap-exceeded lowering panicked; it must degrade to a typed error"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7068,9 +6942,7 @@ fn safe_move_elimination_opportunities_are_zero_on_the_real_corpus() {
         let Ok(module) = parse_beam(&bytes) else {
             continue; // a non-module .beam (corpus seed); skip
         };
-        let table = AtomTable::default();
-        let lowerer = TableLowerer(&table);
-        let Ok(dm) = lower(&module, &lowerer, &make_bif_table()) else {
+        let Ok(dm) = lower(&module, &make_bif_table()) else {
             continue;
         };
         total_moves += dm
@@ -7110,8 +6982,6 @@ fn detector_fires_on_a_constructed_self_move() {
     // can construct -- and confirm the detector counts exactly one
     // opportunity. If this ever stops firing, the corpus test above is
     // silently passing for the wrong reason.
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = one_function_module(
         "m",
         "f",
@@ -7135,7 +7005,7 @@ fn detector_fires_on_a_constructed_self_move() {
             instr(opcode("return", 19, 0), vec![]),
         ],
     );
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &make_bif_table()).unwrap();
     assert_eq!(
         safe_move_elim_opportunities(&dm.instructions),
         1,
@@ -7241,8 +7111,6 @@ fn frame_file(dm: &DreamModule) -> String {
 /// absolute-path `-include`, reported the bare basename and diverged).
 #[test]
 fn named_line_file_is_kept_verbatim_with_directory() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     let module = one_line_module(
         "m",
         "f",
@@ -7250,7 +7118,7 @@ fn named_line_file_is_kept_verbatim_with_directory() {
         3,
         vec!["/tmp/inc/foo.hrl".to_string()],
     );
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     assert_eq!(
         frame_file(&dm),
         "/tmp/inc/foo.hrl",
@@ -7266,8 +7134,6 @@ fn named_line_file_is_kept_verbatim_with_directory() {
 /// reports `{file, "lists.erl"}`.
 #[test]
 fn source_line_file_collapses_to_module_dot_erl() {
-    let table = make_table();
-    let lowerer = make_lowerer(&table);
     // The resolved file is a full build path (a `LineFile::Source` entry, so it
     // is NOT among the named files), exactly as the `CInf` source would supply.
     let module = one_line_module(
@@ -7277,7 +7143,7 @@ fn source_line_file_collapses_to_module_dot_erl() {
         322,
         vec![],
     );
-    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
     assert_eq!(
         frame_file(&dm),
         "lists.erl",
@@ -7296,11 +7162,16 @@ fn breakpoint_map(module: &DreamModule) -> std::collections::BTreeMap<(String, u
     let mut out: std::collections::BTreeMap<(String, u32), Vec<u32>> = module
         .functions
         .iter()
-        .map(|f| ((f.name.atom().as_str().to_owned(), f.arity), Vec::new()))
+        .map(|f| {
+            (
+                (module.atom(f.name).unwrap().as_str().to_owned(), f.arity),
+                Vec::new(),
+            )
+        })
         .collect();
     for (function, line) in module.breakpoint_lines.entries() {
         let f = &module.functions[function as usize];
-        out.entry((f.name.atom().as_str().to_owned(), f.arity))
+        out.entry((module.atom(f.name).unwrap().as_str().to_owned(), f.arity))
             .or_default()
             .push(line);
     }

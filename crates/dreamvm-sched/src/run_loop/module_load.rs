@@ -1,26 +1,36 @@
 //! Scheduler-owned module loading and `on_load` execution.
 //!
-//! Interpreter module misses use a VM-wide transaction and an ordinary hook
-//! process. `ensure_module_loaded` remains as a synchronous compatibility path
-//! for loader authorities that have not moved to the transaction.
+//! Interpreter module misses, host applies, and pending spawns use one VM-wide
+//! transaction and the same ordinary hook coordinator.
 
 use std::sync::Arc;
+use std::task::Context;
 
-use dreamvm_code_server::{CodePath, LoadedFilename, StagedModuleToken};
-use dreamvm_interp::InterpError;
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_code_server::{CodePath, LoadedFilename};
+#[cfg(test)]
+use dreamvm_process::SpawnOpts;
+#[cfg(test)]
+use dreamvm_term::Term;
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView};
 
-use super::helpers::SchedAtomLowerer;
+use crate::Scheduler;
 use crate::autoload::{
-    AutoloadCompletion, AutoloadPrepared, BeginFlight, FlightId, PreparedModule,
+    AutoloadCompletion, AutoloadPrepared, BeginFlight, FlightId, ModuleLoadIntentId, PreparedModule,
 };
-use crate::{EntryPoint, OnLoadOutcome, RunResult, Scheduler};
+use crate::code_service::AutoloadActivationAttempt;
+use crate::io::{PendingHostApply, PendingModuleLoadOperation};
+use futures_util::task::{ArcWake, waker_ref};
 
 pub(super) enum AutoloadRequest {
     Ready,
     Parked,
     Failed(AutoloadFailure),
+}
+
+pub(super) enum SpawnIntentAutoload {
+    Ready,
+    Parked,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -35,7 +45,13 @@ impl From<AutoloadFailure> for AutoloadCompletion {
     }
 }
 
-const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer", "prim_tty"];
+struct AutoloadRetryWake(Arc<tokio::sync::Notify>);
+
+impl ArcWake for AutoloadRetryWake {
+    fn wake_by_ref(wake: &Arc<Self>) {
+        wake.0.notify_one();
+    }
+}
 
 fn prepare_autoload_module(
     module: &AtomIndex,
@@ -54,18 +70,14 @@ fn prepare_autoload_module(
         return Err(AutoloadCompletion::NoFile);
     };
     let source = Some(LoadedFilename::Path(resolved.filename.clone()));
-    let prepared = dreamvm_code_server::prepare_resolved_module(
-        erl_atom,
-        &resolved,
-        &SchedAtomLowerer(&atom_table),
-        bif_table.as_ref(),
-    )
-    .map_err(|error| {
-        AutoloadCompletion::Failed(format!(
-            "module preparation error for {}: {error}",
-            erl_atom.as_str()
-        ))
-    })?;
+    let prepared =
+        dreamvm_code_server::prepare_resolved_module(erl_atom, &resolved, bif_table.as_ref())
+            .map_err(|error| {
+                AutoloadCompletion::Failed(format!(
+                    "module preparation error for {}: {error}",
+                    erl_atom.as_str()
+                ))
+            })?;
     Ok(PreparedModule {
         candidate: Arc::new(prepared.module),
         info: prepared.info,
@@ -87,11 +99,13 @@ fn contain_preparation_panic(
 
 impl Scheduler {
     pub(crate) fn has_active_autoload(&self) -> bool {
-        self.env
-            .autoload
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .has_active_flights()
+        !self.io.module_load_intents.is_empty()
+            || self
+                .env
+                .autoload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_active_flights()
     }
 
     /// Join or lead the VM-wide load transaction for one module.
@@ -109,33 +123,8 @@ impl Scheduler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(module);
-        let erl_atom = module.atom().clone();
-        let (current_loaded, interception_ready) = {
-            let code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                code_server.lookup_current(&erl_atom).is_some(),
-                code_server.module_nif_interception_ready(&erl_atom),
-            )
-        };
-        // Ordinary dispatch presence remains authoritative. A module-keyed
-        // NIF wrapper is ready only after its exact current `load_nif` binding
-        // commits; boot assembly may have made its bytecode visible earlier.
-        if in_dispatch && interception_ready != Some(false) {
+        if in_dispatch {
             return AutoloadRequest::Ready;
-        }
-
-        // A transitional immediate loader may already have installed current
-        // code without publishing scheduler dispatch. Publish that current
-        // generation, never a pending candidate.
-        if current_loaded && interception_ready != Some(false) {
-            return match self.publish_current_code_server_module(&erl_atom) {
-                Ok(()) => AutoloadRequest::Ready,
-                Err(error) => AutoloadRequest::Failed(AutoloadFailure::Failed(error)),
-            };
         }
 
         let flight = match self
@@ -147,12 +136,6 @@ impl Scheduler {
         {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
-            BeginFlight::Deadlock => {
-                return AutoloadRequest::Failed(AutoloadFailure::Failed(format!(
-                    "on_load for {} tried to load its own pending module (deadlock)",
-                    module.atom().as_str()
-                )));
-            }
         };
 
         match self.submit_autoload_preparation(module.clone(), flight) {
@@ -161,6 +144,244 @@ impl Scheduler {
                 self.finish_autoload_flight_except(module, flight, failure.clone().into(), caller);
                 AutoloadRequest::Failed(failure)
             }
+        }
+    }
+
+    fn next_module_load_intent_id(&mut self) -> ModuleLoadIntentId {
+        let sequence = self.io.next_module_load_intent;
+        self.io.next_module_load_intent = sequence
+            .checked_add(1)
+            .expect("scheduler module-load intent identity space exhausted");
+        ModuleLoadIntentId::new(self.id, sequence)
+    }
+
+    /// Park a non-process operation on the shared module flight while keeping
+    /// its complete continuation in this scheduler's private slab.
+    fn request_module_autoload_intent(
+        &mut self,
+        module: &AtomIndex,
+        intent: ModuleLoadIntentId,
+    ) -> AutoloadRequest {
+        let in_dispatch = self
+            .env
+            .modules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(module);
+        if in_dispatch {
+            return AutoloadRequest::Ready;
+        }
+
+        let flight = match self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_intent(module, intent, &self.runtime_helper_pid)
+        {
+            BeginFlight::Leader(flight) => flight,
+            BeginFlight::Waiting => return AutoloadRequest::Parked,
+        };
+
+        match self.submit_autoload_preparation(module.clone(), flight) {
+            Ok(()) => AutoloadRequest::Parked,
+            Err(failure) => {
+                self.finish_autoload_flight(module, flight, failure.into());
+                AutoloadRequest::Parked
+            }
+        }
+    }
+
+    /// Retain one host apply until its defining module reaches a load terminal.
+    /// A returned operation won a publication race and can continue now.
+    pub(super) fn park_host_apply_for_autoload(
+        &mut self,
+        module: &AtomIndex,
+        operation: PendingHostApply,
+    ) -> Option<PendingHostApply> {
+        let intent = self.next_module_load_intent_id();
+        assert!(
+            self.io
+                .module_load_intents
+                .insert(intent, PendingModuleLoadOperation::HostApply(operation))
+                .is_none(),
+            "module-load intent identity is unique"
+        );
+        if matches!(
+            self.request_module_autoload_intent(module, intent),
+            AutoloadRequest::Ready
+        ) {
+            let operation = self
+                .io
+                .module_load_intents
+                .remove(&intent)
+                .expect("ready host apply remains in its scheduler slab");
+            let PendingModuleLoadOperation::HostApply(operation) = operation else {
+                unreachable!("host apply intent retains its typed operation")
+            };
+            return Some(operation);
+        }
+        None
+    }
+
+    pub(super) fn cancel_pending_eval_autoload(&mut self, alias: &dreamvm_term::Ref) {
+        let intent = self.io.module_load_intents.iter().find_map(|(intent, operation)| {
+            let PendingModuleLoadOperation::HostApply(operation) = operation else {
+                return None;
+            };
+            let route = match operation {
+                PendingHostApply::Mfa { route, .. } | PendingHostApply::Fun { route, .. } => route,
+            };
+            matches!(route, crate::io::ApplyResultRoute::EvalAlias { alias: pending } if pending == alias)
+                .then_some(*intent)
+        });
+        let Some(intent) = intent else {
+            return;
+        };
+        self.io.module_load_intents.remove(&intent);
+        self.env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .discard_intent(intent);
+    }
+
+    /// Join a Store-owned pending spawn to the shared load flight. The SpawnIntent
+    /// itself never leaves ProcessKernel; this slab retains only its pid, module,
+    /// and typed terminal classification.
+    pub(super) fn poll_spawn_intent_autoload(
+        &mut self,
+        pid: &DreamPid,
+        module: &AtomIndex,
+    ) -> SpawnIntentAutoload {
+        let key = pid
+            .local_parts(self.kernel.state().identity_domain())
+            .expect("a pending spawn intent belongs to this VM");
+        if let Some(intent) = self.io.spawn_module_load_intents.get(&key).copied() {
+            let Some(operation) = self.io.module_load_intents.get(&intent) else {
+                panic!("spawn module-load index retains its operation");
+            };
+            let PendingModuleLoadOperation::SpawnIntent {
+                pid: retained_pid,
+                module: retained_module,
+                completion,
+            } = operation
+            else {
+                panic!("spawn module-load index names a spawn operation");
+            };
+            assert_eq!(retained_pid, pid);
+            assert_eq!(retained_module, module);
+            let Some(completion) = completion.clone() else {
+                return SpawnIntentAutoload::Parked;
+            };
+            self.io.spawn_module_load_intents.remove(&key);
+            self.io.module_load_intents.remove(&intent);
+            return match completion {
+                AutoloadCompletion::Loaded => SpawnIntentAutoload::Ready,
+                AutoloadCompletion::NoFile | AutoloadCompletion::Failed(_) => {
+                    SpawnIntentAutoload::Failed
+                }
+            };
+        }
+
+        let intent = self.next_module_load_intent_id();
+        assert!(
+            self.io
+                .module_load_intents
+                .insert(
+                    intent,
+                    PendingModuleLoadOperation::SpawnIntent {
+                        pid: pid.clone(),
+                        module: module.clone(),
+                        completion: None,
+                    },
+                )
+                .is_none(),
+            "module-load intent identity is unique"
+        );
+        assert!(
+            self.io
+                .spawn_module_load_intents
+                .insert(key, intent)
+                .is_none(),
+            "one pending spawn owns one module-load intent"
+        );
+        if matches!(
+            self.request_module_autoload_intent(module, intent),
+            AutoloadRequest::Ready
+        ) {
+            self.io.spawn_module_load_intents.remove(&key);
+            self.io.module_load_intents.remove(&intent);
+            SpawnIntentAutoload::Ready
+        } else {
+            SpawnIntentAutoload::Parked
+        }
+    }
+
+    fn drain_module_load_intent_completions(&mut self) {
+        let intents = self
+            .io
+            .module_load_intents
+            .keys()
+            .copied()
+            .filter(|intent| intent.owner() == self.id)
+            .collect::<Vec<_>>();
+        let mut host_applies = Vec::new();
+        let mut dead_spawns = Vec::new();
+        for intent in intents {
+            let completion = self
+                .env
+                .autoload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_intent_completion(intent);
+            let Some(completion) = completion else {
+                continue;
+            };
+            let is_host_apply = matches!(
+                self.io.module_load_intents.get(&intent),
+                Some(PendingModuleLoadOperation::HostApply(_))
+            );
+            if is_host_apply {
+                let operation = self
+                    .io
+                    .module_load_intents
+                    .remove(&intent)
+                    .expect("completed host apply remains indexed");
+                let PendingModuleLoadOperation::HostApply(operation) = operation else {
+                    unreachable!("matched host apply remains a host apply")
+                };
+                host_applies.push((operation, completion));
+            } else {
+                let operation = self
+                    .io
+                    .module_load_intents
+                    .get_mut(&intent)
+                    .expect("autoload completion retains its scheduler operation");
+                match operation {
+                    PendingModuleLoadOperation::HostApply(_) => unreachable!(),
+                    PendingModuleLoadOperation::SpawnIntent {
+                        pid,
+                        completion: stored,
+                        ..
+                    } => {
+                        assert!(stored.replace(completion).is_none());
+                        if self.kernel.resident_pid(pid).is_none() {
+                            let key = pid
+                                .local_parts(self.kernel.state().identity_domain())
+                                .expect("a retained spawn intent belongs to this VM");
+                            dead_spawns.push((intent, key));
+                        }
+                    }
+                }
+            }
+        }
+        for (intent, key) in dead_spawns {
+            self.io.spawn_module_load_intents.remove(&key);
+            self.io.module_load_intents.remove(&intent);
+        }
+        for (operation, completion) in host_applies {
+            self.resume_host_apply_after_autoload(operation, completion);
         }
     }
 
@@ -236,6 +457,53 @@ impl Scheduler {
                 }
             }
         }
+        self.advance_autoload_activation_retries();
+        self.advance_autoload_coordinator_admission();
+        self.drain_module_load_intent_completions();
+    }
+
+    fn advance_autoload_activation_retries(&mut self) {
+        let wake = Arc::new(AutoloadRetryWake(Arc::clone(&self.io.sched_inbox_notify)));
+        let waker = waker_ref(&wake);
+        let mut context = Context::from_waker(&waker);
+        let ready = self
+            .env
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_activation_retries(&mut context);
+        for (module, flight, prepared) in ready {
+            self.install_prepared_autoload(module, flight, prepared);
+        }
+    }
+
+    fn advance_autoload_coordinator_admission(&mut self) {
+        loop {
+            let next = self
+                .env
+                .autoload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .claim_coordinator_admission();
+            let Some((module, flight)) = next else {
+                return;
+            };
+            let destination = crate::task::OnLoadCoordinatorDestination::Autoload {
+                module: module.atom().clone(),
+                intent: flight,
+            };
+            if self
+                .try_spawn_on_load_coordinator(module.atom().clone(), destination)
+                .is_err()
+            {
+                self.env
+                    .autoload
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restore_coordinator_admission(&module, flight);
+                return;
+            }
+        }
     }
 
     fn install_prepared_autoload(
@@ -249,167 +517,59 @@ impl Scheduler {
             info,
             source,
         } = prepared;
-        let on_load = info.on_load.as_ref().map(|mfa| mfa.function.clone());
-        // Reject a candidate that strict native-import policy already makes
-        // unpublishable before its hook can perform side effects. This check
-        // does not update diagnostics; commit revalidates and records because
-        // policy or registrations may change while the hook is running.
-        let import_precheck = self.check_autoload_candidate(&candidate);
-        let mut code_server = self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(current) = code_server.lookup_current(module.atom()) {
-            let completion =
-                if code_server.module_nif_interception_ready(module.atom()) == Some(false) {
-                    AutoloadCompletion::Failed(format!(
-                        "module {} has current wrapper code without a committed native binding",
-                        module.atom().as_str()
-                    ))
-                } else {
-                    match self.validate_autoload_candidate(&current) {
-                        Ok(()) => {
-                            let mut modules = self
-                                .env
-                                .modules
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            modules.register(current);
-                            self.env
-                                .module_generation
-                                .fetch_add(1, std::sync::atomic::Ordering::Release);
-                            self.env.code_load_epoch.bump();
-                            AutoloadCompletion::Loaded
-                        }
-                        Err(error) => AutoloadCompletion::Failed(error),
-                    }
-                };
-            // Keep the code-server guard through dispatch publication so no
-            // observer can see the generation without its callable module.
-            drop(code_server);
-            self.finish_autoload_flight(&module, flight, completion);
-            return;
-        }
-        if let Err(error) = import_precheck {
-            drop(code_server);
-            self.finish_autoload_flight(&module, flight, AutoloadCompletion::Failed(error));
-            return;
-        }
-        // A pending transitional candidate without a current generation is an
-        // authority conflict. `stage_module` rejects it and we fail loud rather
-        // than guessing which hook transaction owns publication.
-        let staged = code_server.stage_module(Arc::clone(&candidate), info, source);
-        if staged.is_ok() && on_load.is_some() {
-            // The initial staging flip publishes complete imports/exports in
-            // the same producer critical section, before the callback starts.
-            self.env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .commit_etf_entries_for(&candidate);
-        }
-        drop(code_server);
-        let token = match staged {
-            Ok(token) => token,
-            Err(error) => {
-                self.finish_autoload_flight(
-                    &module,
-                    flight,
-                    AutoloadCompletion::Failed(error.to_string()),
+        let staged = match self.activate_autoload_candidate(
+            Arc::clone(&candidate),
+            info.clone(),
+            source.clone(),
+        ) {
+            AutoloadActivationAttempt::Staged(staged) => staged,
+            AutoloadActivationAttempt::Retry(retry) => {
+                let installed = self
+                    .env
+                    .autoload
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .install_activation_retry(
+                        &module,
+                        flight,
+                        retry,
+                        PreparedModule {
+                            candidate,
+                            info,
+                            source,
+                        },
+                    );
+                assert!(
+                    installed,
+                    "autoload activation retry retains its exact flight"
                 );
                 return;
             }
-        };
-
-        let Some(on_load_fn) = on_load else {
-            let completion = match self.commit_autoload_candidate(token, candidate) {
-                Ok(()) => AutoloadCompletion::Loaded,
-                Err(error) => AutoloadCompletion::Failed(error),
-            };
-            self.finish_autoload_flight(&module, flight, completion);
-            return;
-        };
-
-        if NATIVE_NIF_MODULES.contains(&module.atom().as_str()) {
-            let completion = match self.commit_autoload_candidate(token, candidate) {
-                Ok(()) => AutoloadCompletion::Loaded,
-                Err(error) => AutoloadCompletion::Failed(error),
-            };
-            self.finish_autoload_flight(&module, flight, completion);
-            return;
-        }
-
-        let function = match self.env.atom_table.intern(on_load_fn.as_str()) {
-            Ok(function) => function,
-            Err(_) => {
-                let error = "atom table capacity exceeded while preparing on_load".to_string();
-                let _ = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .abort_staged_module(token);
+            AutoloadActivationAttempt::Rejected(error) => {
                 self.finish_autoload_flight(&module, flight, AutoloadCompletion::Failed(error));
                 return;
             }
         };
-        let runner = self.spawn_module_arc(
-            Arc::clone(&candidate),
-            EntryPoint {
-                function,
-                args: Vec::new(),
-            },
-            SpawnOpts::default(),
-        );
-        if !self.has_task(&runner) {
-            let _ = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(token);
-            let error = format!(
-                "on_load function {}:{}/0 is not executable",
-                module.atom().as_str(),
-                on_load_fn.as_str()
-            );
-            self.finish_autoload_flight(&module, flight, AutoloadCompletion::Failed(error));
+        if !staged.has_on_load {
+            let completion = match self.commit_autoload_staged_candidate(staged) {
+                Ok(()) => AutoloadCompletion::Loaded,
+                Err(error) => AutoloadCompletion::Failed(error),
+            };
+            self.finish_autoload_flight(&module, flight, completion);
             return;
         }
-        runner
-            .local_parts(self.kernel.state().identity_domain())
-            .expect("on-load runner must belong to this VM");
+        drop(staged);
         let installed = self
             .env
             .autoload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .install_hook(&module, flight, runner.clone(), token, candidate);
-        if let Err((token, _candidate)) = installed {
-            let _ = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(token);
-            self.terminate_process_immediately(
-                &runner,
-                ExitReason::Abnormal(Term::atom_indexed(
-                    self.env
-                        .atom_table
-                        .intern("killed")
-                        .expect("atom table cap"),
-                )),
-            );
-            self.finish_autoload_flight(
-                &module,
-                flight,
-                AutoloadCompletion::Failed(
-                    "autoload flight changed before its on_load hook was installed".to_string(),
-                ),
-            );
-        }
+            .install_coordinator(&module, flight);
+        assert!(
+            installed,
+            "autoload on-load staging retains its exact flight"
+        );
+        self.advance_autoload_coordinator_admission();
     }
 
     fn validate_autoload_candidate(
@@ -479,103 +639,23 @@ impl Scheduler {
             .map_err(|error| error.to_string())
     }
 
-    /// Commit the code-server generation and scheduler dispatch while holding
-    /// the documented `code_server -> modules` publication seam.
-    pub(crate) fn commit_autoload_candidate(
-        &self,
-        token: StagedModuleToken,
-        candidate: Arc<dreamvm_ir::DreamModule>,
-    ) -> Result<(), String> {
-        if let Err(error) = self.validate_autoload_candidate(&candidate) {
-            let _ = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(token);
-            return Err(error);
-        }
-        let mut code_server = self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, generation_receipt) = code_server
-            .commit_staged_modules_for_publication(vec![token])
-            .map_err(|error| error.to_string())?;
-        // The staged publication commit performs NIF-interception bookkeeping
-        // and returns the sole postcommit receipt. Keep the code-server guard,
-        // but acquire the dispatch lock only after that work returns so
-        // interception never runs while both locks are held.
-        let mut modules = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        modules.commit_etf_entries_for(&candidate);
-        modules.register(candidate);
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.env.code_load_epoch.bump();
-        if let Err(error) = code_server.finish_generation_publication(generation_receipt) {
-            tracing::error!(
-                error = %error,
-                "complete module publication could not retain its native generation seal"
-            );
-        }
-        Ok(())
-    }
-
-    fn publish_current_code_server_module(
-        &self,
-        module: &erly_symbols::Atom,
-    ) -> Result<(), String> {
-        let code_server = self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if code_server.module_nif_interception_ready(module) == Some(false) {
-            return Err(format!(
-                "module {} has current wrapper code without a committed native binding",
-                module.as_str()
-            ));
-        }
-        let candidate = code_server
-            .lookup_current(module)
-            .ok_or_else(|| format!("module {} stopped being current", module.as_str()))?;
-        self.validate_autoload_candidate(&candidate)?;
-        let mut modules = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        modules.register(candidate);
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.env.code_load_epoch.bump();
-        // Keep the guard until dispatch publication is complete.
-        drop(modules);
-        drop(code_server);
-        Ok(())
-    }
-
     fn finish_autoload_flight(
         &mut self,
         module: &AtomIndex,
         flight: FlightId,
         completion: AutoloadCompletion,
     ) {
-        let waiters = self
+        let wakes = self
             .env
             .autoload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(module, flight, completion);
-        for waiter in waiters {
+        for waiter in wakes.processes {
             self.wake_autoload_waiter(waiter);
+        }
+        for owner in wakes.intent_owners {
+            self.wake_autoload_waiter(owner);
         }
     }
 
@@ -586,14 +666,17 @@ impl Scheduler {
         completion: AutoloadCompletion,
         excluded: &DreamPid,
     ) {
-        let waiters = self
+        let wakes = self
             .env
             .autoload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete_except(module, flight, completion, Some(excluded));
-        for waiter in waiters {
+        for waiter in wakes.processes {
             self.wake_autoload_waiter(waiter);
+        }
+        for owner in wakes.intent_owners {
+            self.wake_autoload_waiter(owner);
         }
     }
 
@@ -606,501 +689,41 @@ impl Scheduler {
         }
     }
 
-    /// Finalize an ordinary `on_load` process after its terminal scheduler slot.
-    pub(super) fn finish_autoload_hook(&mut self, result: &RunResult) {
-        let (runner, hook_ok, detail) = match result {
-            RunResult::Exited(pid, ExitReason::Normal, value) => {
-                let ok =
-                    matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok");
-                (pid, ok, format!("returned {value:?}"))
-            }
-            RunResult::Exited(pid, reason, _) => (pid, false, format!("exited: {reason:?}")),
-            RunResult::Exception(pid, error) => (pid, false, format!("raised: {error:?}")),
-            _ => return,
-        };
-        let finalization = self
-            .env
-            .autoload
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_hook_finalization(runner);
-        let Some(finalization) = finalization else {
-            return;
-        };
-        let completion = if hook_ok {
-            match self.commit_autoload_candidate(finalization.token, finalization.candidate) {
-                Ok(()) => AutoloadCompletion::Loaded,
-                Err(error) => AutoloadCompletion::Failed(error),
-            }
-        } else {
-            let abort = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_staged_module(finalization.token);
-            match abort {
-                Ok(()) => AutoloadCompletion::Failed(format!("on_load {detail}")),
-                Err(error) => AutoloadCompletion::Failed(format!(
-                    "on_load {detail}; candidate abort failed: {error}"
-                )),
-            }
-        };
-        self.finish_autoload_flight(&finalization.module, finalization.flight, completion);
-    }
-
-    /// Synchronous compatibility loader for authorities not yet migrated to the
-    /// transactional module-miss path.
-    ///
-    /// It resolves `module` on the code path, parses and lowers the `.beam`, and
-    /// registers it in the code server and scheduler dispatch. Interpreter
-    /// [`InterpError::ModuleNotLoaded`] results no longer use this function;
-    /// they join the VM-wide flight above. External-fun decoding, host apply,
-    /// spawn intents, and explicit code operations retain this entry point
-    /// until their typed retry contracts move with them.
-    ///
-    /// Returns:
-    /// - `Ok(true)` -- the module is now loaded (freshly loaded, or it was
-    ///   already in the dispatch table).
-    /// - `Ok(false)` -- `<module>.beam` could not be found on the code path
-    ///   (OTP `{error, nofile}`); the caller raises `undef`.
-    /// - `Err(reason)` -- the `.beam` was found but failed to read/parse/lower;
-    ///   the string is a diagnostic (the caller surfaces it as a load error).
-    ///
-    /// # Errors
-    ///
-    /// The `Err(String)` variant above is one of, all rendered as a diagnostic
-    /// string rather than a typed enum:
-    /// - The module's `on_load` function returned a non-`ok` value or its
-    ///   process crashed; the staged load is rolled back to the prior
-    ///   generation (or removed on a fresh load) before this returns.
-    /// - A module already in the code server has current wrapper code with
-    ///   no committed native binding (`module_nif_interception_ready ==
-    ///   Some(false)`).
-    /// - `Self::register_import_validated_module` fails because
-    ///   `Self::try_register_dispatch_only_module` rejects the module under
-    ///   strict native-import validation
-    ///   ([`dreamvm_nif::imports::StrictImportViolation`], stringified); the
-    ///   staged load is rolled back the same way as an `on_load` failure.
-    /// - [`dreamvm_code_server::CodeServerError`] from the underlying
-    ///   `ensure_loaded` for any reason other than
-    ///   [`dreamvm_code_server::CodeServerError::NoFile`] (which maps to
-    ///   `Ok(false)` instead) -- a read/parse/lowering failure, rendered via
-    ///   its `Display`.
-    ///
-    /// Lowering needs the VM's atom table + BIF resolver, both of which the
-    /// scheduler already owns, so it threads them into the code server's
-    /// `ensure_loaded` lowering closure directly.
-    pub fn ensure_module_loaded(&mut self, module: &AtomIndex) -> Result<bool, String> {
-        // Authoritative execution check: the dispatch table. Joined public
-        // registration and completed transactional loads publish both it and
-        // the code-server record, so a visible compatible generation needs no
-        // autoload work. Read lock: held only for the boolean check, released
-        // immediately.
-        let in_dispatch = self
-            .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(module);
-        let interception_ready = self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .module_nif_interception_ready(module.atom());
-        if in_dispatch && interception_ready != Some(false) {
-            return Ok(true);
-        }
-
-        let erl_atom = module.atom().clone();
-        let atom_table = Arc::clone(&self.env.atom_table);
-        let bif_table: &dreamvm_bif_erlang::BifTable = &self.env.bifs.bif_table;
-        let load_result = {
-            // Preserve the environment-wide order: code_server -> code_path
-            // -> modules. Sibling schedulers may load or inspect code
-            // concurrently, so reversing the first two can deadlock.
-            let mut server_guard = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path_guard = self
-                .env
-                .code_path
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let result = server_guard.ensure_loaded(
-                &erl_atom,
-                &path_guard,
-                &SchedAtomLowerer(&atom_table),
-                bif_table,
-            );
-            if matches!(result, Ok(dreamvm_code_server::EnsureLoaded::Loaded))
-                && let Some(candidate) = server_guard.lookup_current(&erl_atom)
-            {
-                self.env
-                    .modules
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .commit_etf_entries_for(&candidate);
-            }
-            result
-        };
-
-        match load_result {
-            Ok(dreamvm_code_server::EnsureLoaded::AlreadyLoaded) => {
-                // Already in the code server. Ensure it's also in the dispatch
-                // table (it should be from a prior load, but mirror defensively).
-                let already_dm = {
-                    let code_server = self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if code_server.module_nif_interception_ready(&erl_atom) == Some(false) {
-                        return Err(format!(
-                            "module {} has current wrapper code without a committed native binding",
-                            erl_atom.as_str()
-                        ));
-                    }
-                    code_server.lookup_current(&erl_atom)
-                };
-                // Read lock: held only for the boolean check, released before
-                // `register_module` acquires the write lock.
-                let not_in_dispatch = !self
-                    .env
-                    .modules
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(module);
-                if let Some(dm) = already_dm
-                    && not_in_dispatch
-                {
-                    self.register_import_validated_module(&erl_atom, dm)?;
-                }
-                Ok(true)
-            }
-            Ok(dreamvm_code_server::EnsureLoaded::Loaded) => {
-                // Freshly loaded from disk. Check for an on_load function before
-                // making the module visible in the dispatch table.
-                //
-                // OTP semantics (code_server.erl:schedule_on_load,
-                // beam_bif_load.c:finish_after_on_load_2): a module with an
-                // on_load attribute is staged in the code server but is NOT
-                // visible to other processes until the on_load function runs and
-                // returns `ok`. Only after a successful on_load does the module
-                // become callable.
-                let on_load_fn = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(&erl_atom)
-                    .and_then(|entry| entry.info.as_ref())
-                    .and_then(|info| info.on_load.as_ref())
-                    .map(|mfa| mfa.function.clone());
-
-                if let Some(fn_name) = on_load_fn {
-                    // Module has an on_load function. Run it before making the
-                    // module visible.
-                    match self.run_on_load_for_module(&erl_atom, &fn_name) {
-                        OnLoadOutcome::Ok => {
-                            // on_load returned `ok`: commit the load.
-                            // The module is already in code_server.curr; now
-                            // add it to the interpreter dispatch table.
-                            let ok_dm = {
-                                let code_server = self
-                                    .env
-                                    .code_server
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let module = code_server.lookup_current(&erl_atom);
-                                if let Some(module) = module.as_ref() {
-                                    // The successful callback flip promotes
-                                    // stubs created during on_load.
-                                    self.env
-                                        .modules
-                                        .read()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .commit_etf_entries_for(module);
-                                }
-                                module
-                            };
-                            if let Some(dm) = ok_dm {
-                                self.register_import_validated_module(&erl_atom, dm)?;
-                            }
-                            Ok(true)
-                        }
-                        OnLoadOutcome::Fail(reason) => {
-                            // on_load returned non-ok: rollback the staged load.
-                            // PurgerState::finish_after_on_load restores the
-                            // old generation (or removes the module entirely on
-                            // a fresh load). The module stays out of the dispatch
-                            // table and is not visible to callers.
-                            use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
-                            PurgerState::new().finish_after_on_load(
-                                &erl_atom,
-                                OnLoadResult::Fail(reason.clone()),
-                                &mut self
-                                    .env
-                                    .code_server
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            );
-                            Err(format!(
-                                "on_load for module {} failed: {}",
-                                erl_atom.as_str(),
-                                reason
-                            ))
-                        }
-                        OnLoadOutcome::Crashed(reason) => {
-                            // on_load process crashed. Treat as a failed load.
-                            use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
-                            PurgerState::new().finish_after_on_load(
-                                &erl_atom,
-                                OnLoadResult::Fail(reason.clone()),
-                                &mut self
-                                    .env
-                                    .code_server
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            );
-                            Err(format!(
-                                "on_load for module {} crashed: {}",
-                                erl_atom.as_str(),
-                                reason
-                            ))
-                        }
-                    }
-                } else {
-                    // No on_load function: make the module visible immediately.
-                    let noload_dm = self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .lookup_current(&erl_atom);
-                    if let Some(dm) = noload_dm {
-                        self.register_import_validated_module(&erl_atom, dm)?;
-                    }
-                    Ok(true)
-                }
-            }
-            Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(false),
-            Err(other) => Err(other.to_string()),
-        }
-    }
-
-    fn register_import_validated_module(
+    pub(super) fn finish_autoload_coordinator(
         &mut self,
-        module_name: &erly_symbols::Atom,
-        module: Arc<dreamvm_ir::DreamModule>,
-    ) -> Result<(), String> {
-        match self.try_register_dispatch_only_module(module) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
-                PurgerState::new().finish_after_on_load(
-                    module_name,
-                    OnLoadResult::Fail(error.to_string()),
-                    &mut self
-                        .env
-                        .code_server
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                Err(error.to_string())
-            }
-        }
-    }
-
-    /// Run the on_load function for a freshly-staged module and return whether
-    /// the load should be committed or rolled back.
-    ///
-    /// OTP semantics (code_server.erl:schedule_on_load): a separate process is
-    /// spawned that calls the on_load function. The on_load function must return
-    /// `ok` for the module to become visible; any other return value (including
-    /// a crash) rolls back the load.
-    ///
-    /// This is the legacy synchronous runner used by compatibility loaders that
-    /// have not moved to the transactional module-miss path. Interpreter module
-    /// misses do not use it: their hook is an ordinary process and their caller
-    /// parks.
-    ///
-    /// **Native-NIF short-circuit.** Modules whose entire NIF surface is
-    /// provided natively by DREAM's BIF table (e.g. `prim_file`, `prim_buffer`)
-    /// have their on_load short-circuited to `OnLoadOutcome::Ok` before the
-    /// runner process is spawned. Their on_load bodies would call
-    /// `erlang:load_nif/2` -- which DREAM does not support -- so running the
-    /// body would only crash the runner and roll back the module. See
-    /// `NATIVE_NIF_MODULES` inside the function body.
-    ///
-    /// The `module_name` atom must already be in `code_server.curr` (staged by
-    /// `ensure_loaded`). `on_load_fn` is the Erlang function name (atom) of the
-    /// on_load function, detected from the Code-chunk `on_load` instruction.
-    fn run_on_load_for_module(
-        &mut self,
-        module_name: &erly_symbols::Atom,
-        on_load_fn: &erly_symbols::Atom,
-    ) -> OnLoadOutcome {
-        // Short-circuit for modules whose entire NIF surface is provided
-        // natively by DREAM's BIF table. These modules' on_load bodies call
-        // `erlang:load_nif/2` to install C NIFs; DREAM does not support
-        // loading external NIFs and `load_nif/2` returns
-        // `{error, {load, not_supported}}`. If the on_load body does a bare
-        // `ok = erlang:load_nif(...)`, the badmatch crashes the on_load
-        // process, `run_on_load_for_module` returns `Crashed`, and the
-        // module is rolled back -- becoming `undef` even though DREAM's BIF
-        // table already serves every function the module exports.
-        //
-        // The correct answer: for these modules, the on_load body is
-        // redundant. DREAM's native BIFs supersede the NIF surface; there is
-        // nothing to install. Short-circuit to `Ok` so the module is
-        // committed and callers can dispatch through the BIF table.
-        //
-        // Scope: only modules whose on_load would call `load_nif` AND whose
-        // full exported surface is covered by DREAM's BIF table. Do NOT add
-        // modules here that have on_load side effects beyond NIF registration
-        // (e.g. writing to persistent_term, spawning long-lived processes)
-        // because skipping the body would drop those side effects.
-        //
-        // OTP 29 status: OTP 29's prim_file.beam and prim_buffer.beam use
-        // the `-nifs([...])` attribute (which generates `nif_start` markers
-        // inside individual function bodies) but do NOT declare `-on_load`.
-        // The loaded metadata therefore carries no on_load MFA for these
-        // modules, so `run_on_load_for_module` is never called -- this guard
-        // is a no-op in practice for OTP 29. It is retained because:
-        // (a) older OTP versions (<=28) or downstream BEAM compilers may
-        //     compile these modules with an explicit `-on_load(on_load).`
-        //     directive, and (b) it documents the invariant that these
-        //     modules are fully native in DREAM.
-        //
-        // The list is driven by which modules have both:
-        //   1. An on_load body that calls `erlang:load_nif/2`, AND
-        //   2. Full BIF coverage in DREAM (dreamvm-bif-file / dreamvm-bif-erlang).
-        const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer", "prim_tty"];
-        if NATIVE_NIF_MODULES.contains(&module_name.as_str()) {
-            tracing::debug!(
-                module = module_name.as_str(),
-                on_load_fn = on_load_fn.as_str(),
-                "on_load short-circuited: module's NIF surface is natively provided by DREAM"
-            );
-            return OnLoadOutcome::Ok;
-        }
-
-        // Resolve the staged module from the code server. It must be present
-        // (we were just called from ensure_module_loaded after a successful
-        // ensure_loaded, so code_server.curr is set). If lookup fails, it is a
-        // logic error -- fail fast.
-        let dm = match self
-            .env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lookup_current(module_name)
-        {
-            Some(dm) => dm,
-            None => {
-                return OnLoadOutcome::Crashed(format!(
-                    "on_load: module {} not in code server after successful load",
-                    module_name.as_str()
-                ));
-            }
-        };
-
-        // Intern the on_load function name into this scheduler's atom table.
-        let fn_atom_idx = match self.env.atom_table.intern(on_load_fn.as_str()) {
-            Ok(idx) => idx,
-            Err(_) => {
-                return OnLoadOutcome::Crashed("on_load: atom table capacity exceeded".to_string());
-            }
-        };
-
-        // Spawn the on_load runner process: Module:on_load_fn() with no args.
-        // The process runs the on_load function and the scheduler drives it
-        // to completion below. No args -- on_load functions are always arity 0.
-        let runner_pid = self.spawn_module_arc(
-            dm,
-            EntryPoint {
-                function: fn_atom_idx,
-                args: vec![],
-            },
-            SpawnOpts::default(),
-        );
-
-        // Drive the scheduler until the on_load runner exits. Other runnable
-        // processes interleave normally (this mirrors OTP: the on_load process
-        // is a real concurrent process).
-        //
-        // Slot budget: on_load functions are expected to be short (registry
-        // init, a few BIF calls). 100_000 slots is generous for the expected
-        // workload and acts as a wedge-detector rather than a real constraint.
-        // OTP has no slot budget for on_load; a hung on_load hangs the caller
-        // indefinitely in OTP as well. The cap surfaces as a diagnostic error
-        // rather than a hard kill so regressions are visible.
-        const ON_LOAD_SLOT_BUDGET: usize = 100_000;
-        for _ in 0..ON_LOAD_SLOT_BUDGET {
-            match self.run_one() {
-                RunResult::Exited(pid, ExitReason::Normal, value) if pid == runner_pid => {
-                    // on_load runner exited normally. The return value (X[0])
-                    // must be the atom `ok` for the load to succeed.
-                    // OTP: code_server.erl:1361 -- `Keep = OnLoadRes =:= ok`.
-                    let is_ok =
-                        matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
-                    if is_ok {
-                        return OnLoadOutcome::Ok;
-                    } else {
-                        return OnLoadOutcome::Fail(format!("{:?}", value));
+        module: erly_symbols::Atom,
+        flight: FlightId,
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+    ) {
+        let module = AtomIndex::pack(module, 0, 0);
+        let completion = match phase {
+            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
+                match self.publish_pending_on_load(module.atom().clone()) {
+                    Ok(result)
+                        if matches!(
+                            result.view(),
+                            ReprView::Atom(value) if value.atom().as_str() == "true"
+                        ) =>
+                    {
+                        AutoloadCompletion::Loaded
+                    }
+                    Ok(result) => AutoloadCompletion::Failed(format!(
+                        "on_load publication returned {result:?}"
+                    )),
+                    Err(error) => {
+                        AutoloadCompletion::Failed(format!("on_load publication failed: {error:?}"))
                     }
                 }
-                RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == runner_pid => {
-                    // on_load runner called exit(Reason) with a non-normal
-                    // reason. OTP treats this as a failed on_load.
-                    return OnLoadOutcome::Fail(format!("{:?}", reason));
-                }
-                RunResult::Exited(pid, ExitReason::Kill, _) if pid == runner_pid => {
-                    return OnLoadOutcome::Crashed("on_load process was killed".to_string());
-                }
-                RunResult::Exception(pid, InterpError::Exception(exc)) if pid == runner_pid => {
-                    // Uncaught exception in on_load body. OTP: the spawned
-                    // process gets an `exit({error, Reason})` style abnormal
-                    // exit from the uncaught exception; treat as failure.
-                    return OnLoadOutcome::Fail(format!("exception: {:?}", exc.value));
-                }
-                RunResult::Exception(pid, err) if pid == runner_pid => {
-                    return OnLoadOutcome::Crashed(format!("on_load interp error: {err:?}"));
-                }
-                RunResult::NodeTerminated(reason) => {
-                    // The scheduler is going down. Propagate upward; the load
-                    // will be rolled back by the caller.
-                    return OnLoadOutcome::Crashed(format!(
-                        "node terminated during on_load: {reason:?}"
-                    ));
-                }
-                RunResult::HaltRequested(code) => {
-                    return OnLoadOutcome::Crashed(format!(
-                        "halt requested (code={code}) during on_load"
-                    ));
-                }
-                RunResult::Drained => {
-                    // Run queue drained with the on_load runner still alive.
-                    // This is a deadlock (the runner is parked on receive with
-                    // no sender). Surface as a crash with a diagnostic.
-                    return OnLoadOutcome::Crashed(format!(
-                        "on_load for {} wedged: run queue drained while runner alive",
-                        module_name.as_str()
-                    ));
-                }
-                // Other processes ran; keep driving.
-                _ => {}
             }
-        }
-        OnLoadOutcome::Crashed(format!(
-            "on_load for {} exceeded slot budget ({} slots)",
-            module_name.as_str(),
-            ON_LOAD_SLOT_BUDGET
-        ))
+            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed
+            | dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal => {
+                AutoloadCompletion::Failed("on_load failed".to_owned())
+            }
+            dreamvm_interp::OnLoadCoordinatorPhase::CallingHook => {
+                AutoloadCompletion::Failed("on_load coordinator stopped".to_owned())
+            }
+        };
+        self.finish_autoload_flight(&module, flight, completion);
     }
 }
 
@@ -1197,13 +820,9 @@ mod tests {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse fixture");
         let info = repr.loaded_info();
-        let candidate = dreamvm_ir::lower(
-            &repr,
-            &SchedAtomLowerer(&scheduler.env.atom_table),
-            scheduler.env.bifs.bif_table.as_ref(),
-        )
-        .map(Arc::new)
-        .expect("lower fixture");
+        let candidate = dreamvm_ir::lower(&repr, scheduler.env.bifs.bif_table.as_ref())
+            .map(Arc::new)
+            .expect("lower fixture");
         PreparedModule {
             candidate,
             info,
@@ -1325,140 +944,6 @@ mod tests {
     }
 
     #[test]
-    fn complete_scheduler_publication_seals_after_dispatch_and_epoch() {
-        let scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
-        let prepared = prepared_fixture(&scheduler, "factorial");
-        let name = prepared.info.name.clone();
-        let token = scheduler
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .stage_module(
-                Arc::clone(&prepared.candidate),
-                prepared.info,
-                prepared.source,
-            )
-            .expect("candidate stages before complete publication");
-        let module_generation = scheduler
-            .env
-            .module_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        let code_load_epoch = scheduler.env.code_load_epoch.load();
-        assert!(
-            !scheduler
-                .env
-                .modules
-                .read()
-                .unwrap()
-                .contains(&prepared.candidate.name)
-        );
-        assert_eq!(
-            scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap()
-                .committed_generation_snapshot(
-                    &name,
-                    dreamvm_code_server::ModuleGeneration::Current,
-                ),
-            None,
-        );
-
-        scheduler
-            .commit_autoload_candidate(token, Arc::clone(&prepared.candidate))
-            .expect("complete publication succeeds");
-
-        assert!(
-            scheduler
-                .env
-                .modules
-                .read()
-                .unwrap()
-                .contains(&prepared.candidate.name)
-        );
-        assert_eq!(
-            scheduler
-                .env
-                .module_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-            module_generation + 1,
-        );
-        assert_eq!(scheduler.env.code_load_epoch.load(), code_load_epoch + 1);
-        assert_eq!(
-            scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap()
-                .committed_generation_snapshot(
-                    &name,
-                    dreamvm_code_server::ModuleGeneration::Current,
-                )
-                .map(|snapshot| snapshot.state),
-            Some(Some(
-                dreamvm_code_server::CommittedGenerationLifecycle::Current,
-            )),
-        );
-    }
-
-    #[test]
-    fn existing_current_publication_cannot_remint_a_raw_generation_receipt() {
-        let scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
-        let prepared = prepared_fixture(&scheduler, "factorial");
-        let name = prepared.info.name.clone();
-        assert_eq!(
-            scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap()
-                .load_module(Arc::clone(&prepared.candidate), prepared.info),
-            dreamvm_code_server::LoadResult::Loaded,
-        );
-        let module_generation = scheduler
-            .env
-            .module_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        let code_load_epoch = scheduler.env.code_load_epoch.load();
-
-        scheduler
-            .publish_current_code_server_module(&name)
-            .expect("raw current code can still publish bytecode dispatch");
-
-        assert!(
-            scheduler
-                .env
-                .modules
-                .read()
-                .unwrap()
-                .contains(&prepared.candidate.name)
-        );
-        assert_eq!(
-            scheduler
-                .env
-                .module_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-            module_generation + 1,
-        );
-        assert_eq!(scheduler.env.code_load_epoch.load(), code_load_epoch + 1);
-        assert_eq!(
-            scheduler
-                .env
-                .code_server
-                .lock()
-                .unwrap()
-                .committed_generation_snapshot(
-                    &name,
-                    dreamvm_code_server::ModuleGeneration::Current,
-                ),
-            None,
-            "current lookup and dispatch mirroring cannot reconstruct the dropped receipt",
-        );
-    }
-
-    #[test]
     fn preparation_joins_a_generation_committed_while_worker_was_running() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
@@ -1561,7 +1046,8 @@ mod tests {
             flight,
             AutoloadCompletion::Loaded,
         );
-        assert_eq!(wake, vec![target.clone()]);
+        assert_eq!(wake.processes, vec![target.clone()]);
+        assert!(wake.intent_owners.is_empty());
 
         let (kernel, mut slot) = scheduler.split_beam_slot_driver();
         let driven = kernel
@@ -1856,10 +1342,6 @@ mod tests {
                 .take_completion(&waiter),
             Some((_, AutoloadCompletion::Failed(detail)))
                 if detail.contains("without a committed native binding")
-        ));
-        assert!(matches!(
-            scheduler.ensure_module_loaded(&module),
-            Err(detail) if detail.contains("without a committed native binding")
         ));
         assert!(!scheduler.env.modules.read().unwrap().contains(&module));
     }

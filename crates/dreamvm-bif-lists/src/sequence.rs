@@ -1,8 +1,12 @@
 //! Sequence BIFs: `seq/2`, `seq/3`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::extra_reductions::charge_extra_reductions;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
+    YieldingBifSeed, YieldingBifStart, YieldingResumeContext, YieldingResumeFailure,
+    YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
@@ -173,6 +177,7 @@ fn start_sequence_of(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
     let mut continuation = Box::new(SequenceContinuation {
         remaining,
@@ -195,6 +200,7 @@ fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct SequenceContinuation {
     remaining: u64,
     next: i64,
@@ -202,6 +208,7 @@ struct SequenceContinuation {
     result: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for SequenceContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut reductions = 0;
@@ -250,6 +257,133 @@ impl YieldingBifContinuation for SequenceContinuation {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(SequenceSeed {
+        remaining,
+        next: SequenceNext::Small { next, increment },
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SequenceNext {
+    Small {
+        next: i64,
+        increment: i64,
+    },
+    Big {
+        next: NumBigInt,
+        increment: NumBigInt,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SequenceSeed {
+    remaining: u64,
+    next: SequenceNext,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SequenceSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Nil)
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(SequenceContinuation {
+            remaining: self.remaining,
+            next: self.next,
+            result: *result,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SequenceContinuation {
+    remaining: u64,
+    next: SequenceNext,
+    result: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SequenceContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut reductions = 0;
+        while reductions < SEQ_LOOP_CALLS_PER_SLICE {
+            if self.remaining == 0 {
+                context.return_root(self.result)?;
+                return Ok(YieldingBifStep::Complete { reductions });
+            }
+            let elements = match self.remaining {
+                1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            };
+            for _ in 0..elements {
+                match &self.next {
+                    SequenceNext::Small { next, .. } => {
+                        let next = *next;
+                        context.replace_root(self.result, &[self.result], |builder, roots| {
+                            let head = builder.small(next)?;
+                            let tail = builder.existing(roots.get(0).ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                            )?)?;
+                            let list = builder.cons(head, tail)?;
+                            builder.select_result(list)
+                        })?;
+                    }
+                    SequenceNext::Big { next, .. } => {
+                        let next = next.clone();
+                        context.replace_root(self.result, &[self.result], |builder, roots| {
+                            let head = builder.bigint(next)?;
+                            let tail = builder.existing(roots.get(0).ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                            )?)?;
+                            let list = builder.cons(head, tail)?;
+                            builder.select_result(list)
+                        })?;
+                    }
+                }
+                self.remaining -= 1;
+                if self.remaining > 0 {
+                    match &mut self.next {
+                        SequenceNext::Small { next, increment } => {
+                            *next = next
+                                .checked_sub(*increment)
+                                .expect("validated sequence remains inside i64");
+                        }
+                        SequenceNext::Big { next, increment } => {
+                            *next -= &*increment;
+                        }
+                    }
+                }
+            }
+            reductions += 1;
+            if elements == 1 {
+                context.return_root(self.result)?;
+                return Ok(YieldingBifStep::Complete { reductions });
+            }
+        }
+        Ok(YieldingBifStep::Yielded { reductions })
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> NativeOutcome {
     let mut continuation = Box::new(BigSequenceContinuation {
         remaining,
@@ -278,6 +412,7 @@ fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> 
 /// Same descend-and-prepend walk; the batching of the `i64` loop is dropped
 /// because a bignum step allocates anyway, so the per-element bookkeeping is
 /// not what costs.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct BigSequenceContinuation {
     remaining: u64,
     next: NumBigInt,
@@ -285,6 +420,7 @@ struct BigSequenceContinuation {
     result: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for BigSequenceContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         let mut reductions = 0;
@@ -316,4 +452,12 @@ impl YieldingBifContinuation for BigSequenceContinuation {
     fn term_root_count(&self) -> usize {
         1
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(SequenceSeed {
+        remaining,
+        next: SequenceNext::Big { next, increment },
+    }))
 }

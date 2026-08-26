@@ -182,19 +182,8 @@ fn instrumentation_markers_are_retained_as_locations_and_sites() {
 fn load_module(fixture: &str) -> dreamvm_ir::DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
         .unwrap_or_else(|e| panic!("{fixture}.beam must parse: {e}"));
-    let atoms = dreamvm_atom_table::AtomTable::default();
-    struct Lowerer<'a>(&'a dreamvm_atom_table::AtomTable);
-    impl dreamvm_ir::AtomLowerer for Lowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(atom.as_str()).expect("atom table cap")
-        }
-    }
-    dreamvm_ir::lower(
-        &repr,
-        &Lowerer(&atoms),
-        &dreamvm_bif_erlang::BifTable::new(),
-    )
-    .unwrap_or_else(|e| panic!("{fixture}.beam must lower: {e}"))
+    dreamvm_ir::lower(&repr, &dreamvm_bif_erlang::BifTable::new())
+        .unwrap_or_else(|e| panic!("{fixture}.beam must lower: {e}"))
 }
 
 // ---------------------------------------------------------------------------

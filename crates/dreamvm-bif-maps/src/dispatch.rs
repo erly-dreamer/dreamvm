@@ -29,14 +29,16 @@ use crate::construction::{
     maps_from_keys_shim, maps_from_list_shim, maps_is_key_shim, maps_new_shim, maps_size_shim,
     maps_to_list_shim,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::erts_internal::{bif_map_next_shim, bif_mc_iterator_shim, bif_mc_refill_shim};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::higher_order::maps_iterator_2_fun_ho;
 use crate::higher_order::{
-    maps_intersect_with_3_ho, maps_iterator_2_fun_ho, maps_merge_with_3_ho, maps_update_with_3_ho,
-    maps_update_with_4_ho,
+    maps_intersect_with_3_ho, maps_merge_with_3_ho, maps_update_with_3_ho, maps_update_with_4_ho,
 };
-use crate::iteration::{
-    maps_iterator_1_shim, maps_iterator_2_shim, maps_keys_shim, maps_next_shim, maps_values_shim,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::iteration::{maps_iterator_1_shim, maps_iterator_2_shim, maps_next_shim};
+use crate::iteration::{maps_keys_shim, maps_values_shim};
 use dreamvm_error::NativeOutcome;
 
 // ---------------------------------------------------------------------------
@@ -200,6 +202,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: maps_values_shim,
     },
     // iterator/1: undefined-order iterator (returns [0 | Map]).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "maps",
         function: "iterator",
@@ -209,6 +212,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     // iterator/2: ordered/reversed/undefined-order iterator (non-fun Order).
     // Fun-Order is handled via HoBifTable (maps_iterator_2_fun_ho).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "maps",
         function: "iterator",
@@ -217,6 +221,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: maps_iterator_2_shim,
     },
     // next/1: advance an iterator one step.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "maps",
         function: "next",
@@ -239,6 +244,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // primitive, its Fun(K, V, Acc) calls go through the regular CallFun
     // dispatch path (not apply_fun), so funs that park on a receive no
     // longer trip apply_fun_interp_fault.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "erts_internal",
         function: "map_next",
@@ -250,6 +256,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // code for `[ ... || K := V <- Map ]` calls mc_iterator/1 at entry
     // and mc_refill/1 inside the recursive lambda. Both delegate to
     // map_next/3.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "erts_internal",
         function: "mc_iterator",
@@ -257,6 +264,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 1,
         func: bif_mc_iterator_shim,
     },
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     BifEntry {
         module: "erts_internal",
         function: "mc_refill",
@@ -414,6 +422,7 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     // iterator/2 with fun-comparator Order. Note: iterator/2 with atom Order
     // (undefined/ordered/reversed) is in BIF_REGISTRY as a pure BIF.
     // The interp must check if Order is a fun and route here vs BIF_REGISTRY.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     HoBifEntry {
         module: "maps",
         function: "iterator",
@@ -465,6 +474,17 @@ impl HoBifTable {
         self.by_mfa.get(&key).copied()
     }
 
+    /// Iterate the exact higher-order MFA surface admitted by this table.
+    ///
+    /// The order follows the table's private hash index and is unspecified.
+    /// Consumers assigning persistent positions must sort canonical identities.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_mfa
+            .keys()
+            .map(|(module, function, arity)| (module.as_str(), function.as_str(), *arity))
+    }
+
     /// Dispatch a higher-order BIF call.
     ///
     /// Returns [`NativeOutcome`] so the caller (the interpreter dispatch site)
@@ -511,6 +531,7 @@ impl HoBifTable {
             ("update_with", 4) => maps_update_with_4_ho(process, ctx, args),
             ("merge_with", 3) => maps_merge_with_3_ho(process, ctx, args),
             ("intersect_with", 3) => maps_intersect_with_3_ho(process, ctx, args),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ("iterator", 2) => maps_iterator_2_fun_ho(process, ctx, args),
             (f, a) => panic!("unregistered maps HO BIF dispatch: {f}/{a}"),
         }

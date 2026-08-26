@@ -4384,20 +4384,12 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{ArtifactObjectIdentity, PersistentArtifactKey, RuntimeIdentity};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
     use super::*;
-
-    struct TestAtomLowerer<'a>(&'a AtomTable);
-
-    impl AtomLowerer for TestAtomLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(atom.as_str()).expect("test atom interns")
-        }
-    }
 
     fn runtime_identity(bif_table: &BifTable) -> RuntimeIdentity {
         RuntimeIdentity {
@@ -4423,8 +4415,7 @@ mod tests {
         let atoms = AtomTable::default();
         let beam = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture parses");
-        let module =
-            lower(&beam, &TestAtomLowerer(&atoms), &bif_table).expect("committed fixture lowers");
+        let module = lower(&beam, &bif_table).expect("committed fixture lowers");
         let key = key_for_source(module.metadata.source_identity);
         crate::compiler::emit_static_module_artifact(&module, &key, &bif_table)
             .expect("fixture artifact emits")

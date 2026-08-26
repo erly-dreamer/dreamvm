@@ -48,7 +48,7 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelToken;
 #[cfg(test)]
 use dreamvm_resources::async_bif;
-use dreamvm_resources::cacerts_cache::CaCertsCache;
+use dreamvm_resources::cacerts_cache::CaCertsGenerationExhausted;
 use dreamvm_term::{Arena, OffHeapTerm, Term};
 use erly_symbols::Atom;
 use rustls_pemfile::{Item, read_one_from_slice};
@@ -395,27 +395,15 @@ fn load_default(cancel: &CancelToken, keep_records: bool) -> WorkerResult<Loaded
 /// `error:badarg` when the dirty-worker pool is unavailable.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_get", arity = 0, cost = 50)]
 pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
-    let cache = dreamvm_resources::vm_settings::current_cacerts();
-    let snapshot = match cache.as_ref() {
-        Some(cache) => cache.snapshot(),
-        None => dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::snapshot),
-    };
-
+    let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
+    let snapshot = cache.snapshot();
     let work = move |cancel: CancelToken| match snapshot {
         Some(ders) => decode_cached(&ders, &cancel).map(GetWork::Cached),
         None => load_default(&cancel, true).map(GetWork::Loaded),
     };
-
     dreamvm_resources::native_trap::trap_blocking_with(
         work,
-        move |result| {
-            finish_get(result, |ders| match cache {
-                Some(cache) => cache.replace(ders),
-                None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
-                    cache.replace(ders);
-                }),
-            })
-        },
+        move |result| finish_get(result, |ders| cache.replace(ders).map_err(cache_exhausted)),
         rust_panic_dead,
     )
 }
@@ -476,7 +464,9 @@ pub fn bif_cacerts_load_1(path_term: Term) -> Result<NativeOutcome, Exception> {
 /// cache is `false` in the return value, not an error.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_clear", arity = 0, cost = 5)]
 pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
-    let had = dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::clear);
+    let had = dreamvm_resources::vm_settings::current_or_standalone_cacerts()
+        .clear()
+        .map_err(cache_exhausted)?;
     Ok(atom(if had { "true" } else { "false" }))
 }
 
@@ -493,29 +483,22 @@ fn schedule_load<Op>(op: Op) -> Result<NativeOutcome, Exception>
 where
     Op: FnOnce(&CancelToken) -> WorkerResult<LoadedCerts> + Send + 'static,
 {
-    let cache = dreamvm_resources::vm_settings::current_cacerts();
+    let cache = dreamvm_resources::vm_settings::current_or_standalone_cacerts();
     dreamvm_resources::native_trap::trap_blocking_with(
         move |cancel| op(&cancel),
-        move |result| {
-            finish_load(result, |ders| match cache {
-                Some(cache) => cache.replace(ders),
-                None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
-                    cache.replace(ders);
-                }),
-            })
-        },
+        move |result| finish_load(result, |ders| cache.replace(ders).map_err(cache_exhausted)),
         rust_panic_dead,
     )
 }
 
 fn finish_load(
     result: WorkerResult<LoadedCerts>,
-    replace: impl FnOnce(Vec<Vec<u8>>),
+    replace: impl FnOnce(Vec<Vec<u8>>) -> Result<(), Exception>,
 ) -> Result<Term, Exception> {
     match result {
         Ok(loaded) => {
             let (ders, _records) = loaded.split();
-            replace(ders);
+            replace(ders)?;
             Ok(atom_ok())
         }
         Err(WorkerFailure::Load(reason)) => Ok(error_tuple(reason.term())),
@@ -525,14 +508,14 @@ fn finish_load(
 
 fn finish_get(
     result: WorkerResult<GetWork>,
-    replace: impl FnOnce(Vec<Vec<u8>>),
+    replace: impl FnOnce(Vec<Vec<u8>>) -> Result<(), Exception>,
 ) -> Result<Term, Exception> {
     match result {
         Ok(GetWork::Cached(records)) => Ok(records_to_cert_list(records)),
         Ok(GetWork::Loaded(loaded)) => {
             let (ders, records) = loaded.split();
             let list = records_to_cert_list(records);
-            replace(ders);
+            replace(ders)?;
             Ok(list)
         }
         Err(WorkerFailure::Load(reason)) => {
@@ -564,6 +547,10 @@ fn records_to_cert_list(records: Vec<OffHeapTerm>) -> Term {
         .map(|record| record.as_term().copy_into(&mut arena))
         .collect();
     t_list(records)
+}
+
+fn cache_exhausted(_error: CaCertsGenerationExhausted) -> Exception {
+    Exception::system_limit_no_interner()
 }
 
 fn rust_panic_exception() -> Exception {

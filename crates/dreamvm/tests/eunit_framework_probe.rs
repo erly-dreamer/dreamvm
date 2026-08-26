@@ -40,7 +40,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-use dreamvm_ir::{AtomLowerer, DreamModule};
+use dreamvm_ir::DreamModule;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
@@ -50,15 +50,9 @@ fn atom(s: &str) -> Atom {
 }
 
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
-    struct L<'a>(&'a AtomTable);
-    impl AtomLowerer for L<'_> {
-        fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(a.as_str()).expect("atom table cap")
-        }
-    }
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
-    let module: DreamModule = dreamvm_ir::lower(&repr, &L(sched.atom_table()), &BifTable::new())
+    let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
     sched.register_module(Arc::new(module));
 }

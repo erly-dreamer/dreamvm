@@ -257,6 +257,21 @@ impl Scheduler {
         reason_term: Term,
         selected: crate::process_kernel::SelectedResidentTerminal,
     ) {
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
+        let on_load_effect = self
+            .kernel
+            .with_beam_task_mut(pid, |task| {
+                task.take_on_load_terminal_effect(
+                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated,
+                )
+            })
+            .flatten();
+        if let Some(effect) = on_load_effect {
+            // Journal the root-free destination before any owned-resource or
+            // resident cleanup can unwind. Scheduler shutdown or the next run
+            // entry can then settle it exactly once.
+            self.on_load_terminal_effects.push_back(effect);
+        }
         let mut node_down = None;
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(key) = self.apply_result_route_key(pid) {

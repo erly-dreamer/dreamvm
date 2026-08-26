@@ -145,13 +145,14 @@ terminal close, shutdown, and drop to that thread. Resident movement remains a
 separate inactive precursor with no production consumer.
 ADR 0045 selects the same-pid Rust-to-BEAM consumer across those authorities;
 its production packages remain open.
-`RootInventory` is already a production authority and precursor. The one-way
+`RootInventory` is already scheduler authority. Under
+`term-heap-kernel-migration`, its selected schema counts and visits opaque
+`ExecutionWord` holders from the exact Process and interpreter owners, then
+retains that complete inventory through destination installation. The one-way
 family bridge, move-only transport, `DemandCell`, and owner-grant authority are
-production-safe precursors, but their target consumers are not integrated.
-Term representation, collector and Fragment paths, scheduler consumption of
-owner grants, runtime consumption of compiler and statepoint schemas, and
-scheduler-shared text and code-lifetime integration remain inactive precursors
-or unfinished.
+production-safe lower components. Full holder conversion, the default
+collector switch, runtime consumption of every compiler and statepoint schema,
+and scheduler-shared text and code-lifetime integration remain unfinished.
 
 ADR 0048 now governs production replacement across the arc. Each complete
 authority cuts over directly; repository history supplies comparison and
@@ -171,6 +172,15 @@ production table-backed `ResidentOps` binds are deleted. The standalone
 `ProcessTable` remains the process-layer reference backend and direct-test
 fixture; it is not scheduler authority.
 
+The selected heap composition extends that same resident boundary.
+`ProcessAdmission` carries one `Process` and its `ProcessHeap` together through
+prepublication, and `ResidentStore` retains them in one fixed-home body.
+`RunLease` splits the exact Process, Task, Store roots, and disjoint
+`ProcessTermScope` without moving heap authority into ProcessState, the table,
+or a scheduler sidecar. This lower composition is current under the migration
+feature; making it the default and closing every root-bearing publisher remain
+part of the atomic holder cut.
+
 Native residents remain parked and are exact-leased only while their host or
 fiber attachment is driven. They never enter BEAM run lanes. Exit, halt,
 construction rollback, and scheduler shutdown share composite terminal
@@ -186,23 +196,23 @@ expected-resident Store selector and fairness evidence, not a second queue,
 task map, or quiet-state authority. Owner-granted live movement, transfer
 fences, and recovery remain later runtime-continuation work.
 
-The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
-packets. A feature-gated term-only `RegionSetOwner` owns the publication
-marker, two stable prototype direct spaces, and a lazy cold directory as one
-move-only lifetime. Its private guarded transaction, projection, immediate
-scan, representation-neutral category seal, and owner-bound `ExecutionWord`
-adapter remain inactive precursors.
+The current C1 term checkpoint has moved the selected lower heap beyond a
+proof-only precursor. A feature-gated `ProcessHeap` embeds one B5
+`RegionSetOwner`; its publication marker, direct spaces, cold directory,
+guarded transactions, projections, scans, and `ExecutionWord` roots share one
+move-only lifetime. The scheduler reaches it only through the exact
+`ProcessTermScope` and complete selected `RootInventory`. The default collector
+and the full holder switch remain open.
 
 ADR 0049 supersedes the evidence-only tournament decision and selects
 coallocated B5 as the sole C1 physical owner on the explicit 64-bit target
-contract. The production module will have one eight-byte `ProcessHeap` handle,
-one 32-byte header allocation when empty, and one audited private unsafe
-module. It has no candidate discriminant, safe physical peer, feature,
-selector, or shadow owner. The rejected B4 lifecycle code and all tournament
-scaffolding are deleted; repository history retains the decision evidence. The
-private selected
-`execution_word/region_set/storage.rs` module now contains an inactive B5
-precursor for checked fresh-owner layout and construction, initialized-prefix
+contract. Under the selected feature, `ProcessHeap` already embeds that B5
+owner rather than selecting between physical peers. The final default layout
+and collector cutover remain part of 5b. The rejected B4 lifecycle code and all
+tournament scaffolding are deleted; repository history retains the decision
+evidence. The private selected
+`execution_word/region_set/storage.rs` module contains the B5 core for checked
+fresh-owner layout and construction, initialized-prefix
 rollback, provenance-derived direct and qualified cold-record projection,
 stopped relocation, typed family and immutable binary-owner leases, retained
 deallocation layout, and exactly-once terminal teardown. Canonical shared
@@ -217,7 +227,7 @@ hostile final opaque-program destructor through ordinary terms, module
 metadata, Fragment, and B5 retirement. Production holders remain open.
 Canonical shared Fragment roots and the closed admitted-universe
 `PersistentMapStore` are also implemented. The
-inactive private heap-copy transaction consumes a validated Fragment for the
+private heap-copy transaction consumes a validated Fragment for the
 portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
 `Ref`/`Port`/`Pid`, manifest-joined ordinary External `Ref`/`Port`/`Pid`,
 self-describing NativeRecord, structurally sealed flat-map and topology-neutral
@@ -231,8 +241,10 @@ distinct joined leased locus receives one fresh B5 support slot. Each joined
 Resource locus receives one fresh cold `0x87` descriptor and qualified
 `INITIAL` slot without invoking explicit close. Each joined MagicRef locus
 receives one fresh cold `0x84` descriptor and qualified `INITIAL` slot without
-invoking save or recovery. It has no production consumer
-or exhaustive `RootInventory` join. The store has exact VM-bound Fragment
+invoking save or recovery. Selected ProcessHeap coordinators now consume this
+transaction for Fragment, `OwnedTerm`, one-backing cohorts, and direct term
+builds while retaining the complete scheduler `RootInventory` through commit
+or rollback. The store has exact VM-bound Fragment
 admission, a consuming direct same-VM Store root, one private typed semantic
 engine, immutable path-copy nodes, and an O(depth) owning cursor. Its production
 adapter admits small integers,
@@ -290,8 +302,12 @@ admission validates that fallible census before publication-marker clock
 advancement and before any raw B5 allocation attempt. Traversal-bound
 validation checks it without charge, and reachable tracing folds it once per
 descriptor. Full-family and production `HamtMapStorage` adapters remain open.
-These precursors remain unreachable from `ProcessHeap` and grant no production
-constructor.
+These lower authorities are reachable only through the selected ProcessHeap
+scope and its purpose-specific coordinators. Full 5b holder convergence, the
+default collector, public/runtime map adapters, and remaining producer cutover
+remain open; no parallel ProcessHeap or generic publication constructor is
+admitted. Portable module-literal activation and its CodeServer generation join
+are also open and are not part of this lower checkpoint.
 
 The selected bytecode and interpreter-backed higher-order Fun routes now hold
 an exact CodeServer-issued callable-generation lease. Local admission checks

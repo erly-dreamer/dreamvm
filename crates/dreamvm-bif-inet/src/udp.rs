@@ -81,6 +81,32 @@ use crate::trap::{trap_io, trap_io_build};
 // Resource type
 // ---------------------------------------------------------------------------
 
+/// The descriptor identity visible at the classic UDP boundary.
+///
+/// A reconnect mutates the kernel association in several syscalls. The
+/// published snapshot keeps synchronous `peername` and `sockname` observers on
+/// one side of that transition: they see the old pair while `transitioning` is
+/// set, then the final peer and live local address together.
+struct UdpConnectionState {
+    transitioning: bool,
+    reader_receiving: bool,
+    peer: Option<Endpoint>,
+    local: Option<Endpoint>,
+}
+
+/// Shared reconnect coordination for one datagram descriptor.
+struct UdpReconnect {
+    state: Mutex<UdpConnectionState>,
+    /// Admits one reconnect lifecycle at a time, including its reader pause.
+    serial: TokioMutex<()>,
+    /// Excludes passive descriptor operations while reconnect mutates the fd.
+    io_gate: tokio::sync::RwLock<()>,
+    /// Wakes the active reader both to pause and to resume.
+    changed: tokio::sync::Notify,
+    /// Acknowledges that the active reader has canceled its receive future.
+    reader_quiesced: tokio::sync::Notify,
+}
+
 /// Shared mutable state for a datagram socket (inet or Unix-domain).
 ///
 /// A single `Arc<tokio::sync::Mutex<Option<Arc<DatagramSocket>>>>` holds the
@@ -117,6 +143,9 @@ pub(crate) struct UdpInner {
     /// than a bare `RawFd`) applies options without locking and without an
     /// fd-reuse race: the fd stays open until every `UdpInner` clone drops.
     pub(crate) sock_handle: Arc<DatagramSocket>,
+    /// One transition authority for the kernel association and its published
+    /// peer/local observation. See [`UdpConnectionState`].
+    reconnect: Arc<UdpReconnect>,
     /// Broadcast wakeup for everything parked on this socket, fired once by
     /// [`udp_socket_close`].
     ///
@@ -147,7 +176,8 @@ pub(crate) struct UdpInner {
     /// `gen_udp:close/1` is a synchronous BIF, so close has no way to take the
     /// descriptor out of it.
     closed: Arc<std::sync::atomic::AtomicBool>,
-    /// Local address, captured at bind time.
+    /// Local address captured at bind time, retained only as a fallback when
+    /// the live descriptor cannot answer `getsockname(2)`.
     ///
     /// Used by tests and the `inet:port/1` / `inet:sockname/1` dispatch paths
     /// once UDP socket lookup is wired. Present in `UdpInner` rather than only
@@ -247,6 +277,146 @@ impl UdpInner {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Read the last complete peer publication.
+    fn connected_peer(&self) -> Option<Endpoint> {
+        self.reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned")
+            .peer
+            .clone()
+    }
+
+    /// Replace only the published peer. This is retained for the focused
+    /// captured-resource test; production reconnect publishes peer and local
+    /// together through [`UdpReconnectTransition::publish`].
+    #[cfg(test)]
+    fn replace_connected_peer(&self, peer: Option<Endpoint>) {
+        self.reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned")
+            .peer = peer;
+    }
+
+    /// Observe the descriptor's local endpoint without crossing an in-flight
+    /// reconnect. The short synchronous lock linearizes an idle `getsockname`
+    /// before reconnect begins, or returns the last publication while it runs.
+    fn observed_local_endpoint(&self) -> Option<Endpoint> {
+        let mut state = self
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        if state.transitioning {
+            return state.local.clone().or_else(|| self.local_addr.clone());
+        }
+        let observed = self
+            .sock_handle
+            .local_endpoint()
+            .or_else(|| state.local.clone())
+            .or_else(|| self.local_addr.clone());
+        state.local = observed.clone();
+        observed
+    }
+
+    /// Mark the active reader as owning an in-flight receive, unless reconnect
+    /// has already requested a pause.
+    fn begin_active_receive(&self) -> bool {
+        let mut state = self
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        if state.transitioning {
+            return false;
+        }
+        debug_assert!(!state.reader_receiving, "one active UDP reader per socket");
+        state.reader_receiving = true;
+        true
+    }
+
+    /// Release active-reader ownership and acknowledge a reconnect pause.
+    fn end_active_receive(&self) {
+        let notify = {
+            let mut state = self
+                .reconnect
+                .state
+                .lock()
+                .expect("udp reconnect state poisoned");
+            state.reader_receiving = false;
+            state.transitioning
+        };
+        if notify {
+            self.reconnect.reader_quiesced.notify_waiters();
+        }
+    }
+
+    /// Wait until an active receive selected the reconnect notification and
+    /// dropped its datagram future. No synchronous lock crosses the await.
+    async fn wait_active_reader_quiescent(&self) {
+        loop {
+            let quiesced = self.reconnect.reader_quiesced.notified();
+            tokio::pin!(quiesced);
+            quiesced.as_mut().enable();
+            if !self
+                .reconnect
+                .state
+                .lock()
+                .expect("udp reconnect state poisoned")
+                .reader_receiving
+            {
+                return;
+            }
+            quiesced.await;
+        }
+    }
+
+    /// Start one cancellation-safe reconnect publication.
+    fn begin_reconnect(&self) -> UdpReconnectTransition {
+        {
+            let mut state = self
+                .reconnect
+                .state
+                .lock()
+                .expect("udp reconnect state poisoned");
+            debug_assert!(!state.transitioning, "reconnects are write-gate serialized");
+            state.transitioning = true;
+        }
+        self.reconnect.changed.notify_waiters();
+        UdpReconnectTransition {
+            inner: self.clone(),
+            published: false,
+            rearmed: false,
+        }
+    }
+
+    fn reconnecting(&self) -> bool {
+        self.reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned")
+            .transitioning
+    }
+
+    /// Admit one ordinary descriptor operation on a complete old-or-new
+    /// association. The fair Tokio read/write lock makes a queued reconnect
+    /// writer block later operations; the state check covers the interval
+    /// after reconnect marks itself but before it acquires that write lock.
+    async fn lock_descriptor_io(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        loop {
+            let changed = self.reconnect.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let guard = self.reconnect.io_gate.read().await;
+            if !self.reconnecting() {
+                return guard;
+            }
+            drop(guard);
+            changed.await;
+        }
+    }
+
     fn receives_control(&self) -> bool {
         self.receive_control
             .load(std::sync::atomic::Ordering::Acquire)
@@ -326,6 +496,68 @@ impl UdpInner {
     }
 }
 
+/// A reconnect transition that cannot strand the active reader if its trap is
+/// canceled. Normal completion publishes once, releases the async I/O gate,
+/// then rearms. Drop recovers the descriptor's live peer/local snapshot and
+/// wakes the reader without awaiting.
+struct UdpReconnectTransition {
+    inner: UdpInner,
+    published: bool,
+    rearmed: bool,
+}
+
+impl UdpReconnectTransition {
+    /// Publish one terminal peer/local pair if close has not linearized first.
+    ///
+    /// Close stores its flag while holding this same state mutex. Therefore a
+    /// reconnect either commits one complete pair before close, or observes
+    /// close here and leaves the last publication untouched.
+    fn publish(&mut self, peer: Option<Endpoint>) -> bool {
+        let live_local = self.inner.sock_handle.local_endpoint();
+        let mut state = self
+            .inner
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        self.published = true;
+        if self.inner.is_closed() {
+            return false;
+        }
+        state.peer = peer;
+        state.local = live_local
+            .or_else(|| state.local.clone())
+            .or_else(|| self.inner.local_addr.clone());
+        true
+    }
+
+    fn rearm(&mut self) {
+        {
+            let mut state = self
+                .inner
+                .reconnect
+                .state
+                .lock()
+                .expect("udp reconnect state poisoned");
+            state.transitioning = false;
+        }
+        self.inner.reconnect.changed.notify_waiters();
+        self.rearmed = true;
+    }
+}
+
+impl Drop for UdpReconnectTransition {
+    fn drop(&mut self) {
+        if !self.published {
+            let peer = self.inner.sock_handle.peer_endpoint();
+            self.publish(peer);
+        }
+        if !self.rearmed {
+            self.rearm();
+        }
+    }
+}
+
 /// Per-datagram IP options accepted by `gen_udp:send/5`.
 ///
 /// OTP's inet driver reserves room for at most two control messages: one
@@ -350,9 +582,6 @@ pub struct UdpSocketState {
     /// Active-mode delivery registration id (set on first `setopts({active,_})`
     /// with a known owner).
     delivery_id: Mutex<Option<u64>>,
-    /// Connected peer set by `gen_udp:connect/3`. When `Some`, `gen_udp:send/2`
-    /// targets it. OTP stores this in the driver as the default send address.
-    connected: Mutex<Option<Endpoint>>,
     /// The mirrored inet options (`buffer`, `priority`, the recbuf-tracking
     /// flag, `{mode, _}`, ...). UDP sockets have no TCP
     /// `SocketState`, so `inet:getopts` reads these from here. The `binary_mode`
@@ -378,10 +607,23 @@ impl UdpSocketState {
             &io_accounting,
         )));
         let socket_arc = Arc::new(socket);
+        let reconnect = Arc::new(UdpReconnect {
+            state: Mutex::new(UdpConnectionState {
+                transitioning: false,
+                reader_receiving: false,
+                peer: None,
+                local: local_addr.clone(),
+            }),
+            serial: TokioMutex::new(()),
+            io_gate: tokio::sync::RwLock::new(()),
+            changed: tokio::sync::Notify::new(),
+            reader_quiesced: tokio::sync::Notify::new(),
+        });
         Self {
             inner: UdpInner {
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
                 sock_handle: socket_arc,
+                reconnect,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 local_addr,
@@ -398,7 +640,6 @@ impl UdpSocketState {
             },
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
-            connected: Mutex::new(None),
             soft_opts: Mutex::new(soft_opts),
         }
     }
@@ -464,14 +705,12 @@ impl UdpSocketState {
     }
 
     pub(crate) fn connected_peer(&self) -> Option<Endpoint> {
-        self.connected
-            .lock()
-            .expect("connected mutex poisoned")
-            .clone()
+        self.inner.connected_peer()
     }
 
-    pub(crate) fn set_connected(&self, peer: Endpoint) {
-        *self.connected.lock().expect("connected mutex poisoned") = Some(peer);
+    #[cfg(test)]
+    pub(crate) fn replace_connected(&self, peer: Option<Endpoint>) {
+        self.inner.replace_connected_peer(peer);
     }
 }
 
@@ -586,9 +825,8 @@ pub(crate) fn is_live_udp_socket(rref: &dreamvm_term::ResourceRef) -> bool {
 /// to UDP sockets without duplicating the table lookup logic.
 pub(crate) fn try_udp_local_addr(rref: &dreamvm_term::ResourceRef) -> Option<Endpoint> {
     let res = lookup_udp(rref)?;
-    res.with_value(|us| us.clone_inner().local_addr)
-        .ok()
-        .flatten()
+    let inner = res.with_value(|us| us.clone_inner()).ok()?;
+    inner.observed_local_endpoint()
 }
 
 /// Return the connected peer of a UDP resource ref, or `None` when the ref is
@@ -1197,13 +1435,47 @@ fn spawn_udp_reader(
                 waker.wake();
             }
 
+            // Register before claiming reader ownership so a reconnect that
+            // lands between the state check and `select!` cannot be lost.
+            let reconnect_changed = inner.reconnect.changed.notified();
+            tokio::pin!(reconnect_changed);
+            reconnect_changed.as_mut().enable();
+            if !inner.begin_active_receive() {
+                tokio::select! {
+                    biased;
+                    () = &mut closed => break,
+                    () = &mut reconnect_changed => continue,
+                }
+            }
+
+            enum ReaderStep {
+                Stop,
+                Restart,
+                Datagram(std::io::Result<ReceivedDatagram>),
+            }
+
             let receive_control = inner.receives_control();
-            let recv_result = tokio::select! {
+            let published_peer = inner.connected_peer();
+            let step = tokio::select! {
                 biased;
-                () = &mut closed => break,
-                _ = inner.arm_changed.notified() => continue,
-                _ = inner.receive_control_changed.notified() => continue,
-                r = udp_recv_datagram(&socket_arc, receive_control, &mut scratch) => r,
+                () = &mut closed => ReaderStep::Stop,
+                () = &mut reconnect_changed => ReaderStep::Restart,
+                _ = inner.arm_changed.notified() => ReaderStep::Restart,
+                _ = inner.receive_control_changed.notified() => ReaderStep::Restart,
+                result = udp_recv_datagram(
+                    &socket_arc,
+                    published_peer.as_ref(),
+                    receive_control,
+                    &mut scratch,
+                ) => {
+                    ReaderStep::Datagram(result)
+                },
+            };
+            inner.end_active_receive();
+            let recv_result = match step {
+                ReaderStep::Stop => break,
+                ReaderStep::Restart => continue,
+                ReaderStep::Datagram(result) => result,
             };
             match recv_result {
                 Ok(datagram) => {
@@ -1751,9 +2023,16 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
 /// close from the flag rather than parking on a descriptor no BEAM process can
 /// reach. See [`UdpInner::shutdown`] for why the wakeup is a broadcast.
 fn udp_socket_close(inner: &UdpInner) {
-    inner
-        .closed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let _state = inner
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        inner
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     inner.shutdown.notify_waiters();
     // The socket Arc drops when the last UdpInner clone releases.
 }
@@ -1997,20 +2276,48 @@ fn nix_io_error(error: nix::errno::Errno) -> std::io::Error {
 /// returned payload is an exact-size copy of the bytes the kernel wrote, so
 /// the buffer is free for the next datagram the moment this returns; see
 /// [`UdpInner::recv_scratch`] for why it is not allocated here.
+fn same_endpoint(left: &Endpoint, right: &Endpoint) -> bool {
+    match (left, right) {
+        (Endpoint::Inet(left), Endpoint::Inet(right)) => left == right,
+        (Endpoint::Unix(left), Endpoint::Unix(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Receive from the published connected peer, discarding datagrams that were
+/// queued from another sender while reconnect had the descriptor temporarily
+/// disassociated. `recv_from` retains the real sender identity while
+/// propagating the same asynchronous descriptor errors as `recv`.
+async fn udp_recv_from_connected_peer(
+    socket: &DatagramSocket,
+    expected_peer: &Endpoint,
+    scratch: &mut [u8],
+) -> std::io::Result<ReceivedDatagram> {
+    if matches!(expected_peer, Endpoint::Unix(_)) {
+        let bytes = socket.recv(scratch).await?;
+        return Ok((expected_peer.clone(), Vec::new(), scratch[..bytes].to_vec()));
+    }
+    loop {
+        let (bytes, actual_peer) = socket.recv_from(scratch).await?;
+        if same_endpoint(&actual_peer, expected_peer) {
+            return Ok((actual_peer, Vec::new(), scratch[..bytes].to_vec()));
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 async fn udp_recv_datagram(
     socket: &DatagramSocket,
+    published_peer: Option<&Endpoint>,
     receive_control: bool,
     scratch: &mut [u8],
 ) -> std::io::Result<ReceivedDatagram> {
-    // OTP's inet driver uses recv(2), not recvmsg(2), for a connected datagram
-    // socket (`packet_inet_input`). Besides avoiding an unnecessary source
-    // address lookup, that path preserves asynchronous errors such as
-    // ECONNREFUSED. Match it even when receive-control options are set; the
-    // connected driver path does not return ancillary values.
-    if let Some(peer) = socket.peer_endpoint() {
-        let bytes = socket.recv(scratch).await?;
-        return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
+    // The connected driver path does not return ancillary values. Preserve
+    // sender identity long enough to reject a datagram queued during the
+    // reconnect's AF_UNSPEC window; otherwise `recv(2)` would relabel that
+    // stale datagram as the newly published peer.
+    if let Some(peer) = published_peer {
+        return udp_recv_from_connected_peer(socket, peer, scratch).await;
     }
     // The `recvmsg(2)` path exists only to collect `IPPROTO_IP` control values,
     // which an `AF_UNIX` socket can never carry (its `recvtos`/`recvttl`/
@@ -2090,12 +2397,12 @@ async fn udp_recv_datagram(
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 async fn udp_recv_datagram(
     socket: &DatagramSocket,
+    published_peer: Option<&Endpoint>,
     _receive_control: bool,
     scratch: &mut [u8],
 ) -> std::io::Result<ReceivedDatagram> {
-    if let Some(peer) = socket.peer_endpoint() {
-        let bytes = socket.recv(scratch).await?;
-        return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
+    if let Some(peer) = published_peer {
+        return udp_recv_from_connected_peer(socket, peer, scratch).await;
     }
     let (bytes, peer) = socket.recv_from(scratch).await?;
     Ok((peer, Vec::new(), scratch[..bytes].to_vec()))
@@ -2203,6 +2510,7 @@ async fn udp_send_resolved_ancillary(
         Ok(d) => d,
         Err(reason) => return error_tuple(Term::atom(reason)),
     };
+    let _io_guard = inner.lock_descriptor_io().await;
     let socket = { inner.socket.lock().await.clone() };
     let Some(socket) = socket else {
         return error_tuple(Term::atom(atom_closed()));
@@ -2234,6 +2542,7 @@ async fn udp_send_resolved_ancillary(
 }
 
 async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: Vec<u8>) -> Result<(), std::io::Error> {
+    let _io_guard = inner.lock_descriptor_io().await;
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
@@ -2444,49 +2753,70 @@ async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
 ) -> Result<ReceivedDatagram, std::io::Error> {
-    // A datagram the active-mode reader had already taken off the descriptor
-    // when the socket went passive underneath it comes first: it arrived before
-    // anything still queued in the kernel, and it is already counted in
-    // `stats`.
-    if let Some(datagram) = inner.take_parked() {
-        return Ok(datagram);
-    }
-
-    // Arm the close signal before observing the closed flag, so a close landing
-    // between the two is seen by one of them rather than missed by both.
-    let closed = inner.shutdown.notified();
-    tokio::pin!(closed);
-    closed.as_mut().enable();
-    if inner.is_closed() {
-        return Err(socket_closed_error());
-    }
-
-    let receive = async {
-        let guard = inner.socket.lock().await;
-        match &*guard {
-            Some(sock) => {
-                // Retain the outer guard across the receive so concurrent
-                // passive callers cannot consume the same socket at once. The
-                // active-mode reader clones the socket before entering its loop
-                // and does not use this mutex while reading.
-                // Taken after the socket guard, which already serializes passive
-                // receivers, so this never actually waits.
-                let mut scratch = inner.recv_scratch.lock().await;
-                let (peer, ancillary, data) =
-                    udp_recv_datagram(sock, inner.receives_control(), &mut scratch).await?;
-                inner.stats.record_recv(data.len());
-                Ok((peer, ancillary, data))
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "udp socket closed",
-            )),
+    loop {
+        let io_guard = inner.lock_descriptor_io().await;
+        let reconnect_changed = inner.reconnect.changed.notified();
+        tokio::pin!(reconnect_changed);
+        reconnect_changed.as_mut().enable();
+        if inner.reconnecting() {
+            drop(io_guard);
+            reconnect_changed.await;
+            continue;
         }
-    };
 
-    tokio::select! {
-        received = receive => received,
-        () = &mut closed => Err(socket_closed_error()),
+        // A datagram the active-mode reader had already taken off the
+        // descriptor when the socket went passive underneath it comes first:
+        // it arrived before anything still queued in the kernel, and it is
+        // already counted in `stats`.
+        if let Some(datagram) = inner.take_parked() {
+            return Ok(datagram);
+        }
+
+        // Arm the close signal before observing the closed flag, so a close
+        // landing between the two is seen by one of them rather than missed by
+        // both.
+        let closed = inner.shutdown.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if inner.is_closed() {
+            return Err(socket_closed_error());
+        }
+
+        let published_peer = inner.connected_peer();
+        let receive = async {
+            let guard = inner.socket.lock().await;
+            match &*guard {
+                Some(sock) => {
+                    // Retain the outer guard across the receive so concurrent
+                    // passive callers cannot consume the same socket at once.
+                    let mut scratch = inner.recv_scratch.lock().await;
+                    let (peer, ancillary, data) = udp_recv_datagram(
+                        sock,
+                        published_peer.as_ref(),
+                        inner.receives_control(),
+                        &mut scratch,
+                    )
+                    .await?;
+                    inner.stats.record_recv(data.len());
+                    Ok((peer, ancillary, data))
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "udp socket closed",
+                )),
+            }
+        };
+
+        let received = tokio::select! {
+            biased;
+            () = &mut closed => return Err(socket_closed_error()),
+            () = &mut reconnect_changed => None,
+            received = receive => Some(received),
+        };
+        drop(io_guard);
+        if let Some(received) = received {
+            return received;
+        }
     }
 }
 
@@ -2663,35 +2993,106 @@ pub fn bif_udp_connect_3(
             Ok(d) => d,
             Err(reason) => return error_tuple(Term::atom(reason)),
         };
-        // `UdpSocket::connect` only sets the default peer (no handshake); try
-        // each resolved address (a v4-bound socket cannot connect a v6 peer)
-        // and store the one that takes.
-        let guard = inner.socket.lock().await;
-        let Some(sock) = &*guard else {
+        if inner.is_closed() {
             return error_tuple(Term::atom(atom_closed()));
-        };
-        let mut last_err = None;
-        for dest in dests {
-            match sock.connect(&dest).await {
-                Ok(()) => {
-                    drop(guard);
-                    // The task captured the typed resource before leaving the
-                    // scheduler thread; it never recovers VM ownership from a
-                    // worker-thread fallback.
-                    set_connected_peer(&res, dest);
-                    return Term::atom(atom_ok());
-                }
-                Err(e) => last_err = Some(e),
-            }
         }
-        error_tuple(io_error_term(
-            &last_err.expect("non-empty dest list had an error"),
-        ))
+        udp_reconnect_resolved(&inner, dests).await
     })
 }
 
-fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Endpoint) {
-    let _ = resource.with_value(|socket| socket.set_connected(peer));
+/// Replace a datagram socket's kernel peer and publish its terminal snapshot.
+///
+/// Every await is followed by a close check before reconnect advances. The
+/// final publication shares the synchronous reconnect-state mutex with close,
+/// so close and commit have one unambiguous winner without holding that mutex
+/// across any await.
+async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> Term {
+    // `UdpSocket::connect` only sets the default peer (no handshake); try each
+    // resolved address (a v4-bound socket cannot connect a v6 peer). The
+    // reconnect marker pauses the active reader and keeps synchronous observers
+    // on the old publication. The write gate then serializes the descriptor
+    // mutation against passive I/O and every send path.
+    let _serial = inner.reconnect.serial.lock().await;
+    if inner.is_closed() {
+        return error_tuple(Term::atom(atom_closed()));
+    }
+    let mut transition = inner.begin_reconnect();
+    inner.wait_active_reader_quiescent().await;
+    if inner.is_closed() {
+        return error_tuple(Term::atom(atom_closed()));
+    }
+    let io_guard = inner.reconnect.io_gate.write().await;
+    if inner.is_closed() {
+        return error_tuple(Term::atom(atom_closed()));
+    }
+    let guard = inner.socket.lock().await;
+    if inner.is_closed() {
+        return error_tuple(Term::atom(atom_closed()));
+    }
+    let Some(sock) = &*guard else {
+        drop(guard);
+        drop(io_guard);
+        transition.rearm();
+        return error_tuple(Term::atom(atom_closed()));
+    };
+    #[cfg(target_os = "linux")]
+    let was_connected = inner.connected_peer().is_some();
+    // OTP applies this workaround only to Linux IP datagrams. Without it,
+    // Linux retains the source address selected for the old route and can
+    // reject an otherwise valid reconnect with EINVAL. Cleanup is best effort,
+    // exactly as in `packet_inet_ctl(INET_REQ_CONNECT)`.
+    #[cfg(target_os = "linux")]
+    if was_connected && matches!(sock.as_ref(), DatagramSocket::Inet(_)) {
+        if inner.is_closed() {
+            return error_tuple(Term::atom(atom_closed()));
+        }
+        let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
+    }
+    let mut outcome = None;
+    for dest in dests {
+        if inner.is_closed() {
+            return error_tuple(Term::atom(atom_closed()));
+        }
+        let connected = sock.connect(&dest).await;
+        if inner.is_closed() {
+            return error_tuple(Term::atom(atom_closed()));
+        }
+        match connected {
+            Ok(()) => {
+                outcome = Some(Ok(dest));
+                break;
+            }
+            Err(error) => {
+                // Save the connect errno before cleanup: the inet driver
+                // returns this reason even if AF_UNSPEC disassociation changes
+                // errno. A failed syscall leaves no old peer.
+                if !matches!(sock.as_ref(), DatagramSocket::Sctp(_)) {
+                    if inner.is_closed() {
+                        return error_tuple(Term::atom(atom_closed()));
+                    }
+                    let _ = crate::raw_sockopt::disconnect_datagram_peer(sock.as_ref());
+                }
+                outcome = Some(Err(error));
+            }
+        }
+    }
+    let outcome = outcome.expect("non-empty destination list has an outcome");
+    let reply = match &outcome {
+        Ok(_) => Term::atom(atom_ok()),
+        Err(error) => error_tuple(io_error_term(error)),
+    };
+    if !transition.publish(outcome.ok()) {
+        return error_tuple(Term::atom(atom_closed()));
+    }
+    drop(guard);
+    drop(io_guard);
+    transition.rearm();
+    reply
+}
+
+#[cfg(test)]
+fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Option<Endpoint>) {
+    let _ = resource.with_value(|socket| socket.replace_connected(peer));
 }
 
 // ---------------------------------------------------------------------------
@@ -2701,8 +3102,8 @@ fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Endpoint) {
 /// `gen_udp:send(Socket, Packet) -> ok | {error, Reason}`
 ///
 /// Send a datagram on a connected UDP socket (see `connect/3`). Sending on a
-/// socket that was never connected is `{error, enotconn}`, matching OTP's
-/// driver (`prim_inet:sendto` with no address on an unconnected socket).
+/// socket that was never connected is `{error, einval}`, matching OTP's
+/// addressless inet-driver send.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:send/2`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 2, cost = 15)]
@@ -2718,23 +3119,41 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
         Some(res) => res,
         None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
-    let (inner, peer) = res
-        .with_value(|us| (us.clone_inner(), us.connected_peer()))
+    let inner = res
+        .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    let Some(dest) = peer else {
-        // Not connected: OTP's driver returns enotconn for an addressless send.
-        return Ok(NativeOutcome::Return(error_tuple(Term::atom(
-            crate::atoms::atom_enotconn(),
-        ))));
-    };
-
     trap_io(async move {
-        match udp_send(&inner, &dest, data).await {
+        match udp_send_connected(&inner, data).await {
             Ok(()) => Term::atom(atom_ok()),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
+}
+
+/// Send through the kernel's current datagram association.
+///
+/// Taking the socket guard before reading the logical peer makes a successful
+/// reconnect and its peer replacement indivisible with respect to send/2. A
+/// failed reconnect clears the peer before releasing the same guard.
+async fn udp_send_connected(inner: &UdpInner, data: Vec<u8>) -> Result<(), std::io::Error> {
+    let _io_guard = inner.lock_descriptor_io().await;
+    let guard = inner.socket.lock().await;
+    let Some(sock) = &*guard else {
+        return Err(socket_closed_error());
+    };
+    if inner.connected_peer().is_none() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let sent = match sock.as_ref() {
+        DatagramSocket::Inet(socket) => socket.send(&data).await?,
+        DatagramSocket::Unix(socket) => socket.send(&data).await?,
+        DatagramSocket::Sctp(_) => {
+            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+    };
+    inner.stats.record_send(sent);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3961,6 +4380,125 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    async fn reconnect_test_inner(bind: SocketAddr) -> UdpInner {
+        let socket = UdpSocket::bind(bind)
+            .await
+            .expect("bind reconnect test socket");
+        UdpSocketState::with_mode(
+            DatagramSocket::Inet(socket),
+            None,
+            true,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .clone_inner()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnect_test_publication(
+        inner: &UdpInner,
+    ) -> (Option<Endpoint>, Option<Endpoint>, bool, bool) {
+        let state = inner
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        (
+            state.peer.clone(),
+            state.local.clone(),
+            state.transitioning,
+            state.reader_receiving,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnect_test_endpoints_equal(left: &Option<Endpoint>, right: &Option<Endpoint>) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(Endpoint::Inet(left)), Some(Endpoint::Inet(right))) => left == right,
+            (Some(Endpoint::Unix(left)), Some(Endpoint::Unix(right))) => left == right,
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnect_test_assert_endpoint(
+        actual: &Option<Endpoint>,
+        expected: &Option<Endpoint>,
+        message: &str,
+    ) {
+        assert!(
+            reconnect_test_endpoints_equal(actual, expected),
+            "{message}: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reconnect_test_connect_and_publish(inner: &UdpInner, peer: Endpoint) {
+        let _serial = inner.reconnect.serial.lock().await;
+        let mut transition = inner.begin_reconnect();
+        inner.wait_active_reader_quiescent().await;
+        let io_guard = inner.reconnect.io_gate.write().await;
+        let socket_guard = inner.socket.lock().await;
+        socket_guard
+            .as_ref()
+            .expect("live reconnect test socket")
+            .connect(&peer)
+            .await
+            .expect("connect reconnect test socket");
+        transition.publish(Some(peer));
+        drop(socket_guard);
+        drop(io_guard);
+        transition.rearm();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reconnect_test_wait_for_reader(inner: &UdpInner) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if reconnect_test_publication(inner).3 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("active UDP reader must enter recv");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reconnect_test_wait_for_transition(inner: &UdpInner) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if reconnect_test_publication(inner).2 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("UDP reconnect must enter its transition");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reconnect_test_next_message(
+        receiver: &std::sync::mpsc::Receiver<socket_delivery::SocketMessage>,
+    ) -> socket_delivery::SocketMessage {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match receiver.try_recv() {
+                    Ok(message) => return message,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("active UDP reader delivery channel disconnected")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("active UDP reader must deliver after reconnect")
+    }
+
     // -----------------------------------------------------------------------
     // open / close
     // -----------------------------------------------------------------------
@@ -4964,7 +5502,7 @@ mod tests {
 
         clear_current_udp_registry();
         rt.block_on(async move {
-            tokio::spawn(async move { set_connected_peer(&resource, peer) })
+            tokio::spawn(async move { set_connected_peer(&resource, Some(peer)) })
                 .await
                 .expect("worker task");
         });
@@ -5594,10 +6132,10 @@ mod tests {
         let _ = bif_udp_close_1_inner(socket);
     }
 
-    /// `gen_udp:send/2` on an unconnected socket is `{error, enotconn}`. OTP's
+    /// `gen_udp:send/2` on an unconnected socket is `{error, einval}`. OTP's
     /// driver rejects an addressless send on an unconnected UDP socket.
     #[test]
-    fn udp_send2_unconnected_returns_enotconn() {
+    fn udp_send2_unconnected_returns_einval() {
         let rt = rt();
         let _g = rt.enter();
 
@@ -5605,11 +6143,625 @@ mod tests {
         let snd = term_of(bif_udp_send_2_inner(a.clone(), binary(b"x")).expect("send/2"));
         assert_eq!(
             error_reason_atom(&snd),
-            "enotconn",
-            "send/2 on an unconnected socket is enotconn: {snd:?}"
+            "einval",
+            "send/2 on an unconnected socket is einval: {snd:?}"
         );
 
         let _ = bif_udp_close_1_inner(a);
+    }
+
+    /// `inet:sockname/1` reads `getsockname(2)`, so a wildcard-bound socket
+    /// exposes the source address selected by a later connect rather than the
+    /// bind-time wildcard cached by the resource.
+    #[test]
+    fn udp_sockname_reads_route_selected_live_address() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let socket = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open passive UDP socket"),
+        );
+        let rref = match socket.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("UDP open did not return a resource"),
+        };
+        let Endpoint::Inet(before) = try_udp_local_addr(&rref).expect("initial sockname") else {
+            panic!("expected an inet endpoint");
+        };
+        assert!(before.ip().is_unspecified(), "initial bind is wildcard");
+
+        let connected = term_of(
+            bif_udp_connect_3_inner(
+                socket.clone(),
+                tuple(vec![int(127), int(0), int(0), int(1)]),
+                int(53),
+            )
+            .expect("connect is a value"),
+        );
+        assert!(
+            is_ok(&connected),
+            "loopback connect must succeed: {connected:?}"
+        );
+
+        let Endpoint::Inet(after) = try_udp_local_addr(&rref).expect("connected sockname") else {
+            panic!("expected an inet endpoint");
+        };
+        assert_eq!(after.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            after.port(),
+            before.port(),
+            "connect must retain the bound port"
+        );
+
+        let _ = bif_udp_close_1_inner(socket);
+    }
+
+    /// OTP saves a failed reconnect's errno, disassociates the descriptor, and
+    /// clears its logical peer. Broadcast without `SO_BROADCAST` is a stable
+    /// Linux connect failure that exercises all three observations.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_failed_reconnect_clears_peer_and_connected_send_state() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Reopen an OS-selected port explicitly. Linux may assign a new
+        // ephemeral port after AF_UNSPEC disassociation when the socket was
+        // originally bound with port zero; OTP's own reconnect regression
+        // fixes the port the same way before checking route changes.
+        let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .expect("select a fixed UDP port");
+        let fixed_port = probe.local_addr().expect("probe address").port();
+        drop(probe);
+        let socket = rref_of(
+            &bif_udp_open_2_inner(
+                int(i64::from(fixed_port)),
+                list(vec![atom_term("binary"), bin_false_active()]),
+            )
+            .expect("open passive UDP socket"),
+        );
+        let rref = match socket.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("UDP open did not return a resource"),
+        };
+        let Endpoint::Inet(initial) = try_udp_local_addr(&rref).expect("initial sockname") else {
+            panic!("expected an inet endpoint");
+        };
+        let local = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let connected = term_of(
+            bif_udp_connect_3_inner(socket.clone(), local, int(53)).expect("connect is a value"),
+        );
+        assert!(
+            is_ok(&connected),
+            "initial connect must succeed: {connected:?}"
+        );
+
+        let broadcast = tuple(vec![int(255), int(255), int(255), int(255)]);
+        let failed = term_of(
+            bif_udp_connect_3_inner(socket.clone(), broadcast, int(53))
+                .expect("failed connect is a value"),
+        );
+        assert_eq!(error_reason_atom(&failed), "eacces", "saved connect errno");
+        assert!(
+            try_udp_peer_addr(&rref).is_none(),
+            "failed connect clears peer"
+        );
+        let Endpoint::Inet(after) = try_udp_local_addr(&rref).expect("failed sockname") else {
+            panic!("expected an inet endpoint");
+        };
+        assert!(after.ip().is_unspecified(), "failed connect disassociates");
+        assert_eq!(after.port(), initial.port(), "explicit bind remains stable");
+
+        let sent = term_of(
+            bif_udp_send_2_inner(socket.clone(), binary(b"unconnected"))
+                .expect("send/2 is a value"),
+        );
+        assert_eq!(error_reason_atom(&sent), "einval");
+
+        let _ = bif_udp_close_1_inner(socket);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_reconnect_endpoint_snapshot_stays_old_until_one_publication() {
+        rt().block_on(async {
+            let inner = reconnect_test_inner(SocketAddr::from(([0, 0, 0, 0], 0))).await;
+            let old_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind old reconnect peer");
+            let new_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind new reconnect peer");
+            let old_peer = Endpoint::Inet(old_receiver.local_addr().expect("old peer address"));
+            let new_peer = Endpoint::Inet(new_receiver.local_addr().expect("new peer address"));
+
+            reconnect_test_connect_and_publish(&inner, old_peer.clone()).await;
+            let old_publication = reconnect_test_publication(&inner);
+            let Endpoint::Inet(old_local) = old_publication.1.clone().expect("published old local")
+            else {
+                panic!("old publication must be inet");
+            };
+            reconnect_test_assert_endpoint(
+                &old_publication.0,
+                &Some(old_peer.clone()),
+                "initial peer publication",
+            );
+            assert_eq!(old_local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let mut transition = inner.begin_reconnect();
+            inner.wait_active_reader_quiescent().await;
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard.as_ref().expect("live reconnect socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect old UDP peer");
+
+            let Endpoint::Inet(transient_local) =
+                socket.local_endpoint().expect("transient kernel sockname")
+            else {
+                panic!("transient local endpoint must be inet");
+            };
+            assert!(
+                transient_local.ip().is_unspecified(),
+                "AF_UNSPEC exposes a transient wildcard at the kernel"
+            );
+            reconnect_test_assert_endpoint(
+                &reconnect_test_publication(&inner).0,
+                &Some(old_peer.clone()),
+                "peername must retain the old publication",
+            );
+            reconnect_test_assert_endpoint(
+                &inner.observed_local_endpoint(),
+                &Some(Endpoint::Inet(old_local)),
+                "sockname must not expose the transient wildcard",
+            );
+
+            socket
+                .connect(&new_peer)
+                .await
+                .expect("connect new UDP peer");
+            reconnect_test_assert_endpoint(
+                &reconnect_test_publication(&inner).0,
+                &Some(old_peer),
+                "kernel success must remain unpublished until the pair commit",
+            );
+            transition.publish(Some(new_peer.clone()));
+            let published = reconnect_test_publication(&inner);
+            reconnect_test_assert_endpoint(
+                &published.0,
+                &Some(new_peer.clone()),
+                "new peer publication",
+            );
+            reconnect_test_assert_endpoint(
+                &published.1,
+                &inner.sock_handle.local_endpoint(),
+                "new local publication",
+            );
+            assert!(published.2, "reader remains paused through publication");
+
+            drop(socket_guard);
+            drop(io_guard);
+            transition.rearm();
+            let rearmed = reconnect_test_publication(&inner);
+            reconnect_test_assert_endpoint(&rearmed.0, &Some(new_peer), "rearmed peer publication");
+            reconnect_test_assert_endpoint(&rearmed.1, &published.1, "rearmed local publication");
+            assert!(!rearmed.2);
+            udp_socket_close(&inner);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_connected_send_orders_before_old_and_after_new_peer() {
+        rt().block_on(async {
+            let inner = reconnect_test_inner(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+            let old_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind old send peer");
+            let new_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind new send peer");
+            let old_peer = Endpoint::Inet(old_receiver.local_addr().expect("old send peer"));
+            let new_peer = Endpoint::Inet(new_receiver.local_addr().expect("new send peer"));
+
+            reconnect_test_connect_and_publish(&inner, old_peer).await;
+            udp_send_connected(&inner, b"before".to_vec())
+                .await
+                .expect("send before reconnect");
+            let mut before = [0u8; 16];
+            let (before_len, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                old_receiver.recv_from(&mut before),
+            )
+            .await
+            .expect("old peer receive deadline")
+            .expect("old peer receive");
+            assert_eq!(&before[..before_len], b"before");
+            let mut unexpected = [0u8; 16];
+            assert!(
+                new_receiver.try_recv_from(&mut unexpected).is_err(),
+                "the pre-transition send cannot reach the new peer"
+            );
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let mut transition = inner.begin_reconnect();
+            inner.wait_active_reader_quiescent().await;
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard.as_ref().expect("live send reconnect socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect old send peer");
+            socket
+                .connect(&new_peer)
+                .await
+                .expect("connect new send peer");
+            transition.publish(Some(new_peer.clone()));
+            drop(socket_guard);
+            drop(io_guard);
+            transition.rearm();
+
+            udp_send_connected(&inner, b"after".to_vec())
+                .await
+                .expect("send after reconnect");
+            let mut after = [0u8; 16];
+            let (after_len, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                new_receiver.recv_from(&mut after),
+            )
+            .await
+            .expect("new peer receive deadline")
+            .expect("new peer receive");
+            assert_eq!(&after[..after_len], b"after");
+            assert!(
+                old_receiver.try_recv_from(&mut unexpected).is_err(),
+                "the post-transition send cannot reach the stale peer"
+            );
+            reconnect_test_assert_endpoint(
+                &inner.connected_peer(),
+                &Some(new_peer),
+                "connected send publication",
+            );
+            udp_socket_close(&inner);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_active_reader_is_quiescent_through_af_unspec_transition() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("select fixed active-reader port");
+        let fixed_port = probe.local_addr().expect("active-reader port").port();
+        drop(probe);
+
+        rt().block_on(async {
+            let inner =
+                reconnect_test_inner(SocketAddr::from((Ipv4Addr::LOCALHOST, fixed_port))).await;
+            let receiver = match inner
+                .sock_handle
+                .local_endpoint()
+                .expect("receiver address")
+            {
+                Endpoint::Inet(address) => address,
+                Endpoint::Unix(_) => panic!("active reconnect receiver must be inet"),
+            };
+            let old_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind old active peer");
+            let new_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind new active peer");
+            let third_sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind third active peer");
+            let old_peer = Endpoint::Inet(old_sender.local_addr().expect("old active peer"));
+            let new_address = new_sender.local_addr().expect("new active peer");
+            let new_peer = Endpoint::Inet(new_address);
+
+            reconnect_test_connect_and_publish(&inner, old_peer).await;
+            let (tx, rx) = std::sync::mpsc::channel();
+            inner.arm_budget(ActiveMode::True);
+            let handle = tokio::runtime::Handle::current();
+            spawn_udp_reader(inner.clone(), tx, socket_delivery::waker(), &handle);
+            reconnect_test_wait_for_reader(&inner).await;
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let mut transition = inner.begin_reconnect();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                inner.wait_active_reader_quiescent(),
+            )
+            .await
+            .expect("active reader pause acknowledgement");
+            assert!(!reconnect_test_publication(&inner).3);
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard.as_ref().expect("live active reconnect socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect active reader peer");
+
+            third_sender
+                .send_to(b"third", receiver)
+                .await
+                .expect("queue third-peer datagram during transition");
+            assert!(
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "the paused active reader must consume and deliver nothing"
+            );
+
+            socket
+                .connect(&new_peer)
+                .await
+                .expect("connect new active peer");
+            transition.publish(Some(new_peer));
+            drop(socket_guard);
+            drop(io_guard);
+            transition.rearm();
+            new_sender
+                .send_to(b"new", receiver)
+                .await
+                .expect("send post-reconnect datagram");
+
+            match reconnect_test_next_message(&rx).await {
+                socket_delivery::SocketMessage::Datagram {
+                    from: DatagramFrom::Inet(from),
+                    data,
+                    ..
+                } => {
+                    assert_eq!(from, new_address);
+                    assert_eq!(data, b"new");
+                }
+                other => panic!("unexpected active UDP delivery: {other:?}"),
+            }
+            assert!(
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "the third-peer transition datagram must not surface after rearm"
+            );
+            udp_socket_close(&inner);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_failed_reconnect_publishes_terminal_pair_only_at_commit() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .expect("select fixed failure-test port");
+        let fixed_port = probe.local_addr().expect("failure-test port").port();
+        drop(probe);
+
+        rt().block_on(async {
+            let inner =
+                reconnect_test_inner(SocketAddr::from((Ipv4Addr::UNSPECIFIED, fixed_port))).await;
+            let old_peer = Endpoint::Inet(SocketAddr::from((Ipv4Addr::LOCALHOST, 53)));
+            reconnect_test_connect_and_publish(&inner, old_peer.clone()).await;
+            let old_publication = reconnect_test_publication(&inner);
+            let Endpoint::Inet(old_local) = old_publication.1.clone().expect("old failure local")
+            else {
+                panic!("old failure local must be inet");
+            };
+            reconnect_test_assert_endpoint(
+                &old_publication.0,
+                &Some(old_peer.clone()),
+                "initial failure peer publication",
+            );
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let mut transition = inner.begin_reconnect();
+            inner.wait_active_reader_quiescent().await;
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard
+                .as_ref()
+                .expect("live failure reconnect socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect before failed reconnect");
+            let broadcast = Endpoint::Inet(SocketAddr::from(([255, 255, 255, 255], 53)));
+            let error = socket
+                .connect(&broadcast)
+                .await
+                .expect_err("broadcast reconnect without SO_BROADCAST must fail");
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            let _ = crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref());
+
+            let Endpoint::Inet(live_terminal) =
+                socket.local_endpoint().expect("terminal kernel sockname")
+            else {
+                panic!("terminal local must be inet");
+            };
+            assert!(live_terminal.ip().is_unspecified());
+            assert_eq!(live_terminal.port(), fixed_port);
+            reconnect_test_assert_endpoint(
+                &reconnect_test_publication(&inner).0,
+                &Some(old_peer),
+                "failed syscall must not clear peer before commit",
+            );
+            reconnect_test_assert_endpoint(
+                &inner.observed_local_endpoint(),
+                &Some(Endpoint::Inet(old_local)),
+                "failed syscall must not expose terminal wildcard before commit",
+            );
+
+            transition.publish(None);
+            let published = reconnect_test_publication(&inner);
+            assert!(published.0.is_none());
+            reconnect_test_assert_endpoint(
+                &published.1,
+                &Some(Endpoint::Inet(live_terminal)),
+                "terminal local publication",
+            );
+            assert!(published.2);
+            drop(socket_guard);
+            drop(io_guard);
+            transition.rearm();
+            let terminal = reconnect_test_publication(&inner);
+            assert!(terminal.0.is_none());
+            reconnect_test_assert_endpoint(
+                &terminal.1,
+                &published.1,
+                "rearmed terminal local publication",
+            );
+            assert!(!terminal.2);
+            udp_socket_close(&inner);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_close_wins_stalled_reconnect_without_terminal_publication() {
+        rt().block_on(async {
+            let inner = reconnect_test_inner(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+            let old_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind old close-race peer");
+            let new_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind new close-race peer");
+            let old_peer = Endpoint::Inet(old_receiver.local_addr().expect("old peer address"));
+            let new_peer = Endpoint::Inet(new_receiver.local_addr().expect("new peer address"));
+            reconnect_test_connect_and_publish(&inner, old_peer).await;
+            let old_publication = reconnect_test_publication(&inner);
+
+            let stall = inner.reconnect.io_gate.write().await;
+            let reconnect = udp_reconnect_resolved(&inner, vec![new_peer]);
+            let close = async {
+                reconnect_test_wait_for_transition(&inner).await;
+                let rearmed = inner.reconnect.changed.notified();
+                tokio::pin!(rearmed);
+                rearmed.as_mut().enable();
+                udp_socket_close(&inner);
+                drop(stall);
+                tokio::time::timeout(std::time::Duration::from_secs(2), rearmed)
+                    .await
+                    .expect("canceled reconnect must rearm its reader");
+            };
+            let (reply, ()) = tokio::join!(reconnect, close);
+
+            assert_eq!(error_reason_atom(&reply), "closed");
+            let terminal = reconnect_test_publication(&inner);
+            reconnect_test_assert_endpoint(
+                &terminal.0,
+                &old_publication.0,
+                "close must retain the last peer publication",
+            );
+            reconnect_test_assert_endpoint(
+                &terminal.1,
+                &old_publication.1,
+                "close must retain the last local publication",
+            );
+            assert!(!terminal.2, "close must not strand the transition");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_reconnect_transition_drop_after_af_unspec_recovers_terminal_snapshot() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .expect("select fixed transition-drop port");
+        let fixed_port = probe.local_addr().expect("transition-drop port").port();
+        drop(probe);
+
+        rt().block_on(async {
+            let inner =
+                reconnect_test_inner(SocketAddr::from((Ipv4Addr::UNSPECIFIED, fixed_port))).await;
+            let old_peer = Endpoint::Inet(SocketAddr::from((Ipv4Addr::LOCALHOST, 53)));
+            reconnect_test_connect_and_publish(&inner, old_peer.clone()).await;
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let transition = inner.begin_reconnect();
+            inner.wait_active_reader_quiescent().await;
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard.as_ref().expect("live transition-drop socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect transition-drop peer");
+            reconnect_test_assert_endpoint(
+                &reconnect_test_publication(&inner).0,
+                &Some(old_peer),
+                "AF_UNSPEC remains unpublished before transition drop",
+            );
+
+            let rearmed = inner.reconnect.changed.notified();
+            tokio::pin!(rearmed);
+            rearmed.as_mut().enable();
+            drop(socket_guard);
+            drop(io_guard);
+            drop(transition);
+            tokio::time::timeout(std::time::Duration::from_secs(2), rearmed)
+                .await
+                .expect("transition drop after AF_UNSPEC must rearm the reader");
+
+            let terminal = reconnect_test_publication(&inner);
+            assert!(terminal.0.is_none(), "AF_UNSPEC drop clears the peer");
+            let Endpoint::Inet(local) = terminal.1.expect("terminal local publication") else {
+                panic!("terminal local publication must be inet");
+            };
+            assert!(local.ip().is_unspecified());
+            assert_eq!(local.port(), fixed_port);
+            assert!(!terminal.2);
+            udp_socket_close(&inner);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_reconnect_transition_drop_after_kernel_success_recovers_new_snapshot() {
+        rt().block_on(async {
+            let inner = reconnect_test_inner(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+            let old_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind old transition-drop peer");
+            let new_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind new transition-drop peer");
+            let old_peer = Endpoint::Inet(old_receiver.local_addr().expect("old peer address"));
+            let new_peer = Endpoint::Inet(new_receiver.local_addr().expect("new peer address"));
+            reconnect_test_connect_and_publish(&inner, old_peer.clone()).await;
+
+            let _serial = inner.reconnect.serial.lock().await;
+            let transition = inner.begin_reconnect();
+            inner.wait_active_reader_quiescent().await;
+            let io_guard = inner.reconnect.io_gate.write().await;
+            let socket_guard = inner.socket.lock().await;
+            let socket = socket_guard
+                .as_ref()
+                .expect("live successful transition-drop socket");
+            crate::raw_sockopt::disconnect_datagram_peer(socket.as_ref())
+                .expect("disconnect successful transition-drop peer");
+            socket
+                .connect(&new_peer)
+                .await
+                .expect("connect successful transition-drop peer");
+            reconnect_test_assert_endpoint(
+                &reconnect_test_publication(&inner).0,
+                &Some(old_peer),
+                "kernel success remains unpublished before transition drop",
+            );
+
+            let rearmed = inner.reconnect.changed.notified();
+            tokio::pin!(rearmed);
+            rearmed.as_mut().enable();
+            drop(socket_guard);
+            drop(io_guard);
+            drop(transition);
+            tokio::time::timeout(std::time::Duration::from_secs(2), rearmed)
+                .await
+                .expect("transition drop after success must rearm the reader");
+
+            let terminal = reconnect_test_publication(&inner);
+            reconnect_test_assert_endpoint(
+                &terminal.0,
+                &Some(new_peer),
+                "transition drop recovers the kernel peer",
+            );
+            reconnect_test_assert_endpoint(
+                &terminal.1,
+                &inner.sock_handle.local_endpoint(),
+                "transition drop recovers the kernel local endpoint",
+            );
+            assert!(!terminal.2);
+            udp_socket_close(&inner);
+        });
     }
 
     /// `gen_udp:send/5` with an empty `AncData` list equals `send/4`. OTP

@@ -31,7 +31,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{ChildConfig, ChildPlan, EntryPoint, InterpError, RunResult, Scheduler};
@@ -40,13 +40,6 @@ use dreamvm_term::{AtomIndex, ReprView, Term};
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn test_fiber(coroutine: TestCoroutine, label: &str) -> FiberFuture {
     FiberFuture::new(coroutine, label.to_owned())
@@ -61,8 +54,7 @@ fn build_fiber_sched() -> (Scheduler, DreamModule) {
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
-    let sibling: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_balanced");
+    let sibling: DreamModule = lower(&repr, &bif_table).expect("lower fairness_balanced");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(sibling.clone()));
@@ -80,14 +72,12 @@ fn build_fiber_sched_with_sender() -> (Scheduler, DreamModule, DreamModule) {
     let sibling_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_balanced"))
             .expect("parse fairness_balanced beam");
-    let sibling = lower(&sibling_repr, &TableLowerer(&atom_table), &bif_table)
-        .expect("lower fairness_balanced");
+    let sibling = lower(&sibling_repr, &bif_table).expect("lower fairness_balanced");
 
     let sender_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
             .expect("parse trace_events beam");
-    let sender =
-        lower(&sender_repr, &TableLowerer(&atom_table), &bif_table).expect("lower trace_events");
+    let sender = lower(&sender_repr, &bif_table).expect("lower trace_events");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(sibling.clone()));

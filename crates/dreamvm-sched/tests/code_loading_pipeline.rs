@@ -13,7 +13,7 @@
 //!   4. `erlang:finish_loading([Handle])` -> ok
 //!   5. `erlang:module_loaded(Mod)` -> true (verify the module landed)
 //!
-//! A separate test validates `finish_after_on_load/2` as a no-op stub.
+//! A separate test validates the public on-load continuation and publication.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprView, Term};
@@ -103,13 +103,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn drive_caller(dir: &Path, caller: &str) -> Term {
     drive_caller_with(dir, caller, |_| {})
 }
@@ -121,8 +114,7 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -636,8 +628,7 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("load_binary_exit_caller.beam")).expect("read caller");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(Arc::new(module.clone()));
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let supervisor = sched.spawn(
@@ -832,10 +823,10 @@ fn code_loading_pipeline_end_to_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `finish_after_on_load/2` stub: called with a valid module atom and a
-/// boolean Keep flag, returns ok without raising.
+/// A sole on-load candidate remains private until its hook succeeds and
+/// `finish_after_on_load/2` publishes that exact generation.
 #[test]
-fn finish_after_on_load_stub_returns_ok() {
+fn raw_finish_loading_runs_public_on_load_continuation() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
@@ -845,23 +836,45 @@ fn finish_after_on_load_stub_returns_ok() {
     compile(
         &erlc,
         &dir,
-        "finish_after_stub_caller",
-        "-module(finish_after_stub_caller).\n\
+        "finish_after_target",
+        "-module(finish_after_target).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() -> ok.\n\
+         value() -> published.\n",
+    );
+    let target_bytes =
+        std::fs::read(dir.join("finish_after_target.beam")).expect("read target .beam");
+    let byte_list = target_bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    compile(
+        &erlc,
+        &dir,
+        "finish_after_caller",
+        &format!(
+            "-module(finish_after_caller).\n\
          -export([run/0]).\n\
          run() ->\n\
-             ok = erlang:finish_after_on_load(some_module, true),\n\
-             ok = erlang:finish_after_on_load(some_module, false),\n\
-             stub_ok.\n",
+             Handle = erlang:prepare_loading(finish_after_target, <<{byte_list}>>),\n\
+             {{on_load, [finish_after_target]}} = erlang:finish_loading([Handle]),\n\
+             ok = erlang:call_on_load_function(finish_after_target),\n\
+             true = erlang:finish_after_on_load(finish_after_target, true),\n\
+             finish_after_target:value().\n"
+        ),
     );
 
-    let value = drive_caller(&dir, "finish_after_stub_caller");
+    let value = drive_caller(&dir, "finish_after_caller");
     match value.view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
-            "stub_ok",
-            "finish_after_on_load stub must return ok"
+            "published",
+            "finish_after_on_load returned before the candidate was published"
         ),
-        _ => panic!("expected stub_ok atom, got {value:?}"),
+        _ => panic!("expected published atom, got {value:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2030,9 +2043,7 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
     let bytes =
         std::fs::read(dir.join("explicit_on_load_spin_caller.beam")).expect("read caller beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller beam");
-    let caller_module: DreamModule =
-        lower(&repr, &TableLowerer(primary.atom_table()), &BifTable::new())
-            .expect("lower caller beam");
+    let caller_module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller beam");
     primary.register_module(Arc::new(caller_module.clone()));
 
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));

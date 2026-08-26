@@ -34,11 +34,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Delivery;
 use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Term};
+use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::Atom;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -51,19 +51,10 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn install(sched: &mut Scheduler, fixture: &str) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse convergence fixture");
-    let lowered: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("lower convergence fixture");
+    let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower convergence fixture");
     sched.register_module(Arc::new(lowered));
 }
 

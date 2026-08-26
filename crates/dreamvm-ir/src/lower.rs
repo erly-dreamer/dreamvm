@@ -4,19 +4,184 @@
 //! maps each opcode to its `Instruction` variant, validates operand shapes,
 //! and builds the flat instruction vector plus the `Label -> offset` table.
 
-use dreamvm_loader::ModuleRepr;
-use dreamvm_term::{AtomIndex, BifRef, BifResolver, OffHeapTerm, Term};
+use std::cell::RefCell;
+
+use dreamvm_loader::{LiteralIndex, ModuleRepr, RawRecordDefault};
+use dreamvm_term::{BifRef, BifResolver};
 use erly_beam_disasm::{Lambda, Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
-    BsStartMode, CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FunctionIr, Instruction,
-    IrError, Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarationError,
-    LocalFunDeclarations, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
-    OperandTypeFacts, RecordDef, RecordFieldDef, Register, project_fact, term_nil,
+    BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode,
+    CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FunctionIr, Instruction, IrError,
+    Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarationError,
+    LocalFunDeclarations, LoweringProvenance, MakeFun3Args, ModuleAtomIndex, ModuleMetadata,
+    ModuleTermIndex, ModuleValue, Operand, OperandRole, OperandTypeFacts, PortableAtomImageBuilder,
+    PortableLocalFun, PortableModuleAtomImage, PortableModuleTerm, PortableModuleTermImage,
+    PortableTermImageId, RecordDef, RecordFieldDef, Register, project_fact,
 };
+
+trait PortableValueLowerer {
+    fn intern_atom(&self, atom: &Atom) -> Result<ModuleAtomIndex, IrError>;
+
+    fn append_portable_term(&self, term: PortableModuleTerm) -> Result<ModuleTermIndex, IrError>;
+
+    fn exact_source_literal(
+        &self,
+        index: LiteralIndex,
+        value: &erly_etf::Term,
+    ) -> Result<ModuleValue, IrError>;
+}
+
+struct ModuleLoweringContext<'a> {
+    atoms: PortableAtomImageBuilder,
+    term_image_id: PortableTermImageId,
+    source_literals: &'a dreamvm_loader::PortableModuleLiteralImage,
+    appended: RefCell<Vec<PortableModuleTerm>>,
+}
+
+impl<'a> ModuleLoweringContext<'a> {
+    fn for_module(module: &'a ModuleRepr) -> Result<Self, IrError> {
+        let context = Self {
+            atoms: PortableAtomImageBuilder::new(),
+            term_image_id: PortableTermImageId::mint(),
+            source_literals: &module.literal_image,
+            appended: RefCell::new(Vec::new()),
+        };
+        for atom in &module.atoms {
+            context.atoms.intern(atom)?;
+        }
+        for literal in module.literal_image.iter() {
+            context.intern_etf_atoms(literal)?;
+        }
+        if let Some(attributes) = &module.attributes {
+            context.intern_etf_atoms(attributes)?;
+        }
+        if let Some(compile_info) = &module.compile_info {
+            context.intern_etf_atoms(compile_info)?;
+        }
+        Ok(context)
+    }
+
+    fn intern_etf_atoms(&self, term: &erly_etf::Term) -> Result<(), IrError> {
+        match term {
+            erly_etf::Term::Atom(atom) => {
+                self.atoms.intern(atom)?;
+            }
+            erly_etf::Term::Tuple(elements) => {
+                for element in elements {
+                    self.intern_etf_atoms(element)?;
+                }
+            }
+            erly_etf::Term::List { elements, tail } => {
+                for element in elements {
+                    self.intern_etf_atoms(element)?;
+                }
+                self.intern_etf_atoms(tail)?;
+            }
+            erly_etf::Term::Map(pairs) => {
+                for (key, value) in pairs {
+                    self.intern_etf_atoms(key)?;
+                    self.intern_etf_atoms(value)?;
+                }
+            }
+            erly_etf::Term::Export(export) => {
+                self.atoms.intern(&export.module)?;
+                self.atoms.intern(&export.function)?;
+            }
+            erly_etf::Term::NativeRecord(record) => {
+                self.atoms.intern(&record.module)?;
+                self.atoms.intern(&record.name)?;
+                for (field, value) in &record.fields {
+                    self.atoms.intern(field)?;
+                    self.intern_etf_atoms(value)?;
+                }
+            }
+            erly_etf::Term::NewFun(fun) => {
+                self.atoms.intern(&fun.module)?;
+                self.atoms.intern(fun.pid.node())?;
+                for value in &fun.free_vars {
+                    self.intern_etf_atoms(value)?;
+                }
+            }
+            erly_etf::Term::Pid(pid) => {
+                self.atoms.intern(pid.node())?;
+            }
+            erly_etf::Term::Port(port) => {
+                self.atoms.intern(port.node())?;
+            }
+            erly_etf::Term::Reference(reference) => {
+                self.atoms.intern(reference.node())?;
+            }
+            erly_etf::Term::SmallInteger(_)
+            | erly_etf::Term::Integer(_)
+            | erly_etf::Term::BigInt(_)
+            | erly_etf::Term::Float(_)
+            | erly_etf::Term::Nil
+            | erly_etf::Term::Binary(_)
+            | erly_etf::Term::BitBinary(_) => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_atom(&self, index: ModuleAtomIndex) -> Atom {
+        self.atoms.resolve(index)
+    }
+
+    fn finish(self) -> (PortableModuleAtomImage, PortableModuleTermImage) {
+        (
+            self.atoms.finish(),
+            PortableModuleTermImage::from_parts_with_id(
+                self.term_image_id,
+                self.source_literals.clone(),
+                self.appended.into_inner(),
+            ),
+        )
+    }
+}
+
+impl PortableValueLowerer for ModuleLoweringContext<'_> {
+    fn intern_atom(&self, atom: &Atom) -> Result<ModuleAtomIndex, IrError> {
+        self.atoms.intern(atom)
+    }
+
+    fn append_portable_term(&self, term: PortableModuleTerm) -> Result<ModuleTermIndex, IrError> {
+        match &term {
+            PortableModuleTerm::Etf(term) => self.intern_etf_atoms(term)?,
+            PortableModuleTerm::LocalFun(fun) => {
+                self.atoms.intern(&fun.module)?;
+                self.atoms.intern(&fun.function)?;
+            }
+        }
+        let mut appended = self.appended.borrow_mut();
+        let ordinal = self
+            .source_literals
+            .len()
+            .checked_add(appended.len())
+            .ok_or(IrError::ModuleTermImageIndexOverflow)?;
+        let index = ModuleTermIndex::from_ordinal(self.term_image_id, ordinal)?;
+        appended
+            .try_reserve(1)
+            .map_err(|_| IrError::ModuleTermImageStorage)?;
+        appended.push(term);
+        Ok(index)
+    }
+
+    fn exact_source_literal(
+        &self,
+        index: LiteralIndex,
+        value: &erly_etf::Term,
+    ) -> Result<ModuleValue, IrError> {
+        if self.source_literals.get(index) != Some(value) {
+            return Err(IrError::LiteralProvenanceMismatch { index: index.get() });
+        }
+        Ok(ModuleValue::Image(ModuleTermIndex::from_ordinal(
+            self.term_image_id,
+            index.get() as usize,
+        )?))
+    }
+}
 
 #[derive(Debug)]
 struct ValidatedLocalFunPlan<'a> {
@@ -29,7 +194,7 @@ struct ValidatedLocalFunPlan<'a> {
 struct LocalFunLoweringContext<'a> {
     source: &'a [Lambda],
     declarations: &'a LocalFunDeclarations,
-    new_uniq: Option<[u8; 16]>,
+    portable_roots: &'a [Option<ModuleTermIndex>],
 }
 
 impl<'a> ValidatedLocalFunPlan<'a> {
@@ -146,14 +311,14 @@ impl<'a> ValidatedLocalFunPlan<'a> {
     fn lower(
         self,
         functions: &[erly_beam_disasm::Function],
-        atom_table: &impl AtomLowerer,
+        portable: &impl PortableValueLowerer,
     ) -> Result<LocalFunDeclarations, IrError> {
         let mut rows = self.rows;
         for (ordinal, lambda) in self.source.iter().enumerate() {
             let target = &functions[self.target_functions[ordinal]];
             rows.push(LocalFunDeclaration {
-                declared_function: atom_table.try_lower_atom(&lambda.function)?,
-                function: atom_table.try_lower_atom(&target.name)?,
+                declared_function: portable.intern_atom(&lambda.function)?,
+                function: portable.intern_atom(&target.name)?,
                 total_arity: lambda.arity,
                 callable_arity: lambda.arity - lambda.num_free,
                 fun_label: lambda.label,
@@ -196,39 +361,51 @@ impl<'a> ValidatedLocalFunPlan<'a> {
 /// - [`IrError::UnknownBif`] for a BIF MFA the resolver does not recognise.
 /// - [`IrError::LabelOutOfRange`] if any instruction refers to a label that
 ///   was not defined in the module.
-/// - [`IrError::AtomLowering`] if an atom cannot be interned.
+/// - [`IrError::ModuleAtomImageStorage`] if portable atom-image storage cannot
+///   be reserved.
+/// - [`IrError::ModuleAtomImageIndexOverflow`] if the image exceeds its locus
+///   domain.
 /// - [`IrError::Disasm`] for a disassembler failure.
 /// - [`IrError::ChunkDecode`] for malformed module-level ETF metadata.
-pub fn lower(
-    module: &ModuleRepr,
-    atom_table: &impl AtomLowerer,
-    bif_resolver: &impl BifResolver,
-) -> Result<DreamModule, IrError> {
+pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<DreamModule, IrError> {
     // Validate and allocate the complete declaration projection before the
-    // first atom-table mutation or executable-instruction publication.
+    // first executable-instruction publication.
     let local_fun_plan = ValidatedLocalFunPlan::validate(module)?;
-    // A module's literal cons chains are owned by the `DreamModule`, which no
-    // process collector traces, so they must use the off-heap RAII form rather
-    // than a process's collectable young region. Lowering can run inside a
-    // process slot (an autoload triggered mid-execution -- code_server's
-    // `code:load_binary` runs in the code_server process), which installs that
-    // process's arena as `current_arena`; without this guard a literal `[X|Y]`
-    // would bump the running process's region and be reclaimed by its next
-    // collection, leaving the module's literal table dangling. The scope forces
-    // every `Term::cons` below into the off-heap form and restores the prior
-    // arena on return. It is inert when the arena feature is disabled.
-    let _off_heap = dreamvm_term::OffHeapScope::enter();
-
-    let name: AtomIndex = atom_table.try_lower_atom(&module.name)?;
-    let local_funs = local_fun_plan.lower(&module.functions, atom_table)?;
+    let lowering_context = ModuleLoweringContext::for_module(module)?;
+    let name = lowering_context.intern_atom(&module.name)?;
+    let local_funs = local_fun_plan.lower(&module.functions, &lowering_context)?;
     let local_fun_new_uniq = match module.source_identity {
         dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(module.md5),
         dreamvm_loader::BeamSourceIdentity::Synthetic => None,
     };
+    let mut portable_local_fun_roots = Vec::new();
+    portable_local_fun_roots
+        .try_reserve_exact(module.lambdas.len())
+        .map_err(|_| IrError::ModuleTermImageStorage)?;
+    for (ordinal, lambda) in module.lambdas.iter().enumerate() {
+        if lambda.num_free != 0 {
+            portable_local_fun_roots.push(None);
+            continue;
+        }
+        let declaration = &local_funs.rows()[ordinal];
+        let root = lowering_context.append_portable_term(PortableModuleTerm::LocalFun(
+            PortableLocalFun {
+                module: lambda.module.clone(),
+                function: lowering_context.resolve_atom(declaration.function),
+                arity: declaration.callable_arity,
+                fun_label: declaration.fun_label,
+                index: declaration.index,
+                old_index: declaration.old_index,
+                old_uniq: declaration.old_uniq,
+                new_uniq: local_fun_new_uniq,
+            },
+        ))?;
+        portable_local_fun_roots.push(Some(root));
+    }
     let local_fun_context = LocalFunLoweringContext {
         source: &module.lambdas,
         declarations: &local_funs,
-        new_uniq: local_fun_new_uniq,
+        portable_roots: &portable_local_fun_roots,
     };
 
     let mut instructions: Vec<Instruction> = Vec::new();
@@ -284,7 +461,7 @@ pub fn lower(
         // We need the function's name as an AtomIndex. The name comes from
         // `func_info`'s second operand; we use `func.name` directly here
         // since `erly-beam-disasm` already resolved it.
-        let func_name_idx = atom_table.try_lower_atom(&func.name)?;
+        let func_name_idx = lowering_context.intern_atom(&func.name)?;
 
         functions.push(FunctionIr {
             name: func_name_idx,
@@ -305,7 +482,7 @@ pub fn lower(
             let before = instructions.len();
             lower_instruction_into(
                 instr,
-                atom_table,
+                &lowering_context,
                 bif_resolver,
                 &local_fun_context,
                 &mut instructions,
@@ -456,12 +633,12 @@ pub fn lower(
     // runs tests in `module_info(exports)` order). Build the export list by
     // filtering the in-order `functions` list to the exported {name, arity}
     // set, reproducing C BEAM's funtab-order result.
-    let exported: std::collections::HashSet<(AtomIndex, u32)> = module
+    let exported: std::collections::HashSet<(ModuleAtomIndex, u32)> = module
         .exports
         .iter()
-        .map(|e| Ok((atom_table.try_lower_atom(&e.name)?, e.arity)))
+        .map(|e| Ok((lowering_context.intern_atom(&e.name)?, e.arity)))
         .collect::<Result<_, IrError>>()?;
-    let exports: Vec<(AtomIndex, u32)> = functions
+    let exports: Vec<(ModuleAtomIndex, u32)> = functions
         .iter()
         .map(|f| (f.name.clone(), f.arity))
         .filter(|key| exported.contains(key))
@@ -471,31 +648,26 @@ pub fn lower(
         .iter()
         .map(|import| {
             Ok((
-                atom_table.try_lower_atom(&import.module)?,
-                atom_table.try_lower_atom(&import.name)?,
+                lowering_context.intern_atom(&import.module)?,
+                lowering_context.intern_atom(&import.name)?,
                 import.arity,
             ))
         })
         .collect::<Result<Vec<_>, IrError>>()?;
 
-    // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
-    // once at load time so the runtime returns it verbatim. Chunk-level
-    // literals have no owning opcode, so we use the `Chunk` context which
-    // wraps unsupported-variant failures as `IrError::ChunkDecode`.
+    // Attr and CInf are complete portable roots in the same module image as
+    // executable literals. Runtime activation validates and builds them with
+    // the rest of the cohort under one exact VM identity.
     let attributes = match &module.attributes {
-        Some(t) => Some(OffHeapTerm::detach(&convert_etf_to_term(
-            LiteralContext::Chunk("attributes"),
-            t,
-            atom_table,
-        )?)),
+        Some(value) => {
+            Some(lowering_context.append_portable_term(PortableModuleTerm::Etf(value.clone()))?)
+        }
         None => None,
     };
     let compile = match &module.compile_info {
-        Some(t) => Some(OffHeapTerm::detach(&convert_etf_to_term(
-            LiteralContext::Chunk("compile_info"),
-            t,
-            atom_table,
-        )?)),
+        Some(value) => {
+            Some(lowering_context.append_portable_term(PortableModuleTerm::Etf(value.clone()))?)
+        }
         None => None,
     };
 
@@ -511,14 +683,10 @@ pub fn lower(
         local_funs,
     };
 
-    // Native-record definitions ("Recs" chunk). Defaults are converted here
-    // under the `OffHeapScope` guard above, so each default `Term` is the
-    // immortal off-heap form -- safe to store in the module (VM-owned,
-    // process-independent) and to share into a process-heap record instance at
-    // creation without a process GC ever freeing it (arc-A discipline).
-    let records = lower_record_defs(&module.records, atom_table)?;
+    let records = lower_record_defs(&module.records, &lowering_context)?;
     let (select_val_index_slots, select_val_indices) =
         crate::build_select_val_indices(&instructions);
+    let (atom_image, literal_image) = lowering_context.finish();
 
     // The JIT trusts these compiler-proven operand types to elide runtime tag /
     // overflow guards, so DREAM keeps facts only from Type-chunk versions whose
@@ -536,10 +704,12 @@ pub fn lower(
     };
 
     Ok(DreamModule {
+        atom_image,
         name,
         imports,
         functions,
         instructions,
+        literal_image,
         select_val_index_slots,
         select_val_indices,
         label_offsets,
@@ -579,24 +749,24 @@ pub(crate) fn type_chunk_version_trusted(version: Option<u32>) -> bool {
     matches!(version, Some(3) | Some(4))
 }
 
-/// Lower the loader's raw `"Recs"` definitions into [`RecordDef`]s, interning
-/// atoms and converting each default literal to a `dreamvm_term::Term`.
+/// Lower the loader's raw `"Recs"` definitions into portable module values.
 fn lower_record_defs(
     raw: &[dreamvm_loader::RawRecordDef],
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Vec<RecordDef>, IrError> {
     let mut out = Vec::with_capacity(raw.len());
     for def in raw {
-        let name = atom_table.try_lower_atom(&def.name)?;
+        let name = atom_table.intern_atom(&def.name)?;
         let mut fields = Vec::with_capacity(def.fields.len());
         for field in &def.fields {
-            let field_name = atom_table.try_lower_atom(&field.name)?;
+            let field_name = atom_table.intern_atom(&field.name)?;
             let default = match &field.default {
-                Some(etf) => Some(OffHeapTerm::detach(&convert_etf_to_term(
-                    LiteralContext::Chunk("Recs"),
-                    etf,
-                    atom_table,
-                )?)),
+                Some(RawRecordDefault::Inline(value)) => {
+                    Some(portable_inline_etf(atom_table, value)?)
+                }
+                Some(RawRecordDefault::Literal { index, value }) => {
+                    Some(atom_table.exact_source_literal(*index, value)?)
+                }
                 None => None,
             };
             fields.push(RecordFieldDef {
@@ -844,7 +1014,7 @@ fn record_operand_fact(
 /// `int_code_end` emits nothing.
 fn lower_instruction_into(
     instr: &erly_beam_disasm::Instruction,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
     bif_resolver: &impl BifResolver,
     local_funs: &LocalFunLoweringContext<'_>,
     out: &mut Vec<Instruction>,
@@ -923,8 +1093,8 @@ fn lower_instruction_into(
             let module_atom = require_atom(op, args, 0, "module atom")?;
             let func_atom = require_atom(op, args, 1, "function atom")?;
             let arity = require_u(op, args, 2, "arity")?;
-            let module_idx = atom_table.try_lower_atom(&module_atom)?;
-            let func_idx = atom_table.try_lower_atom(&func_atom)?;
+            let module_idx = atom_table.intern_atom(&module_atom)?;
+            let func_idx = atom_table.intern_atom(&func_atom)?;
             out.push(Instruction::FuncInfo {
                 module: module_idx,
                 function: func_idx,
@@ -951,8 +1121,7 @@ fn lower_instruction_into(
                     lambda,
                     local_funs.source,
                     local_funs.declarations,
-                    atom_table,
-                    local_funs.new_uniq,
+                    local_funs.portable_roots,
                 )?,
                 _ => lower_operand(op, args, 0, "src", atom_table)?,
             };
@@ -1430,7 +1599,7 @@ fn lower_instruction_into(
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let arity = require_u(op, args, 2, "arity")?;
             let tag = require_atom(op, args, 3, "tag")?;
-            let tag_idx = atom_table.try_lower_atom(&tag)?;
+            let tag_idx = atom_table.intern_atom(&tag)?;
             out.push(Instruction::IsTaggedTuple {
                 fail,
                 src,
@@ -2392,7 +2561,7 @@ fn lower_instruction_into(
                 env.push(lower_operand_val(op, item, "env_item", atom_table)?);
             }
             out.push(Instruction::MakeFun3(Box::new(MakeFun3Args {
-                module: atom_table.try_lower_atom(&lambda.module)?,
+                module: atom_table.intern_atom(&lambda.module)?,
                 function: last.function.clone(),
                 arity: source_row.callable_arity,
                 fun_label: last.fun_label,
@@ -2892,7 +3061,7 @@ fn lower_instruction_into(
             let (size, size_all) = match get_arg(op, args, 3, "size")? {
                 DisasmOperand::Atom(Some(a)) if a.as_str() == "all" => {
                     // Placeholder size operand; ignored when size_all is set.
-                    (owned_literal(Term::from(0i64)), true)
+                    (portable_operand(ModuleValue::Small(0)), true)
                 }
                 raw => (lower_operand_val(op, raw, "size", atom_table)?, false),
             };
@@ -3668,7 +3837,7 @@ fn bs_flags(
     let atoms: Vec<String> = match items.get(idx) {
         // Empty flag set: nil atom or an empty literal list.
         Some(DisasmOperand::Atom(None)) => Vec::new(),
-        Some(DisasmOperand::Literal(term)) => collect_flag_atoms(term),
+        Some(DisasmOperand::Literal { value, .. }) => collect_flag_atoms(value),
         // A bare U bitfield (some encodings carry the raw BSF_* bits).
         Some(DisasmOperand::U(bits)) => return Ok(BsFieldFlags::from_bits(*bits)),
         Some(other) => {
@@ -3724,7 +3893,7 @@ fn collect_flag_atoms(term: &erly_etf::Term) -> Vec<String> {
 fn lower_bs_create_bin_segments(
     op: Opcode,
     items: &[DisasmOperand],
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Vec<BsConstructSegment>, IrError> {
     const GROUP: usize = 6;
     let mut segments = Vec::new();
@@ -3829,7 +3998,7 @@ fn bs_construct_size_or_all(
     op: Opcode,
     items: &[DisasmOperand],
     idx: usize,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Option<Operand>, IrError> {
     match &items[idx] {
         DisasmOperand::Atom(Some(a)) if a.as_str() == "all" => Ok(None),
@@ -3846,8 +4015,61 @@ fn bs_construct_size_or_all(
 // Operand lowering helpers
 // ---------------------------------------------------------------------------
 
-fn owned_literal(term: Term) -> Operand {
-    Operand::Literal(OffHeapTerm::detach(&term))
+fn portable_operand(value: ModuleValue) -> Operand {
+    Operand::Literal(Box::new(value))
+}
+
+fn portable_atom_value(
+    atom_table: &impl PortableValueLowerer,
+    atom: &Atom,
+) -> Result<ModuleValue, IrError> {
+    atom_table.intern_atom(atom)?;
+    Ok(ModuleValue::Atom(atom.clone()))
+}
+
+fn append_etf_value(
+    atom_table: &impl PortableValueLowerer,
+    value: erly_etf::Term,
+) -> Result<ModuleValue, IrError> {
+    atom_table
+        .append_portable_term(PortableModuleTerm::Etf(value))
+        .map(ModuleValue::Image)
+}
+
+fn portable_integer(
+    atom_table: &impl PortableValueLowerer,
+    value: i64,
+) -> Result<ModuleValue, IrError> {
+    if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&value) {
+        return Ok(ModuleValue::Small(value));
+    }
+    let sign = if value.is_negative() {
+        erly_etf::Sign::Negative
+    } else {
+        erly_etf::Sign::Positive
+    };
+    let mut digits = value.unsigned_abs().to_le_bytes().to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    append_etf_value(
+        atom_table,
+        erly_etf::Term::BigInt(erly_etf::BigInt { sign, digits }),
+    )
+}
+
+fn portable_inline_etf(
+    atom_table: &impl PortableValueLowerer,
+    value: &erly_etf::Term,
+) -> Result<ModuleValue, IrError> {
+    match value {
+        erly_etf::Term::SmallInteger(value) => Ok(ModuleValue::Small(i64::from(*value))),
+        erly_etf::Term::Integer(value) => portable_integer(atom_table, i64::from(*value)),
+        erly_etf::Term::Atom(atom) => portable_atom_value(atom_table, atom),
+        erly_etf::Term::Nil => Ok(ModuleValue::Nil),
+        erly_etf::Term::BigInt(_) => append_etf_value(atom_table, value.clone()),
+        _ => append_etf_value(atom_table, value.clone()),
+    }
 }
 
 fn lower_lambda_literal(
@@ -3855,8 +4077,7 @@ fn lower_lambda_literal(
     lambda: &Lambda,
     source_lambdas: &[Lambda],
     local_funs: &LocalFunDeclarations,
-    atom_table: &impl AtomLowerer,
-    new_uniq: Option<[u8; 16]>,
+    portable_roots: &[Option<ModuleTermIndex>],
 ) -> Result<Operand, IrError> {
     let ordinal = usize::try_from(lambda.old_index)
         .map_err(|_| mismatch(op, "old_index", "FunT table position does not fit usize"))?;
@@ -3875,22 +4096,15 @@ fn lower_lambda_literal(
             "literal lambda carries free variables without an environment",
         ));
     }
-    let (first, last) = local_funs
+    local_funs
         .canonical_projection(source.index, source.callable_arity)
         .expect("validated FunT row has one canonical projection");
-    Ok(owned_literal(Term::fun(dreamvm_term::FunClosure {
-        module: atom_table.try_lower_atom(&lambda.module)?,
-        function: last.function.clone(),
-        arity: source.callable_arity,
-        fun_label: last.fun_label,
-        env: Vec::new(),
-        index: source.index,
-        old_index: first.old_index,
-        old_uniq: first.old_uniq,
-        new_uniq: new_uniq.map(Box::new),
-        kind: dreamvm_term::FunKind::Local,
-        creator: None,
-    })))
+    let root = portable_roots
+        .get(ordinal)
+        .copied()
+        .flatten()
+        .expect("zero-environment FunT row was preseeded once");
+    Ok(Operand::Literal(Box::new(ModuleValue::Image(root))))
 }
 
 /// Lower one disasm operand at position `pos` into a DREAM `Operand`.
@@ -3903,7 +4117,7 @@ fn lower_operand(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Operand, IrError> {
     let raw = get_arg(op, args, pos, name)?;
     lower_operand_val(op, raw, name, atom_table)
@@ -3914,7 +4128,7 @@ fn lower_operand_val(
     op: Opcode,
     raw: &DisasmOperand,
     name: &'static str,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Operand, IrError> {
     match raw {
         DisasmOperand::XReg(n) => {
@@ -3926,28 +4140,35 @@ fn lower_operand_val(
             Ok(Operand::Register(Register::Y(idx)))
         }
         DisasmOperand::Atom(Some(atom)) => {
-            let atom_idx = atom_table.try_lower_atom(atom)?;
-            Ok(owned_literal(Term::atom_indexed(atom_idx)))
+            Ok(portable_operand(portable_atom_value(atom_table, atom)?))
         }
         DisasmOperand::Atom(None) => {
             // Nil atom -- maps to Term::Nil (the empty list, per BEAM convention).
-            Ok(owned_literal(term_nil()))
+            Ok(portable_operand(ModuleValue::Nil))
         }
-        DisasmOperand::Integer(n) => Ok(owned_literal(Term::from(*n))),
-        DisasmOperand::BigInteger(b) => Ok(owned_literal(bigint_to_term(b))),
-        DisasmOperand::Float(v) => Ok(owned_literal(Term::from(*v))),
+        DisasmOperand::Integer(n) => Ok(portable_operand(portable_integer(atom_table, *n)?)),
+        DisasmOperand::BigInteger(b) => Ok(portable_operand(append_etf_value(
+            atom_table,
+            erly_etf::Term::BigInt(b.clone()),
+        )?)),
+        DisasmOperand::Float(v) => {
+            let value = erly_etf::EtfFloat::try_from(*v)
+                .map_err(|_| mismatch(op, name, "non-finite float literal"))?;
+            Ok(portable_operand(append_etf_value(
+                atom_table,
+                erly_etf::Term::Float(value),
+            )?))
+        }
         DisasmOperand::U(n) => {
             // Bare unsigned integer in operand position: treat as integer literal.
             // (Rare in real code but valid for some opcodes like `line`.)
             let signed =
                 i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
-            Ok(owned_literal(Term::from(signed)))
+            Ok(portable_operand(portable_integer(atom_table, signed)?))
         }
-        DisasmOperand::Literal(term) => {
-            let dream_term =
-                convert_etf_to_term(LiteralContext::Operand { op, name }, term, atom_table)?;
-            Ok(owned_literal(dream_term))
-        }
+        DisasmOperand::Literal { index, value } => Ok(portable_operand(
+            atom_table.exact_source_literal(*index, value)?,
+        )),
         DisasmOperand::TypedReg { reg, .. } => {
             // Strip the type annotation; the underlying register is what matters.
             lower_operand_val(op, reg, name, atom_table)
@@ -3955,12 +4176,15 @@ fn lower_operand_val(
         DisasmOperand::Char(cp) => {
             // Character codepoint: represent as integer (BEAM uses small-int).
             let n = i64::from(*cp);
-            Ok(owned_literal(Term::from(n)))
+            Ok(portable_operand(ModuleValue::Small(n)))
         }
         DisasmOperand::String(bytes) => {
             // Inline binary string (from bs_put_string / move of a binary literal).
             // Represented as a Binary term.
-            Ok(owned_literal(Term::binary(bytes.clone())))
+            Ok(portable_operand(append_etf_value(
+                atom_table,
+                erly_etf::Term::Binary(bytes.clone()),
+            )?))
         }
         DisasmOperand::Lambda(_) => Err(mismatch(
             op,
@@ -4190,7 +4414,7 @@ fn require_ext_func(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<ExtFunc, IrError> {
     match get_arg(op, args, pos, name)? {
@@ -4201,8 +4425,8 @@ fn require_ext_func(
         } => {
             let bif_ref = bif_resolver.resolve_static_bif(module, function, *arity);
             let mut ext = ExtFunc::new(
-                atom_table.try_lower_atom(module)?,
-                atom_table.try_lower_atom(function)?,
+                atom_table.intern_atom(module)?,
+                atom_table.intern_atom(function)?,
                 *arity,
             );
             if let Some(bif_ref) = bif_ref {
@@ -4232,7 +4456,7 @@ fn require_bif0_target(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<ExtFunc, IrError> {
     let valid = matches!(
@@ -4265,7 +4489,7 @@ fn require_bif(
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<BifRef, IrError> {
     match get_arg(op, args, pos, name)? {
@@ -4279,13 +4503,13 @@ fn require_bif(
             // relocatable producer can replace that handle with the stable
             // `{module, function, arity}` identity. The same bound values
             // label an UnknownBif error without a second admission attempt.
-            let module_index = atom_table.try_lower_atom(module)?;
-            let function_index = atom_table.try_lower_atom(function)?;
+            atom_table.intern_atom(module)?;
+            atom_table.intern_atom(function)?;
             match bif_resolver.resolve_bif(module, function, *arity) {
                 Some(bif) => Ok(bif),
                 None => Err(IrError::UnknownBif {
-                    module: module_index,
-                    function: function_index,
+                    module: module.clone(),
+                    function: function.clone(),
                     arity: *arity,
                 }),
             }
@@ -4309,7 +4533,7 @@ fn lower_map_pair_list(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl AtomLowerer,
+    atom_table: &impl PortableValueLowerer,
 ) -> Result<Vec<(Operand, Operand)>, IrError> {
     let raw = get_arg(op, args, pos, "pairs")?;
     let items = match raw {
@@ -4345,8 +4569,8 @@ fn lower_select_list(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
-    atom_table: &impl AtomLowerer,
-) -> Result<Vec<(OffHeapTerm, Label)>, IrError> {
+    atom_table: &impl PortableValueLowerer,
+) -> Result<Vec<(ModuleValue, Label)>, IrError> {
     let raw = get_arg(op, args, pos, "cases")?;
     let items = match raw {
         DisasmOperand::List(items) => items,
@@ -4374,7 +4598,7 @@ fn lower_select_list(
     for pair in items.chunks_exact(2) {
         let val_op = &pair[0];
         let lbl_op = &pair[1];
-        let term = lower_to_term(op, val_op, "case value", atom_table)?;
+        let value = lower_to_module_value(op, val_op, "case value", atom_table)?;
         let label = match lbl_op {
             DisasmOperand::Label(n) => Label(*n),
             other => {
@@ -4388,36 +4612,33 @@ fn lower_select_list(
                 ));
             }
         };
-        cases.push((OffHeapTerm::detach(&term), label));
+        cases.push((value, label));
     }
     Ok(cases)
 }
 
-/// Convert a `DisasmOperand` to a raw `Term` (for literal positions like
+/// Convert a `DisasmOperand` to one portable value (for literal positions like
 /// `select_val` case values).
-fn lower_to_term(
+fn lower_to_module_value(
     op: Opcode,
     raw: &DisasmOperand,
     name: &'static str,
-    atom_table: &impl AtomLowerer,
-) -> Result<Term, IrError> {
+    atom_table: &impl PortableValueLowerer,
+) -> Result<ModuleValue, IrError> {
     match raw {
-        DisasmOperand::Integer(n) => Ok(Term::from(*n)),
-        DisasmOperand::BigInteger(b) => Ok(bigint_to_term(b)),
+        DisasmOperand::Integer(n) => portable_integer(atom_table, *n),
+        DisasmOperand::BigInteger(b) => {
+            append_etf_value(atom_table, erly_etf::Term::BigInt(b.clone()))
+        }
         DisasmOperand::U(n) => {
             let signed =
                 i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
-            Ok(Term::from(signed))
+            portable_integer(atom_table, signed)
         }
-        DisasmOperand::Atom(Some(atom)) => {
-            let atom_idx = atom_table.try_lower_atom(atom)?;
-            Ok(Term::atom_indexed(atom_idx))
-        }
-        DisasmOperand::Atom(None) => Ok(term_nil()),
-        DisasmOperand::Literal(t) => {
-            convert_etf_to_term(LiteralContext::Operand { op, name }, t, atom_table)
-        }
-        DisasmOperand::Char(cp) => Ok(Term::from(i64::from(*cp))),
+        DisasmOperand::Atom(Some(atom)) => portable_atom_value(atom_table, atom),
+        DisasmOperand::Atom(None) => Ok(ModuleValue::Nil),
+        DisasmOperand::Literal { index, value } => atom_table.exact_source_literal(*index, value),
+        DisasmOperand::Char(cp) => Ok(ModuleValue::Small(i64::from(*cp))),
         other => Err(mismatch(
             op,
             name,
@@ -4426,235 +4647,6 @@ fn lower_to_term(
                 std::mem::discriminant(other)
             ),
         )),
-    }
-}
-
-/// Convert the canonical `erly_etf::BigInt` wire shape (sign + little-endian
-/// base-256 digits) to a DREAM integer `Term`, eagerly demoting to a small
-/// `Int` when the value fits `i64`.
-///
-/// This is the single conversion point shared by every site that can produce
-/// an arbitrary-precision integer: the SMALL_BIG_EXT / LARGE_BIG_EXT literal
-/// table (`erly_etf::Term::BigInt`) and the inline `i`-tag operand spill
-/// (`erly_beam_disasm::Operand::BigInteger`). OTP's decoder normalises a
-/// bignum that fits a fixnum back to a small term, and the inline path
-/// mirrors it. `Term::bigint` enforces that demote-when-fits invariant,
-/// which is required for `=:=` and `Ord` consistency.
-fn bigint_to_term(b: &erly_etf::BigInt) -> Term {
-    let sign = match b.sign {
-        erly_etf::Sign::Negative => num_bigint::Sign::Minus,
-        erly_etf::Sign::Positive => num_bigint::Sign::Plus,
-    };
-    Term::bigint(num_bigint::BigInt::from_bytes_le(sign, &b.digits))
-}
-
-/// Where a literal ETF blob came from. Used by [`convert_etf_to_term`] to
-/// produce a context-appropriate [`IrError`] on an unsupported variant: an
-/// instruction-operand literal wraps as `OperandMismatch` (with its owning
-/// opcode); a whole-chunk literal (Attr / CInf) wraps as `ChunkDecode` (no
-/// opcode); a whole-chunk literal (Attr / CInf) wraps as `ChunkDecode` (no
-/// owning opcode, since the chunk lives at the module level).
-///
-/// `Copy` so recursive descent through nested tuples / lists / maps can
-/// re-use the context without per-level cloning.
-#[derive(Debug, Clone, Copy)]
-enum LiteralContext {
-    /// Inside an instruction's operand list (the
-    /// `DisasmOperand::Literal(...)` path).
-    Operand {
-        /// The opcode whose operand contained the literal.
-        op: Opcode,
-        /// Symbolic operand name for the error message
-        /// (e.g. `"segments"`, `"args"`).
-        name: &'static str,
-    },
-    /// A whole-chunk ETF blob from `ModuleRepr` (e.g. attributes, compile
-    /// info). Carries only the chunk identifier; the owning instruction
-    /// concept does not apply at module scope.
-    Chunk(&'static str),
-}
-
-impl LiteralContext {
-    /// Wrap an unsupported-variant reason into the right [`IrError`] for
-    /// this context.
-    fn unsupported(self, reason: &str) -> IrError {
-        match self {
-            LiteralContext::Operand { op, name } => mismatch(op, name, reason),
-            LiteralContext::Chunk(chunk) => IrError::ChunkDecode {
-                chunk,
-                reason: reason.to_string(),
-            },
-        }
-    }
-}
-
-/// Convert an `erly_etf::Term` to a DREAM `Term`.
-///
-/// Only the subset of ETF term shapes that can appear as BEAM literal-table
-/// entries (instruction operands) or whole-chunk ETF blobs (`Attr`,
-/// `CInf`) is handled. Unsupported shapes produce an
-/// [`IrError::OperandMismatch`] when called from an instruction-operand
-/// context and an [`IrError::ChunkDecode`] when called from a chunk-data
-/// context, via [`LiteralContext`].
-fn convert_etf_to_term(
-    ctx: LiteralContext,
-    etf: &erly_etf::Term,
-    atom_table: &impl AtomLowerer,
-) -> Result<Term, IrError> {
-    use erly_etf::Term as E;
-    match etf {
-        E::SmallInteger(n) => Ok(Term::from(i64::from(*n))),
-        E::Integer(n) => Ok(Term::from(*n)),
-        E::Float(v) => Ok(Term::from(v.value())),
-        E::Atom(a) => {
-            let atom_idx = atom_table.try_lower_atom(a)?;
-            Ok(Term::atom_indexed(atom_idx))
-        }
-        E::Nil => Ok(term_nil()),
-        E::Binary(bytes) => Ok(Term::binary(bytes.clone())),
-        E::Tuple(elems) => {
-            let dream_elems: Result<Vec<Term>, IrError> = elems
-                .iter()
-                .map(|e| convert_etf_to_term(ctx, e, atom_table))
-                .collect();
-            Ok(Term::tuple(dream_elems?))
-        }
-        E::List { elements, tail } => {
-            // Build a cons-chain from the list elements.
-            let tail_term = convert_etf_to_term(ctx, tail, atom_table)?;
-            let result = elements.iter().rev().try_fold(tail_term, |acc, elem| {
-                let head = convert_etf_to_term(ctx, elem, atom_table)?;
-                Ok::<Term, IrError>(Term::cons(head, acc))
-            })?;
-            Ok(result)
-        }
-        E::Map(pairs) => {
-            // ETF map -> DREAM Repr::Map(Vec<(Term, Term)>).
-            //
-            // Map literals appear in OTP 18+ .beam files for code that uses
-            // the map syntax directly in pattern position or as a literal
-            // value (e.g. supervisor SupFlags = #{strategy => one_for_one}).
-            //
-            // `Repr::Map` invariant (per docs/crates/dreamvm-bif-maps.md):
-            // keys must be sorted by BEAM term order (`Term::cmp`) so that
-            // binary search, sorted-merge, and equality all work correctly.
-            //
-            // ETF MAP_EXT (erly-etf::Term::Map) does NOT guarantee sorted
-            // order -- the wire format is insertion-ordered per erly-etf's
-            // decoder.  We sort here so every `Repr::Map` that enters the VM
-            // from the literal table satisfies the invariant.  This is the
-            // canonical sort point for literal maps; maps constructed at
-            // runtime (e.g. put_map_assoc) sort at the instruction handler.
-            let dream_pairs: Result<Vec<(Term, Term)>, IrError> = pairs
-                .iter()
-                .map(|(k, v)| {
-                    let dk = convert_etf_to_term(ctx, k, atom_table)?;
-                    let dv = convert_etf_to_term(ctx, v, atom_table)?;
-                    Ok((dk, dv))
-                })
-                .collect();
-            // `map_from_pairs` sorts (stable, BEAM term order) and
-            // de-duplicates by key with last-value-wins -- matching
-            // OTP `erl_map.c::flatmap_from_validated_list`.
-            Ok(Term::map_from_pairs(dream_pairs?))
-        }
-        E::Export(export) => {
-            // `fun M:F/A` literal (EXPORT_EXT) -- a reference to an external
-            // function. Represented as an external FunClosure with no env; the
-            // interpreter dispatches it via ExtFunc resolution at call time
-            // (the `fun_label` is unused for external funs, hence the sentinel).
-            //
-            // OTP source: `erts/emulator/beam/erl_fun.h:87` (`is_external_fun`).
-            let module = atom_table.try_lower_atom(&export.module)?;
-            let function = atom_table.try_lower_atom(&export.function)?;
-            Ok(Term::fun(dreamvm_term::FunClosure {
-                module,
-                function,
-                arity: u32::from(export.arity),
-                // External funs dispatch by MFA, not by label. `u32::MAX` is the
-                // "resolve at call time" sentinel that CallFun/CallFun2 honour.
-                fun_label: u32::MAX,
-                env: Vec::new(),
-                index: 0,
-                old_index: 0,
-                old_uniq: 0,
-                // External funs return `undefined` for new_uniq (no module checksum).
-                new_uniq: None,
-                kind: dreamvm_term::FunKind::External,
-                creator: None,
-            }))
-        }
-        E::NewFun(new_fun) => {
-            // Compiled closure literal arriving via ETF (NEW_FUN_EXT) -- e.g. a
-            // `term_to_binary`/distribution round-trip. A local closure.
-            //
-            // `fun_label` is left at the "resolve at call time" sentinel
-            // (`u32::MAX`): an ETF-decoded fun carries `index` and `old_uniq`
-            // but no entry label, and the loader has no FunT table to map them
-            // against at this point (OTP resolves a NEW_FUN_EXT against the
-            // *loaded* module's fun table at decode/call time via
-            // `erts_fun_entry_get_or_make_stub`, not in the loader --
-            // `external.c` decode + `emu_load.c:629-668`). The modern OTP
-            // compiler never emits NEW_FUN_EXT into a `.beam` LitT chunk --
-            // every fun (including zero-free-var funs) is built by `make_fun3`,
-            // whose Lambda operand path resolves `fun_label` from the FunT entry
-            // -- so this arm is reached only for ETF-sourced funs.
-            //
-            // NEW_FUN_EXT carries no function-name atom; OTP derives the name
-            // from the resolved fun entry. Until the entry is resolved DREAM
-            // has no name, so `function` mirrors `module` as a placeholder.
-            let module = atom_table.try_lower_atom(&new_fun.module)?;
-            let function = module.clone();
-            let env: Result<Vec<Term>, IrError> = new_fun
-                .free_vars
-                .iter()
-                .map(|v| convert_etf_to_term(ctx, v, atom_table))
-                .collect();
-            Ok(Term::fun(dreamvm_term::FunClosure {
-                module,
-                function,
-                arity: u32::from(new_fun.arity),
-                fun_label: u32::MAX,
-                env: env?,
-                index: new_fun.index,
-                old_index: new_fun.old_index,
-                old_uniq: u32::try_from(new_fun.old_uniq).unwrap_or(0),
-                // NEW_FUN_EXT carries a `uniq` field (16-byte MD5) on the wire.
-                // Use it directly so a re-encode round-trips faithfully, and so
-                // fun_info/2 returns the correct binary.
-                new_uniq: Some(Box::new(new_fun.uniq)),
-                kind: dreamvm_term::FunKind::Local,
-                // NEW_FUN_EXT carries the creator pid on the wire; thread it
-                // through so a re-encode (term_to_binary) round-trips faithfully.
-                creator: Some(dreamvm_term::Pid::external(new_fun.pid.clone())),
-            }))
-        }
-        E::BigInt(b) => Ok(bigint_to_term(b)),
-        E::BitBinary(bb) => {
-            // A sub-byte bitstring literal (BIT_BINARY_EXT, tag 77) -- e.g. a
-            // `<<X:4>>` literal in the LitT chunk. erly-etf decoded and
-            // validated the OTP bit-count rule (`bits_in_last_byte` in 1..=8 for
-            // a non-empty buffer, 0 only for `<<>>`); the significant bits are
-            // stored MSB-first with the last byte's high bits live, so the bit
-            // length is `(len-1)*8 + bits_in_last_byte` (0 for an empty buffer).
-            // `Term::bitstring` demotes a byte-aligned result back to
-            // `Repr::Binary` (the canonical-repr invariant). This mirrors
-            // `dreamvm_etf::etf_to_dream`'s BIT_BINARY_EXT arm; the literal path
-            // is a distinct ETF->Term converter and needs the same wiring.
-            // OTP source: `erts/emulator/beam/external.c` `dec_term`
-            // BIT_BINARY_EXT.
-            let bytes = bb.bytes();
-            let bit_len = if bytes.is_empty() {
-                0
-            } else {
-                (bytes.len() as u64 - 1) * 8 + u64::from(bb.bits_in_last_byte())
-            };
-            Ok(Term::bitstring(std::sync::Arc::from(bytes), 0, bit_len))
-        }
-        other => Err(ctx.unsupported(&format!(
-            "unsupported literal term shape: {:?}",
-            std::mem::discriminant(other)
-        ))),
     }
 }
 
@@ -4696,24 +4688,9 @@ fn mismatch(op: Opcode, name: &'static str, reason: &str) -> IrError {
 
 #[cfg(test)]
 mod fun_old_index_failure_order_tests {
-    use std::cell::Cell;
-
     use erly_beam_disasm::{Function, Instruction as DisasmInstruction, Lambda};
 
     use super::*;
-
-    struct CountingLowerer(Cell<usize>);
-
-    impl AtomLowerer for CountingLowerer {
-        fn lower_atom(&self, _atom: &erly_symbols::Atom) -> AtomIndex {
-            panic!("fallible lowering must use try_lower_atom")
-        }
-
-        fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, IrError> {
-            self.0.set(self.0.get() + 1);
-            Ok(AtomIndex::pack(atom.clone(), 0, 0))
-        }
-    }
 
     struct NoBifs;
 
@@ -4782,7 +4759,7 @@ mod fun_old_index_failure_order_tests {
             }],
             lambdas: vec![lambda],
             type_chunk_version: None,
-            literals: Vec::new(),
+            literal_image: dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
             line_table: None,
             attributes: None,
             compile_info: None,
@@ -4791,11 +4768,9 @@ mod fun_old_index_failure_order_tests {
         }
     }
 
-    fn rejects_before_atoms(module: &ModuleRepr, expected: impl FnOnce(&IrError) -> bool) {
-        let lowerer = CountingLowerer(Cell::new(0));
-        let error = lower(module, &lowerer, &NoBifs).unwrap_err();
+    fn rejects_before_publication(module: &ModuleRepr, expected: impl FnOnce(&IrError) -> bool) {
+        let error = lower(module, &NoBifs).unwrap_err();
         assert!(expected(&error), "unexpected error: {error:?}");
-        assert_eq!(lowerer.0.get(), 0, "validation precedes atom admission");
     }
 
     #[test]
@@ -4851,7 +4826,7 @@ mod fun_old_index_failure_order_tests {
             ),
         ];
         for (row, reason) in cases {
-            rejects_before_atoms(&module_with(row), |error| {
+            rejects_before_publication(&module_with(row), |error| {
                 matches!(
                     error,
                     IrError::InvalidLocalFunDeclaration { row: 0, reason: actual }
@@ -4879,7 +4854,7 @@ mod fun_old_index_failure_order_tests {
                 location: None,
             }],
         });
-        rejects_before_atoms(&module, |error| {
+        rejects_before_publication(&module, |error| {
             matches!(error, IrError::AmbiguousLabelOwner { label: 2 })
         });
     }
@@ -4891,7 +4866,7 @@ mod fun_old_index_failure_order_tests {
         duplicate.index = 91;
         duplicate.old_index = 1;
         module.lambdas.push(duplicate);
-        rejects_before_atoms(&module, |error| {
+        rejects_before_publication(&module, |error| {
             matches!(
                 error,
                 IrError::InvalidLocalFunDeclaration {
@@ -4903,10 +4878,8 @@ mod fun_old_index_failure_order_tests {
     }
 
     #[test]
-    fn valid_complete_funt_reaches_atom_admission_and_publication() {
-        let lowerer = CountingLowerer(Cell::new(0));
-        let module = lower(&module_with(base_lambda()), &lowerer, &NoBifs).unwrap();
-        assert!(lowerer.0.get() > 0);
+    fn valid_complete_funt_reaches_portable_publication() {
+        let module = lower(&module_with(base_lambda()), &NoBifs).unwrap();
         assert_eq!(module.metadata.local_funs.rows().len(), 1);
         assert_eq!(
             module.metadata.local_funs.rows()[0].old_index,

@@ -17,17 +17,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Load a `.beam` fixture, optionally arm the mailbox cap, spawn `Module:run/0`,
 /// drive to completion, and return the result term. `cap == 0` leaves the cap
@@ -38,8 +31,7 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
 
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower module");
+    let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     if cap > 0 {

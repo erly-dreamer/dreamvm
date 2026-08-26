@@ -253,8 +253,8 @@ thread_local! {
     static CURRENT: RefCell<Option<CurrentVm>> = const { RefCell::new(None) };
     static STANDALONE_OS_MONITOR: crate::os_monitor::OsMonitorState =
         crate::os_monitor::OsMonitorState::default();
-    static STANDALONE_CACERTS: crate::cacerts_cache::CaCertsCache =
-        crate::cacerts_cache::CaCertsCache::default();
+    static STANDALONE_CACERTS: Arc<crate::cacerts_cache::CaCertsCache> =
+        Arc::new(crate::cacerts_cache::CaCertsCache::default());
 }
 
 // Compatibility state for direct synchronous-BIF tests that do not construct
@@ -358,6 +358,23 @@ pub fn with_current_cacerts<R>(f: impl FnOnce(&crate::cacerts_cache::CaCertsCach
                 .expect("CA-cache callback available for standalone call")(cache)
         }),
     }
+}
+
+/// Capture the exact CA cache installed for the current VM.
+///
+/// Direct BIF tests without a scheduler receive their exact per-thread cache.
+/// Selected trap producers call this before worker admission and carry the
+/// returned `Arc`; worker and resume paths never rediscover ambient VM state.
+#[doc(hidden)]
+#[must_use]
+pub fn current_or_standalone_cacerts() -> Arc<crate::cacerts_cache::CaCertsCache> {
+    CURRENT
+        .with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|current| Arc::clone(&current.cacerts))
+        })
+        .unwrap_or_else(|| STANDALONE_CACERTS.with(Arc::clone))
 }
 
 /// Borrow the OS-monitor state installed for the current VM.

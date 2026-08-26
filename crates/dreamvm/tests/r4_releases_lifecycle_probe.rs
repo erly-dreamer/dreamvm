@@ -61,7 +61,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule};
+use dreamvm_ir::DreamModule;
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
@@ -95,20 +95,11 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(a.as_str()).expect("atom table cap")
-    }
-}
-
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
-    let module: DreamModule =
-        dreamvm_ir::lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-            .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
+    let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
+        .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
     sched.register_module(Arc::new(module.clone()));
     module
 }

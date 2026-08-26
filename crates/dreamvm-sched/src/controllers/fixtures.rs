@@ -17,21 +17,15 @@
 //! `Vm::run_scheduled` builds a fresh `Scheduler`), and BEAM binary decoding
 //! is the dominant construction cost.  Each fixture's `ModuleRepr` is cached
 //! in its own `OnceLock<Arc<ModuleRepr>>`; concurrent `Scheduler::new` calls
-//! never serialise on a shared lock.  The lowering step still runs
-//! per-`Scheduler` because it embeds the caller's `atom_table` + `bif_table`
-//! references in the resulting `DreamModule`.
+//! never serialise on a shared lock. Lowering stays VM-free; destination atom
+//! and literal activation happens later through the primary scheduler.
 //!
 //! The fixtures live with the OTP controllers they support.
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifTable, ExportRegistry};
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_term::AtomIndex;
-
-use crate::run_loop::helpers::SchedAtomLowerer;
 
 // ---------------------------------------------------------------------------
 // Embedded fixture bytes
@@ -148,7 +142,7 @@ fn user_io_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     }))
 }
 
-/// Lower + register every DREAM-shipped boot fixture into a fresh module table.
+/// Lower every DREAM-shipped boot fixture into a portable module owner.
 ///
 /// Called once by [`crate::Scheduler`]'s `build` constructor; an error is an
 /// unrecoverable wiring fault (the workspace shipped a broken `.beam` -- bytes
@@ -162,14 +156,10 @@ fn user_io_repr() -> Arc<dreamvm_loader::ModuleRepr> {
 /// binary decoding (atom-table / literal / chunk parsing) is the dominant
 /// cost of preload. Each fixture's `ModuleRepr` is cached in its own
 /// `OnceLock<Arc<ModuleRepr>>`; concurrent `Scheduler::new` calls never
-/// serialise. The lowering step still runs per-Scheduler because it embeds
-/// the caller's `atom_table` + `bif_table` references in the resulting
-/// `DreamModule`.
-pub fn preload_dream_fixtures(
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-    export_registry: &ExportRegistry,
-) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
+/// serialise. Lowering is VM-free; the primary scheduler activates the
+/// resulting modules through its exact CodeServer claim and term lease before
+/// publishing either the code-server generation or dispatch metadata.
+pub fn preload_dream_fixtures(bif_table: &BifTable) -> Vec<Arc<DreamModule>> {
     preload_embedded_modules(
         &[
             ("dreamvm_boot_driver", boot_driver_repr()),
@@ -193,57 +183,19 @@ pub fn preload_dream_fixtures(
             // `net_kernel`, letting `net_adm:ping/1` get `yes` for `is_auth`.
             ("dreamvm_net_kernel", net_kernel_repr()),
         ],
-        atom_table,
         bif_table,
-        export_registry,
     )
 }
 
 fn preload_embedded_modules(
     modules: &[(&'static str, Arc<dreamvm_loader::ModuleRepr>)],
-    atom_table: &AtomTable,
     bif_table: &BifTable,
-    export_registry: &ExportRegistry,
-) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-    let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
+) -> Vec<Arc<DreamModule>> {
+    let mut lowered = Vec::with_capacity(modules.len());
     for (label, repr) in modules {
-        let module = dreamvm_ir::lower(repr, &SchedAtomLowerer(atom_table), bif_table)
+        let module = dreamvm_ir::lower(repr, bif_table)
             .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to lower: {e:?}"));
-        let name_idx = atom_table
-            .intern(repr.name.as_str())
-            .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
-        // Register exports so `erlang:function_exported/3` returns `true`
-        // for functions in preloaded user modules (e.g. `dreamvm_log_handler:log/2`),
-        // and the full function set so `trace_pattern({M,'_','_'}, ...)` can
-        // enumerate the match count.
-        {
-            let mod_name = module.name.atom().as_str();
-            let exports: Vec<(&str, u32)> = module
-                .metadata
-                .exports
-                .iter()
-                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
-                .collect();
-            export_registry.register_module_exports(mod_name, &exports);
-            let functions: Vec<(&str, u32)> = module
-                .functions
-                .iter()
-                .map(|f| (f.name.atom().as_str(), f.arity))
-                .collect();
-            export_registry.register_module_functions_str(mod_name, &functions);
-            let mut etf_entries =
-                Vec::with_capacity(module.metadata.exports.len() + module.imports.len());
-            etf_entries.extend(module.metadata.exports.iter().map(|(function, arity)| {
-                (module.name.atom().clone(), function.atom().clone(), *arity)
-            }));
-            etf_entries.extend(
-                module.imports.iter().map(|(m, function, arity)| {
-                    (m.atom().clone(), function.atom().clone(), *arity)
-                }),
-            );
-            export_registry.commit_etf_entries(&etf_entries);
-        }
-        map.insert(name_idx, Arc::new(module));
+        lowered.push(Arc::new(module));
     }
-    Arc::new(map)
+    lowered
 }

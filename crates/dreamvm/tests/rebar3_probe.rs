@@ -48,7 +48,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
@@ -98,14 +98,6 @@ fn selected_rebar3(elixir_root: &Path) -> Result<PathBuf, String> {
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     support::otp_ebin_dirs(otp_root)
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(a.as_str()).expect("atom table cap")
-    }
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -299,12 +291,8 @@ fn rebar3_escript_startup_probe() {
     // Load the probe module.
     let beam_bytes = std::fs::read(dir.join("rebar3_probe.beam")).expect("read rebar3_probe.beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse rebar3_probe.beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower rebar3_probe module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower rebar3_probe module");
     sched.register_module(Arc::new(module.clone()));
 
     // Build the rebar3 path as an Erlang charlist argument.

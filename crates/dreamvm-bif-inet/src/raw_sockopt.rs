@@ -1,5 +1,4 @@
-//! Raw `setsockopt`/`getsockopt` for the `{raw, Protocol, OptNum, ValBin}`
-//! inet option path.
+//! Raw socket operations with no safe standard-library equivalent.
 //!
 //! OTP exposes `{raw, Proto, OptNum, ValBin}` as a pass-through to the kernel
 //! `setsockopt(2)` / `getsockopt(2)` syscalls with an arbitrary byte payload.
@@ -21,6 +20,41 @@
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::io::AsRawFd;
+
+/// Dissolve a datagram socket's default peer with `connect(2)` to an
+/// `AF_UNSPEC` address.
+///
+/// OTP uses the prefix ending immediately before `sockaddr::sa_data`, rather
+/// than the full structure. Linux needs this before reconnecting an already
+/// connected IP datagram socket so it will select a source address for the new
+/// route. The inet driver also uses it after every failed UDP connect and
+/// deliberately ignores the cleanup result.
+///
+/// # Safety contract (isolated here)
+///
+/// `address` is fully initialized and lives through the call. `length` covers
+/// only its initialized `sa_family` prefix. `AsFd` keeps the descriptor open
+/// for the call, and `connect(2)` does not retain the pointer.
+pub fn disconnect_datagram_peer(fd: impl AsFd) -> io::Result<()> {
+    // SAFETY: `sockaddr` is a plain C address container and its all-zero state
+    // is the portable unspecified address. The family is set explicitly next.
+    let mut address: libc::sockaddr = unsafe { std::mem::zeroed() };
+    address.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+    let length = std::mem::offset_of!(libc::sockaddr, sa_data) as libc::socklen_t;
+    // SAFETY: the pointer, length, and descriptor satisfy the contract above.
+    let ret = unsafe {
+        libc::connect(
+            fd.as_fd().as_raw_fd(),
+            &address as *const libc::sockaddr,
+            length,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// Apply an arbitrary `setsockopt(2)` call to `fd`.
 ///

@@ -63,11 +63,68 @@ impl AsyncRead for OwnedReadHalf {
     }
 }
 
-/// A connected classic-socket write half. Delegates `AsyncWrite` to the concrete
-/// TCP or Unix half.
-pub(crate) enum OwnedWriteHalf {
+/// The concrete write half behind [`OwnedWriteHalf`].
+enum WriteHalfKind {
     Tcp(TcpOwnedWriteHalf),
     Unix(UnixOwnedWriteHalf),
+}
+
+impl AsFd for WriteHalfKind {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            WriteHalfKind::Tcp(s) => s.as_ref().as_fd(),
+            WriteHalfKind::Unix(s) => s.as_ref().as_fd(),
+        }
+    }
+}
+
+impl WriteHalfKind {
+    /// Release the half without Tokio's implicit `shutdown(SHUT_WR)`.
+    fn forget(self) {
+        match self {
+            WriteHalfKind::Tcp(s) => s.forget(),
+            WriteHalfKind::Unix(s) => s.forget(),
+        }
+    }
+}
+
+/// A connected classic-socket write half that preserves abortive close.
+///
+/// Tokio's owned write half calls `shutdown(SHUT_WR)` when dropped. OTP closes
+/// the descriptor directly, so an active `SO_LINGER {true, 0}` produces a TCP
+/// reset rather than first sending a graceful FIN. Suppress the implicit
+/// half-close only for that abortive setting; ordinary closes keep Tokio's
+/// graceful behavior.
+pub(crate) struct OwnedWriteHalf(Option<WriteHalfKind>);
+
+impl OwnedWriteHalf {
+    fn tcp(half: TcpOwnedWriteHalf) -> Self {
+        Self(Some(WriteHalfKind::Tcp(half)))
+    }
+
+    fn unix(half: UnixOwnedWriteHalf) -> Self {
+        Self(Some(WriteHalfKind::Unix(half)))
+    }
+}
+
+impl Drop for OwnedWriteHalf {
+    fn drop(&mut self) {
+        let Some(kind) = self.0.take() else {
+            return;
+        };
+        let abortive = socket2::SockRef::from(&kind)
+            .linger()
+            .ok()
+            .flatten()
+            .is_some_and(|duration| duration.is_zero());
+        if abortive {
+            kind.forget();
+        }
+    }
+}
+
+fn write_half_gone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "socket is closed")
 }
 
 impl AsyncWrite for OwnedWriteHalf {
@@ -76,23 +133,26 @@ impl AsyncWrite for OwnedWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        match self.get_mut().0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_write(cx, buf),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_write(cx, buf),
+            None => Poll::Ready(Err(write_half_gone())),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_flush(cx),
-            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_flush(cx),
+        match self.get_mut().0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_flush(cx),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_flush(cx),
+            None => Poll::Ready(Err(write_half_gone())),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        match self.get_mut().0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_shutdown(cx),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_shutdown(cx),
+            None => Poll::Ready(Err(write_half_gone())),
         }
     }
 }
@@ -803,6 +863,103 @@ pub fn listener_close(cell: &ListenerCell) {
 // SocketState
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IoDirection {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TerminalReason {
+    Closed,
+    ConnectionReset,
+}
+
+impl TerminalReason {
+    fn into_error(self) -> std::io::Error {
+        match self {
+            Self::Closed => {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "socket is closed")
+            }
+            Self::ConnectionReset => std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            ),
+        }
+    }
+}
+
+/// The inet driver's one-way terminal transition after a reset-like I/O error.
+#[derive(Debug, Default)]
+struct IoTerminal {
+    read_closed: bool,
+    write_closed: bool,
+    /// A peer EOF or read-side terminal error with `exit_on_close = false`
+    /// remains observable as `closed` on every later receive while the write
+    /// direction stays open. A shown reset is retained separately in
+    /// `delayed_read` only until its first delivery.
+    read_half_closed: bool,
+    delayed_read: Option<TerminalReason>,
+    delayed_write: Option<TerminalReason>,
+    active_notice: Option<TerminalReason>,
+    /// OTP's `TCP_ADDF_SHUTDOWN_WR_DONE` flag.
+    ///
+    /// The inet driver sets this only after a queued asynchronous write
+    /// shutdown completes (and, unusually, on the immediate syscall-error
+    /// arm), not when `TCP_REQ_SHUTDOWN` succeeds immediately. DREAM's current
+    /// shutdown API performs only that immediate syscall and has no queued
+    /// completion event, so production leaves this false.
+    shutdown_wr_done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NormalizedTerminal {
+    Reset,
+    ExplicitWriteShutdown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerEofDelivery {
+    /// This passive receive observed EOF and returns `closed` now.
+    PassiveCurrent,
+    /// This passive raw receive already has data to return. Preserve `closed`
+    /// for the next receive.
+    PassiveAfterData,
+    /// The background reader owns the read half. Its current active budget
+    /// decides between an active notice and a delayed passive result.
+    ActiveReader,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IoErrorDelivery {
+    /// A synchronous BIF call returns this operation's terminal reason now.
+    PassiveCurrent,
+    /// The background reader owns the read operation. Its remaining active
+    /// budget selects an active notice or a delayed passive receive result.
+    ActiveReader,
+}
+
+fn normalized_terminal(
+    direction: IoDirection,
+    kind: std::io::ErrorKind,
+    shutdown_wr_done: bool,
+    windows: bool,
+) -> Option<NormalizedTerminal> {
+    if kind == std::io::ErrorKind::ConnectionReset
+        || (windows && kind == std::io::ErrorKind::ConnectionAborted)
+        || (direction == IoDirection::Write
+            && kind == std::io::ErrorKind::BrokenPipe
+            && !shutdown_wr_done)
+    {
+        return Some(NormalizedTerminal::Reset);
+    }
+    if direction == IoDirection::Write && kind == std::io::ErrorKind::BrokenPipe && shutdown_wr_done
+    {
+        return Some(NormalizedTerminal::ExplicitWriteShutdown);
+    }
+    None
+}
+
 /// Internal mutable state for a connected TCP socket.
 ///
 /// The stream is split into an independent read half and write half so that a
@@ -820,6 +977,15 @@ pub fn listener_close(cell: &ListenerCell) {
 #[derive(Clone)]
 pub(crate) struct SocketInner {
     pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
+    /// Signals a passive receive when the active reader returns ownership of
+    /// the read half after `{active, once | N}` exhausts its delivery credit.
+    ///
+    /// The `Option` in [`Self::read_half`] is the durable ownership state. A
+    /// waiter arms this notification before inspecting that state, so a
+    /// handoff cannot be lost even though `notify_waiters` stores no permit.
+    /// The active reader parks rather than exiting and takes the same half back
+    /// on reactivation, which preserves one reader task per socket.
+    pub(crate) read_handoff: Arc<tokio::sync::Notify>,
     pub(crate) write_half: Arc<TokioMutex<Option<OwnedWriteHalf>>>,
     /// Signals every waiter on this socket that it has been closed. Notified by
     /// `socket_close` so a `close/1` issued while the active-mode reader is
@@ -877,6 +1043,19 @@ pub(crate) struct SocketInner {
     /// `INET_LOPT_EXITONCLOSE` in `inet_set_opts` (line 7009); consulted in
     /// `tcp_recv_closed` (line 12713) and `tcp_recv_error` (line 12761).
     pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a connection reset is reported as `econnreset` or as a close.
+    ///
+    /// OTP's inet driver defaults this option to false and applies the gate to
+    /// active and passive reads as well as sends.
+    pub(crate) show_econnreset: Arc<std::sync::atomic::AtomicBool>,
+    /// Directional terminal I/O state for the classic inet descriptor.
+    ///
+    /// OTP closes a descriptor exactly once when a reset is discovered, then
+    /// retains one delayed result for the opposite passive operation. Keeping
+    /// that transition behind one short-held mutex makes a concurrent reader
+    /// and writer agree on which operation discovered the reset and prevents a
+    /// duplicate active error/close publication.
+    io_terminal: Arc<std::sync::Mutex<IoTerminal>>,
     /// Leftover bytes carried between passive-mode `recv` calls under a framed
     /// `{packet, _}` mode. A single kernel read can deliver more than one frame
     /// (or a partial frame); framed `recv` parses one complete frame from this
@@ -1447,7 +1626,7 @@ impl SocketState {
                 let peer = stream.peer_addr().ok().map(Endpoint::Inet);
                 let local = stream.local_addr().ok().map(Endpoint::Inet);
                 let (r, w) = stream.into_split();
-                (OwnedReadHalf::Tcp(r), OwnedWriteHalf::Tcp(w), peer, local)
+                (OwnedReadHalf::Tcp(r), OwnedWriteHalf::tcp(w), peer, local)
             }
             AcceptedStream::Unix(stream) => {
                 let peer = stream
@@ -1459,12 +1638,13 @@ impl SocketState {
                     .ok()
                     .map(|a| Endpoint::Unix(unix_addr_path(&a)));
                 let (r, w) = stream.into_split();
-                (OwnedReadHalf::Unix(r), OwnedWriteHalf::Unix(w), peer, local)
+                (OwnedReadHalf::Unix(r), OwnedWriteHalf::unix(w), peer, local)
             }
         };
         Self {
             inner: SocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
+                read_handoff: Arc::new(tokio::sync::Notify::new()),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1474,6 +1654,8 @@ impl SocketState {
                 // Default true: on EOF close fully, matching OTP `exitf = 1`.
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
                 exit_on_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                show_econnreset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                io_terminal: Arc::new(std::sync::Mutex::new(IoTerminal::default())),
                 recv_buf: Arc::new(TokioMutex::new(Vec::new())),
                 // Start expecting a start-line (OTP statep == 0).
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -1640,7 +1822,8 @@ impl SocketState {
     /// Apply a mutation to the stored soft inet-driver options.
     ///
     /// Mirrors the resulting `packet` mode, `binary | list` mode,
-    /// `{header, N}`, and `{packet_size, N}` into the shared reader state so the active-mode
+    /// `{header, N}`, `{packet_size, N}`, and `{show_econnreset, Bool}` into the
+    /// shared reader state so the active-mode
     /// reader task observes a mid-stream `setopts({packet, _})` /
     /// `setopts({mode, _})` / `setopts({header, _})` on its next frame. The
     /// copies are kept in lock-step here (the single write point), so the reader
@@ -1668,6 +1851,9 @@ impl SocketState {
         self.inner
             .packet_size
             .store(opts.packet_size, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .show_econnreset
+            .store(opts.show_econnreset, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the current `exit_on_close` value.
@@ -1734,6 +1920,232 @@ pub(crate) fn active_budget_for(mode: dreamvm_resources::socket_delivery::Active
 }
 
 impl SocketInner {
+    fn read_is_terminal(&self) -> bool {
+        let terminal = self
+            .io_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        terminal.read_closed || terminal.read_half_closed
+    }
+
+    fn preflight_io(&self, direction: IoDirection) -> Result<(), std::io::Error> {
+        let mut terminal = self
+            .io_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let delayed = match direction {
+            IoDirection::Read => terminal.delayed_read.take(),
+            IoDirection::Write if terminal.write_closed => terminal.delayed_write.take(),
+            IoDirection::Write => None,
+        };
+        if let Some(reason) = delayed {
+            return Err(reason.into_error());
+        }
+        if direction == IoDirection::Read && terminal.read_half_closed && !terminal.read_closed {
+            return Err(TerminalReason::Closed.into_error());
+        }
+        let closed = match direction {
+            IoDirection::Read => terminal.read_closed,
+            IoDirection::Write => terminal.write_closed,
+        };
+        if closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket is not connected",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalize and serialize a reset-like I/O failure.
+    ///
+    /// The returned boolean says whether this error went through the terminal
+    /// state machine. Non-reset errors retain their original errno and let the
+    /// caller use its existing error path.
+    fn finish_io_error(
+        &self,
+        direction: IoDirection,
+        error: std::io::Error,
+        delivery: IoErrorDelivery,
+    ) -> (std::io::Error, bool) {
+        let (result, newly_terminal, shutdown) = {
+            let mut terminal = self
+                .io_terminal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let already_closed = match direction {
+                IoDirection::Read => terminal.read_closed || terminal.read_half_closed,
+                IoDirection::Write => terminal.write_closed,
+            };
+            if already_closed {
+                if delivery == IoErrorDelivery::PassiveCurrent {
+                    let delayed = match direction {
+                        IoDirection::Read => terminal.delayed_read.take(),
+                        IoDirection::Write => terminal.delayed_write.take(),
+                    };
+                    if let Some(reason) = delayed {
+                        return (reason.into_error(), true);
+                    }
+                }
+                return if direction == IoDirection::Read
+                    && terminal.read_half_closed
+                    && !terminal.read_closed
+                {
+                    (TerminalReason::Closed.into_error(), true)
+                } else {
+                    (
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "socket is not connected",
+                        ),
+                        true,
+                    )
+                };
+            }
+
+            let Some(normalized) = normalized_terminal(
+                direction,
+                error.kind(),
+                terminal.shutdown_wr_done,
+                cfg!(windows),
+            ) else {
+                return (error, false);
+            };
+
+            let reason = if normalized == NormalizedTerminal::Reset
+                && self
+                    .show_econnreset
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                TerminalReason::ConnectionReset
+            } else {
+                TerminalReason::Closed
+            };
+            let exit_on_close = self
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+            match direction {
+                IoDirection::Read => {
+                    terminal.read_closed = exit_on_close;
+                    terminal.read_half_closed = !exit_on_close;
+                    terminal.write_closed = exit_on_close;
+                    if reason == TerminalReason::Closed {
+                        terminal.delayed_write = Some(TerminalReason::Closed);
+                    }
+                    if delivery == IoErrorDelivery::ActiveReader {
+                        if self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                            terminal.active_notice = Some(reason);
+                        } else {
+                            terminal.delayed_read = Some(reason);
+                        }
+                    }
+                    (
+                        reason.into_error(),
+                        true,
+                        if exit_on_close {
+                            std::net::Shutdown::Both
+                        } else {
+                            std::net::Shutdown::Read
+                        },
+                    )
+                }
+                IoDirection::Write => {
+                    terminal.read_closed = true;
+                    terminal.write_closed = true;
+                    if self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        terminal.active_notice = Some(reason);
+                    } else {
+                        terminal.delayed_read = Some(reason);
+                    }
+                    (reason.into_error(), true, std::net::Shutdown::Both)
+                }
+            }
+        };
+
+        if newly_terminal {
+            let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+            self.shutdown.notify_waiters();
+        }
+        (result, true)
+    }
+
+    /// Serialize an orderly peer EOF with reset/error terminal transitions.
+    ///
+    /// A passive receive either returns `closed` immediately or, when it has
+    /// already collected raw bytes, leaves one delayed `closed` result. The
+    /// background reader publishes a close only while it still has active
+    /// delivery budget. `{active, once}` and `{active, N}` readers whose budget
+    /// reached zero retain the result for the next passive receive instead.
+    fn finish_peer_eof(&self, delivery: PeerEofDelivery) -> std::io::Error {
+        let (result, shutdown) = {
+            let mut terminal = self
+                .io_terminal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+
+            if terminal.read_closed || terminal.read_half_closed {
+                if delivery == PeerEofDelivery::PassiveCurrent
+                    && let Some(reason) = terminal.delayed_read.take()
+                {
+                    return reason.into_error();
+                }
+                return if terminal.read_half_closed && !terminal.read_closed {
+                    TerminalReason::Closed.into_error()
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::NotConnected, "socket is not connected")
+                };
+            }
+
+            let exit_on_close = self
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed);
+            terminal.read_half_closed = true;
+            terminal.delayed_write = Some(TerminalReason::Closed);
+            if exit_on_close {
+                terminal.read_closed = true;
+                terminal.write_closed = true;
+            }
+
+            match delivery {
+                PeerEofDelivery::PassiveCurrent => {}
+                PeerEofDelivery::PassiveAfterData => {
+                    if exit_on_close {
+                        terminal.delayed_read = Some(TerminalReason::Closed);
+                    }
+                }
+                PeerEofDelivery::ActiveReader => {
+                    if self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        terminal.active_notice = Some(TerminalReason::Closed);
+                    } else if exit_on_close {
+                        terminal.delayed_read = Some(TerminalReason::Closed);
+                    }
+                }
+            }
+
+            (
+                TerminalReason::Closed.into_error(),
+                if exit_on_close {
+                    std::net::Shutdown::Both
+                } else {
+                    std::net::Shutdown::Read
+                },
+            )
+        };
+
+        let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+        self.shutdown.notify_waiters();
+        result
+    }
+
+    fn claim_active_terminal_notice(&self) -> Option<TerminalReason> {
+        self.io_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_notice
+            .take()
+    }
+
     /// Set the reader's framing budget from `mode` and poke the reader to
     /// re-frame any raw remainder already buffered in `recv_buf` under the
     /// now-current packet/mode options. Called on every active-mode arm
@@ -1744,6 +2156,25 @@ impl SocketInner {
             .store(active_budget_for(mode), std::sync::atomic::Ordering::SeqCst);
         self.rearm.notify_one();
     }
+}
+
+fn publish_active_terminal(
+    inner: &SocketInner,
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+) -> bool {
+    let Some(reason) = inner.claim_active_terminal_notice() else {
+        return false;
+    };
+    let message = match reason {
+        TerminalReason::Closed => dreamvm_resources::socket_delivery::SocketMessage::Closed,
+        TerminalReason::ConnectionReset => {
+            dreamvm_resources::socket_delivery::SocketMessage::ErrorThenClosed(
+                "econnreset".to_string(),
+            )
+        }
+    };
+    let _ = tx.send(message);
+    true
 }
 
 pub fn spawn_socket_reader(
@@ -1759,17 +2190,111 @@ pub fn spawn_socket_reader(
     handle.spawn(async move {
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
-        let mut read_half: OwnedReadHalf = {
+        let mut reader_half: Option<OwnedReadHalf> = {
             let mut guard = inner.read_half.lock().await;
             match guard.take() {
-                Some(rh) => rh,
+                Some(rh) => Some(rh),
                 None => return, // read half already taken (socket closed before reader started)
             }
         };
 
         let rearm = Arc::clone(&inner.rearm);
         let mut buf = vec![0u8; 4096];
-        loop {
+        'reader: loop {
+            // `{active, once | N}` becomes passive as soon as its framing
+            // credit reaches zero. Return the read half before parking so an
+            // immediate passive recv cannot mistake reader ownership for a
+            // closed descriptor. This task stays alive and takes the same half
+            // back when setopts re-arms it; no replacement reader is spawned.
+            if inner
+                .active_budget
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                let owned = reader_half
+                    .take()
+                    .expect("active reader must own the read half before handoff");
+                {
+                    let mut guard = inner.read_half.lock().await;
+                    debug_assert!(guard.is_none(), "read half has two owners");
+                    *guard = Some(owned);
+                }
+                inner.read_handoff.notify_waiters();
+
+                loop {
+                    let rearmed = rearm.notified();
+                    tokio::pin!(rearmed);
+                    rearmed.as_mut().enable();
+                    let stopped = shutdown.notified();
+                    tokio::pin!(stopped);
+                    stopped.as_mut().enable();
+
+                    if inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                        || inner.read_is_terminal()
+                    {
+                        break 'reader;
+                    }
+                    if inner
+                        .active_budget
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                    {
+                        let mut guard = inner.read_half.lock().await;
+                        if inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                            || inner.read_is_terminal()
+                        {
+                            break 'reader;
+                        }
+                        let Some(owned) = guard.take() else {
+                            // Production creates one delivery reader per
+                            // socket. Seeing no half after acquiring the lock
+                            // means another reader already owns it, so this
+                            // task must exit rather than duplicate reads.
+                            break 'reader;
+                        };
+                        reader_half = Some(owned);
+                        inner.read_handoff.notify_waiters();
+                        break;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => break 'reader,
+                        _ = &mut rearmed => {}
+                    }
+                }
+
+                // The re-arm notification was consumed while this task was
+                // parked. Re-frame any raw remainder now, before waiting for
+                // fresh network bytes, preserving the established ssh-critical
+                // active reactivation behavior.
+                let outcome = drain_active_frames(&inner, &[], &tx);
+                if outcome.packet_error {
+                    let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                    waker.wake();
+                    if inner
+                        .exit_on_close
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = inner.write_half.lock().await.take();
+                    }
+                    break 'reader;
+                }
+                if !outcome.alive {
+                    break 'reader;
+                }
+                if outcome.delivered {
+                    waker.wake();
+                }
+                if inner
+                    .active_budget
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    continue 'reader;
+                }
+            }
+
             // Race one read against the shutdown notify and the re-arm poke.
             // Neither branch holds a mutex: the read half is owned directly by
             // this task. A re-arm (an owner `setopts({active, _})` that may also
@@ -1785,12 +2310,21 @@ pub fn spawn_socket_reader(
             let closed = shutdown.notified();
             tokio::pin!(closed);
             closed.as_mut().enable();
+            if publish_active_terminal(&inner, &tx) {
+                waker.wake();
+                break;
+            }
             if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
             let read_result = tokio::select! {
                 biased;
-                () = &mut closed => break,
+                () = &mut closed => {
+                    if publish_active_terminal(&inner, &tx) {
+                        waker.wake();
+                    }
+                    break;
+                },
                 _ = rearm.notified() => {
                     let outcome = drain_active_frames(&inner, &[], &tx);
                     if outcome.packet_error {
@@ -1809,20 +2343,17 @@ pub fn spawn_socket_reader(
                     }
                     continue;
                 }
-                r = read_half.read(&mut buf) => r,
+                r = reader_half
+                    .as_mut()
+                    .expect("armed reader must own the read half")
+                    .read(&mut buf) => r,
             };
             match read_result {
                 Ok(0) => {
-                    // Peer closed its write side (TCP FIN received).
-                    //
-                    // In both cases we deliver {tcp_closed, S} to the owner,
-                    // matching OTP `tcp_recv_closed` active-mode path which
-                    // calls `tcp_closed_message` before checking `exitf`
-                    // (`inet_drv.c:12724`).
-                    let _ = tx.send(SocketMessage::Closed);
-                    // Wake a parked scheduler so it drains this close promptly
-                    // (the active-mode delivery wakeup seam).
-                    waker.wake();
+                    inner.finish_peer_eof(PeerEofDelivery::ActiveReader);
+                    if publish_active_terminal(&inner, &tx) {
+                        waker.wake();
+                    }
 
                     // exit_on_close = true (default): also close the write half
                     // so the full socket goes away, matching OTP's
@@ -1882,14 +2413,27 @@ pub fn spawn_socket_reader(
                     }
                 }
                 Err(e) => {
-                    let reason = io_error_reason(&e);
-                    let _ = tx.send(SocketMessage::Error(reason));
+                    let (e, terminal) =
+                        inner.finish_io_error(IoDirection::Read, e, IoErrorDelivery::ActiveReader);
+                    if terminal {
+                        let _ = publish_active_terminal(&inner, &tx);
+                    } else {
+                        let _ = tx.send(SocketMessage::ErrorThenClosed(io_error_reason(&e)));
+                    }
                     waker.wake();
+                    if inner
+                        .exit_on_close
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = inner.write_half.lock().await.take();
+                    }
                     break;
                 }
             }
         }
-        // `read_half` drops here; this closes the read side of the fd.
+        // An armed `reader_half` drops here and closes the read side. When the
+        // reader is parked passive, the half is back in `inner.read_half` and
+        // follows the socket resource lifetime instead.
     });
 }
 
@@ -2345,10 +2889,15 @@ pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
 pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::io::Error> {
     use tokio::io::AsyncWriteExt;
     let mut wh = inner.write_half.lock().await;
+    inner.preflight_io(IoDirection::Write)?;
     match &mut *wh {
         Some(s) => {
             let n = data.len();
-            s.write_all(&data).await?;
+            if let Err(error) = s.write_all(&data).await {
+                return Err(inner
+                    .finish_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent)
+                    .0);
+            }
             inner.stats.record_send(n);
             Ok(())
         }
@@ -2372,23 +2921,33 @@ pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::
 /// - `length > 0`: read exactly `length` bytes.
 ///
 /// Locks only the read half, so a concurrent `socket_send` is not blocked.
-/// Only called in passive mode (no active-mode reader task running).
+/// Only called in passive mode. An exhausted active reader task may still be
+/// parked while returning ownership of the read half; this path waits for that
+/// handoff instead of treating the temporary `None` as a closed descriptor.
 ///
 /// OTP: `gen_tcp:recv/2,3`.
 pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut rh = inner.read_half.lock().await;
+    let mut rh = passive_read_half(inner).await?;
     match &mut *rh {
         Some(s) => {
             if length == 0 {
                 // First read blocks until at least one byte (or EOF) arrives.
                 let mut out = vec![0u8; 4096];
-                let n = s.read(&mut out).await?;
+                let n = match s.read(&mut out).await {
+                    Ok(n) => n,
+                    Err(error) => {
+                        return Err(inner
+                            .finish_io_error(
+                                IoDirection::Read,
+                                error,
+                                IoErrorDelivery::PassiveCurrent,
+                            )
+                            .0);
+                    }
+                };
                 if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed",
-                    ));
+                    return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
                 }
                 out.truncate(n);
 
@@ -2400,17 +2959,40 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
                 loop {
                     match tokio::time::timeout(std::time::Duration::ZERO, s.read(&mut chunk)).await
                     {
-                        Ok(Ok(0)) => break, // EOF -- nothing more buffered.
+                        Ok(Ok(0)) => {
+                            inner.finish_peer_eof(PeerEofDelivery::PassiveAfterData);
+                            break;
+                        }
                         Ok(Ok(m)) => out.extend_from_slice(&chunk[..m]),
-                        Ok(Err(e)) => return Err(e), // Real read error.
-                        Err(_elapsed) => break,      // No more immediately-ready bytes.
+                        Ok(Err(error)) => {
+                            return Err(inner
+                                .finish_io_error(
+                                    IoDirection::Read,
+                                    error,
+                                    IoErrorDelivery::PassiveCurrent,
+                                )
+                                .0);
+                        }
+                        Err(_elapsed) => break,
                     }
                 }
                 inner.stats.record_recv(out.len());
                 Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
-                s.read_exact(&mut buf).await?;
+                if let Err(error) = s.read_exact(&mut buf).await {
+                    return Err(if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent)
+                    } else {
+                        inner
+                            .finish_io_error(
+                                IoDirection::Read,
+                                error,
+                                IoErrorDelivery::PassiveCurrent,
+                            )
+                            .0
+                    });
+                }
                 inner.stats.record_recv(buf.len());
                 Ok(buf)
             }
@@ -2419,6 +3001,46 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
             std::io::ErrorKind::NotConnected,
             "socket is closed",
         )),
+    }
+}
+
+/// Lock the read half for a passive receive, waiting out active-reader
+/// ownership after `{active, once | N}` exhausts its credit.
+///
+/// Both notifications are armed before the durable state checks. The
+/// asynchronous read-half mutex is released before either wait, and the
+/// terminal mutex is held only inside synchronous `preflight_io` calls.
+async fn passive_read_half(
+    inner: &SocketInner,
+) -> Result<tokio::sync::MutexGuard<'_, Option<OwnedReadHalf>>, std::io::Error> {
+    loop {
+        let handed_off = inner.read_handoff.notified();
+        tokio::pin!(handed_off);
+        handed_off.as_mut().enable();
+        let terminal = inner.shutdown.notified();
+        tokio::pin!(terminal);
+        terminal.as_mut().enable();
+
+        let guard = inner.read_half.lock().await;
+        inner.preflight_io(IoDirection::Read)?;
+        if guard.is_some() {
+            return Ok(guard);
+        }
+        drop(guard);
+
+        // A terminal transition or close can land after the locked check but
+        // before the select. Recheck the durable state after releasing the
+        // async mutex; the armed notifications cover everything after it.
+        inner.preflight_io(IoDirection::Read)?;
+        if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(socket_closed_error());
+        }
+
+        tokio::select! {
+            biased;
+            () = &mut terminal => {},
+            () = &mut handed_off => {},
+        }
     }
 }
 
@@ -2896,6 +3518,7 @@ pub async fn socket_recv_framed(
     // Hold both the leftover buffer and the read half for the call's duration so
     // a concurrent framed recv cannot interleave reads against the same buffer.
     let mut leftover = inner.recv_buf.lock().await;
+    inner.preflight_io(IoDirection::Read)?;
 
     // Read the current line delimiter. Must be done before the lock guard is
     // held across awaits (atomic load is sync and instant).
@@ -2922,28 +3545,26 @@ pub async fn socket_recv_framed(
         }
     }
 
-    let mut rh = inner.read_half.lock().await;
-    let s = match &mut *rh {
-        Some(s) => s,
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "socket is closed",
-            ));
-        }
-    };
+    let mut rh = passive_read_half(inner).await?;
+    let s = rh
+        .as_mut()
+        .expect("passive read-half handoff returned without ownership");
 
     let mut chunk = vec![0u8; 4096];
     loop {
-        let n = s.read(&mut chunk).await?;
+        let n = match s.read(&mut chunk).await {
+            Ok(n) => n,
+            Err(error) => {
+                return Err(inner
+                    .finish_io_error(IoDirection::Read, error, IoErrorDelivery::PassiveCurrent)
+                    .0);
+            }
+        };
         if n == 0 {
             // Peer closed. A partial frame is discarded (OTP returns {error,
             // closed} rather than the trailing bytes).
             leftover.clear();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed",
-            ));
+            return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
         }
         inner.stats.record_recv(n);
         leftover.extend_from_slice(&chunk[..n]);
@@ -2997,6 +3618,7 @@ pub(crate) async fn socket_recv_http(
     use tokio::io::AsyncReadExt;
 
     let mut leftover = inner.recv_buf.lock().await;
+    inner.preflight_io(IoDirection::Read)?;
 
     // Resolve one complete line, reading more bytes only if needed.
     // HTTP always splits on '\n' regardless of the socket's line_delimiter.
@@ -3021,26 +3643,28 @@ pub(crate) async fn socket_recv_http(
             return Err(packet_too_large_error());
         }
         Ok(None) => {
-            let mut rh = inner.read_half.lock().await;
-            let s = match &mut *rh {
-                Some(s) => s,
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotConnected,
-                        "socket is closed",
-                    ));
-                }
-            };
+            let mut rh = passive_read_half(inner).await?;
+            let s = rh
+                .as_mut()
+                .expect("passive HTTP read-half handoff returned without ownership");
             let mut chunk = vec![0u8; 4096];
             loop {
-                let n = s.read(&mut chunk).await?;
+                let n = match s.read(&mut chunk).await {
+                    Ok(n) => n,
+                    Err(error) => {
+                        return Err(inner
+                            .finish_io_error(
+                                IoDirection::Read,
+                                error,
+                                IoErrorDelivery::PassiveCurrent,
+                            )
+                            .0);
+                    }
+                };
                 if n == 0 {
                     // Peer closed mid-line: discard the partial, return closed.
                     leftover.clear();
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed",
-                    ));
+                    return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
                 }
                 inner.stats.record_recv(n);
                 leftover.extend_from_slice(&chunk[..n]);
@@ -3673,6 +4297,723 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
+
+    #[test]
+    fn tcp_terminal_errno_normalization_matches_operation_and_shutdown_state() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+
+        assert_eq!(
+            normalized_terminal(IoDirection::Read, ConnectionReset, false, false),
+            Some(NormalizedTerminal::Reset)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Write, ConnectionReset, false, false),
+            Some(NormalizedTerminal::Reset)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Write, BrokenPipe, false, false),
+            Some(NormalizedTerminal::Reset)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Write, BrokenPipe, true, false),
+            Some(NormalizedTerminal::ExplicitWriteShutdown)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Read, BrokenPipe, false, false),
+            None
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Read, ConnectionAborted, false, true),
+            Some(NormalizedTerminal::Reset)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Write, ConnectionAborted, false, true),
+            Some(NormalizedTerminal::Reset)
+        );
+        assert_eq!(
+            normalized_terminal(IoDirection::Read, ConnectionAborted, false, false),
+            None
+        );
+    }
+
+    async fn loopback_pair_inner() -> (SocketInner, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind terminal-state loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let connect = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
+        let (server, _) = listener.accept().await.expect("accept terminal-state peer");
+        let client = connect
+            .await
+            .expect("join connector")
+            .expect("connect peer");
+        (
+            SocketState::new(
+                AcceptedStream::Tcp(server),
+                None,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .clone_inner(),
+            client,
+        )
+    }
+
+    async fn loopback_inner() -> SocketInner {
+        loopback_pair_inner().await.0
+    }
+
+    #[tokio::test]
+    async fn passive_send_reset_installs_one_delayed_recv_result() {
+        for (show, expected) in [
+            (false, std::io::ErrorKind::UnexpectedEof),
+            (true, std::io::ErrorKind::ConnectionReset),
+        ] {
+            let inner = loopback_inner().await;
+            inner
+                .show_econnreset
+                .store(show, std::sync::atomic::Ordering::Relaxed);
+            let (current, terminal) = inner.finish_io_error(
+                IoDirection::Write,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "synthetic reset"),
+                IoErrorDelivery::PassiveCurrent,
+            );
+            assert!(terminal);
+            assert_eq!(current.kind(), expected);
+            assert_eq!(
+                inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+            assert_eq!(
+                inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_eof_exit_on_close_true_is_closed_once_then_enotconn() {
+        let inner = loopback_inner().await;
+
+        assert_eq!(
+            inner
+                .finish_peer_eof(PeerEofDelivery::PassiveCurrent)
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_eof_exit_on_close_false_keeps_closed_reads_and_open_writes() {
+        let inner = loopback_inner().await;
+        inner
+            .exit_on_close
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            inner
+                .finish_peer_eof(PeerEofDelivery::PassiveCurrent)
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert!(inner.preflight_io(IoDirection::Write).is_ok());
+        }
+        assert_eq!(
+            inner
+                .io_terminal
+                .lock()
+                .expect("terminal state")
+                .delayed_write,
+            Some(TerminalReason::Closed),
+            "open graceful writes must not consume the dormant close"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_active_once_and_multi_delay_peer_eof_for_passive_recv() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+
+        for mode in [ActiveMode::Once, ActiveMode::Multi(2)] {
+            let inner = loopback_inner().await;
+            inner.arm_budget(mode);
+            inner
+                .active_budget
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+
+            inner.finish_peer_eof(PeerEofDelivery::ActiveReader);
+            assert_eq!(inner.claim_active_terminal_notice(), None);
+            assert_eq!(
+                inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(
+                inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_recv_waits_for_exhausted_reader_handoff_or_terminal() {
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        let owned = inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate active reader ownership");
+        let mut recv = Box::pin(socket_recv(&inner, 0));
+        tokio::select! {
+            biased;
+            result = &mut recv => panic!("passive recv returned before handoff: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        *inner.read_half.lock().await = Some(owned);
+        inner.read_handoff.notify_waiters();
+        peer.write_all(b"after-handoff")
+            .await
+            .expect("write after reader handoff");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), recv)
+                .await
+                .expect("passive recv resumes after handoff")
+                .expect("handoff must not become enotconn"),
+            b"after-handoff"
+        );
+
+        let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
+        terminal_inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _owned = terminal_inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate terminal reader ownership");
+        let mut terminal_recv = Box::pin(socket_recv(&terminal_inner, 0));
+        tokio::select! {
+            biased;
+            result = &mut terminal_recv => {
+                panic!("passive recv returned before reader terminal: {result:?}")
+            }
+            () = tokio::task::yield_now() => {}
+        }
+
+        let (_, transitioned) = terminal_inner.finish_io_error(
+            IoDirection::Read,
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reader reset"),
+            IoErrorDelivery::ActiveReader,
+        );
+        assert!(transitioned);
+        assert_eq!(
+            terminal_recv.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "the waiting recv must consume the durable terminal, not enotconn"
+        );
+    }
+
+    #[tokio::test]
+    async fn framed_recv_waits_for_exhausted_reader_handoff_or_terminal() {
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        let owned = inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate framed active-reader ownership");
+        let mut recv = Box::pin(socket_recv_framed(&inner, FrameMode::Line));
+        tokio::select! {
+            biased;
+            result = &mut recv => panic!("framed recv returned before handoff: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        *inner.read_half.lock().await = Some(owned);
+        inner.read_handoff.notify_waiters();
+        peer.write_all(b"line-after-handoff\n")
+            .await
+            .expect("write line after reader handoff");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), recv)
+                .await
+                .expect("framed recv resumes after handoff")
+                .expect("framed handoff must not become enotconn"),
+            b"line-after-handoff\n"
+        );
+
+        let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
+        terminal_inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _owned = terminal_inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate framed terminal reader ownership");
+        let mut terminal_recv = Box::pin(socket_recv_framed(&terminal_inner, FrameMode::Line));
+        tokio::select! {
+            biased;
+            result = &mut terminal_recv => {
+                panic!("framed recv returned before reader terminal: {result:?}")
+            }
+            () = tokio::task::yield_now() => {}
+        }
+
+        let (_, transitioned) = terminal_inner.finish_io_error(
+            IoDirection::Read,
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "framed reader reset"),
+            IoErrorDelivery::ActiveReader,
+        );
+        assert!(transitioned);
+        assert_eq!(
+            terminal_recv.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "framed recv must consume the durable terminal, not enotconn"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_recv_waits_for_exhausted_reader_handoff_or_terminal() {
+        use crate::http_parser::{HttpParsed, HttpUri};
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        let owned = inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate HTTP active-reader ownership");
+        let mut recv = Box::pin(socket_recv_http(&inner));
+        tokio::select! {
+            biased;
+            result = &mut recv => panic!("HTTP recv returned before handoff: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        *inner.read_half.lock().await = Some(owned);
+        inner.read_handoff.notify_waiters();
+        peer.write_all(b"GET / HTTP/1.1\r\n")
+            .await
+            .expect("write HTTP line after reader handoff");
+        let parsed = tokio::time::timeout(std::time::Duration::from_millis(500), recv)
+            .await
+            .expect("HTTP recv resumes after handoff")
+            .expect("HTTP handoff must not become enotconn");
+        assert!(matches!(
+            parsed,
+            HttpParsed::Request {
+                method: Ok("GET"),
+                uri: HttpUri::AbsPath(path),
+                version,
+            } if path == b"/" && version.major == 1 && version.minor == 1
+        ));
+
+        let (terminal_inner, _terminal_peer) = loopback_pair_inner().await;
+        terminal_inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _owned = terminal_inner
+            .read_half
+            .lock()
+            .await
+            .take()
+            .expect("simulate HTTP terminal reader ownership");
+        let mut terminal_recv = Box::pin(socket_recv_http(&terminal_inner));
+        tokio::select! {
+            biased;
+            result = &mut terminal_recv => {
+                panic!("HTTP recv returned before reader terminal: {result:?}")
+            }
+            () = tokio::task::yield_now() => {}
+        }
+
+        let (_, transitioned) = terminal_inner.finish_io_error(
+            IoDirection::Read,
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "HTTP reader reset"),
+            IoErrorDelivery::ActiveReader,
+        );
+        assert!(transitioned);
+        assert_eq!(
+            terminal_recv.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "HTTP recv must consume the durable terminal, not enotconn"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_reader_reactivation_drains_buffer_without_new_network_data() {
+        use dreamvm_resources::socket_delivery::{
+            ActiveMode, SocketDeliveryRegistry, SocketMessage,
+        };
+
+        let (inner, _peer) = loopback_pair_inner().await;
+        *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+        inner.recv_buf.lock().await.extend_from_slice(b"one\ntwo\n");
+
+        let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        inner.arm_budget(ActiveMode::Once);
+        spawn_socket_reader(
+            inner.clone(),
+            tx,
+            registry.waker(),
+            &tokio::runtime::Handle::current(),
+        );
+
+        let next_message = || async {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => break message,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("active reader delivery disconnected")
+                    }
+                }
+            }
+        };
+        let first = tokio::time::timeout(std::time::Duration::from_millis(500), next_message())
+            .await
+            .expect("first active-once delivery");
+        assert!(matches!(first, SocketMessage::FramedList(bytes) if bytes == b"one\n"));
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            loop {
+                if inner.read_half.lock().await.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("exhausted reader returns the read half");
+
+        inner.arm_budget(ActiveMode::Once);
+        let second = tokio::time::timeout(std::time::Duration::from_millis(500), next_message())
+            .await
+            .expect("reactivation drains buffered remainder");
+        assert!(matches!(second, SocketMessage::FramedList(bytes) if bytes == b"two\n"));
+
+        socket_close(&inner);
+    }
+
+    #[tokio::test]
+    async fn passive_read_shapes_share_the_peer_eof_transition() {
+        let raw = loopback_inner().await;
+        assert_eq!(
+            socket_recv(&raw, 0).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            socket_recv(&raw, 0).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+
+        let exact = loopback_inner().await;
+        assert_eq!(
+            socket_recv(&exact, 1).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            socket_recv(&exact, 1).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+
+        let framed = loopback_inner().await;
+        assert_eq!(
+            socket_recv_framed(&framed, FrameMode::Line)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            socket_recv_framed(&framed, FrameMode::Line)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotConnected
+        );
+
+        let http = loopback_inner().await;
+        assert_eq!(
+            socket_recv_http(&http).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            socket_recv_http(&http).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notice_stored_before_reader_arms_is_delivered_once() {
+        use dreamvm_resources::socket_delivery::{
+            ActiveMode, SocketDeliveryRegistry, SocketMessage,
+        };
+        use std::time::Duration;
+
+        let inner = loopback_inner().await;
+        inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        inner.arm_budget(ActiveMode::True);
+        let (_, terminal) = inner.finish_io_error(
+            IoDirection::Write,
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset before reader"),
+            IoErrorDelivery::PassiveCurrent,
+        );
+        assert!(terminal);
+
+        let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_socket_reader(
+            inner,
+            tx,
+            registry.waker(),
+            &tokio::runtime::Handle::current(),
+        );
+
+        let (first, duplicate) = tokio::task::spawn_blocking(move || {
+            (
+                rx.recv_timeout(Duration::from_millis(500)),
+                rx.recv_timeout(Duration::from_millis(50)),
+            )
+        })
+        .await
+        .expect("join active notice receiver");
+        assert!(matches!(
+            first.expect("durable terminal notice"),
+            SocketMessage::ErrorThenClosed(reason) if reason == "econnreset"
+        ));
+        assert!(duplicate.is_err(), "terminal notice must be published once");
+    }
+
+    #[tokio::test]
+    async fn hidden_and_shown_read_resets_preserve_opposite_write_law() {
+        for (show, first_write) in [
+            (false, std::io::ErrorKind::UnexpectedEof),
+            (true, std::io::ErrorKind::NotConnected),
+        ] {
+            let inner = loopback_inner().await;
+            inner
+                .show_econnreset
+                .store(show, std::sync::atomic::Ordering::Relaxed);
+            let (_, terminal) = inner.finish_io_error(
+                IoDirection::Read,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "read reset"),
+                IoErrorDelivery::PassiveCurrent,
+            );
+            assert!(terminal);
+            assert_eq!(
+                inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+                first_write
+            );
+            assert_eq!(
+                inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_active_once_and_multi_delay_one_reset_then_closed() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+
+        for mode in [ActiveMode::Once, ActiveMode::Multi(2)] {
+            for (show, first_read) in [
+                (false, std::io::ErrorKind::UnexpectedEof),
+                (true, std::io::ErrorKind::ConnectionReset),
+            ] {
+                let inner = loopback_inner().await;
+                inner
+                    .exit_on_close
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                inner
+                    .show_econnreset
+                    .store(show, std::sync::atomic::Ordering::Relaxed);
+                inner.arm_budget(mode);
+                inner
+                    .active_budget
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+
+                let (_, terminal) = inner.finish_io_error(
+                    IoDirection::Read,
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, "exhausted reset"),
+                    IoErrorDelivery::ActiveReader,
+                );
+                assert!(terminal);
+                assert_eq!(inner.claim_active_terminal_notice(), None);
+                assert_eq!(
+                    inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                    first_read
+                );
+                assert_eq!(
+                    inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                assert!(inner.preflight_io(IoDirection::Write).is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn active_reset_notice_is_claimed_exactly_once() {
+        let inner = loopback_inner().await;
+        inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        inner.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::True);
+
+        let left = inner.clone();
+        let right = inner.clone();
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let left_barrier = Arc::clone(&barrier);
+        let left_task = tokio::spawn(async move {
+            left_barrier.wait().await;
+            left.finish_io_error(
+                IoDirection::Read,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "read reset"),
+                IoErrorDelivery::ActiveReader,
+            )
+        });
+        let right_barrier = Arc::clone(&barrier);
+        let right_task = tokio::spawn(async move {
+            right_barrier.wait().await;
+            right.finish_io_error(
+                IoDirection::Write,
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "write pipe"),
+                IoErrorDelivery::PassiveCurrent,
+            )
+        });
+        barrier.wait().await;
+        let _ = left_task.await.expect("join read terminal transition");
+        let _ = right_task.await.expect("join write terminal transition");
+
+        assert_eq!(
+            inner.claim_active_terminal_notice(),
+            Some(TerminalReason::ConnectionReset)
+        );
+        assert_eq!(inner.claim_active_terminal_notice(), None);
+    }
+
+    #[tokio::test]
+    async fn exit_on_close_false_read_reset_is_delivered_once_then_closed() {
+        for (show, current_kind) in [
+            (false, std::io::ErrorKind::UnexpectedEof),
+            (true, std::io::ErrorKind::ConnectionReset),
+        ] {
+            let inner = loopback_inner().await;
+            inner
+                .exit_on_close
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            inner
+                .show_econnreset
+                .store(show, std::sync::atomic::Ordering::Relaxed);
+            let (current, terminal) = inner.finish_io_error(
+                IoDirection::Read,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "read reset"),
+                IoErrorDelivery::PassiveCurrent,
+            );
+            assert!(terminal);
+            assert_eq!(current.kind(), current_kind);
+            for _ in 0..2 {
+                assert_eq!(
+                    inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                assert!(inner.preflight_io(IoDirection::Write).is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_exit_on_close_false_reset_defers_opposite_close_until_write_fails() {
+        let inner = loopback_inner().await;
+        inner
+            .exit_on_close
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let (read, terminal) = inner.finish_io_error(
+            IoDirection::Read,
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "hidden read reset"),
+            IoErrorDelivery::PassiveCurrent,
+        );
+        assert!(terminal);
+        assert_eq!(read.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(
+            inner.preflight_io(IoDirection::Write).is_ok(),
+            "the open write half must reach its syscall"
+        );
+
+        let (first_send, terminal) = inner.finish_io_error(
+            IoDirection::Write,
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "peer no longer reads"),
+            IoErrorDelivery::PassiveCurrent,
+        );
+        assert!(terminal);
+        assert_eq!(first_send.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_successful_write_shutdown_keeps_epipe_reset_gated() {
+        let inner = loopback_inner().await;
+        inner
+            .show_econnreset
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        socket_shutdown(&inner, std::net::Shutdown::Write).expect("shutdown write");
+        assert!(
+            !inner
+                .io_terminal
+                .lock()
+                .expect("terminal state")
+                .shutdown_wr_done,
+            "an immediate successful shutdown is not OTP's queued async completion"
+        );
+
+        let (current, terminal) = inner.finish_io_error(
+            IoDirection::Write,
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "local write shutdown"),
+            IoErrorDelivery::PassiveCurrent,
+        );
+        assert!(terminal);
+        assert_eq!(current.kind(), std::io::ErrorKind::ConnectionReset);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

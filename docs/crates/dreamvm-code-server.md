@@ -239,14 +239,16 @@ This separation is important: registry membership is not evidence that a
 process is executing old code.
 
 The loader projects the compiler-emitted `on_load` instruction into the
-candidate's typed MFA. `PurgerState::finish_staged_after_on_load` consumes the
-candidate token and commits on success or aborts on failure. The previous
-generation stays current for the entire hook; a failed first load leaves the
-module unavailable. `finish_after_on_load` temporarily preserves rollback for
-callers that still use the immediate `load_module` path, but deliberately
-refuses to finalize a pending candidate by module name. The scheduler owns
-spawning the hook process, waiting for its result, updating dispatch snapshots,
-and invoking this finalization seam.
+candidate's typed MFA. The pending candidate owns one exact callable-generation
+record. Every `PendingOnLoadExecutionLease`, successful publication, and failed
+purge transition retains or moves that same record. The previous generation
+stays current for the entire hook; a failed first load remains unavailable.
+The scheduler-owned coordinator runs the hook through the public module-keyed
+protocol. Its true arm commits through the receipt-backed publication
+transaction. Its false arm marks `FailedAwaitingPurge`, then the interpreter's
+rooted CPC barrier drives `prepare_failed_on_load_purge` and the exact hard
+purge token to completion. Code-server close rejects execution, publication,
+and new failed-candidate purge preparation with typed terminal errors.
 
 ## Code path and content sources
 
@@ -395,21 +397,22 @@ net startup accelerator.
 Filesystem, `.ez`, escript, explicit byte-loading, and path mutation behavior
 therefore remain unchanged.
 
-Before atom admission, the code server validates the envelope, exact
-archive and raw BEAM identities, module metadata, symbolic payload, and
-required BIF bindings. A missing, stale, corrupt, or inapplicable image
-produces an inspectable typed diagnostic and loads the same selected raw entry;
-it will not continue to a later path. Once atom replay starts, atom-cap
-exhaustion is the ordinary module-load failure rather than a reason to repeat
-those effects through raw lowering. A bound candidate still uses the existing
-stage, `on_load`, commit, abort, reload, delete, and purge transactions.
+Before VM activation, the code server validates the envelope, exact archive and
+raw BEAM identities, module metadata, complete portable atom image, symbolic
+payload, and required BIF bindings. A missing, stale, corrupt, inapplicable, or
+unavailable image produces an inspectable typed diagnostic and prepares the
+same selected raw entry; it will not continue to a later path. Neither image
+preparation nor raw lowering mutates a live atom table. A prepared candidate
+still uses the existing stage, `on_load`, commit, abort, reload, delete, and
+purge transactions.
 
 `CodePath::attach_boot_image` decodes one optional image transactionally and
-stores live schema/OTP requirements beside it. `resolve_module` records an
+stores schema/OTP requirements beside it. `resolve_module` records an
 image origin only when the ordinary winner is the exact embedded OTP or Elixir
 runtime archive; application archives, filesystem entries, `.ez`, and escript
 sources are raw-only. `prepare_resolved_module` owns the shared validation,
-binding, typed fallback, and no-retry boundary used by code-server ensure,
+symbolic destination-BIF resolution, and typed raw-fallback boundary used by
+code-server ensure,
 scheduler autoload, explicit path-based code operations, and transient
 preloaded-module loading. Reflection continues to read and parse raw BEAM.
 The `dreamvm_code_server::load` TRACE target reports successful source
@@ -613,7 +616,7 @@ transactional store, not an executor or worker pool.
 - Bundle constructors validate required archives before exposing installable
   handles. Malformed or contradictory required content fails closed. An
   optional image that cannot complete isolated relocatable preparation,
-  including a pre-live storage shortage for an otherwise valid payload,
+  including a preparation storage shortage for an otherwise valid payload,
   remains an inspectable raw-fallback reason.
 - Unknown boot instructions and malformed release artifacts are typed parse
   errors from the erly readers; DREAM does not guess at an interpretation.

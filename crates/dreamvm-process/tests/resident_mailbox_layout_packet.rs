@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use dreamvm_process::{InboxEntry, MsgToken, Signal, StagedEntry};
+use dreamvm_process::{Inbox, MsgToken, Signal, StagedEntry};
 use dreamvm_term::{ExecutionWord, LocalFragmentManifest, RootId};
 
 const TEN_THOUSAND: usize = 10_000;
@@ -196,10 +196,11 @@ fn queue_layout<T>(candidate: CandidateLayout, depth: usize) -> QueueLayout {
 }
 
 fn current_control_queue_layout(depth: usize) -> QueueLayout {
-    let queue = VecDeque::<InboxEntry>::with_capacity(depth);
+    let entry_bytes = Inbox::resident_entry_layout().0;
+    let queue = VecDeque::<[u8; 1]>::with_capacity(depth);
     let actual_capacity = queue.capacity();
     let queue_backing_requested_bytes = actual_capacity
-        .checked_mul(size_of::<InboxEntry>())
+        .checked_mul(entry_bytes)
         .expect("control queue backing byte accounting fits usize");
     QueueLayout {
         requested_depth: depth,
@@ -311,8 +312,9 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
 
     assert_eq!(size_of::<MsgToken>(), 16);
     assert_eq!(align_of::<MsgToken>(), 8);
-    assert_eq!(size_of::<InboxEntry>(), 32);
-    assert_eq!(align_of::<InboxEntry>(), 8);
+    let (resident_entry_bytes, resident_entry_alignment) = Inbox::resident_entry_layout();
+    assert_eq!(resident_entry_bytes, 24);
+    assert_eq!(resident_entry_alignment, 8);
     assert_eq!(size_of::<StagedEntry>(), 32);
     assert_eq!(align_of::<StagedEntry>(), 8);
 
@@ -321,7 +323,7 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
         layouts[0].entry_bytes <= MAX_ACCEPTED_COMMON_ENTRY_BYTES,
         "the selected complete common entry exceeded its accepted bound"
     );
-    assert_eq!(layouts[0].entry_bytes, size_of::<InboxEntry>());
+    assert_eq!(layouts[0].entry_bytes, resident_entry_bytes);
     assert_eq!(layouts[1].entry_bytes, 32);
     assert_eq!(layouts[2].entry_bytes, 32);
     assert_eq!(layouts[3].entry_bytes, 24);
@@ -339,7 +341,7 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
         "resident-mailbox-layout-v1 control_entry={} staged_entry={} token={} \
          execution_word={} attached_root={} direct_value={} manifest={} \
          existing_root_id={} arc_backing_lower_bound={}",
-        size_of::<InboxEntry>(),
+        resident_entry_bytes,
         size_of::<StagedEntry>(),
         size_of::<MsgToken>(),
         size_of::<ExecutionWord>(),
@@ -372,6 +374,7 @@ fn pinned_toolchain_resident_mailbox_layout_fails_loudly_on_drift() {
 #[test]
 fn resident_mailbox_backlog_accounting_uses_actual_vecdeque_capacity() {
     let layouts = candidate_layouts();
+    let resident_entry_bytes = Inbox::resident_entry_layout().0;
     for depth in BACKLOG_DEPTHS {
         let control = current_control_queue_layout(depth);
         assert!(control.actual_capacity >= depth);
@@ -381,7 +384,7 @@ fn resident_mailbox_backlog_accounting_uses_actual_vecdeque_capacity() {
         );
         assert_eq!(
             control.queue_backing_requested_bytes,
-            control.actual_capacity * size_of::<InboxEntry>()
+            control.actual_capacity * resident_entry_bytes
         );
         println!(
             "resident-mailbox-backlog-v1 candidate=CurrentControl depth={} capacity={} \

@@ -63,7 +63,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -185,14 +185,6 @@ fn decode_hex(s: &str) -> Vec<u8> {
 // The DREAM side: boot the kernel, run the fixture, capture the result term
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     BootScript {
         name: "file_diff_oracle_kernel_boot".into(),
@@ -295,12 +287,8 @@ fn dream_result(otp_root: &Path, beam_dir: &Path, ebins: &[PathBuf], sandbox: &P
     let beam_bytes =
         std::fs::read(beam_dir.join("file_diff_oracle.beam")).expect("read file_diff_oracle.beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower file_diff_oracle module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower file_diff_oracle module");
     sched.register_module(Arc::new(module.clone()));
 
     // The single argument: the sandbox path as a charlist (a string literal in

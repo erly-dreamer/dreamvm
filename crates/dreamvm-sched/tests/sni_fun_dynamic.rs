@@ -28,7 +28,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_ssl::{SniFunState, TlsListenerCell, TlsListenerShared, tls_listener_accept_sni};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{NativeCallbackHandle, RunResult, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -79,13 +79,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let erl = dir.join("sni_probe.erl");
     std::fs::write(&erl, PROBE_SRC).expect("write .erl");
@@ -100,8 +93,7 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = std::fs::read(dir.join("sni_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
     sched
 }

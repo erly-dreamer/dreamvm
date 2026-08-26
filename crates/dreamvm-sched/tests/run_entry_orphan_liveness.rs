@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{ReprView, Term};
@@ -56,20 +56,11 @@ use dreamvm_term::{ReprView, Term};
 /// it, while the defect it pins is unbounded and trips it every time.
 const CAP: Duration = Duration::from_secs(30);
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn lower_fixture(sched: &Scheduler, name: &str) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{name}.beam: parse failed: {e:?}"));
-    lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .unwrap_or_else(|e| panic!("{name}.beam: lower failed: {e:?}"))
+    lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("{name}.beam: lower failed: {e:?}"))
 }
 
 /// A process that never stops being runnable must not hold up the entry's

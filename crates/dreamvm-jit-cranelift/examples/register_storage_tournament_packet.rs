@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_jit_cranelift::{
     JitCompiler, NativeDiagnosticBatch, RegisterStorageCandidate, run_register_storage_tournament,
     static_artifact_key,
@@ -16,17 +16,9 @@ use dreamvm_native_code::{
 };
 use dreamvm_term::AtomIndex;
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern fixture atom")
-    }
-}
-
 fn fixture_module(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse fixture BEAM");
-    lower(&repr, &TableLowerer(atoms), bifs).expect("lower fixture BEAM")
+    lower(&repr, bifs).expect("lower fixture BEAM")
 }
 
 fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtifactKey {

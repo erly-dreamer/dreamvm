@@ -36,6 +36,18 @@ impl ExceptionFlags {
         Self(0)
     }
 
+    /// Construct the exact flag portion of OTP's generic `error:Reason`.
+    ///
+    /// Destination-scoped owned exceptions use this scalar constructor when
+    /// no process-local [`Term`](dreamvm_term::Term) exists from which to
+    /// detach an [`Exception`](crate::Exception).
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn generic_error() -> Self {
+        Self(Self::FLAG_SAVETRACE | Self::FLAG_LOG)
+    }
+
     // -----------------------------------------------------------------------
     // Class bits (lowest two bits of freason) -- managed by Class, not here.
     // Exposed as a mask constant for completeness.

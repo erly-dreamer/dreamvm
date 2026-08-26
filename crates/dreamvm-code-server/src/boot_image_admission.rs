@@ -2,16 +2,15 @@
 //!
 //! Ordinary code-path resolution remains authoritative: this module only sees
 //! an image candidate after [`crate::CodePath`] has selected and read one exact
-//! raw source. Every failure before live atom binding falls back to those same
-//! bytes, including a target storage shortage while preparing a valid payload.
-//! A failure once binding starts is terminal because atom admission may already
-//! have mutated VM-owned state.
+//! raw source. Every preparation failure falls back to those same bytes. Atom
+//! admission is deliberately absent here: both the relocatable and raw paths
+//! produce the same portable module for later CodeServer activation.
 
 use dreamvm_boot_image::{
     FormatError, ModuleApplicability, ModuleRejection, SourceModuleExpectation,
 };
 use dreamvm_ir::{
-    AtomLowerer, BifResolver, DreamModule, RelocatableCodecError, RelocatableDecodeLimits,
+    BifResolver, DreamModule, RelocatableCodecError, RelocatableDecodeLimits,
     prepare_relocatable_module,
 };
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, RawBeamSha256};
@@ -42,7 +41,7 @@ pub enum BootImageFallback {
     /// The opaque relocatable payload could not complete isolated preparation.
     #[error("boot-image relocatable payload unavailable: {0}")]
     Relocatable(#[source] RelocatableCodecError),
-    /// Directory metadata and the validated payload disagree on atom replay.
+    /// Directory metadata and the validated payload disagree on the atom image.
     #[error("boot-image directory atom plan does not match its payload")]
     AtomPlanMismatch,
     /// Directory metadata and the validated payload disagree on module identity.
@@ -69,7 +68,7 @@ pub struct PreparedResolvedModule {
     pub admission: BootImageAdmission,
 }
 
-/// Failure of the authoritative raw path or the non-retryable live bind.
+/// Failure of the authoritative raw path.
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareResolvedModuleError {
     /// The selected raw bytes are not an accepted BEAM file.
@@ -96,37 +95,23 @@ pub enum PrepareResolvedModuleError {
         /// IR diagnostic.
         detail: String,
     },
-    /// Image validation completed, but binding into live registries failed.
-    /// Raw fallback is forbidden after this point.
-    #[error("live boot-image binding failed for module {module}: {source}")]
-    LiveBind {
-        /// Requested module.
-        module: String,
-        /// Live atom or BIF binding failure after admission began.
-        #[source]
-        source: RelocatableCodecError,
-    },
 }
 
 /// Prepare one module after ordinary code-path selection.
 ///
 /// Image applicability, payload integrity, symbolic validation, module
-/// identity, and the checksum-covered atom plan are all checked before the
-/// live atom owner is touched. Every failure in that phase records a typed
-/// diagnostic and parses/lowers `resolved.bytes`; binding failure is returned
-/// directly and is never retried.
+/// identity, and the checksum-covered atom image are checked without touching
+/// VM-owned atom state. Every image preparation failure records a typed
+/// diagnostic and parses/lowers `resolved.bytes` instead.
 ///
 /// # Errors
 ///
 /// Returns [`PrepareResolvedModuleError`] when the raw `.beam` fallback cannot
 /// be parsed (`RawParse`), names a module other than `expected`
-/// (`RawModuleName`), or fails IR lowering (`RawLower`), and when binding an
-/// admitted boot-image module against the live atom owner fails
-/// (`LiveBind`).
+/// (`RawModuleName`), or fails IR lowering (`RawLower`).
 pub fn prepare_resolved_module(
     expected: &Atom,
     resolved: &ResolvedModule,
-    atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
 ) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
     let timed = tracing::enabled!(
@@ -134,7 +119,7 @@ pub fn prepare_resolved_module(
         tracing::Level::TRACE
     );
     let started = timed.then(std::time::Instant::now);
-    let prepared = prepare_resolved_module_inner(expected, resolved, atoms, bifs);
+    let prepared = prepare_resolved_module_inner(expected, resolved, bifs);
     if let (Some(started), Ok(prepared)) = (started, &prepared) {
         let admission = match &prepared.admission {
             BootImageAdmission::Accepted => "accepted",
@@ -156,17 +141,10 @@ pub fn prepare_resolved_module(
 fn prepare_resolved_module_inner(
     expected: &Atom,
     resolved: &ResolvedModule,
-    atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
 ) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
     let Some(origin) = resolved.boot_image_origin() else {
-        return prepare_raw(
-            expected,
-            resolved,
-            atoms,
-            bifs,
-            BootImageAdmission::NotConsidered,
-        );
+        return prepare_raw(expected, resolved, bifs, BootImageAdmission::NotConsidered);
     };
 
     let expectation = SourceModuleExpectation {
@@ -180,7 +158,6 @@ fn prepare_resolved_module_inner(
             return prepare_fallback(
                 expected,
                 resolved,
-                atoms,
                 bifs,
                 BootImageFallback::Format(error.clone()),
             );
@@ -192,19 +169,12 @@ fn prepare_resolved_module_inner(
             return prepare_fallback(
                 expected,
                 resolved,
-                atoms,
                 bifs,
                 BootImageFallback::Rejected(reason),
             );
         }
         Err(error) => {
-            return prepare_fallback(
-                expected,
-                resolved,
-                atoms,
-                bifs,
-                BootImageFallback::Format(error),
-            );
+            return prepare_fallback(expected, resolved, bifs, BootImageFallback::Format(error));
         }
     };
 
@@ -221,7 +191,6 @@ fn prepare_resolved_module_inner(
             return prepare_fallback(
                 expected,
                 resolved,
-                atoms,
                 bifs,
                 BootImageFallback::Relocatable(error),
             );
@@ -232,7 +201,6 @@ fn prepare_resolved_module_inner(
         return prepare_fallback(
             expected,
             resolved,
-            atoms,
             bifs,
             BootImageFallback::AtomPlanMismatch,
         );
@@ -241,7 +209,6 @@ fn prepare_resolved_module_inner(
         return prepare_fallback(
             expected,
             resolved,
-            atoms,
             bifs,
             BootImageFallback::LoadedInfoMismatch,
         );
@@ -250,7 +217,6 @@ fn prepare_resolved_module_inner(
         return prepare_fallback(
             expected,
             resolved,
-            atoms,
             bifs,
             BootImageFallback::ModuleNameMismatch {
                 expected: expected.as_str().to_owned(),
@@ -260,15 +226,19 @@ fn prepare_resolved_module_inner(
     }
 
     let info = prepared.loaded_info().clone();
-    let decoded =
-        prepared
-            .bind(atoms, bifs)
-            .map_err(|source| PrepareResolvedModuleError::LiveBind {
-                module: expected.as_str().to_owned(),
-                source,
-            })?;
+    let module = match prepared.bind(bifs) {
+        Ok(module) => module,
+        Err(error) => {
+            return prepare_fallback(
+                expected,
+                resolved,
+                bifs,
+                BootImageFallback::Relocatable(error),
+            );
+        }
+    };
     Ok(PreparedResolvedModule {
-        module: decoded.module,
+        module,
         info,
         admission: BootImageAdmission::Accepted,
     })
@@ -277,7 +247,6 @@ fn prepare_resolved_module_inner(
 fn prepare_fallback(
     expected: &Atom,
     resolved: &ResolvedModule,
-    atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
     reason: BootImageFallback,
 ) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
@@ -290,7 +259,6 @@ fn prepare_fallback(
     prepare_raw(
         expected,
         resolved,
-        atoms,
         bifs,
         BootImageAdmission::RawFallback(reason),
     )
@@ -299,7 +267,6 @@ fn prepare_fallback(
 fn prepare_raw(
     expected: &Atom,
     resolved: &ResolvedModule,
-    atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
     admission: BootImageAdmission,
 ) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
@@ -325,12 +292,11 @@ fn prepare_raw(
     let info = repr.loaded_info();
     let parse_elapsed = parse_started.map(|started| started.elapsed());
     let lower_started = timed.then(std::time::Instant::now);
-    let module = dreamvm_ir::lower(&repr, atoms, bifs).map_err(|error| {
-        PrepareResolvedModuleError::RawLower {
+    let module =
+        dreamvm_ir::lower(&repr, bifs).map_err(|error| PrepareResolvedModuleError::RawLower {
             module: expected.as_str().to_owned(),
             detail: error.to_string(),
-        }
-    })?;
+        })?;
     if timed {
         tracing::trace!(
             target: "dreamvm_code_server::load",

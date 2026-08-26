@@ -52,7 +52,6 @@
 //!   assembled applications for one VM.
 //! - [`BootScript`]: a parsed OTP `.boot` file ready to interpret or harvest
 //!   path directives from.
-//! - [`purger::PurgerState`]: the `on_load` commit-or-rollback finalizer.
 //!
 //! # Related crates
 //!
@@ -73,6 +72,7 @@
 //! block a scheduler worker. Feature flags are not exposed; runtime selection
 //! is fixed at build time through the embedded archives this crate consumes.
 
+mod activated_module;
 pub mod application_bundle;
 mod archive_entry;
 pub mod artifacts;
@@ -85,10 +85,16 @@ pub mod ez_archive;
 pub mod nif_interception;
 #[doc(hidden)]
 pub use inventory;
-pub mod purger;
+#[cfg(test)]
+mod purger;
 pub mod registry;
 pub mod runtime_bundle;
 
+#[doc(hidden)]
+pub use activated_module::ActivatedExecutionModule;
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+pub use activated_module::ActivatedModuleOperandRejection;
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
@@ -116,16 +122,24 @@ pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
-pub use purger::{OnLoadResult, PurgerState};
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+pub use registry::{
+    ActivatedModuleBatchClaim, ModuleActivationBatchPreparationFailure,
+    ModuleActivationBatchPreparationRejection, ModuleActivationBatchReservationFailure,
+    ModuleActivationBatchReservationRejection, ModuleActivationFailure,
+};
 pub use registry::{
     CallableGenerationAdmission, CallableGenerationLease, CallableGenerationLifecycle,
     CallableGenerationRetry, CallableGenerationSnapshot, CallablePurgeResolution,
     CallablePurgeToken, CallablePurgeTokenError, CodeServer, CodeServerError,
     CommittedGenerationLifecycle, CommittedGenerationSnapshot, DeleteResult, EnsureLoaded,
     GenerationCommitError, GenerationCommitReceipt, GenerationSealCompletion, GenerationSealError,
-    LoadBinaryStageState, LoadResult, LoadedFilename, ModuleEntry, ModuleGeneration,
-    ModuleSnapshot, OldCodeScanIdentity, PendingModule, PendingModuleError, PrepareCallablePurge,
-    RollbackResult, StageModuleError, StagedModuleToken, kill_pids_in_old,
+    LoadBinaryStageState, LoadResult, LoadedFilename, ModuleActivationResolution,
+    ModuleActivationRetry, ModuleEntry, ModuleGeneration, ModuleSnapshot, OldCodeScanIdentity,
+    PendingModule, PendingModuleError, PendingOnLoadExecutionLease, PendingOnLoadState,
+    PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
+    StagedModuleToken, kill_pids_in_old,
 };
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///

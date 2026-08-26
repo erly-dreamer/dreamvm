@@ -29,17 +29,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn code_loading_tools(test: &str) -> Option<(PathBuf, PathBuf)> {
     let result = OtpInstallation::discover().and_then(|installation| {
@@ -101,12 +94,7 @@ fn run_arm_result(
     let bytes =
         std::fs::read(fixture_dir.join(&beam_name)).unwrap_or_else(|_| panic!("read {beam_name}"));
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     sched.register_module(Arc::new(module.clone()));
 
     let f = sched.atom_table().intern("f").expect("intern f");
@@ -320,24 +308,15 @@ fn load_file_forces_reload_of_already_loaded_module() {
 
     // Pre-load v1 into the scheduler's registry so it IS already loaded.
     let v1_repr = dreamvm_loader::parse_beam(&v1_bytes).expect("parse v1 .beam");
-    let v1_dm: DreamModule = lower(
-        &v1_repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower v1 module");
+    let v1_dm: DreamModule = lower(&v1_repr, &dreamvm::build_bif_table()).expect("lower v1 module");
     sched.register_module(Arc::new(v1_dm));
 
     // Load and register the fixture module.
     let fixture_bytes =
         std::fs::read(dir.join("clp_load_file_test.beam")).expect("read fixture .beam");
     let fixture_repr = dreamvm_loader::parse_beam(&fixture_bytes).expect("parse fixture");
-    let fixture_dm: DreamModule = lower(
-        &fixture_repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower fixture");
+    let fixture_dm: DreamModule =
+        lower(&fixture_repr, &dreamvm::build_bif_table()).expect("lower fixture");
     sched.register_module(Arc::new(fixture_dm.clone()));
 
     // Spawn and run the process.

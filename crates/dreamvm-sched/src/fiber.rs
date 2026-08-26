@@ -14,17 +14,20 @@
 //! it):
 //!
 //! 1. [`register_fiber_bif`] on the `BifTable` before [`Scheduler::new`].
-//! 2. [`install_fiber_module`] after construction (needs the scheduler's atom
-//!    table); registers the synthetic module and returns it.
-//! 3. [`spawn_fiber`] per fiber: deposit and spawn on the synthetic module,
+//! 2. [`install_fiber_module`] after construction; activates and privately
+//!    retains the synthetic module for the exact VM.
+//! 3. [`spawn_fiber`] per fiber: deposit and spawn on that hidden module,
 //!    marking the process a fiber.
 
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::{BifCostMetadata, BifRegistration};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl};
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_process::{DirectoryGeneration, ProcessStatus, SpawnOpts};
 use dreamvm_term::Term;
 
@@ -59,26 +62,41 @@ pub fn register_fiber_bif(bif_table: &mut BifTable) {
 /// traps. When the trap resolves, `X[0]` holds the fiber's result and `Return`
 /// exits the process through the existing normal/abnormal paths.
 ///
-/// Atoms are interned against `sched`'s atom table so the `CallExt`'s module +
-/// function indices match what the dispatcher resolves at call time.
-fn build_fiber_module(sched: &Scheduler) -> DreamModule {
-    let atoms = sched.atom_table();
-    let mod_idx = atoms
-        .intern(FIBER_MODULE)
-        .expect("atom table cap: fiber module");
-    let boot_fn = atoms
-        .intern(FIBER_BOOT_FN)
-        .expect("atom table cap: fiber boot");
-    let boot_trap_fn = atoms
-        .intern(FIBER_BOOT_TRAP_FN)
-        .expect("atom table cap: fiber boot_trap");
+/// The synthetic image is portable. Its canonical atom identities become
+/// VM-packed only when the CodeServer activation claim resolves the complete
+/// image in the destination VM.
+fn build_fiber_module() -> DreamModule {
+    let module_name = FIBER_MODULE
+        .parse::<erly_symbols::Atom>()
+        .expect("the fixed fiber module name is a canonical atom");
+    let boot_name = FIBER_BOOT_FN
+        .parse::<erly_symbols::Atom>()
+        .expect("the fixed fiber entry name is a canonical atom");
+    let boot_trap_name = FIBER_BOOT_TRAP_FN
+        .parse::<erly_symbols::Atom>()
+        .expect("the fixed fiber BIF name is a canonical atom");
+    let atom_image = PortableModuleAtomImage::new(vec![
+        module_name.clone(),
+        boot_name.clone(),
+        boot_trap_name.clone(),
+    ])
+    .expect("the fixed fiber atom image contains unique canonical identities");
+    let module_locus = atom_image
+        .locus_of(&module_name)
+        .expect("the fiber module name belongs to its atom image");
+    let boot_locus = atom_image
+        .locus_of(&boot_name)
+        .expect("the fiber entry name belongs to its atom image");
+    let boot_trap_locus = atom_image
+        .locus_of(&boot_trap_name)
+        .expect("the fiber BIF name belongs to its atom image");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
             arity: 1,
             dest: ExtFunc {
-                module: mod_idx.clone(),
-                function: boot_trap_fn,
+                module: module_locus,
+                function: boot_trap_locus,
                 arity: 1,
                 bif_slot: None,
             },
@@ -89,9 +107,10 @@ fn build_fiber_module(sched: &Scheduler) -> DreamModule {
     label_offsets.insert(Label(1), 0);
 
     DreamModule::with_defaults(
-        mod_idx,
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: boot_fn,
+            name: boot_locus,
             arity: 1,
             entry: Label(1),
         }],
@@ -100,20 +119,55 @@ fn build_fiber_module(sched: &Scheduler) -> DreamModule {
     )
 }
 
-/// Build AND register the synthetic fiber module on `sched`, returning it for
-/// [`spawn_fiber`]. Call once after `Scheduler::new` (and after
-/// [`register_fiber_bif`] seeded the BIF table).
+/// Build and privately activate the synthetic fiber module on `sched`.
+///
+/// Call once after VM construction (and after [`register_fiber_bif`] seeded
+/// the BIF table). The ordinary CodeServer claim activates the complete image,
+/// then the hidden direct terminal returns an owner without creating pending,
+/// current, old, callable, NIF, native, source, or public-dispatch state.
 ///
 /// # Panics
 ///
-/// Panics if the fixed synthetic module violates its construction invariant
-/// and fails strict dispatch-only registration.
-pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
-    let module = build_fiber_module(sched);
+/// Panics if the fixed synthetic module cannot reserve, activate, or complete
+/// its exact VM-private owner, or when construction attempts to install it
+/// more than once.
+pub fn install_fiber_module(sched: &mut Scheduler) {
+    let module = Arc::new(build_fiber_module());
+    let info = module.loaded_info();
+    let mut claim = {
+        let mut code_server = sched
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code_server
+            .reserve_module_activation(module, info, None)
+            .expect("the fresh VM reserves its hidden fiber activation")
+    };
+    claim
+        .prepare_activation(sched.kernel.state().term_domain_lease())
+        .expect("the fixed fiber image activates in its construction VM");
+    let candidate = claim
+        .into_prepared()
+        .expect("successful fiber activation produces a prepared candidate");
+    let completion = {
+        let mut code_server = sched
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code_server.complete_activated_direct(candidate)
+    };
+    let activated = completion.unwrap_or_else(|rejection| {
+        panic!(
+            "the exact fiber activation candidate must complete: {}",
+            rejection.error()
+        )
+    });
     sched
-        .try_register_dispatch_only_module(Arc::new(module.clone()))
-        .expect("the synthetic fiber module has no fallible linked imports");
-    module
+        .env
+        .install_fiber_module(activated)
+        .unwrap_or_else(|_| panic!("the hidden fiber owner is installed exactly once"));
 }
 
 /// Spawn `fiber` as a BEAM process on the synthetic fiber module (installed at
@@ -128,7 +182,7 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 /// Deposit runs on this thread; the fiber then runs on this scheduler (it is
 /// pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
 /// deposit from the same thread-local registry. The synthetic module is
-/// retrieved from the registry rather than passed in, so an off-VM caller
+/// acquired from the shared private environment rather than passed in, so an off-VM caller
 /// (`Node::spawn_process`) whose factory holds only `&mut Scheduler` can spawn a
 /// fiber with no module reference to thread through.
 pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> dreamvm_term::Pid {
@@ -192,6 +246,7 @@ impl Scheduler {
             .intern(FIBER_BOOT_FN)
             .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?;
         let entry_ip = module
+            .module()
             .resolve_function(&boot_fn, 1)
             .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
         let directory = self.kernel.state().pid_directory_handle();
@@ -306,18 +361,14 @@ impl Scheduler {
     }
 }
 
-/// The synthetic `dreamvm_fiber:boot/1` module, retrieved from the dispatch
-/// registry it was registered into at construction ([`install_fiber_module`],
-/// called from `Scheduler::build`). Panics if it is absent -- the fiber tier is
-/// baked into every scheduler, so its absence is a construction-wiring bug.
-pub(crate) fn installed_fiber_module(sched: &Scheduler) -> std::sync::Arc<DreamModule> {
-    let mod_idx = sched
-        .atom_table()
-        .intern(FIBER_MODULE)
-        .expect("atom table cap: fiber module");
+/// Acquire the exact hidden `dreamvm_fiber:boot/1` owner installed during VM
+/// construction. The owner is shared by every scheduler through Environment
+/// and is never recovered by name from a public dispatch registry.
+pub(crate) fn installed_fiber_module(sched: &Scheduler) -> Arc<ActivatedExecutionModule> {
     sched
-        .registered_module(&mod_idx)
-        .expect("the synthetic fiber module is installed at scheduler construction")
+        .env
+        .fiber_module()
+        .expect("the hidden fiber module is installed at scheduler construction")
 }
 
 #[cfg(test)]
@@ -333,24 +384,18 @@ mod startup_wait_tests {
     }
 
     #[test]
-    fn synthetic_fiber_module_is_dispatch_only_and_not_loaded_code() {
+    fn synthetic_fiber_module_is_private_and_not_loaded_code() {
         let scheduler = scheduler();
         let name = scheduler
             .atom_table()
             .intern(FIBER_MODULE)
             .expect("fiber module atom is installed at construction");
-        let dispatch = scheduler
-            .registered_module(&name)
-            .expect("fiber trampoline is dispatchable");
+        let hidden = installed_fiber_module(&scheduler);
         let snapshot = scheduler.module_table();
-        assert!(Arc::ptr_eq(
-            &dispatch,
-            snapshot
-                .get(&name)
-                .expect("dispatch snapshot retains the exact fiber Arc")
-        ));
+        assert!(!snapshot.contains_key(&name));
+        assert_eq!(hidden.module().module_name().as_str(), FIBER_MODULE);
         let code_server = scheduler.code_server();
-        assert!(code_server.lookup_current(name.atom()).is_none());
+        assert!(code_server.current_module(name.atom()).is_none());
         assert!(
             !code_server.is_loaded(name.atom()),
             "code:all_loaded must exclude the internal fiber trampoline"

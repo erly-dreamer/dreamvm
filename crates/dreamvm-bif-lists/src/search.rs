@@ -14,12 +14,19 @@
 //! `Term::cmp_equiv_eq`. Verified against OTP 28.3:
 //! `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::extra_reductions::charge_extra_reductions;
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
+    YieldingBifSeed, YieldingBifStart, YieldingEquality, YieldingListCell, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{ReprOwned, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ReprOwned;
+use dreamvm_term::{ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::construction::{false_term, true_term, value_atom_term};
 
 // ---------------------------------------------------------------------------
@@ -56,6 +63,7 @@ const MEMBER_CELLS_PER_REDUCTION: usize = 16;
 const MEMBER_REDUCTIONS_PER_SLICE: usize = 4_000;
 const MEMBER_CELLS_PER_SLICE: usize = MEMBER_CELLS_PER_REDUCTION * MEMBER_REDUCTIONS_PER_SLICE;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_member(elem: Term, list: Term) -> NativeOutcome {
     let mut continuation = Box::new(MemberContinuation { elem, list });
     match continuation.resume() {
@@ -73,11 +81,13 @@ fn start_member(elem: Term, list: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct MemberContinuation {
     elem: Term,
     list: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl MemberContinuation {
     fn reductions_for(cells: usize) -> u32 {
         cells
@@ -87,6 +97,7 @@ impl MemberContinuation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for MemberContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         for scanned in 0..MEMBER_CELLS_PER_SLICE {
@@ -143,6 +154,125 @@ impl YieldingBifContinuation for MemberContinuation {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_member(_elem: Term, _list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(MemberSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MemberSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for MemberSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
+            .get(index)
+            .copied()
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [elem, list] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(MemberContinuation {
+            elem: *elem,
+            list: *list,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MemberContinuation {
+    elem: YieldingRootId,
+    list: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MemberContinuation {
+    fn reductions_for(cells: usize) -> u32 {
+        cells
+            .div_ceil(MEMBER_CELLS_PER_REDUCTION)
+            .try_into()
+            .expect("one member slice is bounded")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn bool_atom(value: bool) -> erly_symbols::Atom {
+    use std::sync::OnceLock;
+    static TRUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    static FALSE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    if value {
+        TRUE.get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("true is an ASCII atom"))
+            .clone()
+    } else {
+        FALSE
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"false").expect("false is an ASCII atom")
+            })
+            .clone()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn return_bool(
+    context: &mut YieldingResumeContext<'_>,
+    value: bool,
+) -> Result<(), YieldingResumeFailure> {
+    context.return_term(&[], |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let value = builder.atom(bool_atom(value))?;
+        builder.select_result(value)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for MemberContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        for scanned in 0..MEMBER_CELLS_PER_SLICE {
+            match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => {
+                    return_bool(context, false)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions_for(scanned),
+                    });
+                }
+                YieldingListCell::Cons { head } => {
+                    let equal = context.roots_equal(head, self.elem, YieldingEquality::Exact)?;
+                    context.release_root(head)?;
+                    if equal {
+                        return_bool(context, true)?;
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: Self::reductions_for(scanned + 1),
+                        });
+                    }
+                }
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions_for(scanned),
+                    });
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded {
+            reductions: MEMBER_REDUCTIONS_PER_SLICE as u32,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // lists:keyfind/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -178,6 +308,7 @@ pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Ex
 const KEYFIND_REDUCTIONS_PER_SLICE: u32 = 4_000;
 const KEYFIND_CELLS_PER_SLICE: usize = 10 * KEYFIND_REDUCTIONS_PER_SLICE as usize;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_keyfind(key: Term, pos: usize, list: Term) -> NativeOutcome {
     let mut continuation = Box::new(KeyfindContinuation { key, pos, list });
     match continuation.resume() {
@@ -195,12 +326,14 @@ fn start_keyfind(key: Term, pos: usize, list: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct KeyfindContinuation {
     key: Term,
     pos: usize,
     list: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for KeyfindContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         for _ in 0..KEYFIND_CELLS_PER_SLICE {
@@ -262,6 +395,153 @@ impl YieldingBifContinuation for KeyfindContinuation {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_keyfind(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
+        pos,
+        outcome: KeyOutcome::Tuple,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum KeyOutcome {
+    Tuple,
+    Search,
+    Boolean,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl KeyOutcome {
+    fn cells_per_slice(self) -> usize {
+        match self {
+            Self::Tuple => KEYFIND_CELLS_PER_SLICE,
+            Self::Search => KEYSEARCH_CELLS_PER_SLICE,
+            Self::Boolean => KEYMEMBER_CELLS_PER_SLICE,
+        }
+    }
+
+    fn reductions_per_slice(self) -> u32 {
+        match self {
+            Self::Tuple => KEYFIND_REDUCTIONS_PER_SLICE,
+            Self::Search => KEYSEARCH_REDUCTIONS_PER_SLICE,
+            Self::Boolean => KEYMEMBER_REDUCTIONS_PER_SLICE,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct KeySeed {
+    pos: usize,
+    outcome: KeyOutcome,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for KeySeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(2)]
+            .get(index)
+            .copied()
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let [key, list] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        Ok(Box::new(KeyContinuation {
+            key: *key,
+            pos: self.pos,
+            list: *list,
+            outcome: self.outcome,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct KeyContinuation {
+    key: YieldingRootId,
+    pos: usize,
+    list: YieldingRootId,
+    outcome: KeyOutcome,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn value_atom() -> erly_symbols::Atom {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    VALUE
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"value").expect("value is an ASCII atom"))
+        .clone()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for KeyContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        for _ in 0..self.outcome.cells_per_slice() {
+            match context.pop_list_root(self.list)? {
+                YieldingListCell::Nil => {
+                    return_bool(context, false)?;
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+                }
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+                }
+                YieldingListCell::Cons { head } => {
+                    let matched = if context
+                        .tuple_arity(head)?
+                        .is_some_and(|arity| arity >= self.pos)
+                    {
+                        let field = context.retain_tuple_element(head, self.pos - 1)?;
+                        let matched =
+                            context.roots_equal(field, self.key, YieldingEquality::Equivalent)?;
+                        context.release_root(field)?;
+                        matched
+                    } else {
+                        false
+                    };
+                    if matched {
+                        match self.outcome {
+                            KeyOutcome::Tuple => context.return_root(head)?,
+                            KeyOutcome::Boolean => {
+                                context.release_root(head)?;
+                                return_bool(context, true)?;
+                            }
+                            KeyOutcome::Search => {
+                                context.return_term(&[head], |builder, roots| {
+                                    let value = builder.atom(value_atom())?;
+                                    let tuple = builder.existing(roots.get(0).ok_or(
+                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    )?)?;
+                                    let result = builder.tuple(&[value, tuple])?;
+                                    builder.select_result(result)
+                                })?;
+                            }
+                        }
+                        return Ok(YieldingBifStep::Complete { reductions: 0 });
+                    }
+                    context.release_root(head)?;
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded {
+            reductions: self.outcome.reductions_per_slice(),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // lists:keysearch/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -297,6 +577,7 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, 
 const KEYSEARCH_REDUCTIONS_PER_SLICE: u32 = 4_000;
 const KEYSEARCH_CELLS_PER_SLICE: usize = 10 * KEYSEARCH_REDUCTIONS_PER_SLICE as usize;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_keysearch(key: Term, pos: usize, list: Term) -> NativeOutcome {
     let mut continuation = Box::new(KeysearchContinuation { key, pos, list });
     match continuation.resume() {
@@ -314,12 +595,14 @@ fn start_keysearch(key: Term, pos: usize, list: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct KeysearchContinuation {
     key: Term,
     pos: usize,
     list: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for KeysearchContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         for _ in 0..KEYSEARCH_CELLS_PER_SLICE {
@@ -381,6 +664,14 @@ impl YieldingBifContinuation for KeysearchContinuation {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_keysearch(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
+        pos,
+        outcome: KeyOutcome::Search,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // lists:keymember/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -415,6 +706,7 @@ pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, 
 const KEYMEMBER_REDUCTIONS_PER_SLICE: u32 = 4_000;
 const KEYMEMBER_CELLS_PER_SLICE: usize = 10 * KEYMEMBER_REDUCTIONS_PER_SLICE as usize;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn start_keymember(key: Term, pos: usize, list: Term) -> NativeOutcome {
     let mut continuation = Box::new(KeymemberContinuation { key, pos, list });
     match continuation.resume() {
@@ -432,12 +724,14 @@ fn start_keymember(key: Term, pos: usize, list: Term) -> NativeOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct KeymemberContinuation {
     key: Term,
     pos: usize,
     list: Term,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl YieldingBifContinuation for KeymemberContinuation {
     fn resume(&mut self) -> YieldingBifStep {
         for _ in 0..KEYMEMBER_CELLS_PER_SLICE {
@@ -497,6 +791,14 @@ impl YieldingBifContinuation for KeymemberContinuation {
     fn term_root_count(&self) -> usize {
         2
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_keymember(_key: Term, pos: usize, _list: Term) -> NativeOutcome {
+    NativeOutcome::Yielding(YieldingBifStart::new(KeySeed {
+        pos,
+        outcome: KeyOutcome::Boolean,
+    }))
 }
 
 // ---------------------------------------------------------------------------

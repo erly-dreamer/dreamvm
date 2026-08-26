@@ -6,7 +6,7 @@ use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Instruction};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction};
 use dreamvm_jit_cranelift::{
     StaticSourceEntryAdmission, project_static_module_aot, static_artifact_key,
     static_bif_abi_fingerprint,
@@ -753,17 +753,7 @@ pub(crate) fn lower_module(
             .intern(atom.as_str())
             .map_err(|error| format!("cannot intern BEAM atom: {error}"))?;
     }
-    dreamvm_ir::lower(repr, &TableLowerer(&atoms), bif_table).map_err(|error| error.to_string())
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm::AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("parsed BEAM atom was pre-interned before lowering")
-    }
+    dreamvm_ir::lower(repr, bif_table).map_err(|error| error.to_string())
 }
 
 fn external_calls(module: &DreamModule) -> Vec<Value> {

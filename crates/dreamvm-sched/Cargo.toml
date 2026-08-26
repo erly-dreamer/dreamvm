@@ -73,9 +73,11 @@ unsafe-arena = [
 # per-process mode.
 term-heap-kernel-migration = [
     "beam",
+    "dreamvm-code-server/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-bif-lists/term-heap-kernel-migration",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could
@@ -84,6 +86,7 @@ term-heap-kernel-migration = [
 unsafe-jit = ["beam", "dreamvm-interp/unsafe-jit"]
 
 [dependencies]
+arc-swap.workspace = true
 dreamvm-config = { path = "../dreamvm-config", optional = true }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

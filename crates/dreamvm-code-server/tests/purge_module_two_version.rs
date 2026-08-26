@@ -30,7 +30,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult, PrepareCallablePurge};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
 
@@ -44,13 +44,6 @@ fn complete_old(server: &mut CodeServer, module: &Atom) {
 }
 
 /// Production-path atom lowerer over a real `AtomTable`.
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Parse + lower a committed real-`.beam` fixture into an executable and its
 /// durable loaded metadata. `factorial` is the v0.1
@@ -61,7 +54,7 @@ fn load_factorial(
 ) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let repr = dreamvm_loader::parse_beam(bytes).expect("factorial fixture parses");
-    let dm = lower(&repr, &TableLowerer(atom_table), bif_table).expect("factorial lowers");
+    let dm = lower(&repr, bif_table).expect("factorial lowers");
     let info = repr.loaded_info();
     (Arc::new(dm), info)
 }

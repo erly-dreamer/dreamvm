@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_boot_image::{
     ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath, ModuleInput,
@@ -13,13 +12,11 @@ use dreamvm_boot_image::{
 use dreamvm_code_server::{
     ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer, DeleteResult,
     EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadResult, LoadedFilename,
-    PrepareCallablePurge, PrepareResolvedModuleError, RuntimeBundle, prepare_resolved_module,
+    PrepareCallablePurge, RuntimeBundle, prepare_resolved_module,
 };
-use dreamvm_ir::{
-    AtomAdmissionPlan, AtomLowerer, RecordingAtomLowerer, encode_relocatable_module, lower,
-};
+use dreamvm_ir::{AtomAdmissionPlan, encode_relocatable_module, lower};
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256, parse_beam};
-use dreamvm_term::{AtomIndex, BifRef, BifResolver};
+use dreamvm_term::{BifRef, BifResolver};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
@@ -38,39 +35,6 @@ fn complete_old(server: &mut CodeServer, module: &Atom) {
         .complete_old_callable_purge(token)
         .expect("the exact prepared purge completes");
 }
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("test atom capacity")
-    }
-
-    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|error| dreamvm_ir::IrError::AtomLowering {
-                atom: atom.as_str().to_owned(),
-                reason: error.to_string(),
-            })
-    }
-}
-
-struct FailingLowerer;
-
-impl AtomLowerer for FailingLowerer {
-    fn lower_atom(&self, _: &Atom) -> AtomIndex {
-        panic!("fallible admission must use try_lower_atom")
-    }
-
-    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
-        Err(dreamvm_ir::IrError::AtomLowering {
-            atom: atom.as_str().to_owned(),
-            reason: "test atom cap".to_owned(),
-        })
-    }
-}
-
 struct AddedNifCoverage(BifTable);
 
 impl AddedNifCoverage {
@@ -201,13 +165,10 @@ fn valid_artifacts() -> (Vec<u8>, Vec<u8>, AtomAdmissionPlan) {
     let raw = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
     let zip = runtime_zip(&raw);
     let repr = parse_beam(&raw).unwrap();
-    let atoms = AtomTable::default();
-    let lowerer = TableLowerer(&atoms);
-    let recorder = RecordingAtomLowerer::new(&lowerer);
     let bifs = BifTable::new();
-    let module = lower(&repr, &recorder, &bifs).unwrap();
-    let plan = recorder.plan();
-    let payload = encode_relocatable_module(&module, &plan, &bifs).unwrap();
+    let module = lower(&repr, &bifs).unwrap();
+    let plan = AtomAdmissionPlan::for_image(&module.atom_image);
+    let payload = encode_relocatable_module(&module, &bifs).unwrap();
     let image = image_bytes(&zip, RawBeamSha256::digest(&raw), payload, plan.clone());
     (zip, image, plan)
 }
@@ -226,10 +187,7 @@ fn exact_embedded_source_uses_validated_relocatable_payload() {
     let path = attached_path(zip, image);
     let module = atom("factorial");
     let resolved = path.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
 
     assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
     assert_eq!(prepared.info.name, module);
@@ -251,10 +209,7 @@ fn runtime_bundle_carries_and_activates_the_valid_image() {
 
     let module = atom("factorial");
     let resolved = path.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
 }
 
@@ -267,20 +222,17 @@ fn runtime_bundle_without_image_preserves_the_same_raw_module() {
         .unwrap();
     let without_image = bundle.clone().without_otp_boot_image();
     let module = atom("factorial");
-    let atoms = AtomTable::default();
     let bifs = BifTable::new();
 
     let mut enabled_path = CodePath::new();
     bundle.install(&mut enabled_path);
     let enabled_resolved = enabled_path.resolve_module(&module).unwrap().unwrap();
-    let enabled =
-        prepare_resolved_module(&module, &enabled_resolved, &TableLowerer(&atoms), &bifs).unwrap();
+    let enabled = prepare_resolved_module(&module, &enabled_resolved, &bifs).unwrap();
 
     let mut disabled_path = CodePath::new();
     without_image.install(&mut disabled_path);
     let disabled_resolved = disabled_path.resolve_module(&module).unwrap().unwrap();
-    let disabled =
-        prepare_resolved_module(&module, &disabled_resolved, &TableLowerer(&atoms), &bifs).unwrap();
+    let disabled = prepare_resolved_module(&module, &disabled_resolved, &bifs).unwrap();
 
     assert!(matches!(enabled.admission, BootImageAdmission::Accepted));
     assert!(matches!(
@@ -305,10 +257,7 @@ fn corrupt_runtime_bundle_image_is_a_typed_same_source_fallback() {
 
     let module = atom("factorial");
     let resolved = path.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert_eq!(resolved.bytes, raw);
     assert!(matches!(
         prepared.admission,
@@ -321,28 +270,18 @@ fn accepted_image_rebinds_plain_nif_start_from_the_current_vm_table() {
     let raw = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
     let zip = runtime_zip(&raw);
     let repr = parse_beam(&raw).unwrap();
-    let source_atoms = AtomTable::default();
-    let source_lowerer = TableLowerer(&source_atoms);
-    let recorder = RecordingAtomLowerer::new(&source_lowerer);
     let source_bifs = BifTable::new();
-    let mut source_module = lower(&repr, &recorder, &source_bifs).unwrap();
+    let mut source_module = lower(&repr, &source_bifs).unwrap();
     let body = first_body_instruction(&source_module, "fact");
     source_module.instructions[body] = dreamvm_ir::Instruction::NifStart;
-    let plan = recorder.plan();
-    let payload = encode_relocatable_module(&source_module, &plan, &source_bifs).unwrap();
+    let plan = AtomAdmissionPlan::for_image(&source_module.atom_image);
+    let payload = encode_relocatable_module(&source_module, &source_bifs).unwrap();
     let image = image_bytes(&zip, RawBeamSha256::digest(&raw), payload, plan);
     let path = attached_path(zip, image);
     let name = atom("factorial");
     let resolved = path.resolve_module(&name).unwrap().unwrap();
 
-    let covered_atoms = AtomTable::default();
-    let covered = prepare_resolved_module(
-        &name,
-        &resolved,
-        &TableLowerer(&covered_atoms),
-        &AddedNifCoverage::new(),
-    )
-    .unwrap();
+    let covered = prepare_resolved_module(&name, &resolved, &AddedNifCoverage::new()).unwrap();
     assert!(matches!(covered.admission, BootImageAdmission::Accepted));
     assert!(matches!(
         covered.module.instructions[body],
@@ -350,14 +289,7 @@ fn accepted_image_rebinds_plain_nif_start_from_the_current_vm_table() {
             if bif == BifRef::new(42)
     ));
 
-    let uncovered_atoms = AtomTable::default();
-    let uncovered = prepare_resolved_module(
-        &name,
-        &resolved,
-        &TableLowerer(&uncovered_atoms),
-        &BifTable::new(),
-    )
-    .unwrap();
+    let uncovered = prepare_resolved_module(&name, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(uncovered.admission, BootImageAdmission::Accepted));
     assert!(matches!(
         uncovered.module.instructions[body],
@@ -387,10 +319,7 @@ fn stale_and_invalid_payloads_fall_back_to_the_same_raw_bytes() {
         let path = attached_path(zip.clone(), image);
         let module = atom("factorial");
         let resolved = path.resolve_module(&module).unwrap().unwrap();
-        let atoms = AtomTable::default();
-        let prepared =
-            prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-                .unwrap();
+        let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
         assert!(matches!(
             prepared.admission,
             BootImageAdmission::RawFallback(
@@ -409,12 +338,9 @@ fn directory_atom_plan_disagreement_falls_back_before_live_admission() {
     let (zip, _, _) = valid_artifacts();
     let raw = dreamvm_test_fixtures::fixture_bytes("factorial");
     let repr = parse_beam(raw).unwrap();
-    let source_atoms = AtomTable::default();
-    let source_lowerer = TableLowerer(&source_atoms);
-    let recorder = RecordingAtomLowerer::new(&source_lowerer);
     let bifs = BifTable::new();
-    let module = lower(&repr, &recorder, &bifs).unwrap();
-    let payload = encode_relocatable_module(&module, &recorder.plan(), &bifs).unwrap();
+    let module = lower(&repr, &bifs).unwrap();
+    let payload = encode_relocatable_module(&module, &bifs).unwrap();
     let image = image_bytes(
         &zip,
         RawBeamSha256::digest(raw),
@@ -424,18 +350,11 @@ fn directory_atom_plan_disagreement_falls_back_before_live_admission() {
     let path = attached_path(zip, image);
     let name = atom("factorial");
     let resolved = path.resolve_module(&name).unwrap().unwrap();
-    let target_atoms = AtomTable::default();
-    let before = target_atoms.len();
-    let prepared =
-        prepare_resolved_module(&name, &resolved, &TableLowerer(&target_atoms), &bifs).unwrap();
+    let prepared = prepare_resolved_module(&name, &resolved, &bifs).unwrap();
     assert!(matches!(
         prepared.admission,
         BootImageAdmission::RawFallback(BootImageFallback::AtomPlanMismatch)
     ));
-    assert!(
-        target_atoms.len() > before,
-        "raw fallback performs ordinary admission"
-    );
 }
 
 #[test]
@@ -448,10 +367,7 @@ fn archive_identity_otp_release_and_payload_checksum_are_independent_fallbacks()
     let different_archive = runtime_zip_with_marker(raw, Some(b"different archive identity"));
     let source_stale = attached_path(different_archive, image.clone());
     let resolved = source_stale.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(
         prepared.admission,
         BootImageAdmission::RawFallback(BootImageFallback::Rejected(_))
@@ -466,10 +382,7 @@ fn archive_identity_otp_release_and_payload_checksum_are_independent_fallbacks()
     ));
     otp_stale.attach_boot_image(image.clone(), "30.0").unwrap();
     let resolved = otp_stale.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(
         prepared.admission,
         BootImageAdmission::RawFallback(BootImageFallback::Rejected(_))
@@ -479,10 +392,7 @@ fn archive_identity_otp_release_and_payload_checksum_are_independent_fallbacks()
     // directory checksum catches its local corruption before IR validation.
     let checksum_bad = attached_path(zip, corrupt_selected_payload(image));
     let resolved = checksum_bad.resolve_module(&module).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(
         prepared.admission,
         BootImageAdmission::RawFallback(BootImageFallback::Format(_))
@@ -503,10 +413,7 @@ fn filesystem_shadow_winner_never_consults_embedded_image() {
     let module = atom("factorial");
     let resolved = path.resolve_module(&module).unwrap().unwrap();
     assert!(resolved.filename.starts_with(temp.path()));
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
-            .unwrap();
+    let prepared = prepare_resolved_module(&module, &resolved, &BifTable::new()).unwrap();
     assert!(matches!(
         prepared.admission,
         BootImageAdmission::NotConsidered
@@ -528,25 +435,12 @@ fn malformed_attachment_is_typed_and_does_not_disable_raw_resolution() {
 }
 
 #[test]
-fn live_atom_bind_failure_is_terminal_and_never_retries_raw() {
-    let (zip, image, _) = valid_artifacts();
-    let path = attached_path(zip, image);
-    let module = atom("factorial");
-    let resolved = path.resolve_module(&module).unwrap().unwrap();
-    let error =
-        prepare_resolved_module(&module, &resolved, &FailingLowerer, &BifTable::new()).unwrap_err();
-    assert!(matches!(error, PrepareResolvedModuleError::LiveBind { .. }));
-}
-
-#[test]
 fn accepted_image_preserves_raw_beam_provenance() {
     let (zip, image, _) = valid_artifacts();
     let path = attached_path(zip, image);
     let name = atom("factorial");
     let resolved = path.resolve_module(&name).unwrap().unwrap();
-    let atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&name, &resolved, &TableLowerer(&atoms), &BifTable::new()).unwrap();
+    let prepared = prepare_resolved_module(&name, &resolved, &BifTable::new()).unwrap();
     assert_eq!(
         prepared.module.metadata.source_identity,
         BeamSourceIdentity::RawBeam(RawBeamSha256::digest(&resolved.bytes))
@@ -561,14 +455,11 @@ fn accepted_image_keeps_loaded_filename_and_reflection_bytes_on_raw_source() {
     let expected = path.resolve_module(&name).unwrap().unwrap();
     let expected_filename = expected.filename.clone();
     let expected_raw = expected.bytes;
-    let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let mut server = CodeServer::new();
 
     assert_eq!(
-        server
-            .ensure_loaded(&name, &path, &TableLowerer(&atoms), &bifs)
-            .unwrap(),
+        server.ensure_loaded(&name, &path, &bifs).unwrap(),
         EnsureLoaded::Loaded
     );
     assert_eq!(
@@ -589,19 +480,15 @@ fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
     let (zip, image, _) = valid_artifacts();
     let path = attached_path(zip, image);
     let name = atom("factorial");
-    let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let mut server = CodeServer::new();
 
     assert_eq!(
-        server
-            .ensure_loaded(&name, &path, &TableLowerer(&atoms), &bifs)
-            .unwrap(),
+        server.ensure_loaded(&name, &path, &bifs).unwrap(),
         EnsureLoaded::Loaded
     );
     let resolved = path.resolve_module(&name).unwrap().unwrap();
-    let replacement =
-        prepare_resolved_module(&name, &resolved, &TableLowerer(&atoms), &bifs).unwrap();
+    let replacement = prepare_resolved_module(&name, &resolved, &bifs).unwrap();
     assert!(matches!(
         replacement.admission,
         BootImageAdmission::Accepted

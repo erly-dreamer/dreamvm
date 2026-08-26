@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -101,20 +101,13 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// Load an OTP fixture into a scheduler by name (e.g. `"gen_server"`).
 fn load_otp(sched: &mut Scheduler, name: &str) {
     let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
         .unwrap_or_else(|| panic!("otp/{name} fixture not found"));
     let repr = parse_beam(bytes).unwrap_or_else(|e| panic!("parse otp/{name}: {e}"));
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .unwrap_or_else(|e| panic!("lower otp/{name}: {e}"));
+    let module: DreamModule =
+        lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower otp/{name}: {e}"));
     sched.register_module(Arc::new(module));
 }
 
@@ -123,8 +116,8 @@ fn load_from(sched: &mut Scheduler, dir: &Path, name: &str) {
     let path = dir.join(format!("{name}.beam"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let repr = parse_beam(&bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"));
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .unwrap_or_else(|e| panic!("lower {name}: {e}"));
+    let module: DreamModule =
+        lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower {name}: {e}"));
     sched.register_module(Arc::new(module));
 }
 
@@ -280,12 +273,7 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let probe_bytes = std::fs::read(dir.join("crash_reason_probe.beam")).expect("read probe");
     let probe_repr = parse_beam(&probe_bytes).expect("parse probe");
-    let probe_module: DreamModule = lower(
-        &probe_repr,
-        &TableLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower probe");
+    let probe_module: DreamModule = lower(&probe_repr, &BifTable::new()).expect("lower probe");
 
     let entry = sched.spawn(
         probe_module,

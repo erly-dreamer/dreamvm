@@ -2106,6 +2106,20 @@ impl EtsBifTable {
             .copied()
     }
 
+    /// Iterate the exact `ets` MFA surface admitted by this table.
+    ///
+    /// The module is fixed by the table contract. The order is unspecified;
+    /// consumers assigning persistent positions must sort canonical identities.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_arity.iter().flat_map(|(&arity, functions)| {
+            functions
+                .keys()
+                .copied()
+                .map(move |function| ("ets", function, arity))
+        })
+    }
+
     /// Dispatch an ETS BIF call.
     ///
     /// Invokes `ETS_BIF_REGISTRY[idx].func` with `caller`, `args`, and
@@ -2274,6 +2288,20 @@ impl EtsHoBifTable {
             .get(&arity)
             .and_then(|by_function| by_function.get(function))
             .copied()
+    }
+
+    /// Iterate the exact higher-order `ets` MFA surface admitted by this table.
+    ///
+    /// The module is fixed by the table contract. The order is unspecified;
+    /// consumers assigning persistent positions must sort canonical identities.
+    #[doc(hidden)]
+    pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
+        self.by_arity.iter().flat_map(|(&arity, functions)| {
+            functions
+                .keys()
+                .copied()
+                .map(move |function| ("ets", function, arity))
+        })
     }
 
     /// The [`FoldKind`] for a resolved registry index.

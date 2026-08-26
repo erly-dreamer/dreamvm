@@ -469,8 +469,9 @@ the service may bind it.
 - Evidence: [`CodeServer::delete_current`, `rollback_to_old`,
   `prepare_old_callable_purge`, `claim_hard_callable_purge`, and
   `complete_old_callable_purge`](../../../crates/dreamvm-code-server/src/registry.rs),
-  [`PurgerState`, `finish_staged_after_on_load`, and
-  `finish_after_on_load`](../../../crates/dreamvm-code-server/src/purger.rs),
+  [`CodeServer::commit_pending_on_load_for_publication`,
+  `mark_pending_on_load_failed`, and
+  `prepare_failed_on_load_purge`](../../../crates/dreamvm-code-server/src/registry.rs),
   [`Dispatcher::try_purge_orchestrate`, `splice_module_table`,
   `desplice_module_table`, `splice_and_track_loaded`, and
   `splice_autoloaded_module`](../../../crates/dreamvm-interp/src/lib.rs), and

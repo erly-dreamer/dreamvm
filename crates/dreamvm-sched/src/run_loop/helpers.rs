@@ -9,38 +9,6 @@ use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 
 // ---------------------------------------------------------------------------
-// SchedAtomLowerer: AtomTable -> dreamvm_ir::AtomLowerer adapter (D1b)
-// ---------------------------------------------------------------------------
-
-/// Adapter that lets the scheduler lower a freshly-loaded `ModuleRepr` to a
-/// `DreamModule` using its own atom table when an on-demand code load resolves
-/// a `.beam` off the code path. The IR-lowering trait lives in `dreamvm-ir`;
-/// each crate that lowers code supplies the adapter for its own atom-table
-/// owner.
-pub(crate) struct SchedAtomLowerer<'a>(pub(crate) &'a AtomTable);
-
-impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded in on-demand IR lowering")
-    }
-
-    // On-demand code load is the loader / user-bytecode path: a malformed
-    // `.beam` whose atoms overflow the table cap (or whose names exceed OTP's
-    // 255-codepoint limit) must degrade to a typed error rather than crash
-    // the scheduler thread (see `docs/stewardship/resilience.md`).
-    fn try_lower_atom(&self, atom: &erly_symbols::Atom) -> Result<AtomIndex, dreamvm_ir::IrError> {
-        self.0
-            .intern(atom.as_str())
-            .map_err(|e| dreamvm_ir::IrError::AtomLowering {
-                atom: atom.as_str().to_string(),
-                reason: e.to_string(),
-            })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Chain B: emit exit trace event before resident retirement
 // ---------------------------------------------------------------------------
 

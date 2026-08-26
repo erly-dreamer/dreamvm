@@ -37,9 +37,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::LeafJitOutcome;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
-};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_jit_cranelift::execute_jit;
 use dreamvm_jit_cranelift::{
@@ -59,24 +57,14 @@ macro_rules! lit {
 // Test helpers
 // ---------------------------------------------------------------------------
 
-/// AtomLowerer adapter for AtomTable.
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
 /// Build the standard pipeline: bytes -> ModuleRepr -> DreamModule.
 fn load_module(
     bytes: &[u8],
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     bif_table: &BifTable,
 ) -> dreamvm_ir::DreamModule {
     let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-    let lowerer = TableLowerer(atom_table);
-    lower(&module_repr, &lowerer, bif_table).expect("lower must succeed")
+    lower(&module_repr, bif_table).expect("lower must succeed")
 }
 
 #[cfg(feature = "unsafe-jit")]

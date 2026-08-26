@@ -216,12 +216,15 @@ fn production_census(workspace: &Path, needle: &str) -> BTreeMap<String, usize> 
     paths
         .into_iter()
         .filter_map(|path| {
-            let source = fs::read_to_string(&path).expect("workspace Rust source");
             let relative = path
                 .strip_prefix(workspace)
                 .expect("workspace-relative Rust source")
                 .to_string_lossy()
                 .into_owned();
+            if relative == "crates/dreamvm-code-server/src/registry_activation_claim_tests.rs" {
+                return None;
+            }
+            let source = fs::read_to_string(&path).expect("workspace Rust source");
             let mut production = strip_cfg_test_modules(source);
             if relative == "crates/dreamvm-code-server/src/registry.rs" {
                 production = strip_cfg_test_item(
@@ -274,9 +277,6 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     let sched_code_service = sched_code_service_storage.as_str();
     let beam_storage = strip_cfg_test_modules(read(workspace, "crates/dreamvm-sched/src/beam.rs"));
     let beam = beam_storage.as_str();
-    let environment_storage =
-        strip_cfg_test_modules(read(workspace, "crates/dreamvm-sched/src/environment.rs"));
-    let environment = environment_storage.as_str();
     let break_info_storage =
         strip_cfg_test_modules(read(workspace, "crates/dreamvm-sched/src/break_info.rs"));
     let break_info = break_info_storage.as_str();
@@ -314,7 +314,10 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "pub struct CallablePurgeToken {\n    module: Atom,\n    code_server: NonZeroU64,\n    generation: NonZeroU64,\n    attempt: NonZeroU64,\n    control: Arc<CallablePurgeControl>,\n}"
     ));
     assert!(registry.contains(
-        "pub struct OldCodeScanIdentity {\n    identity: CallableGenerationIdentity,\n    module: Arc<DreamModule>,\n}"
+        "pub struct OldCodeScanIdentity {\n    identity: CallableGenerationIdentity,\n    module: Arc<ActivatedExecutionModule>,\n}"
+    ));
+    assert!(registry.contains(
+        "pub struct PendingOnLoadExecutionLease {\n    record: Arc<CallableGenerationRecord>,\n    entry_ip: usize,\n    code_server_id: u64,\n    generation: NonZeroU64,\n}"
     ));
     assert_eq!(
         declaration_attributes(registry, "pub struct CallableGenerationLease"),
@@ -344,6 +347,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     }
     for move_only in [
         "CallableGenerationLease",
+        "PendingOnLoadExecutionLease",
         "CallableGenerationRetry",
         "CallablePurgeToken",
         "OldCodeScanIdentity",
@@ -365,6 +369,8 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     }
     assert!(!registry.contains("#[derive(Clone)]\npub struct CallableGenerationLease"));
     assert!(!registry.contains("#[derive(Clone, Copy)]\npub struct CallableGenerationLease"));
+    assert!(!registry.contains("#[derive(Clone)]\npub struct PendingOnLoadExecutionLease"));
+    assert!(!registry.contains("#[derive(Clone, Copy)]\npub struct PendingOnLoadExecutionLease"));
     assert!(!registry.contains("#[derive(Clone)]\npub struct CallableGenerationRetry"));
     assert!(!registry.contains("#[derive(Clone, Copy)]\npub struct CallableGenerationRetry"));
     assert!(!registry.contains("#[derive(Clone)]\npub struct CallablePurgeToken"));
@@ -378,13 +384,22 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     );
     assert_eq!(lease_impl.matches("pub fn ").count(), 1);
     assert_eq!(lease_impl.matches("pub fn module(").count(), 1);
-    assert!(lease_impl.contains("pub fn module(&self) -> &DreamModule"));
+    assert!(lease_impl.contains("pub fn module(&self) -> &ActivatedExecutionModule"));
+    let pending_on_load_impl = impl_body(
+        registry,
+        "impl PendingOnLoadExecutionLease {",
+        "impl std::fmt::Debug for PendingOnLoadExecutionLease",
+    );
+    assert_eq!(pending_on_load_impl.matches("pub fn ").count(), 2);
+    assert_eq!(pending_on_load_impl.matches("pub fn module(").count(), 1);
+    assert_eq!(pending_on_load_impl.matches("pub fn entry_ip(").count(), 1);
+    assert!(pending_on_load_impl.contains("pub fn module(&self) -> &ActivatedExecutionModule"));
     let scan_impl = impl_body(
         registry,
         "impl OldCodeScanIdentity {",
         "impl std::fmt::Debug for OldCodeScanIdentity",
     );
-    assert_eq!(scan_impl.matches("pub fn ").count(), 2);
+    assert_eq!(scan_impl.matches("pub fn ").count(), 3);
     assert_eq!(
         scan_impl.matches("pub fn matches_direct_module(").count(),
         1
@@ -393,14 +408,23 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         scan_impl.matches("pub fn matches_callable_lease(").count(),
         1
     );
-    assert!(
-        scan_impl.contains("pub fn matches_direct_module(&self, module: &DreamModule) -> bool")
+    assert_eq!(
+        scan_impl
+            .matches("pub fn matches_pending_on_load_lease(")
+            .count(),
+        1
     );
+    assert!(scan_impl.contains(
+        "pub fn matches_direct_module(&self, module: &ActivatedExecutionModule) -> bool"
+    ));
     assert!(
         scan_impl.contains(
             "pub fn matches_callable_lease(&self, lease: &CallableGenerationLease) -> bool"
         )
     );
+    assert!(scan_impl.contains(
+        "pub fn matches_pending_on_load_lease(&self, lease: &PendingOnLoadExecutionLease) -> bool"
+    ));
     let token_impl = impl_body(
         registry,
         "impl CallablePurgeToken {",
@@ -411,6 +435,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert!(token_impl.contains("pub fn matches_module(&self, module: &Atom) -> bool"));
     for (type_name, allowed_traits) in [
         ("CallableGenerationLease", &["std::fmt::Debug"][..]),
+        ("PendingOnLoadExecutionLease", &["std::fmt::Debug"][..]),
         ("CallableGenerationRetry", &[][..]),
         ("OldCodeScanIdentity", &["std::fmt::Debug"][..]),
         ("CallablePurgeToken", &["Drop"][..]),
@@ -437,8 +462,8 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         registry
             .matches("Arc::new(CallableGenerationRecord {")
             .count(),
-        1,
-        "the CodeServer has one private callable-generation record mint"
+        2,
+        "single and batch activation each mint one private callable-generation record"
     );
     assert_eq!(
         registry.matches("Some(CallableGenerationLease {").count(),
@@ -477,19 +502,20 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert_eq!(beam.matches("pub fn register_module(").count(), 1);
     assert_eq!(beam.matches("pub fn try_register_module(").count(), 1);
     assert_eq!(
-        environment
-            .matches("for module in dispatch_table.values()")
-            .count(),
-        1,
-        "initial embedded support publication has one construction-time census"
+        beam.matches("install_initial_support_modules(").count(),
+        2,
+        "scheduler construction invokes the sole activated support-batch installer"
     );
-    assert_eq!(
-        environment
-            .matches("code_server.load_module(Arc::clone(module), module.loaded_info())")
-            .count(),
-        1,
-        "initial embedded support publication joins the exact dispatch Arc and metadata"
+    let support_activation = impl_body(
+        beam,
+        "fn install_initial_support_modules(",
+        "fn publish_module_registration(",
     );
+    assert!(support_activation.contains("self.stage_module_activation_batch(modules)"));
+    assert!(support_activation.contains(".acquire_pending_for_on_load(token)"));
+    assert!(support_activation.contains(".acquire_current_for_dispatch(name)"));
+    assert!(support_activation.contains("Arc::ptr_eq(pending, current)"));
+    assert!(support_activation.contains("self.publish_module_registration_batch(current)"));
     assert_eq!(
         beam.matches("pub(crate) fn try_register_dispatch_only_module(")
             .count(),
@@ -497,16 +523,16 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "the scheduler has one private dispatch-only publication seam"
     );
     assert_eq!(
-        beam.matches("code_server.load_module(Arc::clone(&module), loaded);")
+        beam.matches("module: Arc<ActivatedExecutionModule>")
             .count(),
-        1,
-        "public Scheduler registration joins the exact Arc to CodeServer"
+        6,
+        "scheduler registration surfaces accept only activated execution owners"
     );
     assert_eq!(
-        beam.matches("self.publish_module_registration(module, true);")
+        beam.matches("self.publish_module_registration(module, true)?;")
             .count(),
         1,
-        "joined admission has one public dispatch and ETF publication"
+        "validated activated admission has one public dispatch and ETF publication"
     );
     assert_eq!(
         module_load
@@ -520,16 +546,31 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         1,
         "the internal fiber trampoline is the sole non-BEAM-visible consumer"
     );
-    assert_eq!(
-        interp
-            .matches("ExecutionModuleOwnerKind::Callable(lease) => lease.module(),")
-            .count(),
-        2,
-        "only the interpreter owner and its dispatch borrow project a lease"
-    );
-    assert_eq!(interp.matches("lease.module()").count(), 2);
+    assert!(interp.contains(
+        "enum ExecutionModuleOwnerKind {\n    Activated(Arc<ActivatedExecutionModule>),\n    Callable(CallableGenerationLease),\n    PendingOnLoad(PendingOnLoadExecutionLease),\n}"
+    ));
+    for projection in [
+        "ExecutionModuleOwnerKind::Activated(module) => module.module(),",
+        "ExecutionModuleOwnerKind::Callable(lease) => lease.module().module(),",
+        "ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module().module(),",
+        "ExecutionModuleOwnerKind::Activated(module) => module,",
+        "ExecutionModuleOwnerKind::Callable(lease) => lease.module(),",
+        "ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),",
+    ] {
+        assert_eq!(
+            interp.matches(projection).count(),
+            2,
+            "the owner and dispatch borrow must project each exact owner kind: {projection}"
+        );
+    }
+    assert_eq!(interp.matches("lease.module()").count(), 8);
     assert_eq!(interp.matches("old.matches_callable_lease(").count(), 1);
     assert_eq!(interp.matches("old.matches_direct_module(").count(), 3);
+    assert_eq!(
+        interp.matches("old.matches_pending_on_load_lease(").count(),
+        1,
+        "old-code scans must recognize the exact rejected on-load generation"
+    );
     assert_eq!(
         interp.matches("Arc::clone(&self.record)").count(),
         3,
@@ -544,13 +585,27 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         interp
             .matches("Arc::new(ExecutionModuleOwnerRecord {")
             .count(),
-        2,
-        "Direct and Callable constructors are the two owner-record mints"
+        3,
+        "Activated, Callable, and PendingOnLoad constructors are the owner-record mints"
     );
     assert_eq!(
         interp.matches("ExecutionModuleOwner::callable(").count(),
         1,
-        "the local-Fun admission result has one callable owner construction"
+        "local-Fun admission directly constructs one callable owner"
+    );
+    assert_eq!(
+        interp
+            .matches("ExecutionModuleOwner::pending_on_load(")
+            .count(),
+        3,
+        "the on-load coordinator, direct hook, and code-service hook retain pending leases"
+    );
+    assert_eq!(
+        interp
+            .matches("fn activated(module: Arc<ActivatedExecutionModule>)")
+            .count(),
+        1,
+        "the activated owner has one private constructor"
     );
     assert_eq!(
         interp
@@ -568,6 +623,27 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     );
     assert_eq!(
         interp
+            .matches("fn pending_on_load(lease: PendingOnLoadExecutionLease)")
+            .count(),
+        1,
+        "the pending on-load owner has one private constructor"
+    );
+    assert_eq!(
+        interp
+            .matches("kind: ExecutionModuleOwnerKind::Activated(module)")
+            .count(),
+        1,
+        "the private constructor has one Activated variant construction"
+    );
+    assert_eq!(
+        interp
+            .matches("kind: ExecutionModuleOwnerKind::PendingOnLoad(lease)")
+            .count(),
+        1,
+        "the private constructor has one PendingOnLoad variant construction"
+    );
+    assert_eq!(
+        interp
             .matches(".map(ExecutionModuleOwner::callable)")
             .count(),
         1,
@@ -580,11 +656,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         1,
         "only the bounded dispatch borrow dereferences to module metadata"
     );
-    assert_eq!(
-        interp.matches(".direct_module()").count(),
-        11,
-        "JIT and native continuations may project only explicitly Direct owners"
-    );
+    assert_eq!(interp.matches(".direct_module()").count(), 0);
 
     for holder in [
         "return_module: Option<ExecutionModuleOwner>",
@@ -609,10 +681,17 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     );
     assert_eq!(
         interp
-            .matches("pending_callable_admission_root: Option<Term>")
+            .matches("pending_callable_admission_root: Option<ProcessWord>")
             .count(),
-        1
+        2,
+        "cfg-exclusive heap modes each declare the selected process-word root"
     );
+    assert!(interp.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub pending_callable_admission_root: Option<ProcessWord>"
+    ));
+    assert!(interp.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pending_callable_admission_root: Option<ProcessWord>"
+    ));
     assert!(interp.contains("struct ExecutionModuleOwner {"));
     assert!(!interp.contains("pub struct ExecutionModuleOwner {"));
     assert!(!interp.contains("impl Clone for ExecutionModuleOwner"));
@@ -754,8 +833,8 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         interp
             .matches("dreamvm_process::PendingPurgePurpose::Return(")
             .count(),
-        3,
-        "ordinary preparation and both terminal arms retain return shape"
+        4,
+        "ordinary and accepted failed-on-load preparation plus both terminal arms retain return shape"
     );
     assert_eq!(
         interp
@@ -770,15 +849,18 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "one structural flag carries the local hard-scan signal-drain obligation"
     );
 
-    assert_eq!(run_loop.matches(".seed_direct_dispatch_module(").count(), 1);
+    assert_eq!(
+        run_loop.matches(".seed_activated_dispatch_module(").count(),
+        1
+    );
     assert!(interp.contains(
         "#[doc(hidden)]\n    pub fn return_module(&self) -> Option<&DreamModule> {\n        self.return_module\n            .as_ref()\n            .map(ExecutionModuleOwner::module)\n    }"
     ));
     assert!(interp.contains(
-        "#[doc(hidden)]\n    pub fn current_dispatch_module(&self) -> Option<&DreamModule> {\n        self.dispatch_module\n            .as_ref()\n            .map(ExecutionModuleOwner::module)\n            .or(self.module.as_deref())\n    }"
+        "#[doc(hidden)]\n    pub fn current_dispatch_module(&self) -> Option<&DreamModule> {\n        self.dispatch_module\n            .as_ref()\n            .map(ExecutionModuleOwner::module)\n            .or_else(|| self.module.as_deref().map(ActivatedExecutionModule::module))\n    }"
     ));
     assert!(interp.contains(
-        "#[doc(hidden)]\n    pub fn seed_direct_dispatch_module(&mut self, module: Arc<DreamModule>) {\n        if self.dispatch_module.is_none() {\n            self.dispatch_module = Some(ExecutionModuleOwner::direct(module));\n        }\n    }"
+        "#[doc(hidden)]\n    pub fn seed_activated_dispatch_module(&mut self, module: Arc<ActivatedExecutionModule>) {\n        if self.module.is_none() {\n            self.module = Some(Arc::clone(&module));\n        }\n        if self.dispatch_module.is_none() {\n            self.dispatch_module = Some(ExecutionModuleOwner::activated(module));\n        }\n    }"
     ));
     assert_eq!(beam.matches(".return_module()").count(), 2);
     assert_eq!(beam.matches(".current_dispatch_module()").count(), 2);
@@ -788,47 +870,43 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert_eq!(interp.matches("Arc::new(target_module.clone())").count(), 0);
     assert_eq!(
         interp.matches("Some(Arc::new(cur_module.clone()))").count(),
-        1,
-        "only the explicit no-CodeServer Direct fallback clones cur_module"
+        0
     );
-    assert_eq!(
-        interp
-            .matches("ActiveExecutionModule::new(ExecutionModuleOwner::direct(Arc::new(")
-            .count(),
-        1,
-        "Dispatcher has one Direct/serverless seed fallback"
-    );
-    let trace_fallback = interp
-        .split_once("let caller_module = self.module.as_deref().unwrap_or(target_module);")
-        .and_then(|(_, suffix)| suffix.split_once("let trace_ctx = TraceCallerContext"))
+    assert_eq!(interp.matches("ExecutionModuleOwner::direct(").count(), 0);
+
+    let external_fun_admission = interp
+        .split_once("fn acquire_external_fun_generation(")
+        .and_then(|(_, suffix)| {
+            suffix.split_once("fn prepare_apply2_dispatch<P: SchedulingPolicy>(")
+        })
         .map(|(body, _)| body)
-        .expect("borrowed trace fallback");
-    assert!(!trace_fallback.contains("Arc::"));
-    let serverless_candidate = interp
-        .split_once("let code_server = proc_ctx.and_then(|ctx| ctx.code_server.as_deref());")
-        .and_then(|(_, suffix)| suffix.split_once("// Code-server resolution checks"))
-        .map(|(body, _)| body)
-        .expect("bounded serverless candidate branch");
-    assert!(serverless_candidate.contains("if code_server.is_some() {\n            None"));
+        .expect("bounded external Fun admission");
     assert_eq!(
-        serverless_candidate
-            .matches("Some(Arc::new(cur_module.clone()))")
+        external_fun_admission
+            .matches(".admit_current_module(module.atom())")
             .count(),
         1
     );
-    let dispatcher_fallback = interp
+    assert_eq!(
+        external_fun_admission
+            .matches(".map(ExecutionModuleOwner::callable)")
+            .count(),
+        1
+    );
+    assert!(!external_fun_admission.contains("acquire_current_for_dispatch"));
+    assert!(!external_fun_admission.contains("ExecutionModuleOwner::activated"));
+
+    let dispatcher_seed = interp
         .split_once("pub fn new(\n        process: &'a mut ProcessImpl<P>")
-        .and_then(|(_, suffix)| suffix.split_once("if process.module.is_none()"))
+        .and_then(|(_, suffix)| suffix.split_once("process\n            .bif_table"))
         .map(|(body, _)| body)
-        .expect("bounded Dispatcher Direct fallback");
-    assert_eq!(
-        dispatcher_fallback
-            .matches(
-                "None => {\n                ActiveExecutionModule::new(ExecutionModuleOwner::direct(Arc::new(",
-            )
-            .count(),
-        1
+        .expect("bounded activated Dispatcher seed");
+    assert!(
+        dispatcher_seed
+            .contains("process\n                .dispatch_module\n                .take()")
     );
+    assert!(!dispatcher_seed.contains("Arc::new("));
+    assert!(!dispatcher_seed.contains("ExecutionModuleOwner::direct"));
 
     for (needle, allowlist) in [
         (
@@ -843,12 +921,13 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             "CallablePurgeToken",
             expected(&[
                 ("crates/dreamvm-code-server/src/lib.rs", 2),
-                ("crates/dreamvm-code-server/src/registry.rs", 29),
+                ("crates/dreamvm-code-server/src/purger.rs", 2),
+                ("crates/dreamvm-code-server/src/registry.rs", 31),
                 (
                     "crates/dreamvm-interp/src/dispatch/runtime_erts_internal.rs",
                     2,
                 ),
-                ("crates/dreamvm-interp/src/lib.rs", 4),
+                ("crates/dreamvm-interp/src/lib.rs", 5),
             ]),
         ),
         (
@@ -893,20 +972,14 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             "old.matches_direct_module(",
             expected(&[("crates/dreamvm-interp/src/lib.rs", 3)]),
         ),
-        (
-            "pending_callable_admission_root_count()",
-            expected(&[("crates/dreamvm-sched/src/root_inventory.rs", 1)]),
-        ),
+        ("pending_callable_admission_root_count()", expected(&[])),
         (
             "pending_callable_admission_root.as_mut()",
-            expected(&[("crates/dreamvm-sched/src/root_inventory.rs", 1)]),
+            expected(&[("crates/dreamvm-interp/src/lib.rs", 1)]),
         ),
         (
             "pending_callable_admission_root",
-            expected(&[
-                ("crates/dreamvm-interp/src/lib.rs", 12),
-                ("crates/dreamvm-sched/src/root_inventory.rs", 2),
-            ]),
+            expected(&[("crates/dreamvm-interp/src/lib.rs", 17)]),
         ),
         (
             ".prepare_old_callable_purge(",

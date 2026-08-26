@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -566,14 +566,6 @@ load_otp_cert(Dir) ->
 // Test harness (same shape as pkix_crl_validation_diff.rs).
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
@@ -740,12 +732,8 @@ fn pubkey_crypto_surface_matches_otp() {
     let driver_beam =
         std::fs::read(dir.join("pubkey_crypto_probe.beam")).expect("read driver beam");
     let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse driver beam");
-    let driver: DreamModule = lower(
-        &driver_repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower driver");
+    let driver: DreamModule =
+        lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower driver");
     sched.register_module(Arc::new(driver.clone()));
 
     // The negative-key oracle is a committed real BEAM fixture. Lower it with
@@ -757,12 +745,8 @@ fn pubkey_crypto_surface_matches_otp() {
         .unwrap_or_else(|error| panic!("read {}: {error}", negative_fixture.display()));
     let negative_repr =
         dreamvm_loader::parse_beam(&negative_beam).expect("parse negative key_integer fixture");
-    let negative_module: DreamModule = lower(
-        &negative_repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower negative key_integer fixture");
+    let negative_module: DreamModule = lower(&negative_repr, &dreamvm::build_bif_table())
+        .expect("lower negative key_integer fixture");
     sched.register_module(Arc::new(negative_module));
 
     let wrapper_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -771,12 +755,8 @@ fn pubkey_crypto_surface_matches_otp() {
         .unwrap_or_else(|error| panic!("read {}: {error}", wrapper_fixture.display()));
     let wrapper_repr =
         dreamvm_loader::parse_beam(&wrapper_beam).expect("parse crypto wrapper fixture");
-    let wrapper_module: DreamModule = lower(
-        &wrapper_repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower crypto wrapper fixture");
+    let wrapper_module: DreamModule =
+        lower(&wrapper_repr, &dreamvm::build_bif_table()).expect("lower crypto wrapper fixture");
     sched.register_module(Arc::new(wrapper_module));
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");

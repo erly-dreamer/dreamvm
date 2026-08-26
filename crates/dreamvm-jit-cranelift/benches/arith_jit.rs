@@ -57,26 +57,13 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
-    lower,
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
 use std::sync::Arc;
-
-// ---------------------------------------------------------------------------
-// AtomLowerer adapter for AtomTable.
-// ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -87,8 +74,7 @@ fn setup() -> (dreamvm_ir::DreamModule, Arc<BifTable>, AtomTable) {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module_repr = parse_beam(bytes).expect("parse arith.beam");
-    let lowerer = TableLowerer(&atom_table);
-    let module = lower(&module_repr, &lowerer, bif_table.as_ref()).expect("lower arith module");
+    let module = lower(&module_repr, bif_table.as_ref()).expect("lower arith module");
     (module, bif_table, atom_table)
 }
 
@@ -516,8 +502,7 @@ fn bench_count_loop(c: &mut Criterion) {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let module_repr = parse_beam(bytes).expect("parse gc_stress.beam");
-    let lowerer = TableLowerer(&atom_table);
-    let module = lower(&module_repr, &lowerer, bif_table.as_ref()).expect("lower gc_stress");
+    let module = lower(&module_repr, bif_table.as_ref()).expect("lower gc_stress");
     let run = atom_table.intern("run").expect("intern run");
 
     let mut group = c.benchmark_group("count_loop");
@@ -576,8 +561,7 @@ fn bench_lattice_loop(c: &mut Criterion) {
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module_repr = parse_beam(bytes).expect("parse lattice_loop.beam");
-    let lowerer = TableLowerer(&atom_table);
-    let module = lower(&module_repr, &lowerer, bif_table.as_ref()).expect("lower lattice_loop");
+    let module = lower(&module_repr, bif_table.as_ref()).expect("lower lattice_loop");
     let run = atom_table.intern("run").expect("intern run");
 
     let mut group = c.benchmark_group("lattice_loop");

@@ -1,201 +1,441 @@
-//! Per-`Scheduler` module + export registry.
+//! One atomic per-VM callable-module publication owner.
 //!
-//! Bundles the two state pieces that together answer "what modules can
-//! this scheduler dispatch to, and what are their exported functions?":
-//!
-//! - `dispatch_table`: `AtomIndex -> Arc<DreamModule>` -- the
-//!   authoritative cross-module dispatch table. `CallExt` / `CallExtOnly`
-//!   resolve through it; the auto-loader inserts on `code:ensure_loaded/1`;
-//!   the boot preload seeds it with the DREAM-shipped fixtures.
-//!   Stored as `Arc<HashMap<...>>` so in-flight `ProcessBifCtx` snapshots
-//!   keep the old view while a `register_module` swaps the registry to a
-//!   new `Arc`.
-//!
-//! - `export_registry`: `Arc<ExportRegistry>` - the per-Scheduler
-//!   export set that `erlang:function_exported/3` answers against.
-//!   Threaded into the process kernel's resident-independent export lookup at
-//!   construction so a BIF need not reach the dispatch table directly.
-//!
-//! Ordinary loads populate both tables together (`register_module` registers
-//! both; `preload_embedded_modules` registers both). ERTS preloaded modules are
-//! the exception: their export metadata is visible at startup, while DREAM
-//! lowers an Erlang wrapper body lazily when it is first dispatched. Together
-//! these tables form the "modules known to this Scheduler" subsystem.
+//! Dispatch owners, callable exports, trace enumeration, and active/staged ETF
+//! export entries are fields of one immutable snapshot. Every reader loads that
+//! same snapshot through either [`ModuleRegistry`] or its narrow
+//! [`dreamvm_bif_traits::ExportLookup`] projection. A code publication prepares
+//! every replacement field first, then exposes the complete generation with one
+//! `ArcSwap` store.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use dreamvm_bif_erlang::ExportRegistry;
+use arc_swap::ArcSwap;
+use dreamvm_bif_traits::ExportLookup;
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::ModuleRepr;
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, VmIdentityDomain};
+use erly_symbols::Atom;
 
-/// The per-`Scheduler` module + export view.
-///
-/// Construction: start with the `Arc<HashMap>` returned by
-/// `preload_embedded_modules` and an `Arc<ExportRegistry>`. Both are
-/// populated by the preload helper; passing them into `ModuleRegistry::new`
-/// is the seam.
-pub struct ModuleRegistry {
-    /// Cross-module dispatch table. `Arc<HashMap>` so in-flight
-    /// `ProcessBifCtx` clones keep the snapshot they were built with.
-    dispatch_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
-    /// `erlang:function_exported/3` answer-set. Shared with the
-    /// resident-independent export-lookup slot.
-    export_registry: Arc<ExportRegistry>,
+type ExportEntry = (Atom, Atom, u32);
+pub(crate) type DispatchTable = HashMap<AtomIndex, Arc<ActivatedExecutionModule>>;
+
+/// Detached metadata for one dispatchable generation.
+pub(crate) struct DispatchModuleObservation {
+    pub(crate) name: Atom,
+    pub(crate) instruction_count: usize,
+}
+
+/// One coherently acquired dispatch table and its publication generation.
+pub(crate) struct CurrentDispatchSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) dispatch: Arc<DispatchTable>,
+}
+
+/// A dispatch publication named an activated owner from another VM.
+#[derive(Debug, thiserror::Error)]
+#[error("activated module {module} belongs to another VM")]
+pub(crate) struct ForeignDispatchModule {
+    pub(crate) module: Atom,
+}
+
+#[derive(Clone, Default)]
+struct ModulePublicationSnapshot {
+    generation: u64,
+    dispatch: Arc<DispatchTable>,
+    exports: HashSet<ExportEntry>,
+    all_functions: HashSet<ExportEntry>,
+    etf_active: HashSet<ExportEntry>,
+    etf_staged: HashSet<ExportEntry>,
+}
+
+struct ModulePublicationOwner {
+    vm: VmIdentityDomain,
+    current: ArcSwap<ModulePublicationSnapshot>,
+    writer: Mutex<()>,
+    code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
+}
+
+impl ModulePublicationOwner {
+    fn load(&self) -> Arc<ModulePublicationSnapshot> {
+        self.current.load_full()
+    }
+
+    fn mutate_non_code(&self, mutate: impl FnOnce(&mut ModulePublicationSnapshot)) {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.load();
+        let mut next = (*current).clone();
+        mutate(&mut next);
+        self.current.store(Arc::new(next));
+    }
+
+    fn publish_code(&self, mut next: ModulePublicationSnapshot) {
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .expect("module publication generation exhausted");
+        // Publish the complete generation first. The release epoch bump then
+        // invalidates interpreter and generated-code caches, matching the
+        // established install-before-invalidate contract. No observer can see
+        // the new epoch while the old snapshot remains current.
+        self.current.store(Arc::new(next));
+        self.code_load_epoch.bump();
+    }
+}
+
+struct ModuleRegistryExportLookup {
+    owner: Arc<ModulePublicationOwner>,
+}
+
+impl ExportLookup for ModuleRegistryExportLookup {
+    fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        self.owner
+            .load()
+            .exports
+            .contains(&(module.clone(), function.clone(), arity))
+    }
+
+    fn is_etf_export_entry_active(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        self.owner
+            .load()
+            .etf_active
+            .contains(&(module.clone(), function.clone(), arity))
+    }
+
+    fn stage_etf_export_entries(&self, entries: &[ExportEntry]) {
+        self.owner.mutate_non_code(|next| {
+            for entry in entries {
+                if !next.etf_active.contains(entry) {
+                    next.etf_staged.insert(entry.clone());
+                }
+            }
+        });
+    }
+
+    fn commit_etf_export_entries(&self, entries: &[ExportEntry]) {
+        self.owner.mutate_non_code(|next| {
+            next.etf_active.extend(next.etf_staged.drain());
+            next.etf_active.extend(entries.iter().cloned());
+        });
+    }
+
+    fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]) {
+        self.owner.mutate_non_code(|next| {
+            next.exports.retain(|(owner, _, _)| owner != module);
+            next.exports.extend(
+                exports
+                    .iter()
+                    .map(|(function, arity)| (module.clone(), function.clone(), *arity)),
+            );
+        });
+    }
+
+    fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {
+        dreamvm_bif_erlang::trace::forget_module_breakpoints(module.as_str());
+        self.owner.mutate_non_code(|next| {
+            next.all_functions.retain(|(owner, _, _)| owner != module);
+            next.all_functions.extend(
+                functions
+                    .iter()
+                    .map(|(function, arity)| (module.clone(), function.clone(), *arity)),
+            );
+        });
+    }
+
+    fn unregister_module(&self, module: &Atom) {
+        self.owner.mutate_non_code(|next| {
+            next.exports.retain(|(owner, _, _)| owner != module);
+            next.all_functions.retain(|(owner, _, _)| owner != module);
+        });
+    }
+
+    fn count_matching_functions(
+        &self,
+        module: Option<&Atom>,
+        function: Option<&Atom>,
+        arity: Option<u32>,
+        include_locals: bool,
+    ) -> usize {
+        let current = self.owner.load();
+        let entries = if include_locals {
+            &current.all_functions
+        } else {
+            &current.exports
+        };
+        entries
+            .iter()
+            .filter(|(candidate_module, candidate_function, candidate_arity)| {
+                module.is_none_or(|wanted| candidate_module == wanted)
+                    && function.is_none_or(|wanted| candidate_function == wanted)
+                    && arity.is_none_or(|wanted| *candidate_arity == wanted)
+            })
+            .count()
+    }
+}
+
+/// The per-VM atomic dispatch, export, and ETF publication owner.
+pub(crate) struct ModuleRegistry {
+    owner: Arc<ModulePublicationOwner>,
 }
 
 impl ModuleRegistry {
-    fn append_declared_etf_entries(
-        module: &DreamModule,
-        entries: &mut Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
-    ) {
-        entries.reserve(module.metadata.exports.len() + module.imports.len());
-        entries.extend(module.metadata.exports.iter().map(|(function, arity)| {
-            (module.name.atom().clone(), function.atom().clone(), *arity)
-        }));
-        entries.extend(module.imports.iter().map(|(module, function, arity)| {
-            (module.atom().clone(), function.atom().clone(), *arity)
-        }));
-    }
-
-    /// Publish a successful code-index flip for one declared module image.
-    pub fn commit_etf_entries_for(&self, module: &DreamModule) {
-        self.commit_etf_entries_for_modules(std::iter::once(module));
-    }
-
-    /// Publish one atomic successful flip for a complete module batch.
-    pub fn commit_etf_entries_for_modules<'a>(
-        &self,
-        modules: impl IntoIterator<Item = &'a DreamModule>,
-    ) {
-        let mut entries = Vec::new();
-        for module in modules {
-            Self::append_declared_etf_entries(module, &mut entries);
-        }
-        self.export_registry.commit_etf_entries(&entries);
-    }
-
-    /// Build a registry from a pre-populated dispatch table and export
-    /// registry (the typical path is via `preload_embedded_modules`
-    /// followed by `Scheduler::register_module` for caller modules).
-    pub fn new(
-        dispatch_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
-        export_registry: Arc<ExportRegistry>,
+    /// Build an empty registry bound to one exact VM and cache epoch.
+    pub(crate) fn new(
+        vm: VmIdentityDomain,
+        code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> Self {
         Self {
-            dispatch_table,
-            export_registry,
+            owner: Arc::new(ModulePublicationOwner {
+                vm,
+                current: ArcSwap::from_pointee(ModulePublicationSnapshot::default()),
+                writer: Mutex::new(()),
+                code_load_epoch,
+            }),
         }
     }
 
-    /// Snapshot of the current dispatch table.
-    ///
-    /// Callers that need to keep a reference past a borrow checkpoint
-    /// should `Arc::clone` it; the in-flight `ProcessBifCtx` does
-    /// exactly that.
-    pub fn dispatch_table(&self) -> &Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        &self.dispatch_table
+    /// Create the resident-independent observation view of this exact owner.
+    pub(crate) fn export_lookup(&self) -> Arc<dyn ExportLookup> {
+        Arc::new(ModuleRegistryExportLookup {
+            owner: Arc::clone(&self.owner),
+        })
     }
 
-    /// Shared clone of the export registry for the process kernel's export
-    /// lookup.
-    pub fn export_registry(&self) -> Arc<ExportRegistry> {
-        Arc::clone(&self.export_registry)
+    /// Clone the VM-owned code-cache invalidation epoch.
+    pub(crate) fn code_load_epoch(&self) -> Arc<dreamvm_interp::CodeLoadEpoch> {
+        Arc::clone(&self.owner.code_load_epoch)
     }
 
-    /// Add a preloaded module's decoded export metadata without installing a
-    /// dispatchable module.
-    ///
-    /// ERTS preloaded modules are already current when OTP starts its code
-    /// server. DREAM mirrors that visibility here while retaining lazy lowering
-    /// for wrapper bytecode that is not called during boot.
-    pub fn register_preloaded_metadata(&self, module: &ModuleRepr) {
-        self.export_registry.register_module_metadata(module);
+    /// Acquire one execution snapshot for an interpreter slot.
+    pub(crate) fn acquire_current_dispatch_snapshot(&self) -> CurrentDispatchSnapshot {
+        let current = self.owner.load();
+        CurrentDispatchSnapshot {
+            generation: current.generation,
+            dispatch: Arc::clone(&current.dispatch),
+        }
+    }
+
+    /// Acquire the exact current dispatch owner for one module.
+    pub(crate) fn acquire_current_dispatch(
+        &self,
+        module: &AtomIndex,
+    ) -> Option<Arc<ActivatedExecutionModule>> {
+        self.owner.load().dispatch.get(module).map(Arc::clone)
+    }
+
+    /// Observe one module's portable metadata without execution authority.
+    pub(crate) fn observe_current<R>(
+        &self,
+        module: &AtomIndex,
+        observe: impl FnOnce(Option<&DreamModule>) -> R,
+    ) -> R {
+        let current = self.owner.load();
+        observe(
+            current
+                .dispatch
+                .get(module)
+                .map(|activated| activated.module()),
+        )
+    }
+
+    /// Detach the metadata needed by crashdump and break-info reporting.
+    pub(crate) fn metadata_observations(&self) -> Vec<DispatchModuleObservation> {
+        self.owner
+            .load()
+            .dispatch
+            .values()
+            .map(|activated| DispatchModuleObservation {
+                name: activated.module().module_name().clone(),
+                instruction_count: activated.module().instructions.len(),
+            })
+            .collect()
+    }
+
+    /// Add one preloaded module's non-dispatch metadata in one snapshot.
+    pub(crate) fn register_preloaded_metadata(&self, module: &ModuleRepr) {
+        let _writer = self
+            .owner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.owner.load();
+        let mut next = (*current).clone();
+        let module_name = module.name.clone();
+        next.exports.retain(|(owner, _, _)| owner != &module_name);
+        next.exports.extend(
+            module
+                .exports
+                .iter()
+                .map(|export| (module_name.clone(), export.name.clone(), export.arity)),
+        );
+        next.all_functions
+            .retain(|(owner, _, _)| owner != &module_name);
+        next.all_functions.extend(
+            module
+                .functions
+                .iter()
+                .map(|function| (module_name.clone(), function.name.clone(), function.arity)),
+        );
+        next.etf_active.extend(next.etf_staged.drain());
+        next.etf_active.extend(
+            module
+                .exports
+                .iter()
+                .map(|export| (module_name.clone(), export.name.clone(), export.arity)),
+        );
+        next.etf_active.extend(
+            module
+                .imports
+                .iter()
+                .map(|import| (import.module.clone(), import.name.clone(), import.arity)),
+        );
+        dreamvm_bif_erlang::trace::forget_module_breakpoints(module.name.as_str());
+        self.owner.publish_code(next);
     }
 
     /// `true` if the named module is currently dispatchable.
-    pub fn contains(&self, module: &AtomIndex) -> bool {
-        self.dispatch_table.contains_key(module)
+    pub(crate) fn contains(&self, module: &AtomIndex) -> bool {
+        self.owner.load().dispatch.contains_key(module)
     }
 
-    /// Look up a module in the dispatch table.
-    pub fn get(&self, module: &AtomIndex) -> Option<&Arc<DreamModule>> {
-        self.dispatch_table.get(module)
+    fn validate_vm(
+        &self,
+        activated: &ActivatedExecutionModule,
+    ) -> Result<(), ForeignDispatchModule> {
+        activated
+            .belongs_to_vm(&self.owner.vm)
+            .then_some(())
+            .ok_or_else(|| ForeignDispatchModule {
+                module: activated.module().module_name().clone(),
+            })
     }
 
-    /// Iterate `(name, module)` pairs in the dispatch table.
-    pub fn iter(&self) -> impl Iterator<Item = (&AtomIndex, &Arc<DreamModule>)> {
-        self.dispatch_table.iter()
+    /// Publish an activated generation only after exact-VM validation.
+    pub(crate) fn register(
+        &self,
+        activated: Arc<ActivatedExecutionModule>,
+        publish_etf_entries: bool,
+    ) -> Result<(), ForeignDispatchModule> {
+        self.register_batch(vec![activated], publish_etf_entries)
     }
 
-    /// Register a freshly-loaded module.
-    ///
-    /// Replaces the entire `Arc<HashMap>` with a new one containing the
-    /// added entry so that in-flight `ProcessBifCtx` clones keep the
-    /// old snapshot. The export-registry update is in-place (the
-    /// `ExportRegistry` is interior-mutable).
-    pub fn register(&mut self, module: Arc<DreamModule>) {
-        // Populate exports so `erlang:function_exported/3` sees them, and the
-        // full function set so `trace_pattern({M,'_','_'}, ...)` can enumerate
-        // the match count (exported subset for `global`, all for `local` /
-        // `call_count`).
-        {
-            let mod_name = module.name.atom().as_str();
-            let exports: Vec<(&str, u32)> = module
-                .metadata
-                .exports
-                .iter()
-                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
-                .collect();
-            self.export_registry
-                .register_module_exports(mod_name, &exports);
-            let functions: Vec<(&str, u32)> = module
-                .functions
-                .iter()
-                .map(|f| (f.name.atom().as_str(), f.arity))
-                .collect();
-            self.export_registry
-                .register_module_functions_str(mod_name, &functions);
+    /// Publish one complete activated batch with one composite snapshot swap.
+    pub(crate) fn register_batch(
+        &self,
+        activated: Vec<Arc<ActivatedExecutionModule>>,
+        publish_etf_entries: bool,
+    ) -> Result<(), ForeignDispatchModule> {
+        for module in &activated {
+            self.validate_vm(module)?;
         }
-        let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
-        map.insert(module.name.clone(), module);
-        self.dispatch_table = Arc::new(map);
+
+        let _writer = self
+            .owner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.owner.load();
+        let mut next = (*current).clone();
+        let mut dispatch = (*current.dispatch).clone();
+
+        if publish_etf_entries {
+            next.etf_active.extend(next.etf_staged.drain());
+        }
+        let mut reloaded_modules = Vec::with_capacity(activated.len());
+        for activated in activated {
+            let module = activated.module();
+            let module_name = module.module_name().clone();
+            reloaded_modules.push(module_name.clone());
+            next.exports.retain(|(owner, _, _)| owner != &module_name);
+            next.exports
+                .extend(module.metadata.exports.iter().map(|(function, arity)| {
+                    (
+                        module_name.clone(),
+                        module
+                            .atom(*function)
+                            .expect("an export belongs to its module atom image")
+                            .clone(),
+                        *arity,
+                    )
+                }));
+            next.all_functions
+                .retain(|(owner, _, _)| owner != &module_name);
+            next.all_functions
+                .extend(module.functions.iter().map(|function| {
+                    (
+                        module_name.clone(),
+                        module
+                            .atom(function.name)
+                            .expect("a function belongs to its module atom image")
+                            .clone(),
+                        function.arity,
+                    )
+                }));
+            if publish_etf_entries {
+                next.etf_active
+                    .extend(module.metadata.exports.iter().map(|(function, arity)| {
+                        (
+                            module_name.clone(),
+                            module
+                                .atom(*function)
+                                .expect("an export belongs to its module atom image")
+                                .clone(),
+                            *arity,
+                        )
+                    }));
+                next.etf_active.extend(module.imports.iter().map(
+                    |(import_module, function, arity)| {
+                        (
+                            module
+                                .atom(*import_module)
+                                .expect("an import module belongs to its module atom image")
+                                .clone(),
+                            module
+                                .atom(*function)
+                                .expect("an import function belongs to its module atom image")
+                                .clone(),
+                            *arity,
+                        )
+                    },
+                ));
+            }
+            let dispatch_name = activated
+                .atom(module.name)
+                .expect("an activated module retains its destination module name")
+                .clone();
+            dispatch.insert(dispatch_name, activated);
+        }
+        next.dispatch = Arc::new(dispatch);
+        for module in reloaded_modules {
+            dreamvm_bif_erlang::trace::forget_module_breakpoints(module.as_str());
+        }
+        self.owner.publish_code(next);
+        Ok(())
     }
 
-    /// Drop a module from the dispatch table (the mirror of [`Self::register`]).
-    ///
-    /// Called when `code:delete/1` removes a module's *current* code generation:
-    /// the module is no longer dispatchable as current, so the next cross-module
-    /// call must miss and re-trigger the auto-load hook (which, with the
-    /// code-server `curr` now `None`, loads the fresh `.beam` from the code path
-    /// into both code-server `curr` and this table). Without this, the stale
-    /// pre-delete copy stays resident and dispatch never re-loads -- which broke
-    /// Elixir protocol consolidation on a cold `mix run` (the consolidated beam
-    /// never became dispatch-resident, so `Protocol.consolidated?/1` -- a
-    /// dispatch call to `__protocol__(:consolidated?)` -- read the stale `false`).
-    ///
-    /// Like [`Self::register`], this swaps the whole `Arc<HashMap>` so in-flight
-    /// `ProcessBifCtx` snapshots keep the view they were cloned with; a process
-    /// executing a live frame in the removed module holds its own
-    /// `Arc<DreamModule>` and runs to completion (OTP's "old code keeps running"
-    /// contract). The export registry is updated in lockstep: removing the
-    /// module's current code makes its exports invisible to
-    /// `erlang:function_exported/3` (OTP 29.0.5 flips the answer `false` on
-    /// `code:delete`, before `code:purge`); a subsequent reload re-asserts the
-    /// same exports via [`Self::register`].
-    ///
-    /// No-op when the module is absent (idempotent), so a `register_module`-only
-    /// boot fixture -- which has no code-server entry and is never the target of
-    /// a successful `code:delete` -- is never affected.
-    pub fn remove(&mut self, module: &AtomIndex) {
-        if !self.dispatch_table.contains_key(module) {
-            return;
+    /// Remove current dispatch, export, and function views with one swap.
+    pub(crate) fn remove(&self, module: &AtomIndex) -> bool {
+        let _writer = self
+            .owner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.owner.load();
+        if !current.dispatch.contains_key(module) {
+            return false;
         }
-        self.export_registry
-            .unregister_module(module.atom().as_str());
-        let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
-        map.remove(module);
-        self.dispatch_table = Arc::new(map);
+        let mut next = (*current).clone();
+        let mut dispatch = (*current.dispatch).clone();
+        dispatch.remove(module);
+        next.dispatch = Arc::new(dispatch);
+        next.exports.retain(|(owner, _, _)| owner != module.atom());
+        next.all_functions
+            .retain(|(owner, _, _)| owner != module.atom());
+        self.owner.publish_code(next);
+        true
     }
 }

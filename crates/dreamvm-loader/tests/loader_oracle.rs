@@ -117,11 +117,16 @@ fn compare_terms(fixture: &str, module: &ModuleRepr, expected: &toml::Value) {
 
     let expected_literals = array_field(expected, "literals", fixture);
     assert_eq!(
-        module.literals.len(),
+        module.literal_image.len(),
         expected_literals.len(),
         "{fixture}: literal count differs from OTP"
     );
-    for (index, (actual, expected)) in module.literals.iter().zip(expected_literals).enumerate() {
+    for (index, (actual, expected)) in module
+        .literal_image
+        .iter()
+        .zip(expected_literals)
+        .enumerate()
+    {
         assert_eq!(
             canonical(actual),
             expected

@@ -31,6 +31,7 @@
 //! The parser hands back raw byte slices; the binary-versus-charlist choice
 //! lives here, at [`http_parsed_to_term`].
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{DeferredMessageBuildStep, DeferredMessageBuilder};
 use dreamvm_term::Term;
 
@@ -379,6 +380,7 @@ impl DeferredHttpMessageBuilder {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl DeferredMessageBuilder for DeferredHttpMessageBuilder {
     fn resume(&mut self) -> DeferredMessageBuildStep {
         let _off_heap = self.off_heap.then(dreamvm_term::OffHeapScope::enter);

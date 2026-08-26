@@ -1,33 +1,42 @@
 //! Versioned relocatable encoding for one lowered module.
 //!
 //! The wire form is deliberately independent of Rust enum layout and VM-local
-//! dispatch identities. Every enum receives an explicit tag; atoms are looked
-//! up in the lowering-recorded admission plan; BIFs are written as MFAs; ETF
-//! carries literal terms; and every derived runtime cache is rebuilt.
+//! dispatch identities. Every enum receives an explicit tag; the module's own
+//! portable atom image is written once and occurrences name it by ordinal;
+//! BIFs are written as MFAs; ETF carries portable image roots; and every
+//! derived runtime cache is rebuilt. Decoding needs no destination atom table:
+//! the payload is complete on its own.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo};
-use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm};
+use dreamvm_term::{BifRef, BifResolver, BifSymbolizer};
 use erly_symbols::{Atom, Mfa};
 
 use crate::{
-    AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
-    BsStartMode, CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FactBound, FunctionIr,
-    Instruction, Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarations,
-    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact,
-    OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
+    BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode,
+    CanonicalLocalFunProjection, DreamModule, ExtFunc, FReg, FactBound, FunctionIr, Instruction,
+    Label, LabelOffsets, LineMap, LocalFunDeclaration, LocalFunDeclarations, LoweringProvenance,
+    MakeFun3Args, ModuleAtomIndex, ModuleMetadata, ModuleTermIndex, ModuleValue, Operand,
+    OperandRole, OperandTypeFact, OperandTypeFacts, PortableLocalFun, PortableModuleAtomImage,
+    PortableModuleTerm, PortableModuleTermImage, PortableTermImageId, RecordDef, RecordFieldDef,
+    Register, TypeFactKind,
 };
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 9;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 10;
 
-/// Atoms in first lowering-admission-attempt order.
+/// Canonical atoms of one module image, in image order, without its identity.
+///
+/// A boot-image directory records this beside each payload so admission can
+/// compare the atoms a payload will introduce against the directory's own
+/// claim before decoding it. It is deliberately identity-free: two independent
+/// images holding the same names compare equal here, while their loci do not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AtomAdmissionPlan {
-    atoms: Vec<Atom>,
+    atoms: Arc<[Atom]>,
 }
 
 impl AtomAdmissionPlan {
@@ -36,8 +45,8 @@ impl AtomAdmissionPlan {
     /// # Errors
     ///
     /// Returns [`RelocatableCodecError::DuplicateAtom`] when two entries share
-    /// a canonical name. Admission order is the plan's meaning, so a repeat
-    /// would make the replay ambiguous rather than merely redundant.
+    /// a canonical name. Image order is the plan's meaning, so a repeat would
+    /// make an ordinal ambiguous rather than merely redundant.
     pub fn new(atoms: Vec<Atom>) -> Result<Self, RelocatableCodecError> {
         let mut seen = HashSet::with_capacity(atoms.len());
         for atom in &atoms {
@@ -47,15 +56,28 @@ impl AtomAdmissionPlan {
                 ));
             }
         }
-        Ok(Self { atoms })
+        Ok(Self {
+            atoms: atoms.into(),
+        })
     }
 
-    /// Borrow the canonical atoms in replay order.
+    /// The plan carried by one module's portable atom image.
+    ///
+    /// The image already rejected duplicates and already owns its names, so
+    /// this shares that storage rather than copying it.
+    #[must_use]
+    pub fn for_image(image: &PortableModuleAtomImage) -> Self {
+        Self {
+            atoms: image.shared_atoms(),
+        }
+    }
+
+    /// Borrow the canonical atoms in image order.
     pub fn atoms(&self) -> &[Atom] {
         &self.atoms
     }
 
-    /// Number of unique admission attempts in the plan.
+    /// Number of distinct atoms in the plan.
     pub fn len(&self) -> usize {
         self.atoms.len()
     }
@@ -63,65 +85,6 @@ impl AtomAdmissionPlan {
     /// Whether the plan is empty.
     pub fn is_empty(&self) -> bool {
         self.atoms.is_empty()
-    }
-}
-
-#[derive(Debug, Default)]
-struct RecordingState {
-    seen: HashSet<Atom>,
-    atoms: Vec<Atom>,
-}
-
-/// [`AtomLowerer`] adapter that records each atom's first admission attempt.
-///
-/// Lowering uses `&self`, so the recorder uses a mutex for interior mutability.
-/// The operation remains synchronous; no global registry or async runtime is
-/// introduced.
-pub struct RecordingAtomLowerer<'a, L> {
-    inner: &'a L,
-    state: Mutex<RecordingState>,
-}
-
-impl<'a, L> RecordingAtomLowerer<'a, L> {
-    /// Wrap an existing atom lowerer.
-    pub fn new(inner: &'a L) -> Self {
-        Self {
-            inner,
-            state: Mutex::new(RecordingState::default()),
-        }
-    }
-
-    /// Snapshot the unique atom plan in first-attempt order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned, which only happens if a
-    /// prior call to [`RecordingAtomLowerer::plan`] or the `AtomLowerer`
-    /// impl's `record` helper panicked while holding the lock.
-    pub fn plan(&self) -> AtomAdmissionPlan {
-        let state = self.state.lock().expect("atom-plan recorder poisoned");
-        AtomAdmissionPlan {
-            atoms: state.atoms.clone(),
-        }
-    }
-
-    fn record(&self, atom: &Atom) {
-        let mut state = self.state.lock().expect("atom-plan recorder poisoned");
-        if state.seen.insert(atom.clone()) {
-            state.atoms.push(atom.clone());
-        }
-    }
-}
-
-impl<L: AtomLowerer> AtomLowerer for RecordingAtomLowerer<'_, L> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.record(atom);
-        self.inner.lower_atom(atom)
-    }
-
-    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, crate::IrError> {
-        self.record(atom);
-        self.inner.try_lower_atom(atom)
     }
 }
 
@@ -155,25 +118,19 @@ impl Default for RelocatableDecodeLimits {
     }
 }
 
-/// A decoded module plus the exact atom plan that was replayed to bind it.
-#[derive(Debug)]
-pub struct DecodedRelocatableModule {
-    /// Fully bound module with all derived caches rebuilt empty or from content.
-    pub module: DreamModule,
-    /// Canonical atom replay order carried by the payload.
-    pub atom_plan: AtomAdmissionPlan,
-}
-
 /// One relocatable payload that passed complete symbolic validation.
 ///
-/// Preparation resolves every required BIF by MFA and constructs a complete
-/// module in an isolated atom namespace. It therefore performs every fallible
-/// format and structural check before a live atom owner is touched. The
-/// prepared value then carries the validated admission plan and provenance
-/// summary into one live binding pass without repeating symbolic validation.
+/// Preparation decodes the payload's own portable atom image and constructs a
+/// complete module against placeholder BIF handles, so every fallible format
+/// and structural check happens without retaining live BIF handles. The
+/// supplied resolver may be consulted to prove required MFAs, but preparation
+/// mutates no VM owner. The prepared value carries that exact image, its
+/// admission plan, and the provenance summary into one binding pass without
+/// repeating validation.
 pub struct PreparedRelocatableModule<'a> {
     bytes: &'a [u8],
     module_offset: usize,
+    atom_image: PortableModuleAtomImage,
     atom_plan: AtomAdmissionPlan,
     loaded: LoadedModuleInfo,
     source_identity: BeamSourceIdentity,
@@ -183,7 +140,7 @@ pub struct PreparedRelocatableModule<'a> {
 }
 
 impl PreparedRelocatableModule<'_> {
-    /// Atom names in the exact order that live binding will replay them.
+    /// Canonical atom names the payload's own image carries, in image order.
     pub const fn atom_plan(&self) -> &AtomAdmissionPlan {
         &self.atom_plan
     }
@@ -194,41 +151,30 @@ impl PreparedRelocatableModule<'_> {
         &self.loaded
     }
 
-    /// Bind the already-validated payload into live atom and BIF owners.
+    /// Bind the already-validated payload's BIF handles into this VM.
     ///
-    /// A failure after this call starts may follow partial atom admission and
-    /// is therefore an ordinary module-load failure, not an artifact retry
-    /// signal.
+    /// The resulting module retains the exact atom image validation decoded,
+    /// so every occurrence keeps the locus preparation proved in range.
     ///
     /// # Errors
     ///
-    /// Returns [`RelocatableCodecError::AtomBinding`] when the live atom owner
-    /// rejects a plan entry, typically because the atom table is at its cap,
-    /// and [`RelocatableCodecError::BifBinding`] when a canonical MFA the
+    /// Returns [`RelocatableCodecError::BifBinding`] when a canonical MFA the
     /// payload needs is not registered in this VM. The payload's own shape and
     /// local-fun storage were already validated and reserved by
     /// [`prepare_relocatable_module`], so a failure here is about the target
     /// VM rather than the artifact.
-    pub fn bind(
-        self,
-        atoms: &impl AtomLowerer,
-        bifs: &impl BifResolver,
-    ) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
+    pub fn bind(self, bifs: &impl BifResolver) -> Result<DreamModule, RelocatableCodecError> {
         let mut dec = Decoder::new_at_with_local_fun_storage(
             self.bytes,
             self.module_offset,
-            atoms,
+            self.atom_image,
             bifs,
             self.limits,
             self.local_fun_storage,
         );
-        dec.bind_plan(&self.atom_plan)?;
         let module = dec.module(self.source_identity, self.keep_type_facts)?;
         debug_assert_eq!(dec.remaining(), 0);
-        Ok(DecodedRelocatableModule {
-            module,
-            atom_plan: self.atom_plan,
-        })
+        Ok(module)
     }
 }
 
@@ -286,20 +232,21 @@ pub enum RelocatableCodecError {
     /// The plan repeated one canonical atom.
     #[error("duplicate atom {0:?} in admission plan")]
     DuplicateAtom(String),
-    /// An encoded field referenced an atom absent from the plan.
-    #[error("atom {0:?} is absent from the admission plan")]
-    AtomNotInPlan(String),
-    /// An atom dictionary index was invalid.
-    #[error("atom dictionary index {0} is out of range")]
-    AtomIndex(u32),
-    /// Replaying a valid plan failed against the live atom owner.
-    #[error("could not bind atom {atom:?}: {reason}")]
-    AtomBinding {
-        /// Canonical atom name.
-        atom: String,
-        /// Live owner error.
-        reason: String,
-    },
+    /// An encoded field referenced an atom absent from the module's image.
+    #[error("atom {0:?} is absent from the module atom image")]
+    AtomNotInImage(String),
+    /// An encoded occurrence named an ordinal outside the module's image.
+    #[error("module atom image ordinal {0} is out of range")]
+    AtomOrdinal(u32),
+    /// The decoded atom image violates its own construction law.
+    #[error("invalid module atom image: {0}")]
+    InvalidAtomImage(crate::IrError),
+    /// A module field held an atom locus another image minted.
+    #[error("atom locus {0} does not belong to this module's atom image")]
+    ForeignAtomLocus(u32),
+    /// A module field held a term locus another image minted.
+    #[error("term locus does not belong to this module's portable term image")]
+    ForeignTermLocus,
     /// A live BIF handle had no canonical MFA identity.
     #[error("BIF handle {0} cannot be symbolized")]
     BifSymbolization(u32),
@@ -329,23 +276,28 @@ pub enum RelocatableCodecError {
 
 /// Encode one module with a schema-explicit, deterministic relocatable form.
 ///
+/// The module's own portable atom image is the payload's atom namespace. Every
+/// executable atom occurrence must name that image, including atoms nested in
+/// ETF roots, so the result names no VM and needs none to decode.
+///
 /// # Errors
 ///
-/// Returns [`RelocatableCodecError::AtomNotInPlan`] when the module names an
-/// atom `atom_plan` does not admit, [`RelocatableCodecError::BifSymbolization`]
-/// when `bifs` cannot give a live BIF handle a canonical MFA, and
-/// [`RelocatableCodecError::Etf`] when a literal will not encode.
+/// Returns [`RelocatableCodecError::AtomNotInImage`] when a live BIF handle
+/// symbolizes to an MFA the module's image never admitted,
+/// [`RelocatableCodecError::BifSymbolization`] when `bifs` cannot give a live
+/// BIF handle a canonical MFA, and [`RelocatableCodecError::Etf`] when a
+/// literal will not encode.
 pub fn encode_relocatable_module(
     module: &DreamModule,
-    atom_plan: &AtomAdmissionPlan,
     bifs: &impl BifSymbolizer,
 ) -> Result<Vec<u8>, RelocatableCodecError> {
     validate_local_fun_module(module)?;
-    let mut enc = Encoder::new(atom_plan, bifs)?;
+    validate_portable_term_image(module)?;
+    let mut enc = Encoder::new(&module.atom_image, &module.literal_image, bifs)?;
     enc.bytes.extend_from_slice(MAGIC);
     enc.u32(RELOCATABLE_IR_SCHEMA_VERSION);
     enc.u32(0);
-    enc.atom_plan(atom_plan)?;
+    enc.atom_image()?;
     enc.module(module)?;
     Ok(enc.bytes)
 }
@@ -372,7 +324,7 @@ fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCode
             .try_reserve_exact(module.functions.len())
             .map_err(|_| RelocatableCodecError::Storage("local-fun function-owner ranges"))?;
         function_owner_starts(
-            &module.name,
+            module.name,
             &module.functions,
             &module.instructions,
             &module.label_offsets,
@@ -445,7 +397,173 @@ fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCode
     Ok(())
 }
 
-/// Validate one relocatable module without touching the live atom owner.
+fn validate_portable_term_image(module: &DreamModule) -> Result<(), RelocatableCodecError> {
+    let mut image_atoms = HashSet::new();
+    image_atoms
+        .try_reserve(module.atom_image.len())
+        .map_err(|_| RelocatableCodecError::Storage("portable atom closure"))?;
+    image_atoms.extend(module.atom_image.iter());
+
+    for (selector, name) in [
+        (module.metadata.attributes, "attributes"),
+        (module.metadata.compile, "compile info"),
+    ] {
+        let Some(index) = selector else {
+            continue;
+        };
+        if !matches!(
+            module.literal_image.get(index),
+            Some(crate::PortableModuleTermRef::Etf(_))
+        ) {
+            return Err(RelocatableCodecError::InvalidModule(format!(
+                "module {name} selector does not name an ETF root"
+            )));
+        }
+    }
+
+    let rows = module.metadata.local_funs.rows();
+    let mut seen = Vec::new();
+    seen.try_reserve_exact(rows.len())
+        .map_err(|_| RelocatableCodecError::Storage("portable local-fun validation"))?;
+    seen.resize(rows.len(), false);
+    let expected_new_uniq = match module.metadata.source_identity {
+        BeamSourceIdentity::RawBeam(_) => Some(module.metadata.md5),
+        BeamSourceIdentity::Synthetic => None,
+    };
+
+    for entry in module.literal_image.iter() {
+        let fun = match entry {
+            crate::PortableModuleTermRef::Etf(term) => {
+                validate_etf_atom_closure(&image_atoms, term)?;
+                continue;
+            }
+            crate::PortableModuleTermRef::LocalFun(fun) => fun,
+        };
+        require_image_atom(&image_atoms, &fun.module)?;
+        require_image_atom(&image_atoms, &fun.function)?;
+        let ordinal = usize::try_from(fun.old_index).map_err(|_| {
+            RelocatableCodecError::InvalidModule(
+                "portable local-fun root has a negative source ordinal".to_owned(),
+            )
+        })?;
+        let Some(row) = rows.get(ordinal) else {
+            return Err(RelocatableCodecError::InvalidModule(
+                "portable local-fun root names an absent declaration".to_owned(),
+            ));
+        };
+        let Some(row_function) = module.atom(row.function) else {
+            return Err(RelocatableCodecError::InvalidModule(
+                "local-fun declaration names an absent atom locus".to_owned(),
+            ));
+        };
+        let Some(module_name) = module.atom(module.name) else {
+            return Err(RelocatableCodecError::InvalidModule(
+                "module name names an absent atom locus".to_owned(),
+            ));
+        };
+        if row.num_free != 0
+            || fun.module != *module_name
+            || fun.function != *row_function
+            || fun.arity != row.callable_arity
+            || fun.fun_label != row.fun_label
+            || fun.index != row.index
+            || fun.old_index != row.old_index
+            || fun.old_uniq != row.old_uniq
+            || fun.new_uniq != expected_new_uniq
+        {
+            return Err(RelocatableCodecError::InvalidModule(
+                "portable local-fun root disagrees with its exact declaration".to_owned(),
+            ));
+        }
+        if std::mem::replace(&mut seen[ordinal], true) {
+            return Err(RelocatableCodecError::InvalidModule(
+                "portable local-fun declaration has more than one root".to_owned(),
+            ));
+        }
+    }
+    if rows
+        .iter()
+        .enumerate()
+        .any(|(ordinal, row)| (row.num_free == 0) != seen[ordinal])
+    {
+        return Err(RelocatableCodecError::InvalidModule(
+            "portable local-fun roots do not cover exactly the zero-environment declarations"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_image_atom(
+    image_atoms: &HashSet<&Atom>,
+    atom: &Atom,
+) -> Result<(), RelocatableCodecError> {
+    image_atoms
+        .contains(atom)
+        .then_some(())
+        .ok_or_else(|| RelocatableCodecError::AtomNotInImage(atom.as_str().to_owned()))
+}
+
+fn validate_etf_atom_closure(
+    image_atoms: &HashSet<&Atom>,
+    term: &erly_etf::Term,
+) -> Result<(), RelocatableCodecError> {
+    match term {
+        erly_etf::Term::Atom(atom) => require_image_atom(image_atoms, atom)?,
+        erly_etf::Term::Tuple(elements) => {
+            for element in elements {
+                validate_etf_atom_closure(image_atoms, element)?;
+            }
+        }
+        erly_etf::Term::List { elements, tail } => {
+            for element in elements {
+                validate_etf_atom_closure(image_atoms, element)?;
+            }
+            validate_etf_atom_closure(image_atoms, tail)?;
+        }
+        erly_etf::Term::Map(pairs) => {
+            for (key, value) in pairs {
+                validate_etf_atom_closure(image_atoms, key)?;
+                validate_etf_atom_closure(image_atoms, value)?;
+            }
+        }
+        erly_etf::Term::Export(export) => {
+            require_image_atom(image_atoms, &export.module)?;
+            require_image_atom(image_atoms, &export.function)?;
+        }
+        erly_etf::Term::NativeRecord(record) => {
+            require_image_atom(image_atoms, &record.module)?;
+            require_image_atom(image_atoms, &record.name)?;
+            for (field, value) in &record.fields {
+                require_image_atom(image_atoms, field)?;
+                validate_etf_atom_closure(image_atoms, value)?;
+            }
+        }
+        erly_etf::Term::NewFun(fun) => {
+            require_image_atom(image_atoms, &fun.module)?;
+            require_image_atom(image_atoms, fun.pid.node())?;
+            for value in &fun.free_vars {
+                validate_etf_atom_closure(image_atoms, value)?;
+            }
+        }
+        erly_etf::Term::Pid(pid) => require_image_atom(image_atoms, pid.node())?,
+        erly_etf::Term::Port(port) => require_image_atom(image_atoms, port.node())?,
+        erly_etf::Term::Reference(reference) => {
+            require_image_atom(image_atoms, reference.node())?;
+        }
+        erly_etf::Term::SmallInteger(_)
+        | erly_etf::Term::Integer(_)
+        | erly_etf::Term::BigInt(_)
+        | erly_etf::Term::Float(_)
+        | erly_etf::Term::Nil
+        | erly_etf::Term::Binary(_)
+        | erly_etf::Term::BitBinary(_) => {}
+    }
+    Ok(())
+}
+
+/// Validate one relocatable module without a destination atom table or VM-owner
+/// mutation.
 ///
 /// `source_identity` comes from the artifact directory that admitted this
 /// payload; it is never read from the IR bytes. `keep_type_facts` is the live
@@ -461,8 +579,9 @@ fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCode
 /// module, [`RelocatableCodecError::BifBinding`] when a required MFA is absent
 /// from this VM, [`RelocatableCodecError::Storage`] when valid schema proof
 /// storage is unavailable, and [`RelocatableCodecError::InvalidModule`] when
-/// the decoded module fails structural validation. Every failure here happens
-/// before any live owner is touched. Structural failures are artifact-retry
+/// the decoded module fails structural validation. Preparation may consult the
+/// read-only live BIF registry to prove required MFAs, but it retains no live
+/// handles and mutates no VM owner. Structural failures are artifact-retry
 /// signals; storage failure is a host-resource fallback, not payload
 /// corruption.
 pub fn prepare_relocatable_module<'a>(
@@ -479,17 +598,17 @@ pub fn prepare_relocatable_module<'a>(
             limit: limits.max_payload_bytes,
         });
     }
-    // Validate the complete payload against an isolated symbolic namespace
-    // before touching either live registry. This first pass constructs and
-    // structurally validates a module, including ETF atoms, instruction tags,
-    // label references, and the absence of trailing bytes. Its AtomIndex and
-    // BifRef values are deliberately local placeholders.
-    let validation_atoms = ValidationAtomLowerer::new(bytes, limits)?;
+    // Validate the complete payload without retaining live BIF handles. This
+    // first pass decodes the module's own atom image and structurally validates
+    // a module against it, including ETF atoms, instruction tags, label
+    // references, and the absence of trailing bytes. It may consult the
+    // supplied resolver to prove required MFAs, but its BifRef values are
+    // deliberately local placeholders.
     let validation_bifs = ValidationBifResolver(bifs);
-    let mut validation = Decoder::new(bytes, &validation_atoms, &validation_bifs, limits);
-    let atom_plan = validation.header_and_atom_plan()?;
+    let mut validation = Decoder::new(bytes, &validation_bifs, limits);
+    let atom_image = validation.header_and_atom_image()?;
+    let atom_plan = AtomAdmissionPlan::for_image(&atom_image);
     let module_offset = validation.pos;
-    validation.bind_plan(&atom_plan)?;
     let symbolic_module = validation.module(source_identity, keep_type_facts)?;
     if validation.remaining() != 0 {
         return Err(RelocatableCodecError::TrailingBytes(validation.remaining()));
@@ -513,6 +632,7 @@ pub fn prepare_relocatable_module<'a>(
     Ok(PreparedRelocatableModule {
         bytes,
         module_offset,
+        atom_image,
         atom_plan,
         loaded,
         source_identity,
@@ -532,20 +652,17 @@ pub fn prepare_relocatable_module<'a>(
 /// # Errors
 ///
 /// Returns whatever [`prepare_relocatable_module`] or
-/// [`PreparedRelocatableModule::bind`] returns. Because the two phases are
-/// collapsed here, the caller cannot tell a pre-binding validation failure
-/// from a partially-applied binding failure; call the two separately when that
-/// distinction decides whether to retry the artifact.
+/// [`PreparedRelocatableModule::bind`] returns. Binding only resolves portable
+/// BIF MFAs and does not mutate atom state, so callers may fall back to the
+/// selected raw BEAM on either kind of failure.
 pub fn decode_relocatable_module(
     bytes: &[u8],
-    atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
     source_identity: BeamSourceIdentity,
     keep_type_facts: bool,
     limits: RelocatableDecodeLimits,
-) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
-    prepare_relocatable_module(bytes, bifs, source_identity, keep_type_facts, limits)?
-        .bind(atoms, bifs)
+) -> Result<DreamModule, RelocatableCodecError> {
+    prepare_relocatable_module(bytes, bifs, source_identity, keep_type_facts, limits)?.bind(bifs)
 }
 
 fn symbolic_loaded_info(module: &DreamModule) -> LoadedModuleInfo {
@@ -575,7 +692,7 @@ fn function_entry_offsets(
 }
 
 fn function_owner_starts(
-    module: &AtomIndex,
+    module: ModuleAtomIndex,
     functions: &[FunctionIr],
     instructions: &[Instruction],
     label_offsets: &LabelOffsets,
@@ -597,7 +714,7 @@ fn function_owner_starts(
                 function,
                 arity,
             } if functions.get(next_function).is_some_and(|expected| {
-                owner_module == module && function == &expected.name && arity == &expected.arity
+                *owner_module == module && function == &expected.name && arity == &expected.arity
             }) =>
             {
                 let expected = &functions[next_function];
@@ -692,11 +809,14 @@ fn validate_nif_start_layout(module: &DreamModule) -> Result<(), RelocatableCode
         if let Instruction::NifStartBifIntercept { arity, .. } = &module.instructions[body] {
             head_intercepts += 1;
             if *arity != function.arity {
+                let name = module.atom(function.name).ok_or_else(|| {
+                    RelocatableCodecError::InvalidModule(
+                        "function name names an absent atom locus".to_owned(),
+                    )
+                })?;
                 return Err(RelocatableCodecError::InvalidModule(format!(
                     "nif_start intercept arity {} disagrees with containing function {}/{}",
-                    arity,
-                    function.name.atom(),
-                    function.arity,
+                    arity, name, function.arity,
                 )));
             }
         }
@@ -707,45 +827,6 @@ fn validate_nif_start_layout(module: &DreamModule) -> Result<(), RelocatableCode
         ));
     }
     Ok(())
-}
-
-/// An immutable atom namespace used only by the pre-admission validation pass.
-///
-/// Constructing it parses just enough of the header to discover the admission
-/// plan, but never calls an `AtomLowerer`. The actual decoder then parses the
-/// complete payload into these plan-local identities.
-struct ValidationAtomLowerer {
-    atoms: HashMap<String, AtomIndex>,
-}
-
-impl ValidationAtomLowerer {
-    fn new(bytes: &[u8], limits: RelocatableDecodeLimits) -> Result<Self, RelocatableCodecError> {
-        let mut cursor = PlanDecoder::new(bytes, limits);
-        let plan = cursor.header_and_atom_plan()?;
-        let atoms = plan
-            .atoms()
-            .iter()
-            .enumerate()
-            .map(|(index, atom)| {
-                let index = u32::try_from(index)
-                    .map_err(|_| RelocatableCodecError::HostSize("validation atom index"))?;
-                Ok((
-                    atom.as_str().to_owned(),
-                    AtomIndex::pack(atom.clone(), index, 0),
-                ))
-            })
-            .collect::<Result<_, RelocatableCodecError>>()?;
-        Ok(Self { atoms })
-    }
-}
-
-impl AtomLowerer for ValidationAtomLowerer {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.atoms
-            .get(atom.as_str())
-            .cloned()
-            .expect("validation atom came from the parsed admission plan")
-    }
 }
 
 struct ValidationBifResolver<'a, B>(&'a B);
@@ -764,22 +845,8 @@ impl<B: BifResolver> BifResolver for ValidationBifResolver<'_, B> {
     }
 }
 
-struct PlanDecoder<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    limits: RelocatableDecodeLimits,
-}
-
-impl<'a> PlanDecoder<'a> {
-    fn new(bytes: &'a [u8], limits: RelocatableDecodeLimits) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            limits,
-        }
-    }
-
-    fn header_and_atom_plan(&mut self) -> Result<AtomAdmissionPlan, RelocatableCodecError> {
+impl<'a, B: BifResolver> Decoder<'a, B> {
+    fn header_and_atom_image(&mut self) -> Result<PortableModuleAtomImage, RelocatableCodecError> {
         if self.take(MAGIC.len())? != MAGIC {
             return Err(RelocatableCodecError::InvalidMagic);
         }
@@ -791,86 +858,31 @@ impl<'a> PlanDecoder<'a> {
         if flags != 0 {
             return Err(RelocatableCodecError::HeaderFlags(flags));
         }
-        let count = self.bounded_count("atom count", self.limits.max_atoms)?;
-        let mut atoms = Vec::with_capacity(count);
-        for _ in 0..count {
-            let len = self.bounded_count("atom name", self.limits.max_string_bytes)?;
-            let name = self.take(len)?;
-            let atom = Atom::from_utf8(name).map_err(|_| RelocatableCodecError::InvalidAtom)?;
-            atoms.push(atom);
-        }
-        AtomAdmissionPlan::new(atoms)
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], RelocatableCodecError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(RelocatableCodecError::Truncated)?;
-        if end > self.bytes.len() {
-            return Err(RelocatableCodecError::Truncated);
-        }
-        let out = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn u32(&mut self) -> Result<u32, RelocatableCodecError> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("four bytes"),
-        ))
-    }
-
-    fn u64(&mut self) -> Result<u64, RelocatableCodecError> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("eight bytes"),
-        ))
-    }
-
-    fn bounded_count(
-        &mut self,
-        what: &'static str,
-        limit: usize,
-    ) -> Result<usize, RelocatableCodecError> {
-        let count = self.u64()?;
-        if count > limit as u64 {
-            return Err(RelocatableCodecError::Limit {
-                what,
-                actual: count,
-                limit,
-            });
-        }
-        usize::try_from(count).map_err(|_| RelocatableCodecError::HostSize(what))
-    }
-}
-
-impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
-    fn header_and_atom_plan(&mut self) -> Result<AtomAdmissionPlan, RelocatableCodecError> {
-        if self.take(MAGIC.len())? != MAGIC {
-            return Err(RelocatableCodecError::InvalidMagic);
-        }
-        let version = self.u32()?;
-        if version != RELOCATABLE_IR_SCHEMA_VERSION {
-            return Err(RelocatableCodecError::UnsupportedVersion(version));
-        }
-        let flags = self.u32()?;
-        if flags != 0 {
-            return Err(RelocatableCodecError::HeaderFlags(flags));
-        }
-        self.atom_plan()
+        let image = self.atom_image()?;
+        self.atom_image = Some(image.clone());
+        Ok(image)
     }
 }
 
 struct Encoder<'a, B> {
     bytes: Vec<u8>,
+    image: &'a PortableModuleAtomImage,
+    term_image: &'a PortableModuleTermImage,
     atom_ids: HashMap<Atom, u32>,
     bifs: &'a B,
 }
 
 impl<'a, B: BifSymbolizer> Encoder<'a, B> {
-    fn new(plan: &AtomAdmissionPlan, bifs: &'a B) -> Result<Self, RelocatableCodecError> {
-        let mut atom_ids = HashMap::with_capacity(plan.len());
-        for (id, atom) in plan.atoms.iter().enumerate() {
+    fn new(
+        image: &'a PortableModuleAtomImage,
+        term_image: &'a PortableModuleTermImage,
+        bifs: &'a B,
+    ) -> Result<Self, RelocatableCodecError> {
+        // An occurrence writes its own ordinal, so this map exists only for the
+        // reverse direction: a symbolized BIF MFA arrives as canonical atoms
+        // and has to find the loci the module already admitted for it.
+        let mut atom_ids = HashMap::with_capacity(image.len());
+        for (id, atom) in image.iter().enumerate() {
             let id = u32::try_from(id).map_err(|_| RelocatableCodecError::HostSize("atom id"))?;
             if atom_ids.insert(atom.clone(), id).is_some() {
                 return Err(RelocatableCodecError::DuplicateAtom(
@@ -880,6 +892,8 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         }
         Ok(Self {
             bytes: Vec::new(),
+            image,
+            term_image,
             atom_ids,
             bifs,
         })
@@ -928,20 +942,22 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         self.raw_bytes(value.as_bytes())
     }
 
-    fn atom_plan(&mut self, plan: &AtomAdmissionPlan) -> Result<(), RelocatableCodecError> {
-        self.count(plan.len())?;
-        for atom in &plan.atoms {
+    fn atom_image(&mut self) -> Result<(), RelocatableCodecError> {
+        let image = self.image;
+        self.count(image.len())?;
+        for atom in image.iter() {
             self.string(atom.as_str())?;
         }
         Ok(())
     }
 
-    fn atom(&mut self, atom: &AtomIndex) -> Result<(), RelocatableCodecError> {
-        let id =
-            self.atom_ids.get(atom.atom()).copied().ok_or_else(|| {
-                RelocatableCodecError::AtomNotInPlan(atom.atom().as_str().to_owned())
-            })?;
-        self.u32(id);
+    fn atom(&mut self, atom: ModuleAtomIndex) -> Result<(), RelocatableCodecError> {
+        // An occurrence is written as its own ordinal, so a locus belonging to
+        // some other image would serialize as a plausible entry of this one.
+        if self.image.get(atom).is_none() {
+            return Err(RelocatableCodecError::ForeignAtomLocus(atom.ordinal()));
+        }
+        self.u32(atom.ordinal());
         Ok(())
     }
 
@@ -961,22 +977,95 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             .atom_ids
             .get(atom)
             .copied()
-            .ok_or_else(|| RelocatableCodecError::AtomNotInPlan(atom.as_str().to_owned()))?;
+            .ok_or_else(|| RelocatableCodecError::AtomNotInImage(atom.as_str().to_owned()))?;
         self.u32(id);
         Ok(())
     }
 
-    fn term(&mut self, term: &OffHeapTerm) -> Result<(), RelocatableCodecError> {
-        let etf = dreamvm_etf::dream_to_etf(term)
-            .map_err(|err| RelocatableCodecError::Etf(err.to_string()))?;
-        let bytes = erly_etf::encode_with_prefix(&etf);
+    fn etf_term(&mut self, term: &erly_etf::Term) -> Result<(), RelocatableCodecError> {
+        let bytes = erly_etf::encode_with_prefix(term);
         self.raw_bytes(&bytes)
     }
 
-    fn optional_term(&mut self, term: Option<&OffHeapTerm>) -> Result<(), RelocatableCodecError> {
-        self.bool(term.is_some());
-        if let Some(term) = term {
-            self.term(term)?;
+    fn module_term_index(&mut self, index: ModuleTermIndex) -> Result<(), RelocatableCodecError> {
+        if self.term_image.get(index).is_none() {
+            return Err(RelocatableCodecError::ForeignTermLocus);
+        }
+        self.u32(index.ordinal());
+        Ok(())
+    }
+
+    fn module_value(&mut self, value: &ModuleValue) -> Result<(), RelocatableCodecError> {
+        match value {
+            ModuleValue::Small(value) => {
+                self.u8(0);
+                self.i64(*value);
+            }
+            ModuleValue::Atom(atom) => {
+                self.u8(1);
+                self.atom_name(atom)?;
+            }
+            ModuleValue::Nil => self.u8(2),
+            ModuleValue::Image(index) => {
+                self.u8(3);
+                self.module_term_index(*index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn optional_module_value(
+        &mut self,
+        value: Option<&ModuleValue>,
+    ) -> Result<(), RelocatableCodecError> {
+        self.bool(value.is_some());
+        if let Some(value) = value {
+            self.module_value(value)?;
+        }
+        Ok(())
+    }
+
+    fn optional_module_term_index(
+        &mut self,
+        index: Option<ModuleTermIndex>,
+    ) -> Result<(), RelocatableCodecError> {
+        self.bool(index.is_some());
+        if let Some(index) = index {
+            self.module_term_index(index)?;
+        }
+        Ok(())
+    }
+
+    fn portable_term_image(
+        &mut self,
+        image: &PortableModuleTermImage,
+    ) -> Result<(), RelocatableCodecError> {
+        self.count(image.source_literals.len())?;
+        for term in image.source_literals.iter() {
+            self.etf_term(term)?;
+        }
+        self.count(image.appended.len())?;
+        for entry in &image.appended {
+            match entry {
+                PortableModuleTerm::Etf(term) => {
+                    self.u8(0);
+                    self.etf_term(term)?;
+                }
+                PortableModuleTerm::LocalFun(local_fun) => {
+                    self.u8(1);
+                    self.atom_name(&local_fun.module)?;
+                    self.atom_name(&local_fun.function)?;
+                    self.u32(local_fun.arity);
+                    self.u32(local_fun.fun_label);
+                    self.u32(local_fun.index);
+                    self.i32(local_fun.old_index);
+                    self.u32(local_fun.old_uniq);
+                    self.bool(local_fun.new_uniq.is_some());
+                    if let Some(new_uniq) = local_fun.new_uniq {
+                        self.bytes.extend_from_slice(&new_uniq);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1023,7 +1112,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         match operand {
             Operand::Literal(term) => {
                 self.u8(0);
-                self.term(term)?;
+                self.module_value(term)?;
             }
             Operand::Register(register) => {
                 self.u8(1);
@@ -1034,21 +1123,23 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 
     fn ext_func(&mut self, ext: &ExtFunc) -> Result<(), RelocatableCodecError> {
-        self.atom(&ext.module)?;
-        self.atom(&ext.function)?;
+        self.atom(ext.module)?;
+        self.atom(ext.function)?;
         self.u32(ext.arity);
         Ok(())
     }
 
     fn module(&mut self, module: &DreamModule) -> Result<(), RelocatableCodecError> {
         validate_nif_start_layout(module)?;
-        self.atom(&module.name)?;
+        self.atom(module.name)?;
         self.count(module.functions.len())?;
         for function in &module.functions {
-            self.atom(&function.name)?;
+            self.atom(function.name)?;
             self.u32(function.arity);
             self.label(function.entry);
         }
+
+        self.portable_term_image(&module.literal_image)?;
 
         self.count(module.instructions.len())?;
         for instruction in &module.instructions {
@@ -1057,21 +1148,21 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
 
         self.count(module.metadata.exports.len())?;
         for (name, arity) in &module.metadata.exports {
-            self.atom(name)?;
+            self.atom(*name)?;
             self.u32(*arity);
         }
         self.count(module.imports.len())?;
         for (import_module, function, arity) in &module.imports {
-            self.atom(import_module)?;
-            self.atom(function)?;
+            self.atom(*import_module)?;
+            self.atom(*function)?;
             self.u32(*arity);
         }
-        self.optional_term(module.metadata.attributes.as_ref())?;
-        self.optional_term(module.metadata.compile.as_ref())?;
+        self.optional_module_term_index(module.metadata.attributes)?;
+        self.optional_module_term_index(module.metadata.compile)?;
         self.bytes.extend_from_slice(&module.metadata.md5);
         self.count(module.metadata.local_funs.rows().len())?;
         for row in module.metadata.local_funs.rows() {
-            self.atom(&row.declared_function)?;
+            self.atom(row.declared_function)?;
             self.u32(row.total_arity);
             self.u32(row.callable_arity);
             self.u32(row.fun_label);
@@ -1115,12 +1206,12 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
 
         self.count(module.records.len())?;
         for record in &module.records {
-            self.atom(&record.name)?;
+            self.atom(record.name)?;
             self.bool(record.is_exported);
             self.count(record.fields.len())?;
             for field in &record.fields {
-                self.atom(&field.name)?;
-                self.optional_term(field.default.as_ref())?;
+                self.atom(field.name)?;
+                self.optional_module_value(field.default.as_ref())?;
             }
         }
         self.count(module.lowering_provenance.atomic_tail_calls().len())?;
@@ -1156,8 +1247,8 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 arity,
             } => {
                 self.u32(1);
-                self.atom(module)?;
-                self.atom(function)?;
+                self.atom(*module)?;
+                self.atom(*function)?;
                 self.u32(*arity);
             }
             Instruction::Label { n } => {
@@ -1342,7 +1433,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.label(*fail);
                 self.count(cases.len())?;
                 for (term, label) in cases {
-                    self.term(term)?;
+                    self.module_value(term)?;
                     self.label(*label);
                 }
             }
@@ -1373,7 +1464,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.label(*fail);
                 self.operand(src)?;
                 self.u32(*arity);
-                self.atom(tag)?;
+                self.atom(*tag)?;
             }
             Instruction::IsPid { fail, src } => {
                 self.u32(33);
@@ -1642,8 +1733,8 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             }
             Instruction::MakeFun3(args) => {
                 self.u32(74);
-                self.atom(&args.module)?;
-                self.atom(&args.function)?;
+                self.atom(args.module)?;
+                self.atom(args.function)?;
                 self.u32(args.arity);
                 self.u32(args.fun_label);
                 self.u32(args.num_free);
@@ -2228,14 +2319,13 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 }
 
-struct Decoder<'a, A, B> {
+struct Decoder<'a, B> {
     bytes: &'a [u8],
     pos: usize,
-    atom_lowerer: &'a A,
     bifs: &'a B,
     limits: RelocatableDecodeLimits,
-    atoms: Vec<AtomIndex>,
-    atoms_by_name: HashMap<Atom, AtomIndex>,
+    atom_image: Option<PortableModuleAtomImage>,
+    module_term_image: Option<(PortableTermImageId, usize)>,
     local_fun_rows: Vec<LocalFunDeclaration>,
     local_fun_canonical: Vec<CanonicalLocalFunProjection>,
     local_fun_capture_shapes: Vec<(u32, u32, u32)>,
@@ -2272,21 +2362,15 @@ fn reserve_local_fun_storage(
     Ok((rows, canonical, capture_shapes, owner_starts))
 }
 
-impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
-    fn new(
-        bytes: &'a [u8],
-        atom_lowerer: &'a A,
-        bifs: &'a B,
-        limits: RelocatableDecodeLimits,
-    ) -> Self {
+impl<'a, B: BifResolver> Decoder<'a, B> {
+    fn new(bytes: &'a [u8], bifs: &'a B, limits: RelocatableDecodeLimits) -> Self {
         Self {
             bytes,
             pos: 0,
-            atom_lowerer,
             bifs,
             limits,
-            atoms: Vec::new(),
-            atoms_by_name: HashMap::new(),
+            atom_image: None,
+            module_term_image: None,
             local_fun_rows: Vec::new(),
             local_fun_canonical: Vec::new(),
             local_fun_capture_shapes: Vec::new(),
@@ -2298,7 +2382,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
     fn new_at_with_local_fun_storage(
         bytes: &'a [u8],
         pos: usize,
-        atom_lowerer: &'a A,
+        atom_image: PortableModuleAtomImage,
         bifs: &'a B,
         limits: RelocatableDecodeLimits,
         local_fun_storage: LocalFunDecodeStorage,
@@ -2308,11 +2392,10 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         Self {
             bytes,
             pos,
-            atom_lowerer,
             bifs,
             limits,
-            atoms: Vec::new(),
-            atoms_by_name: HashMap::new(),
+            atom_image: Some(atom_image),
+            module_term_image: None,
             local_fun_rows,
             local_fun_canonical,
             local_fun_capture_shapes,
@@ -2410,7 +2493,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         String::from_utf8(bytes.to_vec()).map_err(|_| RelocatableCodecError::InvalidUtf8(what))
     }
 
-    fn atom_plan(&mut self) -> Result<AtomAdmissionPlan, RelocatableCodecError> {
+    fn atom_image(&mut self) -> Result<PortableModuleAtomImage, RelocatableCodecError> {
         let count = self.bounded_count("atom count", self.limits.max_atoms)?;
         let mut atoms = Vec::with_capacity(count);
         for _ in 0..count {
@@ -2419,49 +2502,57 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 Atom::from_utf8(name.as_bytes()).map_err(|_| RelocatableCodecError::InvalidAtom)?;
             atoms.push(atom);
         }
-        AtomAdmissionPlan::new(atoms)
+        PortableModuleAtomImage::new(atoms).map_err(|error| match error {
+            crate::IrError::DuplicateModuleAtom(name) => RelocatableCodecError::DuplicateAtom(name),
+            other => RelocatableCodecError::InvalidAtomImage(other),
+        })
     }
 
-    fn bind_plan(&mut self, plan: &AtomAdmissionPlan) -> Result<(), RelocatableCodecError> {
-        self.atoms.reserve(plan.len());
-        self.atoms_by_name.reserve(plan.len());
-        for atom in plan.atoms() {
-            let bound = self.atom_lowerer.try_lower_atom(atom).map_err(|err| {
-                RelocatableCodecError::AtomBinding {
-                    atom: atom.as_str().to_owned(),
-                    reason: err.to_string(),
-                }
-            })?;
-            self.atoms_by_name.insert(atom.clone(), bound.clone());
-            self.atoms.push(bound);
-        }
-        Ok(())
-    }
-
-    fn atom(&mut self) -> Result<AtomIndex, RelocatableCodecError> {
+    fn atom(&mut self) -> Result<ModuleAtomIndex, RelocatableCodecError> {
         let id = self.u32()?;
-        self.atoms
-            .get(id as usize)
-            .cloned()
-            .ok_or(RelocatableCodecError::AtomIndex(id))
+        self.atom_image
+            .as_ref()
+            .and_then(|image| image.locus_at(id))
+            .ok_or(RelocatableCodecError::AtomOrdinal(id))
+    }
+
+    fn atom_value(&mut self) -> Result<Atom, RelocatableCodecError> {
+        let locus = self.atom()?;
+        Ok(self.resolved(locus))
+    }
+
+    /// Resolve a locus this decoder's own image minted.
+    ///
+    /// Every caller obtained the locus from [`Self::atom`], which bounds-checks
+    /// against that image, so an absent entry is a broken decoder invariant.
+    fn resolved(&self, locus: ModuleAtomIndex) -> Atom {
+        self.own_atom_image()
+            .get(locus)
+            .expect("a locus this image minted resolves in it")
+            .clone()
+    }
+
+    /// The payload's atom image.
+    ///
+    /// The header is always decoded before the module body, or the image is
+    /// supplied by the prepared payload, so an absent image is a broken
+    /// decoder sequence rather than a malformed artifact.
+    fn own_atom_image(&self) -> &PortableModuleAtomImage {
+        self.atom_image
+            .as_ref()
+            .expect("the payload's atom image is decoded before its module")
     }
 
     fn bif(&mut self) -> Result<BifRef, RelocatableCodecError> {
-        let module = self.atom()?;
-        let function = self.atom()?;
+        let module = self.atom_value()?;
+        let function = self.atom_value()?;
         let arity = self.u32()?;
         self.bifs
-            .resolve_bif(module.atom(), function.atom(), arity)
-            .ok_or_else(|| {
-                RelocatableCodecError::BifBinding(Mfa::new(
-                    module.atom().clone(),
-                    function.atom().clone(),
-                    arity,
-                ))
-            })
+            .resolve_bif(&module, &function, arity)
+            .ok_or_else(|| RelocatableCodecError::BifBinding(Mfa::new(module, function, arity)))
     }
 
-    fn term(&mut self) -> Result<OffHeapTerm, RelocatableCodecError> {
+    fn etf_term(&mut self) -> Result<erly_etf::Term, RelocatableCodecError> {
         let bytes = self.raw_bytes("ETF term bytes", self.limits.max_term_bytes)?;
         let Some((&131, body)) = bytes.split_first() else {
             return Err(RelocatableCodecError::Etf(
@@ -2475,24 +2566,115 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 "trailing bytes inside ETF term".to_owned(),
             ));
         }
-        let missing = std::cell::RefCell::new(None::<String>);
-        let term = dreamvm_etf::etf_to_dream_with_atom(&etf, &|atom| {
-            self.atoms_by_name.get(atom).cloned().ok_or_else(|| {
-                *missing.borrow_mut() = Some(atom.as_str().to_owned());
-                dreamvm_etf::EtfError::UnsupportedTermShape {
-                    reason: "ETF atom is absent from relocatable admission plan",
-                }
-            })
-        })
-        .map_err(|err| match missing.into_inner() {
-            Some(atom) => RelocatableCodecError::AtomNotInPlan(atom),
-            None => RelocatableCodecError::Etf(err.to_string()),
-        })?;
-        Ok(OffHeapTerm::detach(&term))
+        Ok(etf)
     }
 
-    fn optional_term(&mut self) -> Result<Option<OffHeapTerm>, RelocatableCodecError> {
-        self.bool()?.then(|| self.term()).transpose()
+    fn module_term_index(&mut self) -> Result<ModuleTermIndex, RelocatableCodecError> {
+        let ordinal = self.u32()?;
+        let (image, image_len) = self.module_term_image.ok_or_else(|| {
+            RelocatableCodecError::InvalidModule(
+                "portable term index decoded before its image".to_owned(),
+            )
+        })?;
+        if ordinal as usize >= image_len {
+            return Err(RelocatableCodecError::InvalidModule(format!(
+                "portable term index {ordinal} is outside {image_len} image entries"
+            )));
+        }
+        Ok(ModuleTermIndex { image, ordinal })
+    }
+
+    fn module_value(&mut self) -> Result<ModuleValue, RelocatableCodecError> {
+        match self.u8()? {
+            0 => Ok(ModuleValue::Small(self.i64()?)),
+            1 => Ok(ModuleValue::Atom(self.atom_value()?)),
+            2 => Ok(ModuleValue::Nil),
+            3 => Ok(ModuleValue::Image(self.module_term_index()?)),
+            tag => Err(RelocatableCodecError::UnknownTag {
+                kind: "module value",
+                tag: u32::from(tag),
+            }),
+        }
+    }
+
+    fn optional_module_value(&mut self) -> Result<Option<ModuleValue>, RelocatableCodecError> {
+        self.bool()?.then(|| self.module_value()).transpose()
+    }
+
+    fn optional_module_term_index(
+        &mut self,
+    ) -> Result<Option<ModuleTermIndex>, RelocatableCodecError> {
+        self.bool()?.then(|| self.module_term_index()).transpose()
+    }
+
+    fn portable_term_image(&mut self) -> Result<PortableModuleTermImage, RelocatableCodecError> {
+        let source_count =
+            self.bounded_count("source literal count", self.limits.max_collection_entries)?;
+        let mut source_literals = Vec::with_capacity(source_count);
+        for _ in 0..source_count {
+            source_literals.push(self.etf_term()?);
+        }
+        let appended_count =
+            self.bounded_count("appended term count", self.limits.max_collection_entries)?;
+        let image_len =
+            source_count
+                .checked_add(appended_count)
+                .ok_or(RelocatableCodecError::HostSize(
+                    "portable module term image count",
+                ))?;
+        if image_len > u32::MAX as usize + 1 {
+            return Err(RelocatableCodecError::Limit {
+                what: "portable module term image count",
+                actual: image_len as u64,
+                limit: u32::MAX as usize + 1,
+            });
+        }
+        let image = PortableTermImageId::mint();
+        self.module_term_image = Some((image, image_len));
+        let mut appended = Vec::with_capacity(appended_count);
+        for _ in 0..appended_count {
+            let entry = match self.u8()? {
+                0 => PortableModuleTerm::Etf(self.etf_term()?),
+                1 => {
+                    let module = self.atom_value()?;
+                    let function = self.atom_value()?;
+                    let arity = self.u32()?;
+                    let fun_label = self.u32()?;
+                    let index = self.u32()?;
+                    let old_index = self.i32()?;
+                    let old_uniq = self.u32()?;
+                    let new_uniq = if self.bool()? {
+                        let mut digest = [0; 16];
+                        digest.copy_from_slice(self.take(16)?);
+                        Some(digest)
+                    } else {
+                        None
+                    };
+                    PortableModuleTerm::LocalFun(PortableLocalFun {
+                        module,
+                        function,
+                        arity,
+                        fun_label,
+                        index,
+                        old_index,
+                        old_uniq,
+                        new_uniq,
+                    })
+                }
+                tag => {
+                    return Err(RelocatableCodecError::UnknownTag {
+                        kind: "portable module term",
+                        tag: u32::from(tag),
+                    });
+                }
+            };
+            appended.push(entry);
+        }
+        Ok(PortableModuleTermImage::from_parts_with_id(
+            image,
+            dreamvm_loader::PortableModuleLiteralImage::new(source_literals),
+            appended,
+        ))
     }
 
     fn register(&mut self) -> Result<Register, RelocatableCodecError> {
@@ -2538,7 +2720,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
 
     fn operand(&mut self) -> Result<Operand, RelocatableCodecError> {
         match self.u8()? {
-            0 => Ok(Operand::Literal(self.term()?)),
+            0 => Ok(Operand::Literal(Box::new(self.module_value()?))),
             1 => Ok(Operand::Register(self.register()?)),
             tag => Err(RelocatableCodecError::UnknownTag {
                 kind: "operand",
@@ -2548,18 +2730,17 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
     }
 
     fn ext_func(&mut self) -> Result<ExtFunc, RelocatableCodecError> {
-        let module = self.atom()?;
-        let function = self.atom()?;
+        let module_locus = self.atom()?;
+        let function_locus = self.atom()?;
+        let module = self.resolved(module_locus);
+        let function = self.resolved(function_locus);
         let arity = self.u32()?;
-        let mut ext = ExtFunc::new(module.clone(), function.clone(), arity);
-        if let Some(bif) = self
-            .bifs
-            .resolve_static_bif(module.atom(), function.atom(), arity)
-        {
+        let mut ext = ExtFunc::new(module_locus, function_locus, arity);
+        if let Some(bif) = self.bifs.resolve_static_bif(&module, &function, arity) {
             ext.set_bif_ref(bif);
-        } else if let Some(index) =
-            self.bifs
-                .resolve_process_bif_index(module.atom(), function.atom(), arity)
+        } else if let Some(index) = self
+            .bifs
+            .resolve_process_bif_index(&module, &function, arity)
         {
             ext.set_process_bif(index);
         }
@@ -2583,6 +2764,8 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             });
         }
 
+        let literal_image = self.portable_term_image()?;
+
         let instruction_count =
             self.bounded_count("instruction count", self.limits.max_instructions)?;
         let mut instructions = Vec::with_capacity(instruction_count);
@@ -2602,8 +2785,8 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         for _ in 0..import_count {
             imports.push((self.atom()?, self.atom()?, self.u32()?));
         }
-        let attributes = self.optional_term()?;
-        let compile = self.optional_term()?;
+        let attributes = self.optional_module_term_index()?;
+        let compile = self.optional_module_term_index()?;
         let mut md5 = [0; 16];
         md5.copy_from_slice(self.take(16)?);
         let local_fun_count = self.bounded_count(
@@ -2657,8 +2840,8 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 ));
             }
             local_fun_rows.push(LocalFunDeclaration {
-                declared_function: declared_function.clone(),
-                function: declared_function.clone(),
+                declared_function,
+                function: declared_function,
                 total_arity,
                 callable_arity,
                 fun_label,
@@ -2794,14 +2977,14 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             let mut seen = HashSet::with_capacity(field_count);
             for _ in 0..field_count {
                 let field_name = self.atom()?;
-                if !seen.insert(field_name.atom().as_str().to_owned()) {
+                if !seen.insert(self.resolved(field_name).as_str().to_owned()) {
                     return Err(RelocatableCodecError::InvalidModule(
                         "duplicate native-record field".to_owned(),
                     ));
                 }
                 fields.push(RecordFieldDef {
                     name: field_name,
-                    default: self.optional_term()?,
+                    default: self.optional_module_value()?,
                 });
             }
             records.push(RecordDef {
@@ -2863,7 +3046,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         }
         if !local_fun_rows.is_empty() {
             function_owner_starts(
-                &name,
+                name,
                 &functions,
                 &instructions,
                 &label_offsets,
@@ -2887,7 +3070,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                         "local-fun target label has no function owner".to_owned(),
                     )
                 })?;
-                row.function = functions[owner].name.clone();
+                row.function = functions[owner].name;
             }
         }
         let canonical_storage = std::mem::take(&mut self.local_fun_canonical);
@@ -2942,9 +3125,11 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 continue;
             };
             if matches!(instructions[body], Instruction::NifStart) {
+                let module_name = self.resolved(name);
+                let function_name = self.resolved(function.name);
                 instructions[body] = match self.bifs.resolve_nif_intercept(
-                    name.atom(),
-                    function.name.atom(),
+                    &module_name,
+                    &function_name,
                     function.arity,
                 ) {
                     Some(bif) => Instruction::NifStartBifIntercept {
@@ -2960,11 +3145,13 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         let (select_val_index_slots, select_val_indices) =
             crate::build_select_val_indices(&instructions);
 
-        Ok(DreamModule {
+        let module = DreamModule {
+            atom_image: self.own_atom_image().clone(),
             name,
             imports,
             functions,
             instructions,
+            literal_image,
             label_offsets,
             metadata: ModuleMetadata {
                 source_identity,
@@ -2989,7 +3176,9 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             export_call_cache: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
             records,
-        })
+        };
+        validate_portable_term_image(&module)?;
+        Ok(module)
     }
 
     fn fact_bound(&mut self) -> Result<FactBound, RelocatableCodecError> {
@@ -3139,7 +3328,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 let count = self
                     .bounded_count("select-val case count", self.limits.max_collection_entries)?;
                 let cases = (0..count)
-                    .map(|_| Ok((self.term()?, self.label()?)))
+                    .map(|_| Ok((self.module_value()?, self.label()?)))
                     .collect::<Result<_, _>>()?;
                 Instruction::SelectVal { src, fail, cases }
             }
@@ -3838,10 +4027,6 @@ fn decode_type_fact_kind(tag: u8) -> Result<TypeFactKind, RelocatableCodecError>
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use dreamvm_term::Term;
-
     use super::*;
 
     struct NoBifs;
@@ -3881,36 +4066,35 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct CountingLowerer {
-        attempts: AtomicU32,
-    }
-
-    impl CountingLowerer {
-        fn with_start(start: u32) -> Self {
-            Self {
-                attempts: AtomicU32::new(start),
-            }
-        }
-
-        fn attempts(&self) -> u32 {
-            self.attempts.load(Ordering::SeqCst)
-        }
-    }
-
-    impl AtomLowerer for CountingLowerer {
-        fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-            let index = self.attempts.fetch_add(1, Ordering::SeqCst);
-            AtomIndex::pack(atom.clone(), index, 0)
-        }
-    }
-
     fn atom(name: &str) -> Atom {
         Atom::from_utf8(name.as_bytes()).expect("valid test atom")
     }
 
-    fn indexed(name: &str, index: u32) -> AtomIndex {
-        AtomIndex::pack(atom(name), index, 0)
+    fn test_atom_image() -> PortableModuleAtomImage {
+        static IMAGE: std::sync::OnceLock<PortableModuleAtomImage> = std::sync::OnceLock::new();
+        IMAGE
+            .get_or_init(|| {
+                PortableModuleAtomImage::new(
+                    [
+                        "sample",
+                        "run",
+                        "declared",
+                        "next",
+                        "erlang",
+                        "spawn_link",
+                        "+",
+                    ]
+                    .into_iter()
+                    .map(atom)
+                    .collect(),
+                )
+                .unwrap()
+            })
+            .clone()
+    }
+
+    fn indexed(name: &str, _index: u32) -> ModuleAtomIndex {
+        test_atom_image().locus_of(&atom(name)).unwrap()
     }
 
     fn simple_module() -> DreamModule {
@@ -3920,6 +4104,7 @@ mod tests {
         let (select_val_index_slots, select_val_indices) =
             crate::build_select_val_indices(&instructions);
         DreamModule {
+            atom_image: test_atom_image(),
             name: indexed("sample", 0),
             imports: Vec::new(),
             functions: vec![FunctionIr {
@@ -3928,6 +4113,7 @@ mod tests {
                 entry: Label(1),
             }],
             instructions,
+            literal_image: PortableModuleTermImage::empty(),
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
@@ -3946,8 +4132,9 @@ mod tests {
     }
 
     fn encoded_simple() -> (Vec<u8>, AtomAdmissionPlan) {
-        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
-        let bytes = encode_relocatable_module(&simple_module(), &plan, &NoBifs).unwrap();
+        let module = simple_module();
+        let plan = AtomAdmissionPlan::for_image(&module.atom_image);
+        let bytes = encode_relocatable_module(&module, &NoBifs).unwrap();
         (bytes, plan)
     }
 
@@ -4019,28 +4206,26 @@ mod tests {
     }
 
     fn module_offset(bytes: &[u8]) -> usize {
-        let mut cursor = PlanDecoder::new(bytes, RelocatableDecodeLimits::default());
-        cursor.header_and_atom_plan().unwrap();
+        let mut cursor = Decoder::new(bytes, &NoBifs, RelocatableDecodeLimits::default());
+        cursor.header_and_atom_image().unwrap();
         cursor.pos
     }
 
     #[test]
-    fn valid_payload_replays_plan_only_after_validation() {
+    fn valid_payload_retains_its_atom_plan_after_validation() {
         let (bytes, plan) = encoded_simple();
-        let lowerer = CountingLowerer::default();
-        let decoded = decode_relocatable_module(
+        let prepared = prepare_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
             RelocatableDecodeLimits::default(),
         )
         .unwrap();
+        assert_eq!(prepared.atom_plan(), &plan);
+        let decoded = prepared.bind(&NoBifs).unwrap();
 
-        assert_eq!(lowerer.attempts(), plan.len() as u32);
-        assert_eq!(decoded.atom_plan, plan);
-        assert_eq!(decoded.module.instructions, simple_module().instructions);
+        assert_eq!(decoded.instructions, simple_module().instructions);
     }
 
     #[test]
@@ -4050,10 +4235,7 @@ mod tests {
             module.resolve_wire_lambda(37, 0, [0; 16]).is_none(),
             "synthetic provenance must not wire-resolve an identical zero digest"
         );
-        let plan =
-            AtomAdmissionPlan::new(vec![atom("sample"), atom("run"), atom("declared")]).unwrap();
-        let bytes = encode_relocatable_module(&module, &plan, &NoBifs).unwrap();
-        let lowerer = CountingLowerer::with_start(41);
+        let bytes = encode_relocatable_module(&module, &NoBifs).unwrap();
         let decoded = prepare_relocatable_module(
             &bytes,
             &NoBifs,
@@ -4062,19 +4244,18 @@ mod tests {
             RelocatableDecodeLimits::default(),
         )
         .unwrap()
-        .bind(&lowerer, &NoBifs)
+        .bind(&NoBifs)
         .unwrap();
 
-        assert_eq!(decoded.module.metadata.local_funs.rows().len(), 1);
-        let resolution = decoded.module.resolve_wire_lambda(37, 0, [0; 16]).unwrap();
-        assert_eq!(resolution.function.atom().as_str(), "run");
-        assert_eq!(resolution.function.index(), 42);
+        assert_eq!(decoded.metadata.local_funs.rows().len(), 1);
+        let resolution = decoded.resolve_wire_lambda(37, 0, [0; 16]).unwrap();
+        assert_eq!(decoded.atom(resolution.function).unwrap().as_str(), "run");
         assert_eq!(resolution.fun_label, 2);
         assert_eq!(resolution.old_index, 0);
         assert_eq!(resolution.old_uniq, 11);
-        assert!(decoded.module.resolve_wire_lambda(37, 0, [1; 16]).is_none());
-        assert!(decoded.module.resolve_wire_lambda(38, 0, [0; 16]).is_none());
-        assert!(decoded.module.resolve_wire_lambda(37, 1, [0; 16]).is_none());
+        assert!(decoded.resolve_wire_lambda(37, 0, [1; 16]).is_none());
+        assert!(decoded.resolve_wire_lambda(38, 0, [0; 16]).is_none());
+        assert!(decoded.resolve_wire_lambda(37, 1, [0; 16]).is_none());
     }
 
     #[test]
@@ -4087,17 +4268,15 @@ mod tests {
 
     #[test]
     fn duplicate_local_fun_target_is_rejected_by_encoder_and_symbolic_prepare() {
-        let plan =
-            AtomAdmissionPlan::new(vec![atom("sample"), atom("run"), atom("declared")]).unwrap();
         let mut duplicate = two_local_fun_module();
         duplicate.metadata.local_funs.rows[1].fun_label = 2;
         assert!(matches!(
-            encode_relocatable_module(&duplicate, &plan, &NoBifs),
+            encode_relocatable_module(&duplicate, &NoBifs),
             Err(RelocatableCodecError::InvalidModule(message))
                 if message == "multiple local-fun declarations name one target label"
         ));
 
-        let mut bytes = encode_relocatable_module(&two_local_fun_module(), &plan, &NoBifs).unwrap();
+        let mut bytes = encode_relocatable_module(&two_local_fun_module(), &NoBifs).unwrap();
         let row = [2_u32, 1, 0, 3, 91, 1, 1, 12]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -4114,11 +4293,9 @@ mod tests {
         );
         let fun_label = matches[0] + 12;
         bytes[fun_label..fun_label + 4].copy_from_slice(&2_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
         assert!(matches!(
             decode_relocatable_module(
                 &bytes,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
@@ -4127,7 +4304,6 @@ mod tests {
             Err(RelocatableCodecError::InvalidModule(message))
                 if message == "multiple local-fun declarations name one target label"
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
@@ -4135,7 +4311,7 @@ mod tests {
         let module = indexed("sample", 0);
         let function = indexed("run", 1);
         let functions = vec![FunctionIr {
-            name: function.clone(),
+            name: function,
             arity: 0,
             entry: Label(26),
         }];
@@ -4143,8 +4319,8 @@ mod tests {
             Instruction::Label { n: 25 },
             Instruction::Line { index: 0 },
             Instruction::FuncInfo {
-                module: module.clone(),
-                function: function.clone(),
+                module,
+                function,
                 arity: 0,
             },
             Instruction::Label { n: 26 },
@@ -4153,7 +4329,7 @@ mod tests {
         let labels = [(Label(25), 0), (Label(26), 3)].into_iter().collect();
         let mut starts = Vec::new();
         starts.try_reserve_exact(1).unwrap();
-        function_owner_starts(&module, &functions, &instructions, &labels, &mut starts).unwrap();
+        function_owner_starts(module, &functions, &instructions, &labels, &mut starts).unwrap();
         assert_eq!(starts, vec![0]);
         assert_eq!(
             function_owner_for_label(&starts, instructions.len(), &labels, 25),
@@ -4171,14 +4347,14 @@ mod tests {
         let stale_instructions = vec![
             Instruction::Label { n: 25 },
             Instruction::FuncInfo {
-                module: module.clone(),
+                module,
                 function,
                 arity: 0,
             },
             Instruction::Label { n: 26 },
             Instruction::Return,
             Instruction::FuncInfo {
-                module: module.clone(),
+                module,
                 function: indexed("next", 2),
                 arity: 0,
             },
@@ -4191,7 +4367,7 @@ mod tests {
         let mut stale_starts = Vec::new();
         stale_starts.try_reserve_exact(2).unwrap();
         let stale_error = function_owner_starts(
-            &module,
+            module,
             &stale_functions,
             &stale_instructions,
             &stale_labels,
@@ -4223,18 +4399,16 @@ mod tests {
     }
 
     #[test]
-    fn late_unknown_instruction_tag_does_not_admit_atoms() {
+    fn late_unknown_instruction_tag_is_rejected() {
         let (mut bytes, _) = encoded_simple();
         let module = module_offset(&bytes);
-        // module atom + function count + one function + instruction count +
-        // first `Label { tag, n }` leaves the second instruction tag here.
-        let second_instruction = module + 4 + 8 + 12 + 8 + 8;
+        // Module atom + function count + one function + the two empty portable
+        // image counts + instruction count + first `Label { tag, n }` leaves
+        // the second instruction tag here.
+        let second_instruction = module + 4 + 8 + 12 + 16 + 8 + 8;
         bytes[second_instruction..second_instruction + 4].copy_from_slice(&999_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
-
         let error = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4249,18 +4423,14 @@ mod tests {
                 tag: 999
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn trailing_byte_does_not_admit_atoms() {
+    fn trailing_byte_is_rejected() {
         let (mut bytes, _) = encoded_simple();
         bytes.push(0xff);
-        let lowerer = CountingLowerer::default();
-
         let error = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4269,18 +4439,14 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, RelocatableCodecError::TrailingBytes(1)));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn schema_two_is_rejected_before_atom_admission() {
+    fn schema_two_is_rejected() {
         let (mut bytes, _) = encoded_simple();
         bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
-
         let error = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4292,20 +4458,17 @@ mod tests {
             error,
             RelocatableCodecError::UnsupportedVersion(2)
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn import_count_limit_and_truncation_precede_atom_admission() {
+    fn import_count_limit_and_truncation_are_reported() {
         let (bytes, _) = encoded_simple();
-        let import_count = module_offset(&bytes) + 4 + 8 + 12 + 8 + 12 + 8;
+        let import_count = module_offset(&bytes) + 4 + 8 + 12 + 16 + 8 + 12 + 8;
 
         let mut over_limit = bytes.clone();
         over_limit[import_count..import_count + 8].copy_from_slice(&2_u64.to_le_bytes());
-        let lowerer = CountingLowerer::default();
         let error = decode_relocatable_module(
             &over_limit,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4322,14 +4485,11 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
 
         let truncated = &bytes[..import_count + 4];
-        let lowerer = CountingLowerer::default();
         assert!(matches!(
             decode_relocatable_module(
                 truncated,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
@@ -4337,26 +4497,18 @@ mod tests {
             ),
             Err(RelocatableCodecError::Truncated)
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn payload_and_atom_limits_are_checked_before_admission() {
+    fn payload_and_atom_limits_are_checked() {
         let (bytes, _) = encoded_simple();
-        let lowerer = CountingLowerer::default();
         let limits = RelocatableDecodeLimits {
             max_payload_bytes: bytes.len() - 1,
             ..RelocatableDecodeLimits::default()
         };
-        let error = decode_relocatable_module(
-            &bytes,
-            &lowerer,
-            &NoBifs,
-            BeamSourceIdentity::Synthetic,
-            true,
-            limits,
-        )
-        .unwrap_err();
+        let error =
+            decode_relocatable_module(&bytes, &NoBifs, BeamSourceIdentity::Synthetic, true, limits)
+                .unwrap_err();
         assert!(matches!(
             error,
             RelocatableCodecError::Limit {
@@ -4364,21 +4516,14 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
 
         let limits = RelocatableDecodeLimits {
             max_atoms: 1,
             ..RelocatableDecodeLimits::default()
         };
-        let error = decode_relocatable_module(
-            &bytes,
-            &lowerer,
-            &NoBifs,
-            BeamSourceIdentity::Synthetic,
-            true,
-            limits,
-        )
-        .unwrap_err();
+        let error =
+            decode_relocatable_module(&bytes, &NoBifs, BeamSourceIdentity::Synthetic, true, limits)
+                .unwrap_err();
         assert!(matches!(
             error,
             RelocatableCodecError::Limit {
@@ -4386,11 +4531,10 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn non_atom_allocation_limits_and_truncation_precede_admission() {
+    fn non_atom_allocation_limits_and_truncation_are_reported() {
         let (bytes, _) = encoded_simple();
         for limits in [
             RelocatableDecodeLimits {
@@ -4402,11 +4546,9 @@ mod tests {
                 ..RelocatableDecodeLimits::default()
             },
         ] {
-            let lowerer = CountingLowerer::default();
             assert!(matches!(
                 decode_relocatable_module(
                     &bytes,
-                    &lowerer,
                     &NoBifs,
                     BeamSourceIdentity::Synthetic,
                     true,
@@ -4414,22 +4556,18 @@ mod tests {
                 ),
                 Err(RelocatableCodecError::Limit { .. })
             ));
-            assert_eq!(lowerer.attempts(), 0);
         }
 
-        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
         let mut string_module = simple_module();
         string_module.line_map.push(0, "too-long.erl", 1);
-        let string_bytes = encode_relocatable_module(&string_module, &plan, &NoBifs).unwrap();
-        let lowerer = CountingLowerer::default();
+        let string_bytes = encode_relocatable_module(&string_module, &NoBifs).unwrap();
         let error = decode_relocatable_module(
             &string_bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
             RelocatableDecodeLimits {
-                max_string_bytes: 6,
+                max_string_bytes: 10,
                 ..RelocatableDecodeLimits::default()
             },
         )
@@ -4441,15 +4579,15 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
 
         let mut term_module = simple_module();
-        term_module.metadata.attributes = Some(OffHeapTerm::detach(&Term::from(1_i64)));
-        let term_bytes = encode_relocatable_module(&term_module, &plan, &NoBifs).unwrap();
-        let lowerer = CountingLowerer::default();
+        term_module.literal_image = PortableModuleTermImage::from_parts(
+            dreamvm_loader::PortableModuleLiteralImage::new(vec![erly_etf::Term::SmallInteger(1)]),
+            Vec::new(),
+        );
+        let term_bytes = encode_relocatable_module(&term_module, &NoBifs).unwrap();
         let error = decode_relocatable_module(
             &term_bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4466,15 +4604,12 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(lowerer.attempts(), 0);
 
         let mut truncated = bytes;
         truncated.pop();
-        let lowerer = CountingLowerer::default();
         assert!(matches!(
             decode_relocatable_module(
                 &truncated,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
@@ -4482,12 +4617,10 @@ mod tests {
             ),
             Err(RelocatableCodecError::Truncated)
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn unknown_secondary_tags_precede_admission() {
-        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
+    fn unknown_secondary_tags_are_rejected() {
         let mut match_module = simple_module();
         match_module.instructions = vec![
             Instruction::Label { n: 1 },
@@ -4497,15 +4630,13 @@ mod tests {
                 commands: vec![BsMatchCommand::EnsureExactly { stride: 8 }],
             },
         ];
-        let mut match_bytes = encode_relocatable_module(&match_module, &plan, &NoBifs).unwrap();
-        let second_instruction = module_offset(&match_bytes) + 4 + 8 + 12 + 8 + 8;
+        let mut match_bytes = encode_relocatable_module(&match_module, &NoBifs).unwrap();
+        let second_instruction = module_offset(&match_bytes) + 4 + 8 + 12 + 16 + 8 + 8;
         let command_tag = second_instruction + 4 + 4 + 4 + 8;
         match_bytes[command_tag..command_tag + 4].copy_from_slice(&999_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
         assert!(matches!(
             decode_relocatable_module(
                 &match_bytes,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
@@ -4516,7 +4647,6 @@ mod tests {
                 tag: 999
             })
         ));
-        assert_eq!(lowerer.attempts(), 0);
 
         let mut construct_module = simple_module();
         construct_module.instructions = vec![
@@ -4533,16 +4663,13 @@ mod tests {
                 }],
             },
         ];
-        let mut construct_bytes =
-            encode_relocatable_module(&construct_module, &plan, &NoBifs).unwrap();
-        let second_instruction = module_offset(&construct_bytes) + 4 + 8 + 12 + 8 + 8;
+        let mut construct_bytes = encode_relocatable_module(&construct_module, &NoBifs).unwrap();
+        let second_instruction = module_offset(&construct_bytes) + 4 + 8 + 12 + 16 + 8 + 8;
         let segment_tag = second_instruction + 4 + 4 + 4 + 4 + 4 + 3 + 8;
         construct_bytes[segment_tag..segment_tag + 4].copy_from_slice(&999_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
         assert!(matches!(
             decode_relocatable_module(
                 &construct_bytes,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
@@ -4553,20 +4680,16 @@ mod tests {
                 tag: 999
             })
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn invalid_function_entry_label_does_not_admit_atoms() {
+    fn invalid_function_entry_label_is_rejected() {
         let (mut bytes, _) = encoded_simple();
         let module = module_offset(&bytes);
         let function_entry = module + 4 + 8 + 4 + 4;
         bytes[function_entry..function_entry + 4].copy_from_slice(&99_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
-
         let error = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4575,11 +4698,10 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, RelocatableCodecError::InvalidModule(_)));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
-    fn late_missing_required_bif_does_not_admit_atoms() {
+    fn late_missing_required_bif_is_reported() {
         let mut module = simple_module();
         module.instructions = vec![
             Instruction::Label { n: 1 },
@@ -4592,15 +4714,10 @@ mod tests {
             },
             Instruction::Return,
         ];
-        let plan =
-            AtomAdmissionPlan::new(vec![atom("sample"), atom("run"), atom("erlang"), atom("+")])
-                .unwrap();
-        let bytes = encode_relocatable_module(&module, &plan, &SymbolizeOnlyBif).unwrap();
-        let lowerer = CountingLowerer::default();
+        let bytes = encode_relocatable_module(&module, &SymbolizeOnlyBif).unwrap();
 
         let error = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &SymbolizeOnlyBif,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4609,7 +4726,6 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, RelocatableCodecError::BifBinding(_)));
-        assert_eq!(lowerer.attempts(), 0);
     }
 
     #[test]
@@ -4629,18 +4745,15 @@ mod tests {
             },
             Instruction::Return,
         ];
-        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
-        let bytes = encode_relocatable_module(&plain, &plan, &NoBifs).unwrap();
+        let bytes = encode_relocatable_module(&plain, &NoBifs).unwrap();
         assert_eq!(
-            encode_relocatable_module(&intercepted, &plan, &NoBifs).unwrap(),
+            encode_relocatable_module(&intercepted, &NoBifs).unwrap(),
             bytes,
             "producer-side native coverage must not change persistent bytes",
         );
 
-        let covered_atoms = CountingLowerer::default();
         let covered = decode_relocatable_module(
             &bytes,
-            &covered_atoms,
             &NifCoverage,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4648,36 +4761,26 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            covered.module.instructions[1],
+            covered.instructions[1],
             Instruction::NifStartBifIntercept {
                 bif,
                 arity: 0
             } if bif == BifRef::new(42)
         ));
-        assert_eq!(
-            encode_relocatable_module(&covered.module, &covered.atom_plan, &NoBifs).unwrap(),
-            bytes,
-        );
+        assert_eq!(encode_relocatable_module(&covered, &NoBifs).unwrap(), bytes,);
 
-        let uncovered_atoms = CountingLowerer::default();
         let uncovered = decode_relocatable_module(
             &bytes,
-            &uncovered_atoms,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
             RelocatableDecodeLimits::default(),
         )
         .unwrap();
-        assert!(matches!(
-            uncovered.module.instructions[1],
-            Instruction::NifStart
-        ));
-        let uncovered_bytes =
-            encode_relocatable_module(&uncovered.module, &uncovered.atom_plan, &NoBifs).unwrap();
+        assert!(matches!(uncovered.instructions[1], Instruction::NifStart));
+        let uncovered_bytes = encode_relocatable_module(&uncovered, &NoBifs).unwrap();
         let rebound_uncovered = decode_relocatable_module(
             &uncovered_bytes,
-            &CountingLowerer::default(),
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4685,7 +4788,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            rebound_uncovered.module.instructions[1],
+            rebound_uncovered.instructions[1],
             Instruction::NifStart
         ));
     }
@@ -4703,8 +4806,7 @@ mod tests {
             Instruction::NifStart,
             Instruction::Return,
         ];
-        let plan = AtomAdmissionPlan::new(vec![atom("erlang"), atom("spawn_link")]).unwrap();
-        let bytes = encode_relocatable_module(&module, &plan, &NoBifs).unwrap();
+        let bytes = encode_relocatable_module(&module, &NoBifs).unwrap();
 
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -4725,7 +4827,6 @@ mod tests {
 
         let decoded = decode_relocatable_module(
             &bytes,
-            &CountingLowerer::default(),
             &bifs,
             BeamSourceIdentity::Synthetic,
             true,
@@ -4733,12 +4834,12 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            decoded.module.instructions[1],
+            decoded.instructions[1],
             Instruction::NifStartBifIntercept { bif, arity: 1 } if bif == sentinel
         ));
         assert!(bifs.process_bif_index(sentinel).is_some());
         assert_eq!(
-            encode_relocatable_module(&decoded.module, &decoded.atom_plan, &NoBifs).unwrap(),
+            encode_relocatable_module(&decoded, &NoBifs).unwrap(),
             bytes,
             "the VM-local process sentinel must remain absent from persistent bytes",
         );
@@ -4746,8 +4847,6 @@ mod tests {
 
     #[test]
     fn intercept_layout_is_validated_and_non_head_plain_marker_is_preserved() {
-        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
-
         let mut wrong_arity = simple_module();
         wrong_arity.instructions = vec![
             Instruction::Label { n: 1 },
@@ -4758,7 +4857,7 @@ mod tests {
             Instruction::Return,
         ];
         assert!(matches!(
-            encode_relocatable_module(&wrong_arity, &plan, &NoBifs),
+            encode_relocatable_module(&wrong_arity, &NoBifs),
             Err(RelocatableCodecError::InvalidModule(detail))
                 if detail.contains("intercept arity")
         ));
@@ -4773,7 +4872,7 @@ mod tests {
             },
         ];
         assert!(matches!(
-            encode_relocatable_module(&late_intercept, &plan, &NoBifs),
+            encode_relocatable_module(&late_intercept, &NoBifs),
             Err(RelocatableCodecError::InvalidModule(detail))
                 if detail.contains("first body instruction")
         ));
@@ -4784,40 +4883,31 @@ mod tests {
             Instruction::Return,
             Instruction::NifStart,
         ];
-        let bytes = encode_relocatable_module(&late_marker, &plan, &NoBifs).unwrap();
-        let lowerer = CountingLowerer::default();
+        let bytes = encode_relocatable_module(&late_marker, &NoBifs).unwrap();
         let decoded = decode_relocatable_module(
             &bytes,
-            &lowerer,
             &NoBifs,
             BeamSourceIdentity::Synthetic,
             true,
             RelocatableDecodeLimits::default(),
         )
         .unwrap();
-        assert!(matches!(
-            decoded.module.instructions[2],
-            Instruction::NifStart
-        ));
+        assert!(matches!(decoded.instructions[2], Instruction::NifStart));
     }
 
     #[test]
-    fn prior_relocatable_schema_eight_is_rejected_before_live_admission() {
+    fn prior_relocatable_schema_nine_is_rejected() {
         let (mut bytes, _) = encoded_simple();
-        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&8_u32.to_le_bytes());
-        let lowerer = CountingLowerer::default();
-
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&9_u32.to_le_bytes());
         assert!(matches!(
             decode_relocatable_module(
                 &bytes,
-                &lowerer,
                 &NoBifs,
                 BeamSourceIdentity::Synthetic,
                 true,
                 RelocatableDecodeLimits::default(),
             ),
-            Err(RelocatableCodecError::UnsupportedVersion(8))
+            Err(RelocatableCodecError::UnsupportedVersion(9))
         ));
-        assert_eq!(lowerer.attempts(), 0);
     }
 }

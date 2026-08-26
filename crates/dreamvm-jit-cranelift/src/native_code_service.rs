@@ -1614,7 +1614,7 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     use dreamvm_atom_table::AtomTable;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_ir::lower;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{
@@ -1645,15 +1645,7 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    struct TableLowerer<'a>(&'a AtomTable);
-
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0.intern(atom.as_str()).expect("intern must succeed")
-        }
-    }
-
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     fn production_plan(bif_table: &BifTable) -> Arc<VmNativeTextPlan> {
         let bif_abi = bif_table
@@ -1681,9 +1673,7 @@ mod tests {
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
-        Arc::new(
-            lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower"),
-        )
+        Arc::new(lower(&repr, bif_table).expect("committed fixture must lower"))
     }
 
     fn limits(max_entries: usize, max_inflight: usize) -> VmNativeTextLimits {

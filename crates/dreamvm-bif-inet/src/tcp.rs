@@ -670,6 +670,260 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
     built
 }
 
+/// One owned kernel option from a connect option list.
+///
+/// The caller's `Term` cannot cross into the off-thread connect trap. This
+/// compact plan preserves source order while carrying only host-owned values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ConnectKernelOpt {
+    NoDelay(bool),
+    KeepAlive(bool),
+    RecvBuffer(usize),
+    SendBuffer(usize),
+    ReuseAddr(bool),
+    Linger(bool, u32),
+    Tos(u32),
+    Priority(i32),
+    DontRoute(bool),
+    Broadcast(bool),
+    ReusePort(bool),
+    Ipv6Only(bool),
+    RecvTos(bool),
+    RecvTclass(bool),
+    RecvTtl(bool),
+    NoPush(bool),
+    Ttl(u32),
+    Tclass(u32),
+    KeepIdle(u32),
+    KeepInterval(u32),
+    KeepCount(u32),
+    UserTimeout(u32),
+    Raw {
+        level: i32,
+        optname: i32,
+        value: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ConnectKernelOptName {
+    NoDelay,
+    KeepAlive,
+    RecvBuffer,
+    SendBuffer,
+    ReuseAddr,
+    Linger,
+    Tos,
+    Priority,
+    DontRoute,
+    Broadcast,
+    ReusePort,
+    Ipv6Only,
+    RecvTos,
+    RecvTclass,
+    RecvTtl,
+    NoPush,
+    Ttl,
+    Tclass,
+    KeepIdle,
+    KeepInterval,
+    KeepCount,
+    UserTimeout,
+}
+
+impl ConnectKernelOpt {
+    fn name(&self) -> Option<ConnectKernelOptName> {
+        Some(match self {
+            Self::NoDelay(_) => ConnectKernelOptName::NoDelay,
+            Self::KeepAlive(_) => ConnectKernelOptName::KeepAlive,
+            Self::RecvBuffer(_) => ConnectKernelOptName::RecvBuffer,
+            Self::SendBuffer(_) => ConnectKernelOptName::SendBuffer,
+            Self::ReuseAddr(_) => ConnectKernelOptName::ReuseAddr,
+            Self::Linger(_, _) => ConnectKernelOptName::Linger,
+            Self::Tos(_) => ConnectKernelOptName::Tos,
+            Self::Priority(_) => ConnectKernelOptName::Priority,
+            Self::DontRoute(_) => ConnectKernelOptName::DontRoute,
+            Self::Broadcast(_) => ConnectKernelOptName::Broadcast,
+            Self::ReusePort(_) => ConnectKernelOptName::ReusePort,
+            Self::Ipv6Only(_) => ConnectKernelOptName::Ipv6Only,
+            Self::RecvTos(_) => ConnectKernelOptName::RecvTos,
+            Self::RecvTclass(_) => ConnectKernelOptName::RecvTclass,
+            Self::RecvTtl(_) => ConnectKernelOptName::RecvTtl,
+            Self::NoPush(_) => ConnectKernelOptName::NoPush,
+            Self::Ttl(_) => ConnectKernelOptName::Ttl,
+            Self::Tclass(_) => ConnectKernelOptName::Tclass,
+            Self::KeepIdle(_) => ConnectKernelOptName::KeepIdle,
+            Self::KeepInterval(_) => ConnectKernelOptName::KeepInterval,
+            Self::KeepCount(_) => ConnectKernelOptName::KeepCount,
+            Self::UserTimeout(_) => ConnectKernelOptName::UserTimeout,
+            Self::Raw { .. } => return None,
+        })
+    }
+
+    fn apply(&self, fd: impl std::os::fd::AsFd) -> Result<(), std::io::Error> {
+        match self {
+            Self::NoDelay(value) => socket_set_nodelay(fd, *value),
+            Self::KeepAlive(value) => socket_set_keepalive(fd, *value),
+            Self::RecvBuffer(value) => socket_set_recbuf(fd, *value),
+            Self::SendBuffer(value) => socket_set_sndbuf(fd, *value),
+            Self::ReuseAddr(value) => socket_set_reuseaddr(fd, *value),
+            Self::Linger(on, seconds) => socket_set_linger(fd, *on, *seconds),
+            Self::Tos(value) => socket_set_tos(fd, *value),
+            Self::Priority(value) => socket_set_priority(fd, *value)?,
+            Self::DontRoute(value) => socket_set_dontroute(fd, *value),
+            Self::Broadcast(value) => socket_set_broadcast(fd, *value),
+            Self::ReusePort(value) => crate::resource::socket_set_reuse_port(fd, *value),
+            Self::Ipv6Only(value) => socket_set_ipv6_v6only(fd, *value),
+            Self::RecvTos(value) => socket_set_recvtos(fd, *value),
+            Self::RecvTclass(value) => socket_set_recvtclass(fd, *value),
+            Self::RecvTtl(value) => socket_set_recvttl(fd, *value),
+            Self::NoPush(value) => socket_set_nopush(fd, *value),
+            Self::Ttl(value) => socket_set_ttl(fd, *value),
+            Self::Tclass(value) => socket_set_tclass(fd, *value),
+            Self::KeepIdle(value) => socket_set_keepidle(fd, *value),
+            Self::KeepInterval(value) => socket_set_keepintvl(fd, *value),
+            Self::KeepCount(value) => socket_set_keepcnt(fd, *value),
+            Self::UserTimeout(value) => socket_set_user_timeout(fd, *value),
+            Self::Raw {
+                level,
+                optname,
+                value,
+            } => crate::raw_sockopt::raw_setsockopt(fd, *level, *optname, value)?,
+        }
+        Ok(())
+    }
+}
+
+fn connect_kernel_opts_from_opts(opts: &Term) -> Vec<ConnectKernelOpt> {
+    fn bool_value(term: &Term) -> Option<bool> {
+        match term.view() {
+            ReprView::Atom(atom) if atom.atom().as_str() == "true" => Some(true),
+            ReprView::Atom(atom) if atom.atom().as_str() == "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    let mut plan = Vec::new();
+    let mut current = opts;
+    while let ReprView::Cons(head, tail) = current.view() {
+        if let Ok(SetoptsEntry::RawSocket {
+            level,
+            optname,
+            val,
+        }) = parse_setopts_entry(head)
+        {
+            plan.push(ConnectKernelOpt::Raw {
+                level,
+                optname,
+                value: val,
+            });
+            current = tail;
+            continue;
+        }
+        let ReprView::Tuple(elements) = head.view() else {
+            current = tail;
+            continue;
+        };
+        if elements.len() != 2 {
+            current = tail;
+            continue;
+        }
+        let ReprView::Atom(key) = elements[0].view() else {
+            current = tail;
+            continue;
+        };
+        let value = &elements[1];
+        let parsed = match key.atom().as_str() {
+            "nodelay" => bool_value(value).map(ConnectKernelOpt::NoDelay),
+            "keepalive" => bool_value(value).map(ConnectKernelOpt::KeepAlive),
+            "reuseaddr" => bool_value(value).map(ConnectKernelOpt::ReuseAddr),
+            "dontroute" => bool_value(value).map(ConnectKernelOpt::DontRoute),
+            "broadcast" => bool_value(value).map(ConnectKernelOpt::Broadcast),
+            "reuseport" => bool_value(value).map(ConnectKernelOpt::ReusePort),
+            "ipv6_v6only" => bool_value(value).map(ConnectKernelOpt::Ipv6Only),
+            "recvtos" => bool_value(value).map(ConnectKernelOpt::RecvTos),
+            "recvtclass" => bool_value(value).map(ConnectKernelOpt::RecvTclass),
+            "recvttl" => bool_value(value).map(ConnectKernelOpt::RecvTtl),
+            "nopush" => bool_value(value).map(ConnectKernelOpt::NoPush),
+            "recbuf" => match value.view() {
+                ReprView::Int(n) if n > 0 => Some(ConnectKernelOpt::RecvBuffer(n as usize)),
+                _ => None,
+            },
+            "sndbuf" => match value.view() {
+                ReprView::Int(n) if n > 0 => Some(ConnectKernelOpt::SendBuffer(n as usize)),
+                _ => None,
+            },
+            "tos" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::Tos(n as u32)),
+                _ => None,
+            },
+            "priority" => match value.view() {
+                ReprView::Int(n) => i32::try_from(n).ok().map(ConnectKernelOpt::Priority),
+                _ => None,
+            },
+            "ttl" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::Ttl(n as u32)),
+                _ => None,
+            },
+            "tclass" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::Tclass(n as u32)),
+                _ => None,
+            },
+            "keepidle" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::KeepIdle(n as u32)),
+                _ => None,
+            },
+            "keepintvl" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::KeepInterval(n as u32)),
+                _ => None,
+            },
+            "keepcnt" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::KeepCount(n as u32)),
+                _ => None,
+            },
+            "user_timeout" => match value.view() {
+                ReprView::Int(n) if n >= 0 => Some(ConnectKernelOpt::UserTimeout(n as u32)),
+                _ => None,
+            },
+            "linger" => match value.view() {
+                ReprView::Tuple(linger) if linger.len() == 2 => {
+                    let on = bool_value(&linger[0]);
+                    match (on, linger[1].view()) {
+                        (Some(on), ReprView::Int(seconds)) if seconds >= 0 => {
+                            Some(ConnectKernelOpt::Linger(on, seconds as u32))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(option) = parsed {
+            plan.push(option);
+        }
+        current = tail;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut effective = plan
+        .into_iter()
+        .rev()
+        .filter(|option| option.name().is_none_or(|name| seen.insert(name)))
+        .collect::<Vec<_>>();
+    effective.reverse();
+    effective
+}
+
+fn apply_connect_kernel_opts(
+    plan: &[ConnectKernelOpt],
+    fd: impl std::os::fd::AsFd + Copy,
+) -> Result<(), std::io::Error> {
+    for option in plan {
+        option.apply(fd)?;
+    }
+    Ok(())
+}
+
 /// Resolve the active-mode a `gen_tcp:connect/3,4` opt list arms the connected
 /// socket with. OTP's `inet:connect_options/2` seeds the base connect opts
 /// with `[{active, true}]`, so a socket connected WITHOUT an explicit
@@ -1702,6 +1956,7 @@ pub fn bif_connect_3(
     // with `binary` at connect and never re-sets mode (`http_transport:connect`),
     // so the open-time mode must apply here.
     let open_soft_opts = soft_opts_from_opts(&opts);
+    let connect_kernel_opts = connect_kernel_opts_from_opts(&opts);
 
     // OTP's `inet:connect_options/2` defaults a connected socket to
     // `{active, true}` (`inet.erl:3087`), so the connecting process receives
@@ -1724,12 +1979,16 @@ pub fn bif_connect_3(
         let result: Result<AcceptedStream, ConnectError> = match host {
             ConnectHost::Ip(ip) => {
                 // A literal address: a single connect attempt.
-                connect_tcp(netns.as_deref(), SocketAddr::new(ip, port))
-                    .await
-                    .map(AcceptedStream::Tcp)
-                    .map_err(ConnectError::Io)
+                connect_tcp(
+                    netns.as_deref(),
+                    SocketAddr::new(ip, port),
+                    &connect_kernel_opts,
+                )
+                .await
+                .map(AcceptedStream::Tcp)
+                .map_err(ConnectError::Io)
             }
-            ConnectHost::Unix(path) => connect_unix(&path).await,
+            ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
             ConnectHost::Name(name) => {
                 // Resolve the hostname, then try each address in order until one
                 // connects -- OTP's `gen_tcp` connect loop tries the full
@@ -1747,7 +2006,9 @@ pub fn bif_connect_3(
                             let mut last_err = None;
                             let mut connected = None;
                             for addr in addrs {
-                                match connect_tcp(netns.as_deref(), addr).await {
+                                match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
+                                    .await
+                                {
                                     Ok(s) => {
                                         connected = Some(s);
                                         break;
@@ -1770,11 +2031,6 @@ pub fn bif_connect_3(
 
         match result {
             Ok(stream) => {
-                if open_soft_opts.priority_explicit
-                    && socket_set_priority(&stream, open_soft_opts.priority).is_err()
-                {
-                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
-                }
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(&registry, state, owner, active_mode)
@@ -1832,6 +2088,7 @@ pub fn bif_connect_4(
     // open-time `{mode, binary | list}` (`http_transport:connect/4` prepends
     // `binary`); the whole set is applied once and never re-set.
     let open_soft_opts = soft_opts_from_opts(&opts);
+    let connect_kernel_opts = connect_kernel_opts_from_opts(&opts);
 
     // Connect default `{active, true}` (OTP `connect_options/2`); explicit
     // `{active, _}` overrides. See `connect/3` and
@@ -1846,11 +2103,15 @@ pub fn bif_connect_4(
     trap_io(async move {
         let connect_fut = async {
             match host {
-                ConnectHost::Ip(ip) => connect_tcp(netns.as_deref(), SocketAddr::new(ip, port))
-                    .await
-                    .map(AcceptedStream::Tcp)
-                    .map_err(ConnectError::Io),
-                ConnectHost::Unix(path) => connect_unix(&path).await,
+                ConnectHost::Ip(ip) => connect_tcp(
+                    netns.as_deref(),
+                    SocketAddr::new(ip, port),
+                    &connect_kernel_opts,
+                )
+                .await
+                .map(AcceptedStream::Tcp)
+                .map_err(ConnectError::Io),
+                ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
                 ConnectHost::Name(name) => {
                     match tokio::net::lookup_host((name.as_str(), port)).await {
                         Ok(it) => {
@@ -1861,7 +2122,9 @@ pub fn bif_connect_4(
                                 let mut last_err = None;
                                 let mut connected = None;
                                 for addr in addrs {
-                                    match connect_tcp(netns.as_deref(), addr).await {
+                                    match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
+                                        .await
+                                    {
                                         Ok(s) => {
                                             connected = Some(s);
                                             break;
@@ -1896,11 +2159,6 @@ pub fn bif_connect_4(
 
         match result {
             Ok(stream) => {
-                if open_soft_opts.priority_explicit
-                    && socket_set_priority(&stream, open_soft_opts.priority).is_err()
-                {
-                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
-                }
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(&registry, state, owner, active_mode)
@@ -1921,16 +2179,22 @@ pub fn bif_connect_4(
 async fn connect_tcp(
     netns: Option<&[u8]>,
     addr: SocketAddr,
+    kernel_opts: &[ConnectKernelOpt],
 ) -> Result<tokio::net::TcpStream, std::io::Error> {
-    let Some(path) = netns else {
-        return tokio::net::TcpStream::connect(addr).await;
+    let socket = match netns {
+        Some(path) => crate::resource::namespace_socket(
+            path,
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?,
+        None => socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?,
     };
-    let socket = crate::resource::namespace_socket(
-        path,
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    apply_connect_kernel_opts(kernel_opts, &socket)?;
     socket.set_nonblocking(true)?;
     let pending = match socket.connect(&addr.into()) {
         Ok(()) => false,
@@ -1967,9 +2231,13 @@ fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
 /// than `tokio::net::UnixStream::connect`, whose `Path` argument cannot express
 /// the leading NUL of a Linux abstract address. The connecting end stays
 /// unbound, which is what OTP reports as `{local, <<>>}` from `sockname`.
-async fn connect_unix(path: &[u8]) -> Result<AcceptedStream, ConnectError> {
+async fn connect_unix(
+    path: &[u8],
+    kernel_opts: &[ConnectKernelOpt],
+) -> Result<AcceptedStream, ConnectError> {
     let socket =
         crate::resource::bound_unix_socket(&[], socket2::Type::STREAM).map_err(ConnectError::Io)?;
+    apply_connect_kernel_opts(kernel_opts, &socket).map_err(ConnectError::Io)?;
     let address = crate::resource::classic_unix_sockaddr(path).map_err(ConnectError::Io)?;
     let pending = match rustix::net::connect(&socket, &address) {
         Ok(()) => false,
@@ -6395,6 +6663,89 @@ mod tests {
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);
+    }
+
+    #[test]
+    fn connect_kernel_plan_reaches_the_descriptor_before_connect() {
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("nodelay"), atom_term("true")]),
+            Term::tuple(vec![
+                atom_term("linger"),
+                Term::tuple(vec![atom_term("true"), int(0)]),
+            ]),
+        ]);
+        let plan = connect_kernel_opts_from_opts(&opts);
+        assert!(matches!(
+            plan.as_slice(),
+            [
+                ConnectKernelOpt::NoDelay(true),
+                ConnectKernelOpt::Linger(true, 0)
+            ]
+        ));
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind connect-option listener");
+        let address = listener.local_addr().expect("connect-option address");
+        let accept = std::thread::spawn(move || listener.accept().expect("accept option peer").0);
+        let runtime = rt();
+        let stream = runtime
+            .block_on(connect_tcp(None, address, &plan))
+            .expect("connect with kernel plan");
+        let snapshot = crate::resource::read_kernel_opts(&stream);
+        assert_eq!(snapshot.nodelay, Some(true));
+        assert_eq!(snapshot.linger, (true, 0));
+        drop(stream);
+        drop(accept.join().expect("join option peer"));
+    }
+
+    #[test]
+    fn connect_kernel_plan_keeps_last_named_and_every_raw_option_in_order() {
+        let raw = |optname: i64, byte: u8| {
+            Term::tuple(vec![
+                atom_term("raw"),
+                int(1),
+                int(optname),
+                binary(&[byte]),
+            ])
+        };
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("nodelay"), atom_term("false")]),
+            raw(101, 1),
+            Term::tuple(vec![
+                atom_term("linger"),
+                Term::tuple(vec![atom_term("true"), int(1)]),
+            ]),
+            Term::tuple(vec![atom_term("nodelay"), atom_term("true")]),
+            raw(102, 2),
+            Term::tuple(vec![
+                atom_term("linger"),
+                Term::tuple(vec![atom_term("false"), int(2)]),
+            ]),
+            raw(101, 3),
+        ]);
+
+        assert_eq!(
+            connect_kernel_opts_from_opts(&opts),
+            vec![
+                ConnectKernelOpt::Raw {
+                    level: 1,
+                    optname: 101,
+                    value: vec![1],
+                },
+                ConnectKernelOpt::NoDelay(true),
+                ConnectKernelOpt::Raw {
+                    level: 1,
+                    optname: 102,
+                    value: vec![2],
+                },
+                ConnectKernelOpt::Linger(false, 2),
+                ConnectKernelOpt::Raw {
+                    level: 1,
+                    optname: 101,
+                    value: vec![3],
+                },
+            ]
+        );
     }
 
     /// `{buffer, N}` is the inet driver's userspace read-buffer size. cowboy's

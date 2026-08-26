@@ -2,18 +2,12 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
-ADR 0049 amends the future C1 heap cutover in this scope. Slice 5b directly
-installs the sole B5 owner and a heap-only resident mailbox, preserves all five
-binary-vheap policy words and their introspection, and admits every valid BEAM
-graph through migrated and durable boundaries. The same cut closes every
-reachable runtime holder through `ExecutionWord`, canonical Fragment, or an
-exact named owner; no generic `OffHeapTerm`, owning-`Term` carrier, conversion,
-or holder migration remains for C2. Owner generation, scope epoch, and
-nonwrapping `DescriptorSlotGeneration` qualify every cold 5b descriptor payload
-and reference. Attachment remains an unselected 5c schema opening, and C2 is
-policy optimization only. Existing descriptions of current
-production collectors remain current; conflicting future default-flip,
-dormant-arm, durable-holder deferral, or rejection language does not.
+ADR 0049 selects the target C1 heap cutover in this scope. The selected
+migration feature now establishes its lower heap, root, build, and transfer
+boundary: `ProcessHeap` owns the sole B5 `RegionSetOwner`, and stopped
+transactions operate on complete `ExecutionWord` root inventories. The full
+runtime-holder conversion, default collector cutover, and final collection
+switch remain open. Attachment remains an unselected 5c schema opening.
 
 ## Purpose
 
@@ -25,14 +19,15 @@ threads. The crate performs no I/O and has no async runtime dependency.
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only the scheduler thread running that
-process may allocate into or collect it. A raw `Term` backed by the process heap
-must not enter shared state or a cross-thread queue. Copy it into the destination
-process or detach it into an `OffHeapTerm` first.
+process may allocate into or collect it. In the legacy configuration, a raw
+`Term` backed by the process heap must not enter shared state or a cross-thread
+queue. It must first be copied into the destination process or detached into an
+`OffHeapTerm`.
 
-Runtime collection receives a `Rootset<'_>` of mutable `Term` slots. The arena
-collector relocates cons cells and rewrites roots and interior pointers in
-place, so copied root values are insufficient. The scheduler gathers all
-heap-bearing process state, including:
+Legacy runtime collection receives a `Rootset<'_>` of mutable `Term` slots.
+The arena collector relocates cons cells and rewrites roots and interior
+pointers in place, so copied root values are insufficient. The scheduler
+gathers all heap-bearing process state, including:
 
 - X registers and the Y stack;
 - dictionary keys and values;
@@ -55,118 +50,54 @@ Hostile workloads require a separate process or OS boundary.
 
 ## Selected migration contract
 
-The current `ProcessHeap` and `Rootset<'_>` of mutable `Term` slots remain
-production behavior until the feature-gated vertical lands.
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
-assigns this crate the collection-policy and exclusive-mutation side of
-`region-set-v1` and the collector side of `root-inventory-adapter-v1`.
-`dreamvm-term` owns the backend-neutral `RegionSetOwner` storage and projection
-core,
-so lower-layer native borrowing does not depend upward on this crate.
+assigns this crate the collection-policy and exclusive-mutation side of the
+selected RegionSet and root-inventory boundary. `dreamvm-term` owns the
+backend-neutral storage and projection core, so lower-layer native borrowing
+does not depend upward on this crate.
 
-In that contract, every process heap field and mutable root is the same private
-eight-byte `ExecutionWord`. The word is `Copy`, has no drop glue, owns no graph,
-and is inert `Send + Sync` storage. `ObjectStorageWord` has the same inert
-auto-trait law. Neither word grants projection, provenance, lifetime, root, or
-mutation authority. `ProcessHeap` contains exactly one term-owned
-`RegionSetOwner` and owns generational allocation and collection policy. C1
-slice 5b atomically replaces the safe young and old vectors, old `HeapRegions`,
-and the zero-sized witness with that owner. It never adds a sidecar. Each
-occupied cold descriptor slot contains one complete qualified payload before a
-reference can name it.
+With `term-heap-kernel-migration`, `ProcessHeap` contains one
+`RegionSetOwner` instead of the legacy young and old `Term` vectors. There is
+no parallel authority sidecar. A lexical `ProcessTermScope` borrows the exact
+current `ProcessHeap`; it can project, build, transfer, account, and collect
+without returning a raw word, storage owner, or second heap capability.
 
-Direct projection derives provenance from fixed process-space authority and
-checks range, alignment, exact object start, and boxed-or-cons shape in
-owner-local O(1) work. It performs zero attachment-page or VM-domain work and
-no lookup, lock, reference count, allocation, atomic operation, counter update,
-or observation. External projection checks the one-based slot, owner
-generation, scope epoch, `DescriptorSlotGeneration`, qualified payload kind,
-segment bound, object start, and shape. The three clocks are separate, nonzero,
-and nonwrapping. In 5b exclusive owner or collection authority installs the
-complete payload while unreachable and assigns or advances its slot generation
-before a qualified reference exists. The reference carries no receipt or
-ownership. `RegionAttachment`, publication guards, attachment occupancy, attachment
-generations, and attachment-specific ownership remain unselected 5c concerns
-with no implementation. Direct projection never enters cold descriptor or later
-attachment state.
+The selected `Rootset` stores mutable `ExecutionWord` slots. The scheduler's
+typed `RootInventory` is the sole classification authority and supplies the
+complete category-major inventory to the stopped heap transaction. An
+`ExecutionWord` is inert storage, not graph ownership or projection authority.
+The complete all-holder inventory and every upper scheduler publication route
+are still part of the open integrated cutover.
 
-The safe backend and every later arena backend implement that identical
-validation law. Object-start indexes, block directories, bitmaps, and other
-physical metadata are reversible collector choices. Their capacity, retained
-bytes, lookup work, and locality are measured before the default flip; none is
-part of the execution-word or public projection ABI.
+The lower transaction boundary is current for these typed inputs:
 
-RegionSet descriptors use lazy paged cold storage beside fixed hot process
-spaces. Any attachment storage remains a separate 5c selection.
-`RegionSetOwner` never lives in `ProcessRareState`, a
-scheduler table, or a PID table. A lazy move-stable owner before C3 and an
-inline owner after C3 remain private measured placements. Descriptor retirement
-and reuse in 5b require a major or explicit full trace of every root, reachable
-interior, descriptor child, and native-statepoint class, with stale
-`DescriptorSlotGeneration` rejection. Attachment retirement and reuse remain
-closed until 5c additionally proves attached handles, manifests, typed
-quiescence, receiver-exit cleanup, and fresh current-main density. Only
-afterward may it select and open public and inbox zero-copy attachment.
+- sealed Fragment root batches and detached mailbox cohorts;
+- `OwnedTerm`, one-backing `OwnedTermCohort`, and independently backed owned
+  import batches; and
+- direct `PreparedTermBuildPlan` construction into unpublished resident
+  output slots.
 
-The scheduler's typed `RootInventory` remains the only root classification.
-Its versioned adapter consumes one lifecycle scope with a non-cloneable
-exclusive execution/collection authority for the exact process and heap epoch,
-verifies exact category counts, and yields each mutable execution-word slot
-once. V1a mints that `!Send + !Sync` authority only from the current scheduler's
-already-exclusive mutable task/process collection boundary. The RegionSet
-storage owner is `Send + !Sync`, but cannot be inspected or mutated without
-that authority. C3 later makes the non-cloneable `!Send + !Sync` production
-`RunLease` its sole mint and deletes the compatibility path without changing
-the adapter. A later resident transfer must consume quiescence, publish every
-root, end the lease, and remove or pin thread-affine attachments before it
-yields a safe-by-type `Send` core. This is a dependency on C3, not a claim that
-C3 integration exists here. The current `LegacyRootsetAdapter` is deleted
-rather than retained as a second owning-root path.
+Each preparation validates the exact scheduler term domain, resolves atoms,
+checks output arity, obtains the complete destination root inventory, and
+reserves root scratch before consuming a source or publishing a result. Typed
+preparation failures return the intact source. The move-only installer then
+performs the RegionSet transaction, settles binary virtual-heap accounting and
+prepared output slots, and has no fallible publication step after commit.
 
-Slice 5a now supplies both the representation-neutral seal and its
-migration-only owner-bound `ExecutionWord` instantiation while preserving
-production holders. The generic seal fills one exact category-major
-allocation and rejects any unfilled reservation. A fresh invariant scheduler
-grant retains the exclusive process, task, and heap split; the paired
-`RegionRootAdmission` exclusively borrows the exact RegionSet owner and
-shallow-validates each word's domain, owner generation, lexical scope epoch,
-and exact immediate, direct, or external starting locus. Scan admission does
-not advance `TermScopeEpoch`, mutate a word, project fields, or establish a
-complete trace.
+Direct and cold descriptor references remain qualified by their owning
+RegionSet and generation state. Full retirement and reuse require a trace of
+every selected root, reachable interior, descriptor child, and retained lease.
+The current lower coordinators prove those transactions for their admitted
+inputs; they do not establish the final all-holder collection graph or switch
+the default collector. Module-literal activation and import are not claimed by
+this checkpoint. Attachment remains a separate 5c selection.
 
-The one-shot verified V1 inventory cannot escape its HRTB callback, cross a
-thread, or yield quiescence, retirement, or reuse authority. Production still
-hands the same verified `Term` allocation to `Rootset` without a second slot
-list or slot-reference copy. The ordinary `Rootset::push` and `extend` APIs
-remain for existing callers, and `LegacyRootsetAdapter` remains the sole
-production consumer until Slice 5b atomically replaces `ProcessHeap` and every
-holder.
-
-Minor, major, full, hibernate, poison, and later native-statepoint paths use
-that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as
-`Zero(NativeStatepointRootAuthority) | Dynamic(ExecutionWord slots)`. V1a can
-construct only `Zero` and rejects `Dynamic`; the post-term native slice opens
-the dynamic form under the production `RunLease`.
-
-Slice 5b changes `ProcessHeap`, roots, all arbitrary-term interpreter and
-process holders, list and tuple storage, the resident mailbox schema, and the
-minimum Fragment build, seal, transfer, and heap-copy installation path
-atomically. Runtime and public installation cannot mint or use
-`AttachedFragment` there. Pre-publication candidates retain their consuming
-failure terminals. Slice 5b supplies the complete major or explicit full trace
-needed for descriptor retirement and reuse, and V1a completes at the end of
-5b. If 5c selects attachment, it extends that trace with typed quiescence,
-receiver-exit cleanup, attachment retirement and reuse, and density evidence
-before opening public and inbox zero-copy attachment. Every other family is
-reached only through an owner-level descriptor. Resident descriptors expose
-`ResidentChildren` execution-word slots to the collector; immutable Fragment
-and literal descriptors use `ImmutableChildren`, contain no execution words,
-and are never rewritten during process collection. The old arena and all
-generated native execution fail closed in that build. The safe object-block
-backend establishes the production word and owner law first; a later fresh ADR
-0009 packet may replace allocation and collection mechanics behind
-`unsafe-arena` without changing the word, roots, Fragment, manifest, or public
-Rust boundary.
+Slice 5b is complete only when every selected runtime holder and producer uses
+this boundary, the complete root inventory drives minor, major, full,
+hibernate, and teardown collection, and the legacy `Term` and `OffHeapTerm`
+heap paths are deleted. A later allocation-policy change may replace physical
+mechanics without changing the word, root, Fragment, manifest, or public Rust
+boundary.
 
 The [term migration design](../design/term/term-heap-kernel-migration.md) owns
 the complete contract and evidence. The
@@ -248,53 +179,12 @@ holds one copy per reference where the arena and C BEAM hold one. This crate
 cannot observe the difference, because term identity is private to
 `dreamvm-term`.
 
-The temporary `term-heap-kernel-migration` feature uses this safe backend and
-adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
-attachment table or eager per-process allocation. It is a composition proof,
-not a selected sidecar layout. Cargo rejects selecting it
-with `unsafe-arena`, and focused 64-bit layout guards retain the existing
-112-byte `ProcessHeap` and 824-byte process hot-record baselines. Five binary
-virtual-heap policy words account for the 40-byte increase from the historical
-pre-vheap controls. The authority proof separately pins its witness at zero
-bytes with alignment one, so a future baseline change cannot masquerade as
-witness overhead. See the
-[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
-Its doc-hidden callback creates a fresh invariant `FamilyMigrationScope` brand
-while mutably borrowing that witness. Move-only process and detached legacy
-owners cannot escape the callback or enter another heap's scope. Process HAMTs
-are rejected without consumption and only enter through an `OffHeapTerm`;
-ordinary containers expose every rewritable child slot. Future manifest kinds
-are classification evidence only and add no eager table. See the
-[family-bridge packet](../perf/experiments/term-heap-family-bridge.md).
-These owning wrappers do not satisfy ADR 0041's production bridge. V0 replaces
-them with owner-level descriptors retained by a real `RegionSetOwner` or
-manifest; an owning value never becomes a process or Fragment payload word.
-
-The same migration feature compiles a test-only safe backend for the selected
-private 64-bit `ExecutionWord`. Stable boxed word slices stand in for future
-process and external owners. A higher-ranked process callback mints the only
-direct projection scope, validates heap identity, generation, extent, object
-start, and shape, then derives the candidate from the live allocation base with
-strict-provenance `with_addr`. External resolution requires an owner-minted
-table ticket containing the table identity, surrogate table generation, and
-one global replacement epoch. It rejects stale table generation or global
-epoch before probing a slot. Its completion calls model caller-supplied
-complete root, manifest, and mutable-interior scan premises before reuse. They
-are not yet coupled to the runtime `RootInventory`, so the backend proves the
-conditional reuse algorithm and is not production authority. Safe process-block
-generation and global replacement-epoch exhaustion are terminal in this V0
-proof. Independent RegionSet owner generation, scope epoch, and slot attachment
-generation were the historical vocabulary. Production `region-set-v1`
-requires owner generation, scope epoch, and neutral
-`DescriptorSlotGeneration` stale and exhaustion validation instead. Checked
-local counters prove a direct projection does
-one direct-owner probe and zero external-table probes; counter overflow is a
-typed failure rather than a saturated observation. This backend does not
-change `ProcessHeap`, the current collector, or any production term path. Its
-explicit proof facade is the only mint and raw-classification seam; no
-production holder accepts the word until the whole V1a holder slice and root
-adapter are ready. See the
-[word proof packet](../perf/experiments/term-heap-word-proof.md).
+The selected migration feature instead places the real `RegionSetOwner` in
+`ProcessHeap`, and its `Rootset` receives the scheduler's `ExecutionWord`
+inventory as described above. Earlier conditional algorithm packets do not
+define the current heap, holder, or collection authority. The default snapshot
+and arena collector descriptions in this section remain legacy behavior until
+the full selected holder graph and final collection switch land.
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
@@ -384,12 +274,12 @@ classifies each box at its allocation point and carries the figure in the
 region's allocation ledger, so promotion and reclamation move it for free.
 Those legacy holders express exact usage only for alias-free refcounted-binary
 graphs: they have shared payload identity but no separate owner-local BinRef
-identity. The private B5 precursor in `dreamvm-term` now distinguishes one
-qualified lease from its shared payload and scans it once, but no production
-`ProcessHeap` consumes that report yet. Exact alias accounting, cross-owner
-lease minting, Fragment and message transfer, and native-resource destination
-lease adoption remain 5b dependencies. `process_info(Pid,
-garbage_collection_info)` reports both generations and both live limits.
+identity. Under the selected migration feature, the B5-backed `ProcessHeap`
+tracks qualified destination leases through the typed Fragment, owned-value,
+mailbox-cohort, and direct-build coordinators. Completing every runtime
+producer, holder, and collection terminal remains part of the integrated
+cutover. `process_info(Pid, garbage_collection_info)` reports both generations
+and both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
 capacities. The arena uses BEAM heap words throughout: two words per cons cell
@@ -608,7 +498,7 @@ cargo test -p dreamvm-gc --doc
 cargo test -p dreamvm-gc --features unsafe-arena
 cargo test -p dreamvm-gc --features unsafe-arena --doc
 cargo test -p dreamvm-gc --features term-heap-kernel-migration \
-  --lib execution_word_proof
+  --test process_heap_region_set_authority
 cargo test -p dreamvm-gc --features term-major-density-packet \
   --lib migration_major_packet
 ```

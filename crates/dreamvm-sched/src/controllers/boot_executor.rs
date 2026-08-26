@@ -7,9 +7,8 @@
 //!
 //! The supported directives follow `init.erl::eval_script`:
 //!
-//! - `primLoad(mods)` -> `code:ensure_loaded/1` per module (intercepts into
-//!   [`Scheduler::ensure_module_loaded`], reading, parsing, and lowering the
-//!   `.beam` off the runtime code path).
+//! - `primLoad(mods)` -> `code:ensure_loaded/1` per module through the
+//!   scheduler-owned code service and module-keyed on-load protocol.
 //! - `kernelProcess(name, mfa)` -> apply the start MFA and accept `{ok, Pid}`,
 //!   `{ok, Pid, _}`, a bare pid, or `ignore`, as
 //!   `init.erl::start_in_kernel/5` does. The started MFA owns registration.
@@ -475,9 +474,7 @@ fn start_boot_driver(
         .intern(BOOT_DRIVER_MODULE)
         .expect("atom table cap exceeded interning boot driver name");
     let driver_module = scheduler
-        .module_table()
-        .get(&driver_idx)
-        .map(Arc::clone)
+        .acquire_current_dispatch_module(&driver_idx)
         .ok_or_else(|| BootExecError::DriverUnavailable {
             module: BOOT_DRIVER_MODULE.to_string(),
             reason: "embedded boot driver not registered (Scheduler::new wiring bug)".to_string(),
@@ -487,7 +484,7 @@ fn start_boot_driver(
         .intern(BOOT_DRIVER_FUNCTION)
         .expect("atom table cap exceeded interning boot driver function");
     let driver_pid = scheduler.spawn_boot_driver(
-        (*driver_module).clone(),
+        driver_module,
         EntryPoint {
             function: function_idx,
             args: vec![script_term],
@@ -908,6 +905,10 @@ fn drive_until_exit(
             hook(scheduler);
         }
         match scheduler.run_one() {
+            RunResult::ProcessCapacityWait(wait) => {
+                scheduler.park_for_process_capacity(wait);
+                continue;
+            }
             RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
                 return DriveOutcome::Returned(value);
             }
@@ -1313,7 +1314,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+    use dreamvm_ir::{DreamModule, lower};
     use dreamvm_process::SpawnOpts;
     use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 
@@ -1716,15 +1717,9 @@ mod tests {
     }
 
     fn load_beam(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
-        struct L<'a>(&'a AtomTable);
-        impl AtomLowerer for L<'_> {
-            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-                self.0.intern(atom.as_str()).expect("atom table cap")
-            }
-        }
         let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read .beam");
         let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-        lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower .beam")
+        lower(&repr, &BifTable::new()).expect("lower .beam")
     }
 
     /// The optional progress hook is absent from ordinary boot execution and,

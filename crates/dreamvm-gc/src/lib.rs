@@ -109,12 +109,8 @@ mod collector;
     target_pointer_width = "64"
 ))]
 mod execution_word_proof;
-#[cfg(feature = "term-heap-kernel-migration")]
-mod family_migration;
 mod heap;
 mod hook;
-#[cfg(feature = "term-heap-kernel-migration")]
-mod migration_authority;
 #[cfg(feature = "term-major-density-packet")]
 #[doc(hidden)]
 pub mod migration_major_packet;
@@ -128,15 +124,27 @@ mod stats;
 // an upward dependency on this crate. Re-export it through the GC surface.
 #[cfg(feature = "unsafe-arena")]
 pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
+pub use heap::{
+    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
+    heap_sizes_slice, next_bin_vheap_size, next_bin_vheap_size_with_floor,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use family_migration::{
-    FamilyMigrationScope, LegacyAdmissionError, LegacyAdmissionFailure, LegacyDetachedTerm,
-    LegacyProcessTerm,
-};
 pub use heap::{
-    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, heap_sizes_slice,
-    next_bin_vheap_size, next_bin_vheap_size_with_floor,
+    ProcessBuiltTerm, ProcessBuiltTermCohort, ProcessBuiltTermCohortIter,
+    ProcessDetachedMessageRootBatch, ProcessRegionCollectionFailure,
+    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionFragmentInstaller, ProcessRegionModuleLiteralBatchInstallCommit,
+    ProcessRegionModuleLiteralBatchInstallPreparationFailure,
+    ProcessRegionModuleLiteralBatchInstaller, ProcessRegionModuleLiteralInstallPreparationFailure,
+    ProcessRegionModuleLiteralInstaller, ProcessRegionOwnedTermCohortInstallCommit,
+    ProcessRegionOwnedTermCohortInstallPreparationFailure, ProcessRegionOwnedTermCohortInstaller,
+    ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
+    ProcessRegionOwnedTermImportBatchInstaller, ProcessRegionOwnedTermInstallPreparationFailure,
+    ProcessRegionOwnedTermInstaller, ProcessRegionPersistentMapPairFailure,
+    ProcessRegionPersistentMapSnapshotStep, ProcessRegionRootAdmission,
+    ProcessRegionTermBuildCommit, ProcessRegionTermBuildPreparationFailure,
+    ProcessRegionTermBuilder, ProcessTermScope, RegionSetGcCommit,
 };
 
 /// Restores process-arena and allocation-pressure thread-local state on drop.

@@ -34,7 +34,7 @@ pub struct SchemaVersions {
     pub ir_wire: u32,
     /// BEAM-to-IR lowering semantics.
     pub lowering_semantics: u32,
-    /// Atom admission-plan capture and replay semantics.
+    /// Portable atom-image projection semantics.
     pub atom_plan: u32,
     /// Symbolic BIF identity and rebinding semantics.
     pub bif_binding: u32,
@@ -78,7 +78,7 @@ pub struct ModuleInput {
     pub loaded: LoadedModuleInfo,
     /// Original `Type` chunk version, when present.
     pub type_chunk_version: Option<u32>,
-    /// First-attempt atom admission order captured by lowering.
+    /// Identity-free projection of the complete portable atom image.
     pub atom_plan: AtomAdmissionPlan,
     /// Opaque `dreamvm-ir` relocatable module bytes.
     pub payload: Vec<u8>,
@@ -123,7 +123,7 @@ impl ModuleMetadata {
         self.type_chunk_version
     }
 
-    /// Lowering-recorded atom admission plan.
+    /// Identity-free projection of the complete portable atom image.
     pub const fn atom_plan(&self) -> &AtomAdmissionPlan {
         &self.atom_plan
     }

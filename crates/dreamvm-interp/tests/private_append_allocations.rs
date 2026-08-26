@@ -5,22 +5,13 @@ use std::alloc::System;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
-use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_ir::lower;
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
-use erly_symbols::Atom;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table capacity")
-    }
-}
 
 struct WritableBinary {
     module: dreamvm_ir::DreamModule,
@@ -34,7 +25,7 @@ impl WritableBinary {
         let bif_table = BifTable::new();
         let repr =
             parse_beam(dreamvm_test_fixtures::fixture_bytes("writable_binary")).expect("fixture");
-        let module = lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fixture");
+        let module = lower(&repr, &bif_table).expect("lower fixture");
         let build = atom_table.intern("build").expect("build atom");
         Self {
             module,

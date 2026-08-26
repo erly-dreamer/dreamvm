@@ -16,11 +16,13 @@ runtime, or the scheduler's module-loading APIs.
 `lower` is the canonical `ModuleRepr -> DreamModule` pass. It walks functions
 in code order and:
 
-- interns module, function, record, and operand atoms through `AtomLowerer`;
+- builds one complete canonical atom image and stores executable atom fields as
+  private module-relative loci;
 - converts variable-shaped disassembler operands into typed `Instruction`
   fields;
 - resolves stateless and process-aware BIF targets where possible;
-- detaches literals and chunk terms from any current process arena;
+- preserves source literal provenance and builds one portable module-term
+  image without creating runtime terms;
 - builds label, function, export, source-line, record, and type-fact metadata;
 - retains the complete ordered local-fun declaration table and builds its
   eager sorted canonical projection;
@@ -38,10 +40,12 @@ markers with no runtime meaning may disappear. Consumers must use the lowered
 instruction offsets and maps rather than assuming a one-to-one relation with
 the original bytecode stream.
 
-The pass enters `OffHeapScope` before converting literals. Module data can be
-loaded while a process arena is current, but it outlives that process and must
-never be reclaimed by its collector. `OffHeapTerm` makes that ownership
-boundary explicit for instruction literals, metadata, and record defaults.
+Lowering starts with the loader's immutable `LitT` image and preserves that
+exact source prefix. It appends portable ETF roots and zero-environment local
+fun records in deterministic lowering order. The result owns no DREAM `Term`,
+process heap, Fragment, VM identity, or installed-generation authority.
+Runtime qualification and generation lifetime remain responsibilities of the
+runtime layers above this crate.
 
 ## Instructions and operands
 
@@ -53,9 +57,14 @@ is boxed so it does not determine the size of every instruction.
 
 Source operands use `Operand`:
 
-- `Literal(OffHeapTerm)` contains a process-independent value resolved while
-  lowering; and
+- `Literal(Box<ModuleValue>)` contains an inline portable scalar or an exact
+  index into the module's complete portable term image; and
 - `Register(Register)` names an X or Y register.
+
+`ModuleValue` keeps small integers, atoms, and nil inline. Every other literal
+form is `ModuleValue::Image(ModuleTermIndex)`. `ModuleTermIndex` belongs to the
+complete `PortableModuleTermImage`, not merely to source `LitT`, so it is
+deliberately distinct from the loader's source `LiteralIndex`.
 
 `Register` and `FReg` remain distinct because BEAM float registers hold raw
 doubles and are not process-heap roots. `Label` similarly separates control
@@ -422,6 +431,8 @@ defined by the JIT and AOT architecture.
 
 - the module name and functions in code order;
 - a flat instruction vector and dense `LabelOffsets` table;
+- one complete `PortableModuleTermImage` containing the exact source `LitT`
+  prefix followed by deterministic appended roots;
 - reflection metadata from `ExpT`, `Attr`, `CInf`, and the module digest;
 - cold source identity copied verbatim from the loader;
 - sparse source locations from the `Line` chunk;
@@ -444,10 +455,9 @@ Function resolution has two deliberately different paths:
 Using the local resolver for a cross-module call would make private functions
 callable and diverge from BEAM semantics.
 
-Both indexes retain owned canonical `(AtomIndex, arity)` keys but accept a
-borrowed lookup probe. Dispatch therefore preserves `AtomIndex`'s
-canonical-atom hash and equality semantics, including independently packed
-identities, without cloning the Arc-backed atom on every resolution.
+Both indexes retain owned canonical `(Atom, arity)` keys but accept a borrowed
+lookup probe. Dispatch therefore uses the canonical identity directly without
+cloning the Arc-backed atom on every resolution.
 
 Module-local caches are derived from immutable module data:
 
@@ -473,10 +483,42 @@ hand. Real code loading should use `lower`, which populates reflection,
 ownership, source, and validation data that the convenience constructor leaves
 empty.
 
+### Portable module-term image
+
+The loader's `PortableModuleLiteralImage` supplies the exact source prefix.
+Lowering validates every literal occurrence against its retained
+`LiteralIndex`, then records a complete-image `ModuleTermIndex` in the IR.
+Equal values from distinct source positions remain distinct roots. Repeated
+uses of one source position retain that position; lowering performs no
+semantic-equality pooling.
+
+Before lowering instruction occurrences, the pass appends one
+`PortableLocalFun` for each exact zero-environment `FunT` row in declaration
+order. Rows remain distinct even when their modern logical identity is equal.
+Instruction operands then append boxed ETF values as encountered. Attributes
+and compile information follow the instruction pass. Native-record defaults
+either retain their exact source `LitT` root or remain an inline
+`ModuleValue`. This order is deterministic and is the image order encoded by
+the relocatable module boundary.
+
+`PortableModuleTermImage` contains only portable ETF graphs and portable local
+fun metadata. The latter records module-relative declaration identity but owns
+no callable-generation lease, loaded module, executable target, cache, or
+ambient lookup authority. This crate neither activates the image in a VM nor
+claims that CodeServer or interpreter holder integration is complete.
+
+Every canonical atom reachable through an inline `ModuleValue`, a portable
+local fun, or a nested ETF identity belongs to the module's atom image.
+Lowering interns occurrences as it creates them instead of relying on decoded
+chunk inventories to be complete. Artifact encoding and decoding validate the
+same closure, and attributes and compile-information selectors must name ETF
+roots rather than local-fun entries.
+
 ## Reflection and source metadata
 
-`ModuleMetadata` carries the exports, attributes, compile information, OTP MD5,
-and cold `BeamSourceIdentity`. Lowering copies raw source identity verbatim;
+`ModuleMetadata` carries the exports, portable-image indices for attributes and
+compile information, OTP MD5, and cold `BeamSourceIdentity`. Lowering copies
+raw source identity verbatim;
 `DreamModule::with_defaults` and other hand-built modules remain explicitly
 `Synthetic`. Each synthetic construction also receives a process-local
 `SyntheticModuleGeneration`: cloning a module preserves the discriminator,
@@ -511,9 +553,10 @@ enumerate a module and `erl_debugger:breakpoint/3` separate "no such line" from
 `+beam_debug_info`. Like `OperandTypeFacts`, populating it does not change the
 lowered instruction stream.
 
-`RecordDef` and `RecordFieldDef` describe OTP 29 native records. Defaults are
-off-heap terms owned by the module. Record visibility is kept with the
-definition so external construction can enforce `-export_record`.
+`RecordDef` and `RecordFieldDef` describe OTP 29 native records. A default is
+an inline `ModuleValue` or an exact index in the module's portable image.
+Record visibility is kept with the definition so external construction can
+enforce `-export_record`.
 
 ## Relocatable module boundary
 
@@ -521,31 +564,35 @@ This crate owns the exhaustive, versioned wire representation of one lowered
 module. `encode_relocatable_module`, `prepare_relocatable_module`, and
 `decode_relocatable_module` are an internal artifact seam consumed by exact-
 source code-server admission and the CLI's deterministic build-time OTP image
-producer. No executable carries the payload yet. These functions are
-intentionally not a public boot-image promise or multi-module envelope.
+producer. These functions are intentionally not a public boot-image promise or
+multi-module envelope.
 
-Schema version 9 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 10 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
-`Operand`, register, binary command, binary segment, type fact, and optional
-value. Both instruction matches are compile-time exhaustive, so adding an IR
-variant forces an explicit schema decision in the encoder and decoder. Terms
-use deterministic, version-prefixed ETF. Atom fields use indices into a
-canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
-resolved against the destination registry.
+`Operand`, `ModuleValue`, portable image entry, register, binary command,
+binary segment, type fact, and optional value. Both instruction matches are
+compile-time exhaustive, so adding an IR variant forces an explicit schema
+decision in the encoder and decoder. Portable ETF entries use deterministic,
+version-prefixed ETF whose complete nested atom closure is checked against the
+module image. Executable atom fields, inline atom values, and portable local-fun
+identities use ordinals into that canonical UTF-8 name table. Direct BIF
+operands use stable MFAs and are resolved against the destination registry.
 
-Schema 9 adds the operand-free `NeverMatches` binary-match command and rejects
-schema-8 payloads before atom admission. Schema 9 carries the complete ordered
-`FunT` declaration table, including
-unreferenced and duplicate rows. Lowering validates the entire table before
-atom admission or instruction publication. A canonical `(index, callable
-arity)` projection keeps the first row's signed legacy index and uniqueness
-word while the last row supplies the actual function and label target. Every
-`MakeFun3` site is joined to that projection and retains its source row's
-capture count. Canonical-key duplicates are retained only at distinct labels;
-a second row claiming one target label rejects before admission, matching the
-OTP loader. Wire resolution additionally requires raw BEAM provenance and
-the exact 16-byte module digest, including an all-zero digest. Synthetic
-modules never gain wire-resolution authority.
+Schema 10 carries the exact source `LitT` prefix, every deterministic appended
+ETF or local-fun root, and all complete-image indices used by operands,
+metadata, record defaults, and select cases. It rejects schema 9 before any VM
+activation. The current schema also carries the complete ordered `FunT`
+declaration table, including unreferenced and duplicate rows. Lowering
+validates the entire table before portable module publication. A
+canonical `(index, callable arity)` projection keeps the first row's signed
+legacy index and uniqueness word while the last row supplies the actual
+function and label target. Every `MakeFun3` site is joined to that projection
+and retains its source row's capture count. Canonical-key duplicates are
+retained only at distinct labels; a second row claiming one target label
+rejects before publication, matching the OTP loader. Wire resolution
+additionally requires raw BEAM provenance and the exact 16-byte module digest,
+including an all-zero digest. Synthetic modules never gain wire-resolution
+authority.
 
 `DreamModule::owns_local_fun` answers whether a callable generation owns one
 closure's logical ErlFunEntry identity. It compares the closure digest with
@@ -558,7 +605,7 @@ no digest (a synthetic module's `make_fun3`, a hand-built closure, or
 
 Schema 6 added the `BreakpointLineTable` beside the line map, as
 `(function index, line)` pairs validated against the decoded function list.
-Schema 9 retains allocation liveness operands on `put_record`,
+The current schema retains allocation liveness operands on `put_record`,
 `put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
 paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
 mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
@@ -570,10 +617,10 @@ The payload preserves the complete BEAM import table in declaration order as a
 top-level `DreamModule::imports` field. Imports are runtime linkage input, not
 reflection metadata: keeping them outside `ModuleMetadata` lets artifact
 binding reconstruct OTP export-entry visibility even when an import is never
-reached by a lowered instruction. Schema 3 added this field and rejects older
-payloads before atom admission.
+reached by a lowered instruction. Schema 3 added this field; schema 10 rejects
+every older payload before module decoding.
 
-The schema-2 `NifStart` rule remains in schema 9: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 10: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
@@ -584,31 +631,30 @@ its normal `undef` behavior. An intercepted form is valid only at that function
 head and must agree with the containing arity. Ordinary `NifStart` instructions
 elsewhere remain ordinary instructions and are not candidates for rebinding.
 
-`RecordingAtomLowerer` records unique atom-admission attempts in first-attempt
-order during ordinary lowering. Successful direct-BIF lowering admits its MFA
-atoms as well as producing the live handle, so the recorded plan is sufficient
-to symbolize every serialized field. Encoding fails if any module, metadata,
-term, record, or BIF atom is absent from that plan.
+The module atom image is the sole schema namespace. Lowering builds it from
+actual occurrences, including direct-BIF MFAs and every identity nested in ETF
+graphs. Encoding rejects any module value, local-fun identity, record, BIF, or
+nested ETF atom absent from that image. The identity-free `AtomAdmissionPlan`
+is derived from the image rather than recording mutations of a live table.
 
-Decode is deliberately transactional with respect to the live atom owner.
-`prepare_relocatable_module` parses the complete payload into plan-local
-symbolic identities, checks all bounds, UTF-8, tags, ETF trees, required BIF
-MFAs, labels, metadata, and trailing bytes, and builds a structurally valid
-module without admitting a live atom. Its prepared value exposes the proved
-atom plan and loader metadata, then starts live binding after the already
-validated header and plan. `decode_relocatable_module` is the convenience path
-through those same prepare and bind phases. A late corrupt instruction,
-dangling label, missing BIF, or trailing byte therefore causes zero live
-atom-admission attempts; an atom-cap failure after binding starts remains a
-real module-load failure rather than an artifact retry.
+`prepare_relocatable_module` parses the complete payload against its own atom
+image, checks all bounds, UTF-8, tags, ETF trees, required BIF MFAs, labels,
+metadata selectors, atom closure, and trailing bytes, and builds a structurally
+valid portable module without a destination atom table. Its prepared value
+exposes the proved atom plan and loader metadata. The second pass resolves BIF
+MFAs but still performs no atom admission. `decode_relocatable_module` is the
+convenience path through those phases. Code-server admission may therefore
+fall back to the same selected raw BEAM after either phase fails.
 
-The payload carries functions, instructions, exports, attributes, compile
-metadata, MD5, line maps, optional trusted type facts, native-record
-definitions, and source-opcode lowering provenance. It deliberately omits
+The payload carries functions, instructions, exports, the complete portable
+module-term image, portable indices for attributes and compile metadata, MD5,
+line maps, optional trusted type facts, native-record definitions, and
+source-opcode lowering provenance. It deliberately omits
 packed atom indices, numeric BIF handles, source identity, synthetic
 generation, label offsets, function/export/entry caches, select caches, call
-caches, JIT state, native pointers, and epochs. The complete local-fun table
-and its canonical projection are payload data, not lazy caches.
+caches, JIT state, native pointers, and epochs. The complete local-fun table,
+its canonical projection, and the exact zero-environment local-fun image
+entries are payload data, not lazy caches.
 Source identity is supplied by the admitting artifact owner; all safe derived
 tables are rebuilt from decoded content.
 
@@ -645,13 +691,8 @@ Lowering still treats loaded module contents as a fallible format boundary.
 - disassembler failures;
 - unresolved BIF operands;
 - references to missing labels;
-- atoms that the VM cannot intern; and
+- an atom image that cannot be allocated or indexed; and
 - malformed module-level ETF metadata.
-
-`AtomLowerer::try_lower_atom` is the path used for atoms from loaded bytecode.
-Implementations backed by a bounded atom table return `IrError::AtomLowering`
-instead of panicking. `lower_atom` remains the infallible entry for internal
-callers that have already established atom validity and capacity.
 
 Error messages include the owning opcode or chunk when one exists. Do not turn
 a user-supplied operand mismatch into a framework panic.
@@ -678,11 +719,10 @@ changes.
 This crate depends on:
 
 - `dreamvm-loader` for `ModuleRepr`;
-- `dreamvm-etf` for caller-bound ETF-to-term conversion;
-- `dreamvm-term` for terms, canonical in-VM atom wrappers, BIF references, and
-  the BIF resolve/symbolize seams;
+- `dreamvm-term` for canonical in-VM atom wrappers, BIF references, and the BIF
+  resolve/symbolize seams;
 - `erly-beam-disasm`, `erly-etf`, and `erly-symbols` for decoded BEAM data and
-  canonical identities; and
+  portable ETF values, literal provenance, and canonical identities; and
 - `num-bigint`, `rustc-hash`, and `thiserror` for lowering support.
 
 It must remain free of scheduler ownership, process mailboxes, Tokio, I/O
@@ -724,13 +764,18 @@ contradictory joins remain typed errors. The complete real-fixture corpus is
 analyzed as an executable-opcode census and pins the one explicit no-return
 tail-call proof dependency described above.
 The relocatable schema corpus constructs and round-trips every current
-instruction, operand, binary command, binary segment, operand role, fact kind,
-and fact-bound shape. Focused corruption tests cover payload, instruction,
-collection, string, and ETF limits; truncation; unknown primary and secondary
-tags; dangling labels; trailing bytes; and missing required BIFs before live
-atom admission. A pinned factorial `.beam` separately proves deterministic
-bytes and equal compiler overlays across different atom-table admission order,
-then binds the original overlay to the relocated module material.
+instruction, operand, module value, portable image entry, binary command,
+binary segment, operand role, fact kind, and fact-bound shape. Focused tests
+prove that equal source literals retain distinct indices, repeated occurrences
+reuse the exact source root, each zero-environment `FunT` row contributes one
+root, schema 9 rejects before module decoding, and schema 10 preserves the
+complete image and every reference to it. Corruption tests cover payload,
+instruction, collection, string, and ETF limits; truncation; unknown primary
+and secondary tags; dangling labels; trailing bytes; hidden atom identities;
+wrong-kind metadata selectors; and missing required BIFs before VM activation.
+A pinned factorial `.beam` separately proves deterministic bytes and equal
+compiler overlays across independent portable module construction, then binds
+the original overlay to the relocated module material.
 An `application_controller` round trip separately proves that atomic tail-call
 lowering provenance survives artifact binding and produces the same unresolved
 outcome fact.

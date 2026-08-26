@@ -73,6 +73,18 @@ expect_failure() {
     fi
 }
 
+require_and_run_exact_test() {
+    local name="$1"
+    local test_name="$2"
+    shift 2
+    local list="${scratch}/${name}-tests.list"
+
+    "$@" -- --list >"$list"
+    grep -Fqx "${test_name}: test" "$list" || \
+        fail "${name} is missing exact test: ${test_name}"
+    "$@" "$test_name" -- --exact
+}
+
 # The ordinary CLI still selects the shipped arena and native-entry contract.
 cargo check -p dreamvm-cli
 cargo tree -p dreamvm-cli -e features -i dreamvm-term \
@@ -131,31 +143,22 @@ reject_line \
     "${scratch}/scheduler-migration-features" \
     'dreamvm-term feature "legacy-owning-term-abi"'
 
-# The CONSUMING crates stay named test by test, unlike `dreamvm-term` above,
-# and the reason is that they are not green under this composition yet:
-#
-#   dreamvm-sched   tests/fiber_effects.rs
-#                   fiber_remote_lifecycle_effects_use_distribution_queues
-#                   fiber_treats_its_embedded_wire_pid_as_local
-#                   both fail at `NodeIdentityReservation::exact(...)`
-#                   (`.expect("reserve wire identity")`, fiber_effects.rs:89)
-#   dreamvm-process src/resident_ops.rs
-#                   resident_ops::tests::
-#                     callback_backend_matches_table_addressing_and_semantics
-#                   the KEY/PID read and write counters do not match
-#
-# Those are the migration composition's own gaps, not this script's, so this
-# stage does not adopt them: a check that is expected-red gates nothing. Widen
-# a crate to an unfiltered `cargo test` here the moment its gap closes -- that
-# is what stops the list drifting again.
+# The consuming crates exercise their completed selected boundaries directly.
 cargo test -p dreamvm-jit-cranelift --no-default-features \
     --features term-heap-kernel-migration --lib \
     compiler::tests::production_static_emission_seam_returns_one_exact_product \
     -- --exact
 cargo test -p dreamvm-gc --no-default-features \
-    --features term-heap-kernel-migration --lib \
-    migration_authority::tests::authority_is_zero_sized_and_alignment_neutral \
-    -- --exact
+    --features term-heap-kernel-migration \
+    --test process_heap_region_set_authority
+callback_backend_test='resident_ops::tests::callback_backend_matches_table_addressing_and_semantics'
+require_and_run_exact_test \
+    process_default_callback_backend "$callback_backend_test" \
+    cargo test -p dreamvm-process --lib
+require_and_run_exact_test \
+    process_migration_callback_backend "$callback_backend_test" \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration --lib
 cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib \
     process::tests::process_hot_record_stays_compact -- --exact

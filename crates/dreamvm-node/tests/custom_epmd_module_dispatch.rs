@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_node::DreamNode;
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_test_toolchain::free_port;
@@ -45,13 +45,6 @@ const BOGUS_EPMD: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
 const COOKIE: &str = "custom_epmd_cookie";
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Compile the callback with DREAM's hosted OTP compiler. Compiler output is
 /// setup here, not the subject of the test, so an external `erlc` adds no
@@ -69,8 +62,7 @@ fn compile(src: &str) -> Option<Vec<u8>> {
 fn scheduler_with_module(bytes: &[u8]) -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
-    let lowered: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(lowered));
     sched
 }

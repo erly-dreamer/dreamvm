@@ -21925,7 +21925,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement};
@@ -22005,14 +22005,6 @@ mod tests {
     extern "C" fn observe_ext_code_ctx(_frame: *mut NativeFrame, code_ctx: *const CodeCtx) -> u64 {
         OBSERVED_EXT_CODE_CTX.store(code_ctx as usize, Ordering::SeqCst);
         u64::from(JITFRAME_DEOPT)
-    }
-
-    struct TableLowerer<'a>(&'a AtomTable);
-
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0.intern(atom.as_str()).expect("intern must succeed")
-        }
     }
 
     fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
@@ -22369,7 +22361,7 @@ mod tests {
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
-        lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
+        lower(&repr, bif_table).expect("committed fixture must lower")
     }
 
     fn raw_lattice_labels_for_fixture(instrs: &[Instruction]) -> BTreeSet<u32> {
@@ -22882,8 +22874,7 @@ mod tests {
         let bytes = std::fs::read(fixture).expect("child fixture bytes");
         let atoms = AtomTable::default();
         let repr = parse_beam(&bytes).expect("copied committed fixture must parse");
-        let mut module =
-            lower(&repr, &TableLowerer(&atoms), &bif_table).expect("fixture must lower");
+        let mut module = lower(&repr, &bif_table).expect("fixture must lower");
         if reverse_roots {
             module.functions.reverse();
         }
@@ -26712,8 +26703,7 @@ mod tests {
         let bif = Arc::new(BifTable::new());
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
             .expect("parse jit_callext_b");
-        let module =
-            lower(&repr, &TableLowerer(&atoms), bif.as_ref()).expect("lower jit_callext_b");
+        let module = lower(&repr, bif.as_ref()).expect("lower jit_callext_b");
         let add = atoms.intern("add").expect("intern add");
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
 
@@ -27000,8 +26990,7 @@ mod tests {
         let lower_fixture = |name| {
             let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .unwrap_or_else(|error| panic!("parse {name}: {error}"));
-            lower(&repr, &TableLowerer(&atoms), &bif)
-                .unwrap_or_else(|error| panic!("lower {name}: {error}"))
+            lower(&repr, &bif).unwrap_or_else(|error| panic!("lower {name}: {error}"))
         };
 
         let first = lower_fixture("delete_reload_target");
@@ -27029,8 +27018,7 @@ mod tests {
         let lower_fixture = |name| {
             let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
                 .unwrap_or_else(|error| panic!("parse {name}: {error}"));
-            lower(&repr, &TableLowerer(&atoms), &bif)
-                .unwrap_or_else(|error| panic!("lower {name}: {error}"))
+            lower(&repr, &bif).unwrap_or_else(|error| panic!("lower {name}: {error}"))
         };
         let retained = lower_fixture("delete_reload_target");
         let same_generation = lower_fixture("delete_reload_target");
@@ -27231,7 +27219,6 @@ mod tests {
         let source_module = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture_name))
                 .unwrap_or_else(|error| panic!("{fixture_name} fixture parses: {error}")),
-            &TableLowerer(&atoms),
             bif_table.as_ref(),
         )
         .unwrap_or_else(|error| panic!("{fixture_name} fixture lowers: {error}"));
@@ -27332,7 +27319,6 @@ mod tests {
         let source_module = lower(
             &parse_beam(dreamvm_test_fixtures::fixture_bytes("rec_mutual"))
                 .expect("rec_mutual fixture parses"),
-            &TableLowerer(&atoms),
             bif_table.as_ref(),
         )
         .expect("rec_mutual fixture lowers");
@@ -28209,7 +28195,6 @@ mod tests {
                 "delete_reload_target_v2",
             ))
             .expect("replacement fixture parses"),
-            &TableLowerer(&AtomTable::default()),
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");
@@ -29288,7 +29273,6 @@ mod tests {
                 "delete_reload_target_v2",
             ))
             .expect("replacement fixture parses"),
-            &TableLowerer(&atoms),
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");
@@ -29852,7 +29836,6 @@ mod tests {
                 "delete_reload_target_v2",
             ))
             .expect("replacement fixture parses"),
-            &TableLowerer(&AtomTable::default()),
             bif_table.as_ref(),
         )
         .expect("replacement fixture lowers");

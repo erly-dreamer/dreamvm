@@ -67,8 +67,469 @@ pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
 pub use exception::{Exception, OffHeapException};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use exception::{
+    OwnedException, OwnedExceptionConstructionRejection, OwnedExceptionResidentInstallParts,
+    OwnedExceptionTermLayout, OwnedExceptionTermLayoutRejection, OwnedExceptionTermRole,
+    OwnedExceptionTermRoleIter, RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentException,
+    ResidentExceptionInstallMetadata,
+};
 pub use flags::ExceptionFlags;
 pub use stack_trace::{Location, StackFrame, StackTrace};
+
+/// The sole async native-completion future under the selected term boundary.
+///
+/// The future owns no process-local term. It resolves to a consuming recipe
+/// that runs only after the scheduler rejoins the exact destination process.
+/// Owned return and exception completions remain unavailable until the
+/// resident exception holder has joined the same atomic install transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub type TrapFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = TrapCompletion> + Send + 'static>>;
+
+/// Process-independent completion of one parked native call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a trap completion must be installed, resumed, or retired"]
+pub enum TrapCompletion {
+    /// Typed data or detached resources require destination-scoped building.
+    Resume(Box<dyn ResumeRecipe + Send>),
+}
+
+/// Single-use destination-scoped continuation for one native completion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait ResumeRecipe: Send + 'static {
+    /// Consume the recipe under the scheduler's exact current-process context.
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure>;
+}
+
+/// Scheduler-owned destination operations for one native resume.
+///
+/// Implementations join the exact current resident, its complete root
+/// inventory, atom authority, and unpublished X0 output slot. Successful
+/// methods publish X0 atomically. Rejection leaves every resident root and
+/// heap-policy word unchanged.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait ResumeDestination {
+    /// Atomically install one sealed destination-independent result plan.
+    fn install_return_term(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure>;
+
+    /// Atomically build and install one fresh generic exception reason.
+    fn install_raise_term(
+        &mut self,
+        class: Class,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure>;
+
+    /// Atomically install one owned exception into the current resident.
+    fn install_raise_owned_exception(
+        &mut self,
+        exception: OwnedException,
+    ) -> Result<(), ResumeFailure>;
+}
+
+/// Nonescaping scheduler authority for one native-completion transaction.
+///
+/// The scheduler constructs this capability only after it has joined the exact
+/// current heap, complete root inventory, destination atom authority, and one
+/// unpublished X0 output slot. The context is single-use and thread-bound. It
+/// exposes no process, heap, root, atom-table, or execution-word handle.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResumeContext<'resume> {
+    destination: &'resume mut dyn ResumeDestination,
+    terminal: ResumeContextTerminal,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Scheduler-observed terminal state of one destination-scoped resume.
+///
+/// The context owns this latch independently of the disposition returned to
+/// recipe code. Once a destination reports a committed return, dropping that
+/// disposition or subsequently returning an error cannot hide publication
+/// from the scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeContextTerminal {
+    /// The recipe never attempted a destination publication.
+    Unattempted,
+    /// A destination operation began but did not report a commit.
+    Failed,
+    /// The destination atomically published a normal return in X0.
+    Returned,
+    /// The destination atomically published a resident exception.
+    Raised,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'resume> ResumeContext<'resume> {
+    /// Bind one exact scheduler destination for a single resume attempt.
+    #[must_use]
+    pub fn new(destination: &'resume mut dyn ResumeDestination) -> Self {
+        Self {
+            destination,
+            terminal: ResumeContextTerminal::Unattempted,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    fn begin_attempt(&mut self) -> Result<(), ResumeFailure> {
+        if self.terminal != ResumeContextTerminal::Unattempted {
+            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+        }
+        self.terminal = ResumeContextTerminal::Failed;
+        Ok(())
+    }
+
+    /// Consume the context and expose its scheduler terminal latch.
+    ///
+    /// The scheduler reads this value after the recipe returns or unwinds. It
+    /// is the publication authority; a recipe's returned disposition is only
+    /// a consistency check and cannot override a committed terminal.
+    #[must_use]
+    pub fn into_terminal(self) -> ResumeContextTerminal {
+        self.terminal
+    }
+
+    /// Build and install one destination-scoped result graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed build or destination rejection. The callback receives
+    /// no resident root handles because a detached trap recipe retains no
+    /// process-owned values. Calling a second terminal operation rejects.
+    pub fn return_term(
+        &mut self,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, build)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        self.destination.install_return_term(plan)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Build and install one fresh destination-scoped exception reason.
+    ///
+    /// The callback selects exactly one reason graph and receives no resident
+    /// root handles because a detached trap recipe retains no process-owned
+    /// values. The destination derives the generic OTP flags and empty trace
+    /// from `class`, commits the complete old root inventory together with the
+    /// new graph, and publishes one opaque resident exception holder.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed build or destination rejection. Calling a second
+    /// terminal operation rejects.
+    pub fn raise_term(
+        &mut self,
+        class: Class,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, build)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        self.destination.install_raise_term(class, plan)?;
+        self.terminal = ResumeContextTerminal::Raised;
+        Ok(ResumeDisposition::committed_raise())
+    }
+
+    /// Install one owned exception and finish this resume transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. The intact
+    /// exception cohort is consumed into exactly one destination terminal.
+    pub fn raise_owned_exception(
+        &mut self,
+        exception: OwnedException,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_raise_owned_exception(exception)?;
+        self.terminal = ResumeContextTerminal::Raised;
+        Ok(ResumeDisposition::committed_raise())
+    }
+}
+
+/// Opaque successful terminal from one consumed resume recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "the scheduler must settle the resumed resident terminal"]
+pub struct ResumeDisposition {
+    kind: ResumeDispositionKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResumeDispositionKind {
+    Returned,
+    Raised,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeDisposition {
+    const fn committed_return() -> Self {
+        Self {
+            kind: ResumeDispositionKind::Returned,
+        }
+    }
+
+    const fn committed_raise() -> Self {
+        Self {
+            kind: ResumeDispositionKind::Raised,
+        }
+    }
+
+    /// Whether the recipe atomically installed a normal result in X0.
+    #[must_use]
+    pub fn returned(&self) -> bool {
+        matches!(self.kind, ResumeDispositionKind::Returned)
+    }
+
+    /// Whether the recipe atomically installed an exception in the resident.
+    #[must_use]
+    pub fn raised(&self) -> bool {
+        matches!(self.kind, ResumeDispositionKind::Raised)
+    }
+}
+
+/// Scalar failure category from one consumed resume transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeFailureKind {
+    /// The target process or exact resident lease no longer exists.
+    DestinationUnavailable,
+    /// Destination atom resolution or admission failed.
+    AtomResolution,
+    /// The complete mutable resident root inventory was rejected.
+    RootInventory,
+    /// Typed result or exception construction failed before publication.
+    Build,
+    /// The prepared destination transaction rejected before publication.
+    Install,
+    /// A recipe or contained owner panicked during a guarded terminal.
+    Panicked,
+}
+
+/// Consumed failure from one destination-scoped resume attempt.
+///
+/// The value owns no recipe, term, root, or rollback state. All unpublished
+/// owners have already reached their one terminal before it is returned.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeFailure {
+    kind: ResumeFailureKind,
+    retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeFailure {
+    /// Construct one settled scalar failure after unpublished owners retire.
+    #[must_use]
+    pub const fn new(kind: ResumeFailureKind, retirement_incident: bool) -> Self {
+        Self {
+            kind,
+            retirement_incident,
+        }
+    }
+
+    /// Typed scalar failure category.
+    #[must_use]
+    pub fn kind(&self) -> ResumeFailureKind {
+        self.kind
+    }
+
+    /// Whether a contained owner panicked while reaching its terminal.
+    #[must_use]
+    pub fn retirement_incident(&self) -> bool {
+        self.retirement_incident
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod resume_context_tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    macro_rules! require_not_impl {
+        ($type:ty, $bound:path) => {{
+            struct Check<T: ?Sized>(core::marker::PhantomData<T>);
+            trait AmbiguousIfImpl<A> {
+                fn check() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for Check<T> {}
+            impl<T: ?Sized + $bound> AmbiguousIfImpl<u8> for Check<T> {}
+            let _ = <Check<$type> as AmbiguousIfImpl<_>>::check;
+        }};
+    }
+
+    #[derive(Default)]
+    struct Destination {
+        terms: usize,
+        exceptions: usize,
+        reject: bool,
+    }
+
+    impl ResumeDestination for Destination {
+        fn install_return_term(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.terms += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.exceptions += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: OwnedException,
+        ) -> Result<(), ResumeFailure> {
+            self.exceptions += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resume_context_is_one_shot_and_exposes_only_named_result_builders() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .return_term(|builder, roots| {
+                    assert!(roots.is_empty());
+                    let ok = builder.atom(Atom::known("ok"))?;
+                    builder.select_result(ok)
+                })
+                .unwrap()
+                .returned()
+        );
+        let repeated = context.return_term(|builder, _roots| {
+            let ok = builder.atom(Atom::known("ok"))?;
+            builder.select_result(ok)
+        });
+        assert!(matches!(
+            repeated,
+            Err(failure) if failure.kind() == ResumeFailureKind::Build
+        ));
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.terms, 1);
+
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .return_term(|builder, _roots| {
+                    let error = builder.atom(Atom::known("error"))?;
+                    let closed = builder.atom(Atom::known("closed"))?;
+                    let tuple = builder.tuple(&[error, closed])?;
+                    builder.select_result(tuple)
+                })
+                .unwrap()
+                .returned()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.terms, 2);
+
+        let exception = OwnedException::from_term_cohort(
+            Class::Error,
+            ExceptionFlags::new(),
+            StackTrace::empty(),
+            false,
+            OwnedExceptionTermLayout::new(false, false, false, false, false, false).unwrap(),
+            dreamvm_term::OwnedTermCohort::new(vec![dreamvm_term::OwnedTerm::portable_nil()])
+                .unwrap(),
+        )
+        .unwrap();
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(context.raise_owned_exception(exception).unwrap().raised());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        assert_eq!(destination.exceptions, 1);
+
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .raise_term(Class::Error, |builder, roots| {
+                    assert!(roots.is_empty());
+                    let tag = builder.atom(Atom::known("failed_load_cacerts"))?;
+                    let reason = builder.tuple(&[tag])?;
+                    builder.select_result(reason)
+                })
+                .unwrap()
+                .raised()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        assert_eq!(destination.exceptions, 2);
+
+        destination.reject = true;
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(matches!(
+            context.return_term(|builder, _roots| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                builder.select_result(ok)
+            }),
+            Err(failure) if failure.kind() == ResumeFailureKind::Install
+        ));
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+    }
+
+    #[test]
+    fn resume_context_latch_outlives_recipe_disposition_and_error_reporting() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+
+        let disposition = context
+            .return_term(|builder, _roots| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                builder.select_result(ok)
+            })
+            .unwrap();
+        drop(disposition);
+        let reported = Err::<(), _>(ResumeFailure::new(ResumeFailureKind::Panicked, false));
+        assert!(reported.is_err());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+    }
+
+    #[test]
+    fn resume_context_is_thread_bound() {
+        require_not_impl!(ResumeContext<'static>, Send);
+        require_not_impl!(ResumeContext<'static>, Sync);
+    }
+}
 
 /// Traversal order for an ETS fold continuation.
 ///
@@ -762,6 +1223,7 @@ pub enum NativeOutcome {
     /// exception at resume. The dispatcher routes it through
     /// `InterpError::Trapped { future }` -> `Process.pending_trap`; BIF bodies
     /// emit it via `trap_io`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Trap(
         std::pin::Pin<
             Box<
@@ -771,11 +1233,23 @@ pub enum NativeOutcome {
             >,
         >,
     ),
+    /// BIF cannot complete synchronously; hand the owned completion future to
+    /// the dispatcher.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Trap(TrapFuture),
     /// Internal CPU-work continuation. Unlike [`Self::Trap`], this does not
     /// park on an executor or represent I/O: the process stays runnable and
     /// the scheduler resumes one bounded slice on a later turn.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     Yielding(Box<dyn YieldingBifContinuation>),
+    /// Internal selected CPU-work admission. The start recipe contains only
+    /// scalar or host-owned state and names its initial process values through
+    /// [`YieldingRootSeed`]. The interpreter mints resident root IDs before it
+    /// publishes the continuation wrapper.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    Yielding(YieldingBifStart),
     /// Internal: a higher-order BIF set up
     /// closure entry on the process and wants the dispatcher to run the closure
     /// body through the normal preemptible dispatch loop, resuming the HO BIF
@@ -817,18 +1291,598 @@ pub enum YieldingBifStep {
     /// process back on its run queue.
     Yielded { reductions: u32 },
     /// The native call finished in this slice.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Complete {
         result: Result<dreamvm_term::Term, Exception>,
         reductions: u32,
     },
+    /// The native call atomically published its selected return or exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Complete { reductions: u32 },
+}
+
+/// Opaque identity of one process-resident root retained by a yielding BIF.
+///
+/// The identity is inert outside the exact resident wrapper that minted it.
+/// It carries no execution word, address, heap identity, or projection
+/// capability. Slot and wrapper generations prevent stale IDs from naming a
+/// later occupant of the same slab slot.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YieldingRootId {
+    wrapper_generation: core::num::NonZeroU64,
+    slot_index: usize,
+    slot_generation: core::num::NonZeroU64,
+}
+
+/// Opaque identity of one process-resident immutable map snapshot.
+///
+/// The identity is valid only in the resident wrapper that admitted the
+/// snapshot. The owning process separately retains its exact map root,
+/// physical checkpoint, traversal direction, and output role.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YieldingMapSnapshotId {
+    wrapper_generation: core::num::NonZeroU64,
+    slot_index: usize,
+    slot_generation: core::num::NonZeroU64,
+}
+
+/// Source of one initial root in a newly admitted yielding continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingRootSeed {
+    /// Retain one argument from the exact native call's argument cohort.
+    Argument(usize),
+    /// Mint the exact resident owner's inert nil word.
+    Nil,
+}
+
+/// Admission recipe for one process-owned immutable map snapshot.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingMapSnapshotSeed {
+    map_root_index: usize,
+    direction: YieldingMapSnapshotDirection,
+    role: YieldingMapSnapshotRole,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingMapSnapshotSeed {
+    #[must_use]
+    pub const fn new(
+        map_root_index: usize,
+        direction: YieldingMapSnapshotDirection,
+        role: YieldingMapSnapshotRole,
+    ) -> Self {
+        Self {
+            map_root_index,
+            direction,
+            role,
+        }
+    }
+
+    #[must_use]
+    pub const fn map_root_index(self) -> usize {
+        self.map_root_index
+    }
+
+    #[must_use]
+    pub const fn direction(self) -> YieldingMapSnapshotDirection {
+        self.direction
+    }
+
+    #[must_use]
+    pub const fn role(self) -> YieldingMapSnapshotRole {
+        self.role
+    }
+}
+
+/// Scalar/host-owned recipe for admitting one selected yielding BIF.
+///
+/// Implementations contain no process word, detached term, heap owner, or
+/// root capability. The interpreter first resolves every declared seed into
+/// an unpublished resident slab, then lends the resulting opaque IDs to the
+/// consuming `bind` call. A rejected bind publishes neither slab nor
+/// continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait YieldingBifSeed: 'static {
+    /// Exact number of initial roots requested by this recipe.
+    fn root_seed_count(&self) -> usize;
+
+    /// Return one root source. Every index below [`Self::root_seed_count`]
+    /// must return `Some`; later indices must return `None`.
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed>;
+
+    /// Exact number of immutable map snapshots requested by this recipe.
+    fn map_snapshot_seed_count(&self) -> usize {
+        0
+    }
+
+    /// Return one map snapshot declaration.
+    fn map_snapshot_seed(&self, _index: usize) -> Option<YieldingMapSnapshotSeed> {
+        None
+    }
+
+    /// Consume the recipe after all declared roots have been minted.
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure>;
+}
+
+/// Move-only unpublished admission for one selected yielding BIF.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a yielding admission must be installed or retired"]
+pub struct YieldingBifStart {
+    seed: Box<dyn YieldingBifSeed>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifStart {
+    /// Wrap one scalar/host-owned admission recipe.
+    #[must_use]
+    pub fn new(seed: impl YieldingBifSeed) -> Self {
+        Self {
+            seed: Box::new(seed),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Exact initial root count, used for fallible slab preparation.
+    #[must_use]
+    pub fn root_seed_count(&self) -> usize {
+        self.seed.root_seed_count()
+    }
+
+    /// Borrow one declared initial root source.
+    #[must_use]
+    pub fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        self.seed.root_seed(index)
+    }
+
+    /// Exact immutable map snapshot count, used for fallible preparation.
+    #[must_use]
+    pub fn map_snapshot_seed_count(&self) -> usize {
+        self.seed.map_snapshot_seed_count()
+    }
+
+    /// Borrow one declared immutable map snapshot recipe.
+    #[must_use]
+    pub fn map_snapshot_seed(&self, index: usize) -> Option<YieldingMapSnapshotSeed> {
+        self.seed.map_snapshot_seed(index)
+    }
+
+    /// Consume the admission after the interpreter minted every root ID.
+    pub fn bind(
+        self,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        self.seed.bind(roots, map_snapshots)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingRootId {
+    /// Mint one root identity from the private resident slab.
+    ///
+    /// This is not a general constructor. The selected interpreter resident
+    /// wrapper is the sole production caller and validates every later use
+    /// against the same three coordinates.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_resident_parts(
+        wrapper_generation: core::num::NonZeroU64,
+        slot_index: usize,
+        slot_generation: core::num::NonZeroU64,
+    ) -> Self {
+        Self {
+            wrapper_generation,
+            slot_index,
+            slot_generation,
+        }
+    }
+
+    /// Return the coordinates to the private resident slab.
+    ///
+    /// No semantic consumer may inspect these values. They exist solely to
+    /// let the interpreter validate an ID without giving `dreamvm-error` a
+    /// dependency on the concrete resident owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn resident_parts(self) -> (core::num::NonZeroU64, usize, core::num::NonZeroU64) {
+        (
+            self.wrapper_generation,
+            self.slot_index,
+            self.slot_generation,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingMapSnapshotId {
+    /// Mint one snapshot identity from the private resident wrapper.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_resident_parts(
+        wrapper_generation: core::num::NonZeroU64,
+        slot_index: usize,
+        slot_generation: core::num::NonZeroU64,
+    ) -> Self {
+        Self {
+            wrapper_generation,
+            slot_index,
+            slot_generation,
+        }
+    }
+
+    /// Return coordinates for validation by the private resident wrapper.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn resident_parts(self) -> (core::num::NonZeroU64, usize, core::num::NonZeroU64) {
+        (
+            self.wrapper_generation,
+            self.slot_index,
+            self.slot_generation,
+        )
+    }
+}
+
+/// Structural result of classifying one retained root as a list cell.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingListCell {
+    /// The root is `[]` and remains unchanged.
+    Nil,
+    /// The root was a cons. Its slot now contains the tail and `head` names a
+    /// newly retained root containing the head.
+    Cons { head: YieldingRootId },
+    /// The root is neither `[]` nor a cons and remains unchanged.
+    Improper,
+}
+
+/// BEAM equality relation used by a yielding continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingEquality {
+    /// Exact equality (`=:=`).
+    Exact,
+    /// Arithmetic-equivalent equality (`==`).
+    Equivalent,
+}
+
+/// Direction through one exact resident map snapshot.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotDirection {
+    Forward,
+    Reverse,
+}
+
+/// Exact list element requested from one resident map snapshot step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotRole {
+    Association,
+    Key,
+    Value,
+}
+
+/// Scalar progress from one method-atomic resident map snapshot step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotStep {
+    End,
+    Advanced { has_more: bool },
+}
+
+/// Destination of one prepared yielding-BIF term build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingBuildTarget {
+    /// Atomically replace one retained root slot.
+    Retained(YieldingRootId),
+    /// Atomically publish the built term as this BIF's return value.
+    Return,
+}
+
+/// Typed prepublication rejection from one yielding-resume operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingResumeFailure {
+    /// A stale, foreign, released, or malformed root ID was supplied.
+    InvalidRoot,
+    /// Root-slot, planner, or heap scratch allocation failed.
+    Allocation,
+    /// The nonwrapping resident wrapper generation space is exhausted.
+    GenerationExhausted,
+    /// The scheduler's complete resident root inventory was rejected.
+    RootInventory,
+    /// A semantic projection encountered malformed owner storage.
+    Projection,
+    /// The requested term graph could not be prepared or installed.
+    Build,
+    /// A terminal operation was attempted more than once.
+    AlreadyTerminal,
+}
+
+/// Scheduler-owned operations for one bounded yielding slice.
+///
+/// The implementation joins the exact resident root slab, process heap,
+/// complete scheduler RootInventory, atom authority, and unpublished result
+/// partition. Every mutating method is method-atomic. It either commits all
+/// changed roots and policy state or leaves them byte-for-byte unchanged.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait YieldingResumeDestination {
+    /// Classify a retained list root. A cons result atomically advances the
+    /// source slot to its tail and retains its head in a fresh slab slot.
+    fn pop_list_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure>;
+
+    /// Return the arity of a retained tuple, or `None` for a non-tuple.
+    fn tuple_arity(
+        &mut self,
+        tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure>;
+
+    /// Retain one tuple element in a newly reserved root slot.
+    fn retain_tuple_element(
+        &mut self,
+        tuple: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure>;
+
+    /// Retain a second identity for one currently occupied root slot.
+    fn retain_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure>;
+
+    /// Release one retained root. Release never allocates.
+    fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
+
+    /// Compare two retained roots using one BEAM equality relation.
+    fn roots_equal(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Hash one retained root using BEAM exact term semantics.
+    fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure>;
+
+    /// Atomically cons one Store-selected snapshot role onto a retained
+    /// accumulator. The implementation publishes no owner or resident word.
+    fn install_map_snapshot_step(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure>;
+
+    /// Atomically install one prepared graph using the supplied local root
+    /// cohort as the plan's opaque ExistingRoot namespace.
+    fn install_term_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+        target: YieldingBuildTarget,
+    ) -> Result<(), YieldingResumeFailure>;
+
+    /// Atomically publish one retained root as the BIF's return value.
+    fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
+
+    /// Atomically install the canonical `badarg` resident exception.
+    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
+}
+
+/// Scheduler-observed terminal of one yielding-resume context.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingResumeTerminal {
+    /// No return or exception has been published in this slice.
+    Active,
+    /// A terminal operation was attempted but did not commit.
+    Failed,
+    /// A normal BIF return was atomically published.
+    Returned,
+    /// A resident exception was atomically published.
+    Raised,
+}
+
+/// Nonescaping destination scope for one bounded yielding-BIF slice.
+///
+/// The context is single-use and thread-bound. It exposes only opaque root
+/// IDs and semantic operations. Neither a raw resident word nor a heap/root
+/// owner can cross the callback.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct YieldingResumeContext<'resume> {
+    destination: &'resume mut dyn YieldingResumeDestination,
+    terminal: YieldingResumeTerminal,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'resume> YieldingResumeContext<'resume> {
+    /// Bind the scheduler's exact resident destination for one slice.
+    #[must_use]
+    pub fn new(destination: &'resume mut dyn YieldingResumeDestination) -> Self {
+        Self {
+            destination,
+            terminal: YieldingResumeTerminal::Active,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    fn require_active(&self) -> Result<(), YieldingResumeFailure> {
+        if self.terminal == YieldingResumeTerminal::Active {
+            Ok(())
+        } else {
+            Err(YieldingResumeFailure::AlreadyTerminal)
+        }
+    }
+
+    /// Consume the context and expose its scheduler terminal latch.
+    #[must_use]
+    pub fn into_terminal(self) -> YieldingResumeTerminal {
+        self.terminal
+    }
+
+    /// Classify and, for a cons, advance one retained list cursor.
+    pub fn pop_list_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.pop_list_root(source)
+    }
+
+    /// Return the arity of one retained tuple.
+    pub fn tuple_arity(
+        &mut self,
+        tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.tuple_arity(tuple)
+    }
+
+    /// Retain one tuple element in a fresh resident root slot.
+    pub fn retain_tuple_element(
+        &mut self,
+        tuple: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_tuple_element(tuple, index)
+    }
+
+    /// Retain another root slot containing the same resident value.
+    pub fn retain_root(
+        &mut self,
+        source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_root(source)
+    }
+
+    /// Release one retained root slot without allocation.
+    pub fn release_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.release_root(root)
+    }
+
+    /// Compare two retained roots using one BEAM equality relation.
+    pub fn roots_equal(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.roots_equal(left, right, relation)
+    }
+
+    /// Hash one retained root using BEAM exact term semantics.
+    pub fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.root_hash(root)
+    }
+
+    /// Advance one exact resident map snapshot and directly update the
+    /// retained accumulator with the requested result role.
+    pub fn advance_map_snapshot(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .install_map_snapshot_step(snapshot, accumulator)
+    }
+
+    /// Prepare and install one graph into a retained root slot.
+    pub fn replace_root(
+        &mut self,
+        target: YieldingRootId,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination
+            .install_term_plan(plan, local_roots, YieldingBuildTarget::Retained(target))
+    }
+
+    /// Prepare and atomically publish one graph as the final BIF result.
+    pub fn return_term(
+        &mut self,
+        local_roots: &[YieldingRootId],
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.destination
+            .install_term_plan(plan, local_roots, YieldingBuildTarget::Return)?;
+        self.terminal = YieldingResumeTerminal::Returned;
+        Ok(())
+    }
+
+    /// Atomically publish one retained root as the final BIF result.
+    pub fn return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        self.destination.install_return_root(root)?;
+        self.terminal = YieldingResumeTerminal::Returned;
+        Ok(())
+    }
+
+    /// Atomically raise the canonical `badarg` exception.
+    pub fn raise_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        self.destination.install_badarg()?;
+        self.terminal = YieldingResumeTerminal::Raised;
+        Ok(())
+    }
 }
 
 /// Typed state machine for native CPU work that must cooperate with BEAM
 /// scheduling.
 ///
-/// Implementations own every value needed by a later slice. Any `Term` they
-/// retain must be exposed through [`Self::term_roots_mut`] so a process GC
-/// can rewrite arena-backed terms while the continuation is between turns.
+/// Under the selected resident boundary, implementations retain only scalar
+/// state, host buffers, and opaque [`YieldingRootId`] values. The process-owned
+/// wrapper owns every execution word and reports occupied slab slots to the
+/// complete scheduler RootInventory.
 /// This protocol is deliberately separate from async traps: resuming it never
 /// waits for external readiness and must perform a bounded amount of CPU work.
 /// It is deliberately not `Send`, because retained terms may point into the
@@ -836,16 +1890,26 @@ pub enum YieldingBifStep {
 #[doc(hidden)]
 pub trait YieldingBifContinuation: 'static {
     /// Run one bounded slice.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn resume(&mut self) -> YieldingBifStep;
 
+    /// Run one bounded selected slice under the exact resident destination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure>;
+
     /// Visit every retained term slot that remains live across slices.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
 
-    /// Exact number of slots reported by [`Self::term_roots_mut`].
+    /// Exact number of mutable slots reported by the legacy root visitor.
     ///
     /// This method is immutable and must not change continuation state. The
     /// scheduler uses it only for capacity planning, then checks it against the
     /// subsequent single mutable enumeration before collection can proceed.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn term_root_count(&self) -> usize;
 }
 
@@ -883,9 +1947,20 @@ pub trait DeferredMessageBuilder: 'static {
     fn resume(&mut self) -> DeferredMessageBuildStep;
 
     /// Visit every retained process-heap term.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
 
-    /// Exact number of slots returned by [`Self::term_roots_mut`].
+    /// Visit every selected process-owned word retained across slices.
+    ///
+    /// The complete RootInventory is the only production consumer. Detached
+    /// staging owners are not resident roots and must remain in their named
+    /// move-only holder instead of entering this iterator.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn execution_word_roots_mut(
+        &mut self,
+    ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_>;
+
+    /// Exact number of slots returned by the selected root visitor.
     ///
     /// This method is immutable and must not change builder state. The
     /// scheduler uses it only for capacity planning, then checks it against the

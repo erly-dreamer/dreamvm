@@ -17,38 +17,28 @@
 //! cache API with the real offsets a reload produces, against real fixtures
 //! lowered from the mise-pinned OTP.
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, lower};
+use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded")
-    }
-}
-
-fn load(table: &AtomTable, name: &str) -> DreamModule {
+fn load(name: &str) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = parse_beam(bytes).unwrap_or_else(|e| panic!("parse {name}.beam: {e:?}"));
-    lower(&repr, &TableLowerer(table), &BifTable::new())
-        .unwrap_or_else(|e| panic!("lower {name}: {e:?}"))
+    lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower {name}: {e:?}"))
 }
 
 /// The instruction offset of `xcache_caller`'s `call_ext` into
 /// `xcache_target:val/0` -- the callsite whose cache slot the reload invalidates.
-fn call_target_site(caller: &DreamModule, target: &AtomIndex, val: &AtomIndex) -> usize {
+fn call_target_site(caller: &DreamModule, target: &Atom, val: &Atom) -> usize {
     caller
         .instructions
         .iter()
         .position(|i| match i {
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
-                dest.module == *target && dest.function == *val && dest.arity == 0
+                caller.atom(dest.module) == Some(target)
+                    && caller.atom(dest.function) == Some(val)
+                    && dest.arity == 0
             }
             _ => false,
         })
@@ -57,13 +47,12 @@ fn call_target_site(caller: &DreamModule, target: &AtomIndex, val: &AtomIndex) -
 
 #[test]
 fn export_cache_invalidates_on_target_reload() {
-    let table = AtomTable::default();
-    let caller = load(&table, "xcache_caller");
-    let gen1 = load(&table, "xcache_target_gen1");
-    let gen2 = load(&table, "xcache_target_gen2");
+    let caller = load("xcache_caller");
+    let gen1 = load("xcache_target_gen1");
+    let gen2 = load("xcache_target_gen2");
 
-    let val = table.intern("val").expect("intern val");
-    let target = table.intern("xcache_target").expect("intern xcache_target");
+    let val = "val".parse::<Atom>().expect("valid function atom");
+    let target = "xcache_target".parse::<Atom>().expect("valid module atom");
 
     // Real export offsets: generation 2's `pad/0` shifts `val/0`, so the two
     // differ -- that difference is what makes a stale hit observable rather than

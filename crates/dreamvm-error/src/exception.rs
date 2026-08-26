@@ -5,6 +5,8 @@
 //! Generic [`Exception::error`], [`Exception::exit`], and [`Exception::throw`]
 //! preserve an arbitrary reason term.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{ExecutionWord, OwnedTermCohort};
 use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::class::Class;
@@ -172,6 +174,525 @@ pub struct Exception {
     /// failure (inline opcodes such as `badmatch` / `badarith` raise from
     /// within the running function, which stays on the stack).
     pub omit_raise_site_frame: bool,
+}
+
+/// Presence schema for the ordered term roles in one owned exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedExceptionTermLayout {
+    top_frame_args: bool,
+    synthetic_top_frame: bool,
+    prebuilt_top_frame: bool,
+    captured_stack: bool,
+    top_frame_error_info: bool,
+    provided_stacktrace: bool,
+}
+
+/// Why an exception role layout cannot represent one resident holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedExceptionTermLayoutRejection {
+    /// Synthetic MFA fields and a prebuilt top frame are mutually exclusive.
+    ConflictingTopFrame,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedExceptionTermLayout {
+    /// Describe exactly which optional term roles follow the required value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OwnedExceptionTermLayoutRejection::ConflictingTopFrame`] when
+    /// both the synthetic MFA form and the prebuilt non-MFA form are present.
+    #[must_use]
+    pub fn new(
+        top_frame_args: bool,
+        synthetic_top_frame: bool,
+        prebuilt_top_frame: bool,
+        captured_stack: bool,
+        top_frame_error_info: bool,
+        provided_stacktrace: bool,
+    ) -> Result<Self, OwnedExceptionTermLayoutRejection> {
+        if synthetic_top_frame && prebuilt_top_frame {
+            return Err(OwnedExceptionTermLayoutRejection::ConflictingTopFrame);
+        }
+        Ok(Self {
+            top_frame_args,
+            synthetic_top_frame,
+            prebuilt_top_frame,
+            captured_stack,
+            top_frame_error_info,
+            provided_stacktrace,
+        })
+    }
+
+    /// Number of ordered term roles represented by this schema.
+    #[must_use]
+    pub fn term_count(self) -> usize {
+        1 + usize::from(self.top_frame_args)
+            + 3 * usize::from(self.synthetic_top_frame)
+            + usize::from(self.prebuilt_top_frame)
+            + usize::from(self.captured_stack)
+            + usize::from(self.top_frame_error_info)
+            + usize::from(self.provided_stacktrace)
+    }
+
+    fn role_at(self, ordinal: usize) -> Option<OwnedExceptionTermRole> {
+        if ordinal == 0 {
+            return Some(OwnedExceptionTermRole::Value);
+        }
+        let mut current = 1;
+        if self.top_frame_args {
+            if ordinal == current {
+                return Some(OwnedExceptionTermRole::TopFrameArgs);
+            }
+            current += 1;
+        }
+        if self.synthetic_top_frame {
+            if (current..current + 3).contains(&ordinal) {
+                return Some(match ordinal - current {
+                    0 => OwnedExceptionTermRole::SyntheticModule,
+                    1 => OwnedExceptionTermRole::SyntheticFunction,
+                    _ => OwnedExceptionTermRole::SyntheticArgsOrArity,
+                });
+            }
+            current += 3;
+        }
+        for (present, role) in [
+            (
+                self.prebuilt_top_frame,
+                OwnedExceptionTermRole::PrebuiltTopFrame,
+            ),
+            (self.captured_stack, OwnedExceptionTermRole::CapturedStack),
+            (
+                self.top_frame_error_info,
+                OwnedExceptionTermRole::TopFrameErrorInfo,
+            ),
+            (
+                self.provided_stacktrace,
+                OwnedExceptionTermRole::ProvidedStacktrace,
+            ),
+        ] {
+            if present {
+                if ordinal == current {
+                    return Some(role);
+                }
+                current += 1;
+            }
+        }
+        None
+    }
+}
+
+/// Why an owned exception did not match its term-role schema.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedExceptionConstructionRejection {
+    /// Number of values required by the schema.
+    pub expected: usize,
+    /// Number of values in the validated one-backing cohort.
+    pub observed: usize,
+}
+
+/// Typed role of one consumed owned-exception term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedExceptionTermRole {
+    /// Escaping exception reason.
+    Value,
+    /// Optional top-frame argument list.
+    TopFrameArgs,
+    /// Synthetic top-frame module.
+    SyntheticModule,
+    /// Synthetic top-frame function.
+    SyntheticFunction,
+    /// Synthetic top-frame arguments or arity.
+    SyntheticArgsOrArity,
+    /// Optional preassembled non-MFA top frame.
+    PrebuiltTopFrame,
+    /// Optional already materialized caught stack.
+    CapturedStack,
+    /// Optional EEP-54 error-info map.
+    TopFrameErrorInfo,
+    /// Optional caller-provided stacktrace.
+    ProvidedStacktrace,
+}
+
+/// Typed allocation-free role decoder for one complete exception cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct OwnedExceptionTermRoleIter {
+    layout: OwnedExceptionTermLayout,
+    ordinal: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for OwnedExceptionTermRoleIter {
+    type Item = OwnedExceptionTermRole;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let role = self.layout.role_at(self.ordinal)?;
+        self.ordinal += 1;
+        Some(role)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.layout.term_count().saturating_sub(self.ordinal);
+        (remaining, Some(remaining))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ExactSizeIterator for OwnedExceptionTermRoleIter {}
+
+/// Fixed resident storage for every possible exception term role.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub const RESIDENT_EXCEPTION_TERM_CAPACITY: usize = 8;
+
+/// Scalar metadata retained while the one-backing cohort installs.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentExceptionInstallMetadata {
+    class: Class,
+    flags: ExceptionFlags,
+    stack_trace: StackTrace,
+    omit_raise_site_frame: bool,
+    layout: OwnedExceptionTermLayout,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentExceptionInstallMetadata {
+    /// Prepare metadata for one freshly built generic exception reason.
+    ///
+    /// This is the destination-resident equivalent of [`Exception::error`],
+    /// [`Exception::exit`], and [`Exception::throw`]. It carries no reason
+    /// value: the exact process transaction supplies that sole live role.
+    #[must_use]
+    pub fn fresh_reason(class: Class) -> Self {
+        let flags = match class {
+            Class::Error => ExceptionFlags::generic_error(),
+            Class::Exit => ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE),
+            Class::Throw => ExceptionFlags::new()
+                .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_THROWN),
+        };
+        Self {
+            class,
+            flags,
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only exception layout cannot conflict"),
+        }
+    }
+
+    /// Prepare the fixed OTP `error:system_limit` metadata used when a
+    /// consumed native-resume transaction cannot publish its requested value.
+    ///
+    /// The scheduler must supply the exact destination-resolved
+    /// `system_limit` atom word as the sole live output. This constructor
+    /// carries no term, atom-table, heap, or publication authority.
+    #[must_use]
+    pub fn resume_system_limit() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::new()
+                .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG)
+                .with_reason_code(15),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only exception layout cannot conflict"),
+        }
+    }
+
+    /// Prepare one allocation-free emergency `error:nil` terminal.
+    ///
+    /// This is the final defined terminal when the destination atom table
+    /// cannot resolve `system_limit` after a native recipe has already been
+    /// consumed. Its sole value is the exact owner-minted nil word, so it
+    /// cannot allocate, fail atom admission, or retain a foreign owner.
+    #[must_use]
+    pub fn resume_emergency_nil() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::new()
+                .with_bits(ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only exception layout cannot conflict"),
+        }
+    }
+
+    /// Exact number of unpublished output slots required by this exception.
+    #[must_use]
+    pub fn term_count(&self) -> usize {
+        self.layout.term_count()
+    }
+
+    /// Decode the complete semantic role order without exposing value slots.
+    #[must_use]
+    pub fn roles(&self) -> OwnedExceptionTermRoleIter {
+        OwnedExceptionTermRoleIter {
+            layout: self.layout,
+            ordinal: 0,
+        }
+    }
+
+    /// Join the atomic install outputs to their opaque resident owner.
+    ///
+    /// `installed` is a fixed inline array. Only the schema prefix is live;
+    /// every remaining entry is an inert owner-minted placeholder supplied by
+    /// the exact scheduler transaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any inactive tail entry differs from the transaction's exact
+    /// owner-minted nil word.
+    #[must_use]
+    pub fn finish_installed(
+        self,
+        installed: [ExecutionWord; RESIDENT_EXCEPTION_TERM_CAPACITY],
+        owner_nil: ExecutionWord,
+    ) -> ResidentException {
+        self.finish_array(installed, owner_nil)
+    }
+
+    /// Join one exact owner-minted scalar value to a value-only exception.
+    ///
+    /// This is the infallible failure terminal used after a native resume
+    /// recipe is consumed but no requested destination value committed. It is
+    /// deliberately separate from [`Self::finish_installed`], whose sole
+    /// production caller follows a complete OwnedTerm cohort commit.
+    #[must_use]
+    pub fn finish_owner_minted_value(
+        self,
+        value: ExecutionWord,
+        owner_nil: ExecutionWord,
+    ) -> ResidentException {
+        assert_eq!(
+            self.layout.term_count(),
+            1,
+            "an owner-minted scalar terminal must have exactly one live role"
+        );
+        assert_eq!(
+            self.layout.role_at(0),
+            Some(OwnedExceptionTermRole::Value),
+            "an owner-minted scalar terminal may fill only the exception value"
+        );
+        let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+        installed[0] = value;
+        self.finish_array(installed, owner_nil)
+    }
+
+    fn finish_array(
+        self,
+        installed: [ExecutionWord; RESIDENT_EXCEPTION_TERM_CAPACITY],
+        owner_nil: ExecutionWord,
+    ) -> ResidentException {
+        assert!(
+            installed[self.layout.term_count()..]
+                .iter()
+                .all(|slot| *slot == owner_nil),
+            "resident exception inactive slots must remain owner-minted nil"
+        );
+        ResidentException {
+            class: self.class,
+            flags: self.flags,
+            stack_trace: self.stack_trace,
+            omit_raise_site_frame: self.omit_raise_site_frame,
+            layout: self.layout,
+            terms: installed,
+        }
+    }
+}
+
+/// Scalar metadata and typed terms prepared for one resident transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct OwnedExceptionResidentInstallParts {
+    class: Class,
+    flags: ExceptionFlags,
+    stack_trace: StackTrace,
+    omit_raise_site_frame: bool,
+    layout: OwnedExceptionTermLayout,
+    terms: OwnedTermCohort,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedExceptionResidentInstallParts {
+    /// Consume the complete resident installation state in one operation.
+    ///
+    /// Moving the intact one-backing cohort and scalar metadata together lets
+    /// the scheduler pass the cohort directly to the atomic ProcessHeap
+    /// coordinator. No caller can split compound exception fields across
+    /// independent heap-copy transactions.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentExceptionInstallMetadata, OwnedTermCohort) {
+        (
+            ResidentExceptionInstallMetadata {
+                class: self.class,
+                flags: self.flags,
+                stack_trace: self.stack_trace,
+                omit_raise_site_frame: self.omit_raise_site_frame,
+                layout: self.layout,
+            },
+            self.terms,
+        )
+    }
+}
+
+/// Opaque process-resident exception under the selected execution-word heap.
+///
+/// All term roles are owner-qualified execution words in one fixed inline
+/// array. The holder is move-only, exposes no word or slice, and lends mutable
+/// slots only to the guarded complete RootInventory visitor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentException {
+    class: Class,
+    flags: ExceptionFlags,
+    stack_trace: StackTrace,
+    omit_raise_site_frame: bool,
+    layout: OwnedExceptionTermLayout,
+    terms: [ExecutionWord; RESIDENT_EXCEPTION_TERM_CAPACITY],
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentException {
+    /// Exception class scalar used by catch and uncaught-terminal policy.
+    #[must_use]
+    pub fn class(&self) -> Class {
+        self.class
+    }
+
+    /// Packed exception flags used by catch and uncaught-terminal policy.
+    #[must_use]
+    pub fn flags(&self) -> ExceptionFlags {
+        self.flags
+    }
+
+    /// Whether catch frames must be bypassed.
+    #[must_use]
+    pub fn is_panic(&self) -> bool {
+        self.flags.is_panic()
+    }
+
+    /// Exact number of resident term roots represented by the schema.
+    #[must_use]
+    pub fn term_root_count(&self) -> usize {
+        self.layout.term_count()
+    }
+
+    /// Lend every live role to the sole complete RootInventory consumer.
+    pub fn visit_term_roots_mut<'roots>(
+        &'roots mut self,
+        mut visit: impl FnMut(OwnedExceptionTermRole, &'roots mut ExecutionWord),
+    ) {
+        let count = self.layout.term_count();
+        for (ordinal, slot) in self.terms[..count].iter_mut().enumerate() {
+            let role = self
+                .layout
+                .role_at(ordinal)
+                .expect("a resident exception schema names every live slot");
+            visit(role, slot);
+        }
+    }
+
+    /// Borrow the scalar stack metadata without exposing resident value slots.
+    #[must_use]
+    pub fn stack_trace(&self) -> &StackTrace {
+        &self.stack_trace
+    }
+
+    /// Whether the live raise-site frame is omitted while materializing trace.
+    #[must_use]
+    pub fn omit_raise_site_frame(&self) -> bool {
+        self.omit_raise_site_frame
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentException {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentException")
+            .field("class", &self.class)
+            .field("flags", &self.flags)
+            .field("stack_trace", &self.stack_trace)
+            .field("omit_raise_site_frame", &self.omit_raise_site_frame)
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Process-independent exception retained by suspended or detached work.
+///
+/// Every BEAM field resides in one term-level validated cohort. Compound
+/// fields therefore retain at most one immutable Fragment backing and preserve
+/// aliases through the scheduler's eventual one-shot resident transaction.
+/// Scalar exception metadata remains ordinary typed data.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct OwnedException {
+    class: Class,
+    flags: ExceptionFlags,
+    stack_trace: StackTrace,
+    omit_raise_site_frame: bool,
+    layout: OwnedExceptionTermLayout,
+    terms: OwnedTermCohort,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl OwnedException {
+    /// Join scalar metadata to one validated atomic term cohort.
+    pub fn from_term_cohort(
+        class: Class,
+        flags: ExceptionFlags,
+        stack_trace: StackTrace,
+        omit_raise_site_frame: bool,
+        layout: OwnedExceptionTermLayout,
+        terms: OwnedTermCohort,
+    ) -> Result<Self, OwnedExceptionConstructionRejection> {
+        let expected = layout.term_count();
+        let observed = terms.len();
+        if expected != observed {
+            return Err(OwnedExceptionConstructionRejection { expected, observed });
+        }
+        Ok(Self {
+            class,
+            flags,
+            stack_trace,
+            omit_raise_site_frame,
+            layout,
+            terms,
+        })
+    }
+
+    /// Number of required and present owned term roles.
+    #[must_use]
+    pub fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// Consume the exception into scalar metadata and its atomic term cohort.
+    #[must_use]
+    pub fn into_resident_install_parts(self) -> OwnedExceptionResidentInstallParts {
+        OwnedExceptionResidentInstallParts {
+            class: self.class,
+            flags: self.flags,
+            stack_trace: self.stack_trace,
+            omit_raise_site_frame: self.omit_raise_site_frame,
+            layout: self.layout,
+            terms: self.terms,
+        }
+    }
 }
 
 /// An exception detached from process-local term storage for ownership transfer.
@@ -1228,7 +1749,142 @@ impl Exception {
 mod tests {
     use dreamvm_term::ReprView;
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_term::{OwnedTerm, OwnedTermCohort};
+
     use super::*;
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn owned_exception_uses_owned_terms_for_every_escaping_value() {
+        fn assert_send<T: Send>() {}
+        assert_send::<OwnedException>();
+
+        let value = OwnedTerm::portable_small(17).unwrap();
+        assert_eq!(
+            OwnedExceptionTermLayout::new(true, true, true, true, true, true),
+            Err(OwnedExceptionTermLayoutRejection::ConflictingTopFrame)
+        );
+        let terms = OwnedTermCohort::new((0..8).map(|_| value.clone()).collect()).unwrap();
+        let layout = OwnedExceptionTermLayout::new(true, true, false, true, true, true).unwrap();
+        let exception = OwnedException::from_term_cohort(
+            Class::Error,
+            ExceptionFlags::new(),
+            StackTrace::empty(),
+            false,
+            layout,
+            terms,
+        )
+        .unwrap();
+        assert_eq!(exception.term_count(), 8);
+        let parts = exception.into_resident_install_parts();
+        let (metadata, terms) = parts.into_parts();
+        assert_eq!(metadata.term_count(), 8);
+        assert_eq!(terms.len(), 8);
+        let roles = metadata.roles().collect::<Vec<_>>();
+        assert_eq!(
+            roles,
+            vec![
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::TopFrameArgs,
+                OwnedExceptionTermRole::SyntheticModule,
+                OwnedExceptionTermRole::SyntheticFunction,
+                OwnedExceptionTermRole::SyntheticArgsOrArity,
+                OwnedExceptionTermRole::CapturedStack,
+                OwnedExceptionTermRole::TopFrameErrorInfo,
+                OwnedExceptionTermRole::ProvidedStacktrace,
+            ]
+        );
+        drop(terms);
+
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let mut resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags(), ExceptionFlags::new());
+        assert_eq!(resident.stack_trace(), &StackTrace::empty());
+        assert!(!resident.omit_raise_site_frame());
+        let mut visited = Vec::new();
+        resident.visit_term_roots_mut(|role, _slot| visited.push(role));
+        assert_eq!(visited, roles);
+
+        let one_value = OwnedTerm::portable_small(23).unwrap();
+        let one_layout =
+            OwnedExceptionTermLayout::new(false, false, false, false, false, false).unwrap();
+        let one = OwnedException::from_term_cohort(
+            Class::Throw,
+            ExceptionFlags::new(),
+            StackTrace::empty(),
+            false,
+            one_layout,
+            OwnedTermCohort::new(vec![one_value.clone()]).unwrap(),
+        )
+        .unwrap();
+        let (one_metadata, one_terms) = one.into_resident_install_parts().into_parts();
+        drop(one_terms);
+        let mut one_installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+        one_installed[0] = dreamvm_term::execution_word_proof().small(23).unwrap();
+        let one_resident = one_metadata.finish_installed(one_installed, nil);
+        assert_eq!(one_resident.term_root_count(), 1);
+
+        let invalid = OwnedException::from_term_cohort(
+            Class::Throw,
+            ExceptionFlags::new(),
+            StackTrace::empty(),
+            false,
+            one_layout,
+            OwnedTermCohort::new(vec![one_value]).unwrap(),
+        )
+        .unwrap();
+        let (invalid_metadata, invalid_terms) = invalid.into_resident_install_parts().into_parts();
+        drop(invalid_terms);
+        let mut invalid_installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+        invalid_installed[0] = dreamvm_term::execution_word_proof().small(23).unwrap();
+        invalid_installed[1] = dreamvm_term::execution_word_proof().small(99).unwrap();
+        assert!(
+            std::panic::catch_unwind(move || {
+                let _ = invalid_metadata.finish_installed(invalid_installed, nil);
+            })
+            .is_err(),
+            "inactive resident exception slots must remain owner nil"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn native_resume_failure_metadata_has_one_infallible_resident_value() {
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let system_limit = dreamvm_term::execution_word_proof().atom(17).unwrap();
+        let resident = ResidentExceptionInstallMetadata::resume_system_limit()
+            .finish_owner_minted_value(system_limit, nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 15);
+        assert_eq!(resident.term_root_count(), 1);
+
+        let emergency = ResidentExceptionInstallMetadata::resume_emergency_nil()
+            .finish_owner_minted_value(nil, nil);
+        assert_eq!(emergency.class(), Class::Error);
+        assert_eq!(emergency.flags().reason_code_index(), 0);
+        assert_eq!(emergency.term_root_count(), 1);
+
+        for (class, expected_bits) in [
+            (
+                Class::Error,
+                ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_LOG,
+            ),
+            (Class::Exit, ExceptionFlags::FLAG_SAVETRACE),
+            (
+                Class::Throw,
+                ExceptionFlags::FLAG_SAVETRACE | ExceptionFlags::FLAG_THROWN,
+            ),
+        ] {
+            let resident = ResidentExceptionInstallMetadata::fresh_reason(class)
+                .finish_owner_minted_value(nil, nil);
+            assert_eq!(resident.class(), class);
+            assert_eq!(resident.flags().bits(), expected_bits);
+            assert_eq!(resident.stack_trace(), &StackTrace::empty());
+            assert_eq!(resident.term_root_count(), 1);
+        }
+    }
 
     /// `badmap` produces OTP's `error:{badmap, Val}` with reason code index 18.
     #[test]

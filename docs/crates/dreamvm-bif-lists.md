@@ -9,9 +9,10 @@ addition to the ordinary Erlang code in `lists.beam`. It owns pure list BIFs,
 the higher-order operations that enter native continuation machinery, and the
 dispatch tables the interpreter consumes.
 
-The crate is sans-I/O. It transforms `Term` values and describes resumable
-callback work; it does not own a scheduler, Tokio runtime, loader, or code
-server.
+The crate is sans-I/O. Legacy entry shims transform `Term` values. Under the
+selected term migration, bounded CPU continuations retain opaque resident root
+IDs and use destination-scoped semantic and build operations. The crate does
+not own a scheduler, process heap, Tokio runtime, loader, or code server.
 
 ## Responsibilities
 
@@ -104,6 +105,37 @@ integration seams rather than an application SDK.
 `dreamvm-interp` depends on this crate and performs the scheduler-side
 continuation dispatch. This crate must not depend back on the interpreter.
 
+### Selected yielding boundary
+
+The selected `member`, key-search, reverse, sequence, suffix, and subtraction
+paths return `NativeOutcome::Yielding(YieldingBifStart)`. Each start value owns
+only scalar or host state and a `YieldingBifSeed`. The seed declares the exact
+argument or nil roots it needs, then binds the interpreter-minted
+`YieldingRootId` values. It never receives a raw execution word, heap owner, or
+root slice.
+
+The interpreter owns the process-resident generational slab behind those IDs.
+Only occupied slab slots enter `RootInventory`; a yielded continuation retains
+its IDs while the interpreter retains the words. Completion, exception, or
+abandonment releases the corresponding slab roots. The continuation itself
+therefore has no `Term` root visitor or mutable execution-word census under the
+selected feature. The legacy configuration keeps its existing `Term` fields
+and visitor until the atomic term cutover removes that configuration.
+
+One bounded slice receives a `YieldingResumeContext`. Its purpose-bound
+operations project and advance list cells, inspect tuple arity, retain tuple
+elements, compare roots with exact or numeric-equivalent equality, hash roots,
+retain or release temporary roots, return an existing root, or raise `badarg`.
+The context never reveals the resident word behind an ID.
+
+Construction uses `YieldingResumeContext::replace_root` or `return_term`.
+Those methods build one `PreparedTermBuildPlan` with the exact local-root
+cohort, then ask the interpreter-owned destination to install it atomically
+under the complete process root inventory. Cons cells, result tuples, atoms,
+and canonical bignums are therefore created only by the destination
+`TermBuilder`. A build or install rejection publishes neither a replacement
+root nor a final BIF result.
+
 ## Verification
 
 The verification layers answer different questions:
@@ -140,13 +172,17 @@ The verification layers answer different questions:
   stdlib loop calls per activation, including the two-, one-, and zero-element
   terminal clauses; real bytecode covers resumption and exact result edges.
 - `dreamvm-bif-lists/tests/suffix_continuation.rs` pins the 64,000-cell
-  activation boundary, retained roots, value result, and late improper-list
-  error; real bytecode covers sibling progress, tail return, and catch
-  re-entry.
+  activation boundary, legacy retained-root shape, value result, and late
+  improper-list error; real bytecode covers sibling progress, tail return, and
+  catch re-entry.
 - `dreamvm-bif-lists/tests/subtract_continuation.rs` pins OTP's 128,000-element
-  length-stage boundary and checks every retained term is exposed as a root;
-  the real-bytecode suite covers multi-stage fairness, tail return, and a late
-  improper-RHS `badarg`.
+  length-stage boundary and checks every legacy retained term is exposed as a
+  root; the real-bytecode suite covers multi-stage fairness, tail return, and a
+  late improper-RHS `badarg`.
+- `dreamvm-bif-lists/tests/yielding_resident_source_guard.rs` pins the selected
+  boundary: continuations retain only `YieldingRootId` roles and call the
+  named `YieldingResumeContext` operations. The interpreter owns ID minting,
+  slab access, and root enumeration.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are executed by the test-harness replay
   because adding the interpreter as this crate's dev dependency would create a
@@ -160,22 +196,24 @@ to OTP-visible behavior also need the relevant full-VM differential.
 Linear operations charge work in proportion to the list spine they inspect;
 sorting operations use the sort cost contract. Higher-order functions retain
 explicit progress across callback continuations rather than completing a large
-input in one scheduler turn. `member/2` likewise retains its element and
-unvisited tail in the process-owned CPU continuation, scanning at most 64,000
-cells per turn under OTP's 16-cells-per-reduction rule. An individual exact
-term comparison remains indivisible, as it is inside OTP's bounded loop.
+input in one scheduler turn. Under the selected migration, every retained
+value described below is an opaque `YieldingRootId`; the interpreter slab owns
+the resident execution word and reports it to the root inventory. `member/2`
+retains its element and unvisited tail, scanning at most 64,000 cells per turn
+under OTP's 16-cells-per-reduction rule. An individual exact term comparison
+remains indivisible, as it is inside OTP's bounded loop.
 `keyfind/3`, `keysearch/3`, and `keymember/3` retain their key and unvisited
 tail and examine at most 40,000 list cells per activation, matching their
 shared OTP `10 * CONTEXT_REDS` loop. Completed partial slices keep OTP's
 fixed-cost behavior; exhausting a slice charges the full 4,000 reductions. One
 structural key comparison remains indivisible.
-`reverse/1,2` retain the remaining input and accumulated output as their two
-GC roots and build at most 160,000 result cells per activation, following OTP's
+`reverse/1,2` retain the remaining input and accumulated output as two resident
+root IDs and build at most 160,000 result cells per activation, following OTP's
 40-cells-per-reduction allocation path. `reverse/1` preserves the stdlib's
 empty, singleton, and two-cell clause semantics before entering that state.
 `seq/2,3` compute and validate their bounds before allocation, then build from
-the final value toward the first while retaining only the partial list as a GC
-root. Each activation builds at most 16,000 cells, matching the pinned stdlib
+the final value toward the first while retaining only the partial-list root
+ID. Each activation builds at most 16,000 cells, matching the pinned stdlib
 loop's four list elements per recursive call. Two-, one-, and zero-element
 terminal clauses retain their separate reduction calls. Bounds are computed in
 arbitrary precision; a sequence whose walk stays inside `i64` uses the scalar
@@ -185,14 +223,15 @@ bignum-valued state.
 then compares the reversed suffix as a prefix. This replaces both host vectors
 and their cloned element graphs with moved terms and bounded cons allocation.
 The original list is validated before the suffix, matching stdlib evaluation
-order. All four cursor and accumulator terms remain explicit GC roots, and one
-activation handles at most 64,000 cells under the length walk's
+order. All four cursor and accumulator values remain explicit resident root
+IDs, and one activation handles at most 64,000 cells under the length walk's
 16-cells-per-reduction budget.
 `subtract/2` validates both spines and retains its RHS values, kept LHS prefix,
-and stage cursors as explicit GC roots. Its length, removal-set, and result
-sweep stages use OTP's 32-elements, 16-insertions, and 8-checks-per-reduction
-bounds; final cons construction is separately bounded at 40 cells per
-reduction. Structural term hashing and collision-bucket exact comparisons
+and stage cursors as opaque resident root IDs. Its length, removal-set, and
+result sweep stages use OTP's 32-elements, 16-insertions, and
+8-checks-per-reduction bounds; final cons construction is separately bounded
+at 40 cells per reduction. Structural term hashing and collision-bucket exact
+comparisons
 remain indivisible.
 
 `benches/lists_search.rs` measures search, delete, subtraction, and key
@@ -213,8 +252,10 @@ not a failure a BEAM program can catch.
 
 ## Dependencies
 
-- `dreamvm-term` supplies `Term` and ordering/equality operations.
-- `dreamvm-error` supplies BIF outcomes, continuations, and exceptions.
+- `dreamvm-term` supplies legacy `Term` operations and the selected prepared
+  destination-build vocabulary.
+- `dreamvm-error` supplies BIF outcomes, opaque yielding roots,
+  `YieldingResumeContext`, continuations, and exceptions.
 - `dreamvm-bif-traits` supplies `BifProcess`; it is also referenced by code
   generated from `#[bif]`.
 - `dreamvm-bif-macro` generates BIF shims and metadata.

@@ -21,37 +21,26 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Load both fixtures, run `tpl_xmod_driver:<entry>/0`, return the collected
 /// trace-message list.
 fn run_entry(entry_name: &str) -> Vec<Term> {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let lowerer = TableLowerer(&atom_table);
 
     let driver: DreamModule = lower(
         &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("tpl_xmod_driver"))
             .expect("parse driver"),
-        &lowerer,
         &bif_table,
     )
     .expect("lower driver");
     let callee: DreamModule = lower(
         &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("tpl_xmod_callee"))
             .expect("parse callee"),
-        &lowerer,
         &bif_table,
     )
     .expect("lower callee");

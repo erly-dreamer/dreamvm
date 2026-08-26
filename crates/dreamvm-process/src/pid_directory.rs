@@ -100,6 +100,16 @@ impl PidDirectory {
         let _ = PreparedPidMigrationRestoration::publish;
     }
 
+    /// Observe the VM-wide process-seat release epoch.
+    ///
+    /// A caller snapshots this before a failed `+P` admission and retries only
+    /// after the value changes. The value names no reservation or resident.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn process_capacity_epoch(&self) -> u64 {
+        self.admission.capacity_epoch()
+    }
+
     /// Reserve one private process identity and one VM process slot.
     ///
     /// The returned token is not discoverable through liveness or routing.
@@ -338,8 +348,8 @@ impl PidDirectory {
         self.identity_domain.same_vm(domain)
     }
 
-    pub(crate) fn set_limit(&self, limit: u32) {
-        self.admission.set_limit(limit);
+    pub(crate) fn set_limit(&self, limit: u32) -> bool {
+        self.admission.set_limit(limit)
     }
 
     pub(crate) fn limit(&self) -> u32 {
@@ -1544,6 +1554,7 @@ impl std::fmt::Debug for FreshPidReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_term::Term;
     use proptest::prelude::*;
 
@@ -1988,6 +1999,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn pending_spawn_route_exhaustion_closes_with_honest_source_phase() {
         let directory = directory(1);
         let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::PendingSpawn);

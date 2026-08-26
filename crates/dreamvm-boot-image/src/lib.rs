@@ -57,10 +57,10 @@
 //! path and lowers each module to its own representation before execution
 //! begins. A boot image captures that lowered output once at build time
 //! alongside the exact compressed runtime archive it was produced from. The
-//! envelope records per-module raw BEAM identity, loader metadata, an atom
-//! admission plan, and the opaque relocatable payload, all checksum-covered, so
-//! a consumer can prove the pre-lowered bytes match a specific source before
-//! trusting them.
+//! envelope records per-module raw BEAM identity, loader metadata, the
+//! identity-free projection of the complete portable atom image, and the
+//! opaque relocatable payload. All are checksum-covered, so a consumer can
+//! prove the pre-lowered bytes match a specific source before trusting them.
 //!
 //! The artifact is optional, and in the current production default its
 //! activation path is dormant. Production runtime bundles do not exercise boot
@@ -85,7 +85,7 @@
 //!
 //! - `dreamvm-loader` owns BEAM parsing, the raw BEAM digest, and
 //!   `LoadedModuleInfo`.
-//! - `dreamvm-ir` owns the relocatable IR codec and the atom admission plan.
+//! - `dreamvm-ir` owns the relocatable IR codec and portable atom image.
 //! - `dreamvm-code-server` is the runtime admission consumer of these
 //!   envelopes.
 //! - `dreamvm-cli` is the deterministic producer.

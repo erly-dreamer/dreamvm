@@ -14,19 +14,11 @@ mod enabled {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+    use dreamvm_ir::{DreamModule, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, Term};
 
     const WARMUP_CALLS: usize = 16;
-
-    struct TableLowerer<'a>(&'a AtomTable);
-
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-            self.0.intern(atom.as_str()).expect("intern must succeed")
-        }
-    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Mode {
@@ -99,7 +91,7 @@ mod enabled {
     fn load(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch"))
             .expect("parse jit_bitmatch.beam");
-        lower(&repr, &TableLowerer(atoms), bifs).expect("lower jit_bitmatch.beam")
+        lower(&repr, bifs).expect("lower jit_bitmatch.beam")
     }
 
     fn seed_bytes(len: usize) -> Vec<u8> {

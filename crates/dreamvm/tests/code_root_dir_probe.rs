@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
@@ -27,14 +27,6 @@ use dreamvm_test_toolchain::OtpInstallation;
 // ---------------------------------------------------------------------------
 // Helpers shared with other probe tests in this suite
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -167,12 +159,7 @@ fn code_root_dir_returns_non_empty_charlist() {
     let bytes = std::fs::read(dir.join("code_root_dir_caller.beam"))
         .expect("read code_root_dir_caller.beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

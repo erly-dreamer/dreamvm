@@ -4687,16 +4687,9 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
 #[cfg(feature = "unsafe-jit")]
 #[test]
 fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
-    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_ir::lower;
     use dreamvm_jit_cranelift::execute_jit;
     use dreamvm_loader::parse_beam;
-
-    struct TableLowerer<'a>(&'a AtomTable);
-    impl AtomLowerer for TableLowerer<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(atom.as_str()).expect("intern must succeed")
-        }
-    }
 
     /// `execute_jit` requires the full 1024-slot X bank (fixed codegen offsets).
     const X_REG_SLAB: usize = 1024;
@@ -4814,7 +4807,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
     let bif = BifTable::new();
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("gc_stress")).expect("parse gc_stress");
-    let module = lower(&repr, &TableLowerer(&atoms), &bif).expect("lower gc_stress");
+    let module = lower(&repr, &bif).expect("lower gc_stress");
     let run = atoms.intern("run").expect("intern run");
 
     // A many-thousand-iteration loop with a small per-slot budget: the loop cost

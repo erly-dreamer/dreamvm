@@ -1,0 +1,666 @@
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_ir::DreamModule;
+use dreamvm_loader::LoadedModuleInfo;
+use dreamvm_term::{SchedulerTermLease, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner};
+use erly_symbols::{Atom, Mfa};
+
+use super::*;
+
+struct ActivationHarness {
+    server: CodeServer,
+    atoms: Arc<AtomTable>,
+    lease: SchedulerTermLease,
+    _term_owner: TermDomainOwner,
+    _runtime_owner: VmIdentityRuntimeOwner,
+}
+
+impl ActivationHarness {
+    fn new() -> Self {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let (term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("one test VM claims one term domain");
+        let atoms = Arc::new(AtomTable::default());
+        let server = CodeServer::new(vm, Arc::clone(&atoms));
+        Self {
+            server,
+            atoms,
+            lease,
+            _term_owner: term_owner,
+            _runtime_owner: runtime_owner,
+        }
+    }
+}
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("test atom is valid")
+}
+
+fn portable_module(module: &str, function: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
+    let module = atom(module);
+    let function = atom(function);
+    let module = Arc::new(
+        DreamModule::native_entry_module(&module, vec![Mfa::new(module.clone(), function, 0)])
+            .expect("test native-entry module is valid portable IR"),
+    );
+    let info = module.loaded_info();
+    (module, info)
+}
+
+fn activate_and_commit(
+    harness: &mut ActivationHarness,
+    module: &str,
+    function: &str,
+) -> LoadResult {
+    let (module, info) = portable_module(module, function);
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("module activation reserves");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("module activates in its destination VM");
+    let prepared = claim
+        .into_prepared()
+        .expect("activated claim becomes allocation-complete");
+    let token = harness
+        .server
+        .stage_activated(prepared)
+        .expect("exact prepared candidate stages");
+    harness
+        .server
+        .commit_staged_module(token)
+        .expect("staged candidate commits")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn single_claim_is_invisible_exclusive_burned_and_terminally_wakeable() {
+    let mut harness = ActivationHarness::new();
+    let module_name = atom("activation_claim_lifecycle");
+
+    let (dropped_module, dropped_info) =
+        portable_module(module_name.as_str(), "dropped_generation");
+    let dropped = harness
+        .server
+        .reserve_module_activation(dropped_module, dropped_info, None)
+        .expect("first-load reservation succeeds");
+    assert_eq!(dropped.generation, NonZeroU64::MIN);
+    assert!(!harness.server.is_registered(&module_name));
+    assert!(harness.server.current_module(&module_name).is_none());
+    assert!(harness.server.pending_module(&module_name).is_none());
+    assert_eq!(
+        harness.server.delete_current(&module_name),
+        DeleteResult::ActivationReserved,
+    );
+    let dropped_retry = harness
+        .server
+        .module_activation_retry(&module_name)
+        .expect("the rejected mutator can wait on the exact reservation");
+    drop(dropped);
+    assert_eq!(
+        dropped_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+        "waiting after Drop observes the already-published terminal",
+    );
+    assert_eq!(
+        harness.server.candidate_generation,
+        CandidateGenerationCursor::Next(NonZeroU64::new(2).unwrap()),
+        "abandonment burns the reserved generation",
+    );
+
+    let (aborted_module, aborted_info) =
+        portable_module(module_name.as_str(), "explicitly_aborted_generation");
+    let mut aborted = harness
+        .server
+        .reserve_module_activation(aborted_module, aborted_info, None)
+        .expect("the aborted name can retry");
+    assert_eq!(aborted.generation, NonZeroU64::new(2).unwrap());
+    let aborted_retry = harness
+        .server
+        .module_activation_retry(&module_name)
+        .expect("explicit abort has an exact waiter");
+    harness
+        .server
+        .abort_module_activation(&mut aborted)
+        .expect("the exact claim aborts");
+    assert_eq!(
+        aborted_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    drop(aborted);
+
+    let (current_module, current_info) = portable_module(module_name.as_str(), "current");
+    let admitted_atoms = current_module.atom_image.len() as u32;
+    let admitted_names: Vec<_> = current_module.atom_image.iter().cloned().collect();
+    let mut current_claim = harness
+        .server
+        .reserve_module_activation(current_module, current_info, None)
+        .expect("retry reserves the next burned generation");
+    assert_eq!(current_claim.generation, NonZeroU64::new(3).unwrap());
+    let before_admission = harness.atoms.len();
+    current_claim
+        .prepare_activation(&harness.lease)
+        .expect("the portable image activates once");
+    assert_eq!(
+        harness.atoms.len(),
+        before_admission + admitted_atoms,
+        "one activation admits exactly the complete unique atom image",
+    );
+    assert!(
+        admitted_names
+            .iter()
+            .all(|name| harness.atoms.by_name(name.as_str()).is_some()),
+    );
+    let current_retry = harness
+        .server
+        .module_activation_retry(&module_name)
+        .expect("the live activation has one completion waiter");
+    let current_token = harness
+        .server
+        .stage_activated(
+            current_claim
+                .into_prepared()
+                .expect("the activated claim is allocation-complete"),
+        )
+        .expect("the exact activated candidate stages");
+    assert_eq!(
+        current_retry.wait().await,
+        ModuleActivationResolution::Completed,
+    );
+    assert_eq!(
+        harness
+            .server
+            .commit_staged_module(current_token)
+            .expect("the current candidate commits"),
+        LoadResult::Loaded,
+    );
+    let prior_current = harness
+        .server
+        .acquire_current_for_dispatch(&module_name)
+        .expect("first generation is current");
+
+    let (upgrade_module, upgrade_info) = portable_module(module_name.as_str(), "upgrade");
+    let mut upgrade = harness
+        .server
+        .reserve_module_activation(upgrade_module, upgrade_info, None)
+        .expect("upgrade reserves while one current generation exists");
+    assert!(Arc::ptr_eq(
+        &prior_current,
+        &harness
+            .server
+            .acquire_current_for_dispatch(&module_name)
+            .expect("reservation leaves the prior current readable"),
+    ));
+    assert_eq!(
+        harness.server.delete_current(&module_name),
+        DeleteResult::ActivationReserved,
+    );
+    upgrade
+        .prepare_activation(&harness.lease)
+        .expect("upgrade prepares before shutdown");
+    let upgrade_retry = harness
+        .server
+        .module_activation_retry(&module_name)
+        .expect("prepared upgrade retains its reservation waiter");
+    let prepared_upgrade = upgrade
+        .into_prepared()
+        .expect("prepared upgrade owns all stage storage");
+
+    let close_name = atom("activation_claim_close_prepare");
+    let (close_module, close_info) = portable_module(close_name.as_str(), "unprepared");
+    let mut close_claim = harness
+        .server
+        .reserve_module_activation(close_module, close_info, None)
+        .expect("second name reserves before close");
+    let close_retry = harness
+        .server
+        .module_activation_retry(&close_name)
+        .expect("shutdown claim retains its waiter");
+    harness.server.close();
+    assert_eq!(
+        upgrade_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    assert_eq!(
+        close_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    assert!(matches!(
+        close_claim.prepare_activation(&harness.lease),
+        Err(ModuleActivationFailure::TerminalReservation {
+            resolution: ModuleActivationResolution::Aborted,
+        }),
+    ));
+    let stage_rejection = match harness.server.stage_activated(prepared_upgrade) {
+        Ok(_) => panic!("shutdown must reject a prepared stage"),
+        Err(rejection) => rejection,
+    };
+    assert_eq!(
+        stage_rejection.error(),
+        &StageModuleInvariantError::TerminalReservation,
+    );
+    drop(stage_rejection);
+    let (post_close_module, post_close_info) = portable_module("post_close", "rejected");
+    assert_eq!(
+        harness
+            .server
+            .reserve_module_activation(post_close_module, post_close_info, None)
+            .err(),
+        Some(StageModuleError::CodeServerClosed),
+    );
+    assert!(Arc::ptr_eq(
+        &prior_current,
+        &harness
+            .server
+            .acquire_current_for_dispatch(&module_name)
+            .expect("shutdown does not replace the prior committed current"),
+    ));
+}
+
+#[test]
+fn batch_abort_and_stage_failure_are_all_or_none_and_retryable() {
+    let mut owner = ActivationHarness::new();
+    let mut foreign = ActivationHarness::new();
+    let names = [
+        atom("activation_batch_first"),
+        atom("activation_batch_second"),
+    ];
+
+    let mut batch = owner
+        .server
+        .reserve_module_activation_batch(
+            names
+                .iter()
+                .map(|name| portable_module(name.as_str(), "first"))
+                .map(|(module, info)| (module, info, None))
+                .collect(),
+        )
+        .expect("owner reserves the complete batch");
+    let retries: Vec<_> = names
+        .iter()
+        .map(|name| owner.server.module_activation_retry(name).unwrap())
+        .collect();
+    assert_eq!(
+        foreign.server.abort_module_activation_batch(&mut batch),
+        Err(StageModuleInvariantError::ForeignCodeServer),
+    );
+    assert!(
+        retries
+            .iter()
+            .all(|retry| retry.current_resolution().is_none()),
+        "foreign prevalidation resolves no member",
+    );
+    owner
+        .server
+        .abort_module_activation_batch(&mut batch)
+        .expect("the exact owner aborts the whole batch");
+    assert!(
+        retries.iter().all(|retry| {
+            retry.current_resolution() == Some(ModuleActivationResolution::Aborted)
+        })
+    );
+    drop(batch);
+
+    let modules: Vec<_> = names
+        .iter()
+        .map(|name| portable_module(name.as_str(), "prepared"))
+        .collect();
+    let weak_modules: Vec<_> = modules
+        .iter()
+        .map(|(module, _)| Arc::downgrade(module))
+        .collect();
+    let mut prepared_batch = owner
+        .server
+        .reserve_module_activation_batch(
+            modules
+                .into_iter()
+                .map(|(module, info)| (module, info, None))
+                .collect(),
+        )
+        .expect("every explicitly aborted name retries");
+    let stage_retries: Vec<_> = names
+        .iter()
+        .map(|name| owner.server.module_activation_retry(name).unwrap())
+        .collect();
+    prepared_batch
+        .prepare_all(&owner.lease)
+        .expect("the complete batch activates");
+    let prepared_batch = prepared_batch
+        .into_prepared()
+        .expect("the complete batch is allocation-ready");
+
+    let target = Mutex::new(foreign.server);
+    let rejection = {
+        let mut guard = target.lock().unwrap();
+        match guard.stage_activated_batch(prepared_batch) {
+            Ok(_) => panic!("a foreign CodeServer must reject the complete batch"),
+            Err(rejection) => rejection,
+        }
+    };
+    assert_eq!(
+        rejection.error(),
+        &StageModuleInvariantError::ForeignCodeServer,
+    );
+    assert!(
+        stage_retries
+            .iter()
+            .all(|retry| retry.current_resolution().is_none()),
+        "the returned rejection retains every still-live owner",
+    );
+    assert!(weak_modules.iter().all(|module| module.upgrade().is_some()));
+    assert!(
+        names
+            .iter()
+            .all(|name| target.lock().unwrap().pending_module(name).is_none()),
+        "batch validation publishes no partial target state",
+    );
+    drop(rejection);
+    assert!(weak_modules.iter().all(|module| module.upgrade().is_none()));
+    assert!(
+        stage_retries.iter().all(|retry| {
+            retry.current_resolution() == Some(ModuleActivationResolution::Aborted)
+        })
+    );
+
+    let mut retry = owner
+        .server
+        .reserve_module_activation_batch(
+            names
+                .iter()
+                .map(|name| portable_module(name.as_str(), "retry"))
+                .map(|(module, info)| (module, info, None))
+                .collect(),
+        )
+        .expect("dropping the returned owners makes the whole batch retryable");
+    owner
+        .server
+        .abort_module_activation_batch(&mut retry)
+        .expect("retry batch remains explicitly abortable");
+}
+
+#[test]
+fn hidden_direct_completion_is_invisible_and_preserves_prior_current() {
+    let mut harness = ActivationHarness::new();
+    let hidden_name = atom("activation_hidden_direct");
+    let (hidden_module, hidden_info) = portable_module(hidden_name.as_str(), "boot");
+    let mut hidden_claim = harness
+        .server
+        .reserve_module_activation(hidden_module, hidden_info, None)
+        .expect("a fresh hidden record reserves");
+    let hidden_retry = harness
+        .server
+        .module_activation_retry(&hidden_name)
+        .expect("the hidden reservation has one terminal observer");
+    hidden_claim
+        .prepare_activation(&harness.lease)
+        .expect("the hidden record activates in its VM");
+    let hidden = harness
+        .server
+        .complete_activated_direct(
+            hidden_claim
+                .into_prepared()
+                .expect("the hidden activation is allocation-complete"),
+        )
+        .expect("the exact hidden candidate completes");
+    assert_eq!(
+        hidden_retry.current_resolution(),
+        Some(ModuleActivationResolution::Completed),
+    );
+    assert_eq!(hidden.module().module_name(), &hidden_name);
+    assert!(harness.server.entry(&hidden_name).is_none());
+    assert!(!harness.server.is_loaded(&hidden_name));
+    assert!(harness.server.current_module(&hidden_name).is_none());
+    assert!(harness.server.pending_module(&hidden_name).is_none());
+
+    let loaded_name = atom("activation_hidden_over_current");
+    assert_eq!(
+        activate_and_commit(&mut harness, loaded_name.as_str(), "current"),
+        LoadResult::Loaded,
+    );
+    let prior = harness
+        .server
+        .acquire_current_for_dispatch(&loaded_name)
+        .expect("the ordinary generation is current");
+    let (direct_module, direct_info) = portable_module(loaded_name.as_str(), "hidden");
+    let mut direct_claim = harness
+        .server
+        .reserve_module_activation(direct_module, direct_info, None)
+        .expect("one current generation leaves room for a hidden reservation");
+    direct_claim
+        .prepare_activation(&harness.lease)
+        .expect("the second hidden record activates");
+    let direct = harness
+        .server
+        .complete_activated_direct(
+            direct_claim
+                .into_prepared()
+                .expect("the second hidden activation is allocation-complete"),
+        )
+        .expect("the exact second hidden candidate completes");
+    assert!(!Arc::ptr_eq(&prior, &direct));
+    assert!(Arc::ptr_eq(
+        &prior,
+        &harness
+            .server
+            .acquire_current_for_dispatch(&loaded_name)
+            .expect("hidden completion preserves the prior current"),
+    ));
+    assert!(harness.server.pending_module(&loaded_name).is_none());
+    assert!(
+        harness
+            .server
+            .entry(&loaded_name)
+            .unwrap()
+            .old_module()
+            .is_none()
+    );
+}
+
+#[test]
+fn abandoned_pending_purge_normalizes_before_the_next_attempt() {
+    let mut harness = ActivationHarness::new();
+    let module = "activation_abandoned_purge";
+    assert_eq!(
+        activate_and_commit(&mut harness, module, "old"),
+        LoadResult::Loaded,
+    );
+    assert_eq!(
+        activate_and_commit(&mut harness, module, "current"),
+        LoadResult::Upgraded,
+    );
+    let name = atom(module);
+    let abandoned = match harness.server.prepare_old_callable_purge(&name) {
+        PrepareCallablePurge::Prepared(token) => token,
+        other => panic!("old generation must enter pending purge: {other:?}"),
+    };
+    drop(abandoned);
+
+    let retry = match harness.server.prepare_old_callable_purge(&name) {
+        PrepareCallablePurge::Prepared(token) => token,
+        other => panic!("abandoned pending purge must normalize to Old: {other:?}"),
+    };
+    drop(retry);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mutation_rejections_carry_the_exact_reservation_observation() {
+    let mut harness = ActivationHarness::new();
+
+    let (load_binary_module, load_binary_info) = portable_module("reserved_load_binary", "run");
+    let load_binary_name = load_binary_module.module_name().clone();
+    let load_binary_claim = harness
+        .server
+        .reserve_module_activation(load_binary_module, load_binary_info, None)
+        .expect("load-binary test reserves its module");
+    let load_binary_retry = match harness.server.load_binary_stage_state(&load_binary_name) {
+        LoadBinaryStageState::ActivationReserved(retry) => retry,
+        other => panic!("load-binary must return its reservation retry: {other:?}"),
+    };
+    assert_eq!(load_binary_retry.current_resolution(), None);
+    drop(load_binary_claim);
+    assert_eq!(
+        load_binary_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+
+    let (ordinary_module, ordinary_info) = portable_module("reserved_ordinary_purge", "run");
+    let ordinary_name = ordinary_module.module_name().clone();
+    let ordinary_claim = harness
+        .server
+        .reserve_module_activation(ordinary_module, ordinary_info, None)
+        .expect("ordinary purge test reserves its module");
+    let ordinary_retry = match harness.server.prepare_old_callable_purge(&ordinary_name) {
+        PrepareCallablePurge::ActivationReserved(retry) => retry,
+        other => panic!("ordinary purge must return its reservation retry: {other:?}"),
+    };
+    assert_eq!(ordinary_retry.current_resolution(), None);
+    drop(ordinary_claim);
+    assert_eq!(
+        ordinary_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+
+    let (failed_module, failed_info) = portable_module("reserved_failed_on_load", "run");
+    let failed_name = failed_module.module_name().clone();
+    let failed_claim = harness
+        .server
+        .reserve_module_activation(failed_module, failed_info, None)
+        .expect("failed-on-load purge test reserves its module");
+    let failed_retry = match harness.server.prepare_failed_on_load_purge(&failed_name) {
+        Err(PrepareFailedOnLoadPurgeError::ActivationReserved { module, retry }) => {
+            assert_eq!(module, failed_name);
+            retry
+        }
+        other => panic!("failed-on-load purge must return its reservation retry: {other:?}"),
+    };
+    assert_eq!(failed_retry.current_resolution(), None);
+    drop(failed_claim);
+    assert_eq!(
+        failed_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+
+    assert_eq!(
+        activate_and_commit(&mut harness, "reserved_module_nif", "current"),
+        LoadResult::Loaded,
+    );
+    let nif_name = atom("reserved_module_nif");
+    let nif_caller = harness
+        .server
+        .acquire_current_for_dispatch(&nif_name)
+        .expect("the module NIF test has one activated caller");
+    let (nif_module, nif_info) = portable_module(nif_name.as_str(), "upgrade");
+    let nif_claim = harness
+        .server
+        .reserve_module_activation(nif_module, nif_info, None)
+        .expect("module NIF test reserves the caller's module name");
+    let nif_retry = match harness.server.begin_module_nif_load(&nif_caller) {
+        ModuleNifLoadResult::ActivationReserved(retry) => retry,
+        other => panic!("module NIF load must return its reservation retry: {other:?}"),
+    };
+    assert_eq!(nif_retry.current_resolution(), None);
+    drop(nif_claim);
+    assert_eq!(nif_retry.wait().await, ModuleActivationResolution::Aborted,);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resolution_between_classification_and_carriage_wakes_every_mutation_retry() {
+    let mut harness = ActivationHarness::new();
+
+    let (load_binary_module, load_binary_info) =
+        portable_module("resolved_load_binary_probe", "run");
+    let load_binary_name = load_binary_module.module_name().clone();
+    let load_binary_claim = harness
+        .server
+        .reserve_module_activation(load_binary_module, load_binary_info, None)
+        .expect("load-binary probe reserves its module");
+    resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
+    let load_binary_retry = match harness.server.load_binary_stage_state(&load_binary_name) {
+        LoadBinaryStageState::ActivationReserved(retry) => retry,
+        other => panic!("load-binary probe must carry its classified retry: {other:?}"),
+    };
+    assert_eq!(
+        load_binary_retry.current_resolution(),
+        Some(ModuleActivationResolution::Aborted),
+    );
+    assert_eq!(
+        load_binary_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    drop(load_binary_claim);
+
+    let (ordinary_module, ordinary_info) = portable_module("resolved_ordinary_purge_probe", "run");
+    let ordinary_name = ordinary_module.module_name().clone();
+    let ordinary_claim = harness
+        .server
+        .reserve_module_activation(ordinary_module, ordinary_info, None)
+        .expect("ordinary purge probe reserves its module");
+    resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
+    let ordinary_retry = match harness.server.prepare_old_callable_purge(&ordinary_name) {
+        PrepareCallablePurge::ActivationReserved(retry) => retry,
+        other => panic!("ordinary purge probe must carry its classified retry: {other:?}"),
+    };
+    assert_eq!(
+        ordinary_retry.current_resolution(),
+        Some(ModuleActivationResolution::Aborted),
+    );
+    assert_eq!(
+        ordinary_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    drop(ordinary_claim);
+
+    let (failed_module, failed_info) = portable_module("resolved_failed_on_load_probe", "run");
+    let failed_name = failed_module.module_name().clone();
+    let failed_claim = harness
+        .server
+        .reserve_module_activation(failed_module, failed_info, None)
+        .expect("failed-on-load probe reserves its module");
+    resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
+    let failed_retry = match harness.server.prepare_failed_on_load_purge(&failed_name) {
+        Err(PrepareFailedOnLoadPurgeError::ActivationReserved { module, retry }) => {
+            assert_eq!(module, failed_name);
+            retry
+        }
+        other => panic!("failed-on-load probe must carry its classified retry: {other:?}"),
+    };
+    assert_eq!(
+        failed_retry.current_resolution(),
+        Some(ModuleActivationResolution::Aborted),
+    );
+    assert_eq!(
+        failed_retry.wait().await,
+        ModuleActivationResolution::Aborted,
+    );
+    drop(failed_claim);
+
+    assert_eq!(
+        activate_and_commit(&mut harness, "resolved_module_nif_probe", "current"),
+        LoadResult::Loaded,
+    );
+    let nif_name = atom("resolved_module_nif_probe");
+    let nif_caller = harness
+        .server
+        .acquire_current_for_dispatch(&nif_name)
+        .expect("module NIF probe has one activated caller");
+    let (nif_module, nif_info) = portable_module(nif_name.as_str(), "upgrade");
+    let nif_claim = harness
+        .server
+        .reserve_module_activation(nif_module, nif_info, None)
+        .expect("module NIF probe reserves the caller's module name");
+    resolve_module_activation_during_retry_probe(ModuleActivationResolution::Aborted);
+    let nif_retry = match harness.server.begin_module_nif_load(&nif_caller) {
+        ModuleNifLoadResult::ActivationReserved(retry) => retry,
+        other => panic!("module NIF probe must carry its classified retry: {other:?}"),
+    };
+    assert_eq!(
+        nif_retry.current_resolution(),
+        Some(ModuleActivationResolution::Aborted),
+    );
+    assert_eq!(nif_retry.wait().await, ModuleActivationResolution::Aborted,);
+    drop(nif_claim);
+}

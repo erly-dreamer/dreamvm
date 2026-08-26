@@ -54,21 +54,15 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule};
+use dreamvm_ir::DreamModule;
 use dreamvm_sched::{EntryPoint, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
 fn lower_module(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
-    struct L<'a>(&'a AtomTable);
-    impl AtomLowerer for L<'_> {
-        fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(a.as_str()).expect("atom table cap")
-        }
-    }
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
-    dreamvm_ir::lower(&repr, &L(sched.atom_table()), &BifTable::new())
+    dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"))
 }
 

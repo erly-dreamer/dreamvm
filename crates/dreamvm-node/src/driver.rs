@@ -424,8 +424,13 @@ where
     loop {
         let drained = tokio::task::block_in_place(|| {
             for _ in 0..256 {
-                if matches!(scheduler.run_one(), RunResult::Drained) {
-                    return true;
+                match scheduler.run_one() {
+                    RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                        return true;
+                    }
+                    RunResult::Drained => return true,
+                    _ => {}
                 }
             }
             false
@@ -1724,22 +1729,10 @@ mod tests {
     }
 
     fn lower_monitor_failure_probe(bytes: &[u8], scheduler: &Scheduler) -> dreamvm_ir::DreamModule {
-        use dreamvm_ir::{AtomLowerer, lower};
-
-        struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
-        impl AtomLowerer for TableLowerer<'_> {
-            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-                self.0.intern(atom.as_str()).expect("atom table capacity")
-            }
-        }
+        use dreamvm_ir::lower;
 
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse monitor probe");
-        lower(
-            &repr,
-            &TableLowerer(scheduler.atom_table()),
-            &dreamvm_bif_erlang::BifTable::new(),
-        )
-        .expect("lower monitor probe")
+        lower(&repr, &dreamvm_bif_erlang::BifTable::new()).expect("lower monitor probe")
     }
 
     fn atom(name: &str) -> Term {

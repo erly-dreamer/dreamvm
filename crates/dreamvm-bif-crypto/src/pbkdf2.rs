@@ -71,7 +71,11 @@ use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedBinaryBytes;
 use dreamvm_term::{ReprView, Term};
 
 use crate::hash::atom_badarg;
@@ -117,7 +121,19 @@ pub fn bif_pbkdf2_hmac_5(
         return finish_work(work(CancelToken::never())).map(NativeOutcome::Return);
     }
 
-    dreamvm_resources::native_trap::trap_blocking_with(work, finish_work, rust_panic_dead)
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        dreamvm_resources::native_trap::trap_blocking_with(work, finish_work, rust_panic_dead)
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_resources::native_trap::trap_blocking_resume_with(
+            work,
+            finish_work,
+            |result| Box::new(Pbkdf2ResumeRecipe { result }),
+            || Box::new(Pbkdf2ResumeRecipe::worker_dead()),
+        )
+    }
 }
 
 fn needs_blocking_worker(iterations: u64, out_len: u64) -> bool {
@@ -138,6 +154,7 @@ fn rust_panic_exception() -> Exception {
     Exception::error(Term::atom(atom))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rust_panic_dead() -> Result<Term, Exception> {
     Err(rust_panic_exception())
 }
@@ -214,6 +231,42 @@ enum WorkError {
 }
 
 type WorkResult = Result<Vec<u8>, WorkError>;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct Pbkdf2ResumeRecipe {
+    result: WorkResult,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Pbkdf2ResumeRecipe {
+    fn worker_dead() -> Self {
+        Self {
+            result: Err(WorkError::Cancelled),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for Pbkdf2ResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.result {
+            Ok(bytes) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                builder.select_result(binary)
+            }),
+            Err(WorkError::LowLevel | WorkError::Allocation) => {
+                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("error"))
+            }
+            Err(WorkError::Cancelled) => {
+                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("rust_panic"))
+            }
+        }
+    }
+}
 
 fn finish_work(result: WorkResult) -> Result<Term, Exception> {
     result.map(Term::binary).map_err(work_error_exception)
@@ -309,13 +362,57 @@ pub(crate) fn pbkdf2_hmac(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use std::task::{Context, Poll};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use std::time::{Duration, Instant};
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_resources::{async_bif, blocking_pool};
 
     use super::*;
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_recipe_exhausts_success_failure_cancel_and_death() {
+        use dreamvm_error::ResumeContextTerminal;
+
+        let rows = [
+            (
+                Pbkdf2ResumeRecipe {
+                    result: Ok(vec![0x42; 96]),
+                },
+                true,
+            ),
+            (
+                Pbkdf2ResumeRecipe {
+                    result: Err(WorkError::LowLevel),
+                },
+                false,
+            ),
+            (
+                Pbkdf2ResumeRecipe {
+                    result: Err(WorkError::Allocation),
+                },
+                false,
+            ),
+            (
+                Pbkdf2ResumeRecipe {
+                    result: Err(WorkError::Cancelled),
+                },
+                false,
+            ),
+            (Pbkdf2ResumeRecipe::worker_dead(), false),
+        ];
+        for (recipe, returns) in rows {
+            let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);
+            assert_eq!(terminal == ResumeContextTerminal::Returned, returns);
+            assert_eq!(return_count, usize::from(returns));
+            assert_eq!(raise_count, usize::from(!returns));
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn test_pid() -> dreamvm_term::Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
@@ -367,6 +464,7 @@ mod tests {
     /// Match OTP's `pbkdf2_hmac.c` direct/dirty threshold and prove that the
     /// dirty arm returns before doing the derivation on a scheduler thread.
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn attributed_large_request_traps_and_small_request_stays_direct() {
         assert!(!needs_blocking_worker(100, 64));
         assert!(needs_blocking_worker(101, 64));

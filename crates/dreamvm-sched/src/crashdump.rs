@@ -197,18 +197,16 @@ impl CrashDumpHandle {
             covered.extend(snapshot.modules.iter().map(|module| module.name.clone()));
         }
 
-        if deadline.is_none_or(|end| Instant::now() < end)
-            && let Ok(modules) = self.inner.env.modules.try_read()
-        {
+        if deadline.is_none_or(|end| Instant::now() < end) {
             snapshot.modules_captured = true;
-            let dispatch = Arc::clone(modules.dispatch_table());
-            for (_, module) in dispatch.iter() {
-                let name = module.name.atom().as_str().to_owned();
+            let observations = self.inner.env.modules.metadata_observations();
+            for observation in observations {
+                let name = observation.name.as_str().to_owned();
                 if covered.insert(name.clone()) {
                     snapshot.modules.push(ModuleInfo {
                         name,
                         current_size_bytes: Some(
-                            (module.instructions.len() * std::mem::size_of::<usize>()) as u64,
+                            (observation.instruction_count * std::mem::size_of::<usize>()) as u64,
                         ),
                         old_size_bytes: None,
                     });

@@ -60,7 +60,7 @@ use dreamvm_code_server_cluster::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
     SlotStatus, decode_message, encode_message,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::ModuleRepr;
 use erly_symbols::Atom;
 
@@ -81,16 +81,8 @@ const FIXTURE_V2: &str = "dreamvm_rolling_sentinel_v2";
 // Lowering harness (ModuleRepr -> DreamModule for CodeServer::load_module)
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
-fn lower_repr(atom_table: &AtomTable, bif_table: &BifTable, repr: &ModuleRepr) -> DreamModule {
-    lower(repr, &TableLowerer(atom_table), bif_table).expect("fixture lowers to IR")
+fn lower_repr(bif_table: &BifTable, repr: &ModuleRepr) -> DreamModule {
+    lower(repr, bif_table).expect("fixture lowers to IR")
 }
 
 fn v1_bytecode() -> Vec<u8> {
@@ -109,9 +101,8 @@ fn module_atom() -> Atom {
 fn preload_v1(cs: &mut CodeServer) {
     let bytecode = v1_bytecode();
     let repr = dreamvm_loader::parse_beam(&bytecode).expect("v1 fixture parses");
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let dm = lower_repr(&atom_table, &bif_table, &repr);
+    let dm = lower_repr(&bif_table, &repr);
     let r = cs.load_module(Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 must preload as a fresh module");
 }
@@ -120,9 +111,8 @@ fn preload_v1(cs: &mut CodeServer) {
 fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> LoadResult {
     match action {
         ClusterReloadAction::Commit { repr, .. } => {
-            let atom_table = AtomTable::default();
             let bif_table = BifTable::new();
-            let dm = lower_repr(&atom_table, &bif_table, repr);
+            let dm = lower_repr(&bif_table, repr);
             cs.load_module(Arc::new(dm), repr.loaded_info())
         }
         other => panic!("expected Commit action; got {other:?}"),

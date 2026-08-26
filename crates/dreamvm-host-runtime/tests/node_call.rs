@@ -21,7 +21,7 @@ use dreamvm_host_runtime::{
     CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner, ResolveError,
     SchedulerRuntime, ServiceSpec, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_sched::Scheduler;
@@ -38,13 +38,6 @@ fn atom(s: &str) -> Atom {
 
 fn registered_raw_service<G: GenServer>(name: Atom) -> ServiceSpec {
     ServiceSpec::gen_server::<G>(EtfTerm::Nil).registered(name)
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, a: &Atom) -> AtomIndex {
-        self.0.intern(a.as_str()).expect("atom table cap")
-    }
 }
 
 /// A `{via, Module, Name}` destination for the committed resolver fixture.
@@ -772,8 +765,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let bytes = dreamvm_test_fixtures::fixture_bytes("fiber_via_registry");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver fixture");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower resolver");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower resolver");
     sched.register_module(Arc::new(module));
     let target = spawn_gen_server::<Sum>(
         &mut sched,

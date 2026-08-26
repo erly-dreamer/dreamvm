@@ -1,14 +1,29 @@
 //! VM-lifetime coordination for cold term publication.
 //!
 //! This module owns no process lookup, process storage, RegionSet, attachment
-//! slot, root, or projection authority. Its shared state is coordination
-//! metadata only: publication phase, exact lease accounting, guard accounting
-//! that degrades sticky to inconclusive on impossible telemetry state or a
-//! poisoned control lock, two nonwrapping clocks, and a one-way admission seal
-//! used during cold teardown.
+//! slot, root, or projection authority. Its shared state retains the one VM's
+//! term-publication coordination plus the joined Fragment and external-manifest
+//! admission domains. The latter remain private and are reachable only by a
+//! purpose-specific RegionSet detach operation. Cold shutdown first linearizes
+//! the term phase as Closing, then closes Fragment admission before manifest
+//! admission.
 //! The private target marker is owned by the term-only `RegionSetOwner` core;
 //! this module itself provides no process storage or production publication
 //! target.
+
+mod module_literal;
+
+pub use module_literal::{
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralValue, ActivatedModuleLiteralValues,
+    ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
+    ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
+    ModuleLiteralValuePreparationRejection, PreparedModuleLiteralValue,
+    PreparedModuleLiteralValueBatch,
+};
+pub(in crate::execution_word) use module_literal::{
+    ActivatedModuleLiteralInline, PreparedModuleLiteralValueBatchRole,
+    PreparedModuleLiteralValueStorage,
+};
 
 use core::marker::PhantomData;
 use std::fmt;
@@ -16,7 +31,83 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::VmIdentityDomain;
+use crate::{AtomIndex, VmIdentityDomain, atom_registry};
+
+use super::fragment_lifecycle::{
+    FragmentProtocolVmOwner, FragmentVmDomain, ModuleLiteralManifestEntry,
+    RegionSetDetachBinaryManifestEntry,
+};
+use super::{
+    DetachedTerm, FragmentBuildRejection, FragmentObjectShape, FragmentRootShape,
+    FragmentStorageWordError, LocalFragmentBuilding, ObjectKind, SealedUniqueFragment, SegmentId,
+    StructuralFragmentSealRejection, ValidatedFragmentStorageProof, WordCount, WordOffset,
+    execution_word_proof,
+};
+
+/// Why one destination-scoped two-atom return value could not be detached.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrapTuple2BuildRejection {
+    /// One supplied packed atom index did not name its canonical registry atom.
+    AtomIdentity,
+    /// Exact candidate storage could not be reserved before publication.
+    Allocation,
+    /// A canonical tuple word could not be encoded.
+    Word(FragmentStorageWordError),
+    /// The private structural tuple proof rejected before Fragment admission.
+    Structural(StructuralFragmentSealRejection),
+    /// The VM-local Fragment domain rejected publication.
+    Fragment(FragmentBuildRejection),
+    /// The sole declared tuple root unexpectedly failed exact resolution.
+    RootResolution,
+}
+
+impl fmt::Display for TrapTuple2BuildRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AtomIdentity => formatter.write_str(
+                "a trap-return atom index does not match its canonical registry identity",
+            ),
+            Self::Allocation => {
+                formatter.write_str("trap-return tuple candidate storage is unavailable")
+            }
+            Self::Word(rejection) => {
+                write!(formatter, "Fragment word encoding rejected: {rejection:?}")
+            }
+            Self::Structural(rejection) => {
+                write!(
+                    formatter,
+                    "Fragment structural seal rejected: {:?}",
+                    rejection
+                )
+            }
+            Self::Fragment(rejection) => write!(formatter, "{rejection}"),
+            Self::RootResolution => {
+                formatter.write_str("the sealed trap-return tuple root is not resolvable")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TrapTuple2BuildRejection {}
+
+fn trap_tuple_exact_vec<T>(len: usize) -> Result<Vec<T>, TrapTuple2BuildRejection> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| TrapTuple2BuildRejection::Allocation)?;
+    if values.capacity() != len {
+        return Err(TrapTuple2BuildRejection::Allocation);
+    }
+    Ok(values)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapTuple2BuildFault {
+    None,
+    #[cfg(test)]
+    BeforeFragmentPublication,
+}
 
 /// Publication state of one VM term domain.
 #[doc(hidden)]
@@ -250,6 +341,8 @@ impl TermDomainControl {
 struct TermDomainState {
     vm: VmIdentityDomain,
     control: Mutex<TermDomainControl>,
+    fragment_protocol: Mutex<FragmentProtocolVmOwner>,
+    fragment_domain: FragmentVmDomain,
 }
 
 impl TermDomainState {
@@ -286,6 +379,10 @@ impl TermDomainState {
     fn begin_close(&self) {
         let mut control = self.lock_control();
         control.begin_close();
+        self.fragment_protocol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_close();
     }
 
     fn snapshot(&self) -> TermDomainLifecycleSnapshot {
@@ -322,9 +419,15 @@ impl TermDomainOwner {
         vm: VmIdentityDomain,
         control: TermDomainControl,
     ) -> (Self, SchedulerTermLease) {
+        let (fragment_protocol, fragment_domain) = FragmentProtocolVmOwner::new(vm.clone())
+            .unwrap_or_else(|rejection| {
+                panic!("a live one-shot term-domain claim must join Fragment protocol: {rejection}")
+            });
         let state = Arc::new(TermDomainState {
             vm,
             control: Mutex::new(control),
+            fragment_protocol: Mutex::new(fragment_protocol),
+            fragment_domain,
         });
         let lease = SchedulerTermLease {
             state: Arc::clone(&state),
@@ -404,18 +507,243 @@ impl SchedulerTermLease {
         Ok(())
     }
 
+    /// Preflight the exact scheduler and VM publication clocks before a
+    /// RegionSet inverse copy performs source traversal or candidate work.
+    /// Final Fragment sealing repeats these checks at its publication point.
+    pub(super) fn validate_region_set_detach_open(&self) -> Result<(), TermDomainClockRejection> {
+        self.validate_fragment_heap_copy_open()
+    }
+
     /// Snapshot mutually consistent cold lifecycle accounting.
     #[must_use]
     pub fn lifecycle_snapshot(&self) -> TermDomainLifecycleSnapshot {
         self.state.snapshot()
     }
 
+    #[cfg(test)]
+    pub(super) fn fragment_lifecycle_snapshot_for_test(
+        &self,
+    ) -> super::fragment_lifecycle::FragmentLifecycleSnapshot {
+        self.state.fragment_domain.lifecycle_snapshot()
+    }
+
     /// Whether this scheduler lease belongs to the exact VM semantic domain.
     ///
     /// This is a nonowning comparison used by private term-storage builders;
     /// it neither clones the VM capability nor creates publication authority.
-    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+    #[doc(hidden)]
+    pub fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.state.vm.same_vm(vm)
+    }
+
+    /// Build one same-VM detached `{Atom1, Atom2}` return value.
+    ///
+    /// Both atom indices must already have been resolved by the destination
+    /// VM's atom authority. This operation only validates their canonical
+    /// packed registry identity and publishes one private, manifest-free
+    /// Fragment. It performs no atom admission and exposes no Fragment domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed identity, allocation, structural, domain, or root
+    /// resolution rejection before the returned detached value exists.
+    #[doc(hidden)]
+    pub fn build_trap_return_tuple2_atoms(
+        &self,
+        first: &AtomIndex,
+        second: &AtomIndex,
+    ) -> Result<DetachedTerm, TrapTuple2BuildRejection> {
+        self.build_trap_return_tuple2_atoms_inner(first, second, TrapTuple2BuildFault::None)
+    }
+
+    #[cfg(test)]
+    fn build_trap_return_tuple2_atoms_with_fault(
+        &self,
+        first: &AtomIndex,
+        second: &AtomIndex,
+        fault: TrapTuple2BuildFault,
+    ) -> Result<DetachedTerm, TrapTuple2BuildRejection> {
+        self.build_trap_return_tuple2_atoms_inner(first, second, fault)
+    }
+
+    fn build_trap_return_tuple2_atoms_inner(
+        &self,
+        first: &AtomIndex,
+        second: &AtomIndex,
+        fault: TrapTuple2BuildFault,
+    ) -> Result<DetachedTerm, TrapTuple2BuildRejection> {
+        self.validate_fragment_heap_copy_open()
+            .map_err(|rejection| {
+                TrapTuple2BuildRejection::Fragment(match rejection {
+                    TermDomainClockRejection::Closing | TermDomainClockRejection::Terminal => {
+                        FragmentBuildRejection::DomainClosed
+                    }
+                    TermDomainClockRejection::VmIdentityTerminal => {
+                        FragmentBuildRejection::VmTerminal
+                    }
+                    _ => FragmentBuildRejection::DomainClosed,
+                })
+            })?;
+
+        for atom in [first, second] {
+            let Some(resolved) = atom_registry::resolve(atom.index()) else {
+                return Err(TrapTuple2BuildRejection::AtomIdentity);
+            };
+            if resolved.atom_index() != atom || atom.generation() != 0 || atom.reserved() != 0 {
+                return Err(TrapTuple2BuildRejection::AtomIdentity);
+            }
+        }
+
+        let proof = execution_word_proof();
+        let segment_id =
+            SegmentId::new(1).expect("one is a canonical private trap-return segment identity");
+        let root_offset =
+            WordOffset::new(0).expect("zero is a canonical private trap-return root offset");
+        let extent =
+            WordCount::new(3).expect("one tuple header and two fields fit the Fragment schema");
+
+        let mut words = trap_tuple_exact_vec(3)?;
+        words.push(
+            proof
+                .fragment_header(ObjectKind::Tuple, 2)
+                .map_err(TrapTuple2BuildRejection::Word)?,
+        );
+        words.push(
+            proof
+                .fragment_atom(first.index())
+                .map_err(TrapTuple2BuildRejection::Word)?,
+        );
+        words.push(
+            proof
+                .fragment_atom(second.index())
+                .map_err(TrapTuple2BuildRejection::Word)?,
+        );
+
+        let mut starts = trap_tuple_exact_vec(1)?;
+        starts.push(proof.fragment_object_start(root_offset, FragmentObjectShape::Tuple));
+        let segment = proof.structural_fragment_segment(segment_id, extent, words, starts);
+
+        let mut segments = trap_tuple_exact_vec(1)?;
+        segments.push(segment);
+        let mut roots = trap_tuple_exact_vec(1)?;
+        roots.push(proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, root_offset));
+        let candidate = proof.fragment_storage_seal_candidate(segments, roots);
+        let (validated, _) = candidate
+            .seal()
+            .map_err(|error| TrapTuple2BuildRejection::Structural(error.reason()))?
+            .into_parts();
+        let empty_manifest = Vec::new().into_boxed_slice();
+        let fragment = match fault {
+            TrapTuple2BuildFault::None => self
+                .seal_region_set_detach(validated, empty_manifest)
+                .map_err(TrapTuple2BuildRejection::Fragment)?,
+            #[cfg(test)]
+            TrapTuple2BuildFault::BeforeFragmentPublication => self
+                .seal_region_set_detach_publication_fault(validated, empty_manifest)
+                .map_err(TrapTuple2BuildRejection::Fragment)?,
+        };
+        fragment
+            .into_detached_root(0)
+            .map_err(|_| TrapTuple2BuildRejection::RootResolution)
+    }
+
+    pub(super) fn seal_region_set_detach(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        {
+            let control = self.state.lock_control();
+            if control.phase != TermPublicationPhase::Open {
+                return Err(FragmentBuildRejection::DomainClosed);
+            }
+        }
+        let manifest = self
+            .state
+            .fragment_domain
+            .region_set_detach_manifest(entries)?;
+        self.state
+            .fragment_domain
+            .begin_local(proof, manifest)?
+            .seal()
+    }
+
+    fn build_module_literal_fragment(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[ModuleLiteralManifestEntry]>,
+    ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
+        {
+            let control = self.state.lock_control();
+            if control.phase != TermPublicationPhase::Open {
+                return Err(FragmentBuildRejection::DomainClosed);
+            }
+        }
+        let manifest = self
+            .state
+            .fragment_domain
+            .module_literal_manifest(entries)?;
+        self.state.fragment_domain.begin_local(proof, manifest)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_manifest_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        {
+            let control = self.state.lock_control();
+            if control.phase != TermPublicationPhase::Open {
+                return Err(FragmentBuildRejection::DomainClosed);
+            }
+        }
+        drop(proof);
+        drop(entries);
+        Err(FragmentBuildRejection::ManifestStorage)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_after_join_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        {
+            let control = self.state.lock_control();
+            if control.phase != TermPublicationPhase::Open {
+                return Err(FragmentBuildRejection::DomainClosed);
+            }
+        }
+        let manifest = self
+            .state
+            .fragment_domain
+            .region_set_detach_manifest(entries)?;
+        let building = self.state.fragment_domain.begin_local(proof, manifest)?;
+        building.retire();
+        Err(FragmentBuildRejection::DomainClosed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_publication_fault(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        {
+            let control = self.state.lock_control();
+            if control.phase != TermPublicationPhase::Open {
+                return Err(FragmentBuildRejection::DomainClosed);
+            }
+        }
+        let manifest = self
+            .state
+            .fragment_domain
+            .region_set_detach_manifest(entries)?;
+        self.state
+            .fragment_domain
+            .begin_local(proof, manifest)?
+            .seal_region_set_detach_with_fault()
     }
 
     #[cfg(test)]
@@ -488,6 +816,12 @@ impl Drop for SchedulerTermLease {
             .checked_add(1)
             .expect("scheduler term lease release accounting exhausted");
         if control.active_leases == 0 {
+            control.begin_close();
+            self.state
+                .fragment_protocol
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_close();
             control.terminalize_once();
         }
     }
@@ -618,6 +952,18 @@ impl FragmentHeapCopyDestination {
     reason = "the private RegionSet path is not embedded in production storage"
 )]
 impl PublicationTargetMarker {
+    pub(super) fn current_vm_wire_identity(
+        &self,
+    ) -> Result<(erly_symbols::Atom, u32), TermDomainClockRejection> {
+        let state = self
+            .domain
+            .upgrade()
+            .ok_or(TermDomainClockRejection::Terminal)?;
+        Ok(state
+            .vm
+            .with_wire_identity(|wire| (wire.atom().clone(), wire.creation())))
+    }
+
     pub(super) fn fragment_heap_copy_binding(
         &self,
         lease: &SchedulerTermLease,
@@ -777,6 +1123,7 @@ impl PublicationTargetMarker {
 mod tests {
     use super::*;
     use crate::VmIdentityRuntimeOwner;
+    use erly_symbols::Atom;
 
     #[test]
     fn domain_owner_is_shareable_and_scheduler_lease_is_movable() {
@@ -793,10 +1140,19 @@ mod tests {
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
         let (owner, first) = runtime_owner.claim_term_domain_owner().unwrap();
         let second = owner.acquire_scheduler_lease().unwrap();
+        assert!(owner.state.fragment_domain.empty_local_manifest().is_ok());
         drop(first);
         assert_eq!(owner.lifecycle_snapshot().phase, TermPublicationPhase::Open);
 
         drop(second);
+        assert_eq!(
+            owner
+                .state
+                .fragment_domain
+                .empty_local_manifest()
+                .unwrap_err(),
+            super::super::fragment_lifecycle::FragmentBuildRejection::DomainClosed
+        );
         let terminal = owner.lifecycle_snapshot();
         assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
         assert_eq!(terminal.terminalizations, 1);
@@ -879,5 +1235,121 @@ mod tests {
             crate::TermDomainOwnerClaimRejection::AlreadyClaimed
         );
         assert!(vm.accepts_fragment_publication());
+    }
+
+    #[test]
+    fn trap_tuple2_builder_validates_atoms_and_retires_one_private_fragment() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let ok = atom_registry::intern_atom(&Atom::known("ok"));
+        let closed = atom_registry::intern_atom(&Atom::known("closed"));
+        let before = lease.fragment_lifecycle_snapshot_for_test();
+
+        let detached = lease.build_trap_return_tuple2_atoms(&ok, &closed).unwrap();
+        let live = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(live.builds, before.builds + 1);
+        assert_eq!(live.seals, before.seals + 1);
+        assert_eq!(live.live_registrations, before.live_registrations + 1);
+        assert_eq!(
+            live.live_backing_requested_bytes,
+            before.live_backing_requested_bytes + 89,
+            "the tuple retains its exact segment, start-index, directory, and root bytes"
+        );
+        assert_eq!(
+            live.live_backing_requested_allocations,
+            before.live_backing_requested_allocations + 4,
+            "the tuple retains its exact structural allocation cohort"
+        );
+        assert_eq!(
+            live.live_manifest_requested_bytes,
+            before.live_manifest_requested_bytes
+        );
+        assert_eq!(
+            live.live_manifest_requested_allocations,
+            before.live_manifest_requested_allocations
+        );
+        assert_eq!(
+            live.live_manifest_retained_binary_bytes,
+            before.live_manifest_retained_binary_bytes
+        );
+        drop(detached);
+        let retired = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(retired.live_registrations, before.live_registrations);
+        assert_eq!(
+            retired.live_backing_requested_bytes,
+            before.live_backing_requested_bytes
+        );
+        assert_eq!(
+            retired.live_backing_requested_allocations,
+            before.live_backing_requested_allocations
+        );
+        assert_eq!(retired.retirements, before.retirements + 1);
+
+        let before_fault = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lease
+                .build_trap_return_tuple2_atoms_with_fault(
+                    &ok,
+                    &closed,
+                    TrapTuple2BuildFault::BeforeFragmentPublication,
+                )
+                .unwrap_err(),
+            TrapTuple2BuildRejection::Fragment(FragmentBuildRejection::VmTerminal)
+        );
+        let after_fault = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(after_fault.builds, before_fault.builds + 1);
+        assert_eq!(
+            after_fault.seal_vm_terminal_rejections,
+            before_fault.seal_vm_terminal_rejections + 1
+        );
+        assert_eq!(after_fault.retirements, before_fault.retirements + 1);
+        assert_eq!(
+            after_fault.live_registrations,
+            before_fault.live_registrations
+        );
+        assert_eq!(
+            after_fault.live_backing_requested_bytes,
+            before_fault.live_backing_requested_bytes
+        );
+        assert_eq!(
+            after_fault.live_backing_requested_allocations,
+            before_fault.live_backing_requested_allocations
+        );
+        assert_eq!(
+            after_fault.live_manifest_requested_bytes,
+            before_fault.live_manifest_requested_bytes
+        );
+        assert_eq!(
+            after_fault.live_manifest_requested_allocations,
+            before_fault.live_manifest_requested_allocations
+        );
+
+        let forged = AtomIndex::pack(ok.atom().clone(), closed.index(), 0);
+        assert_eq!(
+            lease
+                .build_trap_return_tuple2_atoms(&forged, &closed)
+                .unwrap_err(),
+            TrapTuple2BuildRejection::AtomIdentity
+        );
+        assert_eq!(
+            lease.fragment_lifecycle_snapshot_for_test(),
+            after_fault,
+            "identity rejection must not begin Fragment publication"
+        );
+
+        owner.begin_close();
+        let before_closed = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lease
+                .build_trap_return_tuple2_atoms(&ok, &closed)
+                .unwrap_err(),
+            TrapTuple2BuildRejection::Fragment(FragmentBuildRejection::DomainClosed)
+        );
+        assert_eq!(
+            lease.fragment_lifecycle_snapshot_for_test(),
+            before_closed,
+            "the closed-domain preflight must reject before structural or Fragment work"
+        );
     }
 }

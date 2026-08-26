@@ -23,17 +23,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// One slice is 4,000 reductions x 16 cells = 64,000 cells, so 200,000 cells
 /// takes four slices and the walk must cross at least three slot boundaries.
@@ -44,8 +37,7 @@ fn build_scheduler() -> (Scheduler, DreamModule) {
     let atom_table = AtomTable::default();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_length"))
         .expect("parse fairness_length beam");
-    let module =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_length");
+    let module = lower(&repr, &bif_table).expect("lower fairness_length");
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(module.clone()));
     (sched, module)

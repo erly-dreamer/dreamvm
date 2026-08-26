@@ -16,18 +16,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::CodeServer;
 use dreamvm_code_server::nif_interception::{by_module, vsn_from_attributes};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
 
 /// Production-path atom lowerer over a real `AtomTable`.
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn lower_bytes(
     bytes: &[u8],
@@ -35,7 +28,7 @@ fn lower_bytes(
     bif_table: &BifTable,
 ) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("fixture parses");
-    let dm = lower(&repr, &TableLowerer(atom_table), bif_table).expect("fixture lowers");
+    let dm = lower(&repr, bif_table).expect("fixture lowers");
     let info = repr.loaded_info();
     (Arc::new(dm), info)
 }

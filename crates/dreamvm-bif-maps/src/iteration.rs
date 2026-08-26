@@ -1,12 +1,18 @@
 //! Iteration BIFs: `keys/1`, `values/1`, `iterator/1`, `iterator/2`, `next/1`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::OnceLock;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::YieldingMapSnapshotRole;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
-use crate::helpers::{as_map, badarg, badmap, enumeration_pairs, map_repr};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::helpers::enumeration_pairs;
+use crate::helpers::{as_map, badarg, badmap, map_repr};
 
 // ---------------------------------------------------------------------------
 // maps:keys/1
@@ -17,6 +23,7 @@ use crate::helpers::{as_map, badarg, badmap, enumeration_pairs, map_repr};
 /// Raises `error:{badmap, Map}` when `Map` is not a map. The keys come out in
 /// the map's unspecified enumeration order, the same order `values/1`,
 /// `to_list/1`, and the iterator use. Cost is proportional to the map size.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_keys(map: Term) -> Result<Term, Exception> {
     let pairs = enumeration_pairs(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -25,6 +32,21 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
         list = Term::cons(k.clone(), list);
     }
     Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "keys",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn maps_keys(map: Term) -> Result<NativeOutcome, Exception> {
+    map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
+    Ok(crate::snapshot::start_map_snapshot(
+        YieldingMapSnapshotRole::Key,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -36,6 +58,7 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
 /// Raises `error:{badmap, Map}` when `Map` is not a map. Values follow the
 /// same enumeration order `keys/1` reports, so `lists:zip(keys(M), values(M))`
 /// equals `to_list(M)`. Cost is proportional to the map size.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_values(map: Term) -> Result<Term, Exception> {
     let pairs = enumeration_pairs(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -44,6 +67,21 @@ pub fn maps_values(map: Term) -> Result<Term, Exception> {
         list = Term::cons(v.clone(), list);
     }
     Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "values",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn maps_values(map: Term) -> Result<NativeOutcome, Exception> {
+    map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
+    Ok(crate::snapshot::start_map_snapshot(
+        YieldingMapSnapshotRole::Value,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +193,7 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
     cost = 1,
     charge_owner = "continuation"
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn maps_next(iter: Term) -> Result<NativeOutcome, Exception> {
     match iter.view() {
         // Already-decoded triple: return as-is.
@@ -191,10 +230,12 @@ fn make_iterator(path: Term, map: Term) -> Term {
     Term::cons(path, map)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn none_atom() -> Term {
     Term::atom(Atom::from_utf8(b"none").expect("none is a valid atom"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn iterator_atom() -> Term {
     static IT: OnceLock<erly_symbols::Atom> = OnceLock::new();
     Term::atom(
@@ -207,7 +248,7 @@ fn iterator_atom() -> Term {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_error::YieldingBifStep;

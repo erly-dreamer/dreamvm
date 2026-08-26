@@ -24,19 +24,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
-};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
 
 /// Run `func(args)` through both the interpreter and `run_or_interpret`, assert
 /// the results match, and assert the JIT compiled the function (so the
@@ -90,7 +81,7 @@ fn w3_ytuple_fixture_shapes_admit_and_match_interpreter() {
     let atoms = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_ytuple")).expect("parse_beam");
-    let module = lower(&repr, &TableLowerer(&atoms), bif.as_ref()).expect("lower");
+    let module = lower(&repr, bif.as_ref()).expect("lower");
 
     let firstsum = atoms.intern("firstsum").expect("firstsum");
     let pairbuild = atoms.intern("pairbuild").expect("pairbuild");

@@ -21,21 +21,13 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Pid, Term};
 
 const REDUCTION_BUDGET: i32 = 1_000_000;
 const X_REG_SLAB: usize = 1024;
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
 
 struct OracleCase {
     name: &'static str,
@@ -57,7 +49,7 @@ struct OracleCase {
 fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch"))
         .expect("parse jit_bitmatch fixture");
-    lower(&repr, &TableLowerer(atoms), bif).expect("lower jit_bitmatch fixture")
+    lower(&repr, bif).expect("lower jit_bitmatch fixture")
 }
 
 fn interpreter_result(module: &DreamModule, case: &OracleCase, bif: &BifTable) -> (Term, i32) {

@@ -30,7 +30,7 @@ use dreamvm_code_server_cluster::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
     SlotStatus, decode_message, encode_message,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::ModuleRepr;
 use erly_symbols::Atom;
 
@@ -38,20 +38,8 @@ use erly_symbols::Atom;
 // Lowering harness (the driver's Commit leg: ModuleRepr -> DreamModule).
 // ---------------------------------------------------------------------------
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
-fn lower_repr(
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-    repr: &ModuleRepr,
-) -> Result<DreamModule, dreamvm_ir::IrError> {
-    lower(repr, &TableLowerer(atom_table), bif_table)
+fn lower_repr(bif_table: &BifTable, repr: &ModuleRepr) -> Result<DreamModule, dreamvm_ir::IrError> {
+    lower(repr, bif_table)
 }
 
 /// The real candidate: the G3 code_change fixture. Its module name is
@@ -68,9 +56,8 @@ const MODULE: &str = "g3_code_change_test";
 /// the staged `ModuleRepr` to IR, then call the two-version swap.
 fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> Option<LoadResult> {
     if let ClusterReloadAction::Commit { repr, .. } = action {
-        let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
-        let dream_module = lower_repr(&atom_table, &bif_table, repr).expect("fixture lowers to IR");
+        let dream_module = lower_repr(&bif_table, repr).expect("fixture lowers to IR");
         Some(cs.load_module(Arc::new(dream_module), repr.loaded_info()))
     } else {
         None
@@ -550,9 +537,8 @@ fn module_atom() -> Atom {
 fn preload_v1(cs: &mut CodeServer) {
     let bytecode = candidate_bytecode();
     let repr = dreamvm_loader::parse_beam(&bytecode).expect("fixture parses");
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let dm = lower_repr(&atom_table, &bif_table, &repr).expect("fixture lowers");
+    let dm = lower_repr(&bif_table, &repr).expect("fixture lowers");
     let r = cs.load_module(Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 preloads as a fresh module");
 }

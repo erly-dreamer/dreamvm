@@ -175,14 +175,30 @@ pub use dist_spawn_cleanup_limit::{
 // the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use inbox::InboxEntry;
 #[doc(hidden)]
 pub use inbox::InboxProducer;
-pub use inbox::{
-    Inbox, InboxEntry, PrepareExitError, PreparedExitSignals, StagedEntry, StagedMsgToken,
-    StagedSignal, TakeMatching,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use inbox::StagedMsgToken;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use inbox::TakeMatching;
+pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use inbox::{PrepareExitError, PreparedExitSignals};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::{
+    PreparedResidentInboxPublication, PreparedResidentSignalPublication,
+    PrevalidatedResidentInboxPublication, PrevalidatedResidentSignalPublication,
+    ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
+    ResidentInboxPublicationPreparationError, ResidentInboxPublicationReservationRejection,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
+    SchedulerResidentInboxPostcommitPublication,
+};
 #[doc(hidden)]
 pub use inbox_directory::InboxDirectory;
 #[doc(hidden)]
@@ -209,33 +225,52 @@ pub use pid_directory::{PidLifecycleObservation, PidMigrationObservation};
 pub use pid_gen::{PidAllocationError, PidGenerator};
 #[doc(hidden)]
 pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub use process::PreparedSpawnParent;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
-    FiberPark, GcInfoSnapshot, GcRequest, MailboxAwaitResolution, MailboxAwaitState,
-    MonitorNodesOpts, MsgToken, NodeTypeOpt, OutgoingMonitorTarget, PendingApplyFun,
-    PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose, PendingPurgeScan,
-    PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
-    ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SeqTraceToken,
+    FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
+    PendingApplyFun, PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose,
+    PendingPurgeScan, PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process,
+    ProcessFlags, ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission,
     SpawnDefaults, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
     clear_scheduler_bindings, record_scheduler_binding, scheduler_bind_type_atom_name,
     scheduler_bind_type_is_set, scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode,
     set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use process::{
     DetachedProcessRootAuthority, OpaqueCaptureMigrationRequiresCompileProof,
-    OpaqueProcessRootAuthority, PreparedSpawnParent, ProcessGcRootParts, ProcessRareState,
+    OpaqueProcessRootAuthority, ProcessGcRootParts,
 };
+#[doc(hidden)]
+pub use process::{IntrospectReplyCell, IoReplyCell};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use process::{MailboxAwaitResolution, MailboxAwaitState, MsgToken, SeqTraceToken};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use process::{
+    ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
+    ProcessSelectedExecutionRootCensus,
+};
+#[doc(hidden)]
+pub use process::{ProcessHeapObservation, ProcessRareState};
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use resident_ops::ResidentInfoSnapshot;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use resident_ops::{AliasReceiveSnapshot, ResidentExitSignalOutcome};
 pub use resident_ops::{
-    AliasReceiveSnapshot, AtomTable as ResidentAtomTableCallback, CurrentResident,
+    AtomTable as ResidentAtomTableCallback, CurrentResident,
     ExportLookupCallback as ResidentExportLookupCallback,
     IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, NativeSpawnAuthority,
-    NativeSpawnerCallback as ResidentNativeSpawnerCallback, ResidentCallbackBackend,
-    ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitSignalOutcome, ResidentExitWatch,
-    ResidentInfoSnapshot, ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
+    NativeSpawnerCallback as ResidentNativeSpawnerCallback, PreparedReceiveTrace,
+    ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
+    ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
     TraceMatchSpecValidatorCallback as ResidentTraceMatchSpecValidatorCallback,
     VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
@@ -245,32 +280,21 @@ pub use resident_ops::{
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
-pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use signals::{ExitDelivery, ExitEnvelope};
+pub use signals::{ExitReason, MonitorRef, SignalDispatch};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use table::PendingDistSend;
 /// Rustler `enif_send` prepare/trace/commit compatibility token.
 ///
 /// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
 /// semantics or the public native-process messaging APIs.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use table::PreparedNifSend;
-pub use table::{
-    BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
-    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
-    DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
-    DistSpawnReplyState, FastSend, LocalPidKey, NameRegError, NameRegistrationFailure,
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
-    PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnMonitor,
-    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
-    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
-    ProcessState, ProcessTable, RegName, SendError, SpawnLimitError,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
-pub use table::{
-    OutboundDistributionRootAuthority, ProcessStateDetachedRootAuthority,
-    ProcessStateRootAuthorities, ProcessTableDetachedRootAuthority, ProcessTableRootAuthorities,
-    ReservedProcess, ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch,
-    RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
-};
+pub use table::exit_process;
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///
 /// Both physical owners of a scheduler's residents run these exact bodies, so
@@ -284,4 +308,23 @@ pub use table::{
 /// scheduler performs before a process is removed. `check-process-exit-callers`
 /// is what keeps that sequencing honest.
 #[doc(hidden)]
-pub use table::{exit_process, remove_process_halted};
+pub use table::remove_process_halted;
+pub use table::{
+    BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
+    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
+    DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
+    DistSpawnReplyState, FastSend, LocalPidKey, NameRegError, NameRegistrationFailure,
+    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
+    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessState, ProcessTable, RegName, SendError, SpawnLimitError,
+};
+#[doc(hidden)]
+pub use table::{
+    OutboundDistributionRootAuthority, ProcessStateDetachedRootAuthority,
+    ProcessStateRootAuthorities, ProcessTableDetachedRootAuthority, ProcessTableRootAuthorities,
+    ReservedProcess, ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch,
+    RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
+};

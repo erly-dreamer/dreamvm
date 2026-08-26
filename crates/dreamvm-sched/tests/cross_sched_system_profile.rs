@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
@@ -34,14 +34,6 @@ use erly_symbols::Atom;
 const PROFILER_SCHED: usize = 0;
 const WORKER_SCHED: usize = 1;
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("static profile atom"))
 }
@@ -49,7 +41,7 @@ fn atom(name: &str) -> Term {
 fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let beam = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(beam).expect("parse fixture beam");
-    lower(&repr, &TableLowerer(atoms), bifs).expect("lower fixture beam")
+    lower(&repr, bifs).expect("lower fixture beam")
 }
 
 fn profile_options() -> Term {

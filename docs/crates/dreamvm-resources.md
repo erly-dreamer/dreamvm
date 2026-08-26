@@ -577,23 +577,41 @@ registered-name setup carries its optional name to the target owner, and a
 monitor DOWN carries either `Pid` or `Name { name, node }`. Neither record can
 name a scheduler slot or resident generation.
 
-The `native_trap` substrate also changes in V1a. A `Send` future publishes
-either `Result<OwnedTerm, OwnedException>` or a consuming `Send` resume recipe
-containing typed `Send + 'static` data and exact detached resources.
-Resume occurs under an explicit `ResumeContext` and `TermBuilder`, returning a
-typed returned-or-raised disposition after installation. The future and result
-slot cannot capture, return, or retain an execution word or borrowed term
-handle. The central trap path and generated dirty producers convert first, then
-manual producers. Old raw constructors are deleted without disabling traps.
+Under the selected term boundary, a `TrapFuture` publishes only
+`TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)`. There is no owned-term
+or owned-exception completion arm. A recipe retains typed `Send + 'static`
+plain data and exact detached resources, then consumes itself under one
+thread-bound `ResumeContext`. The context builds through the destination
+`TermBuilder` or installs one complete `OwnedException`; its independent
+terminal latch records failed, returned, or raised publication for the
+scheduler. Neither the future, result slot, nor recipe can capture, return, or
+retain an execution word, borrowed term, process heap, or root handle.
+
+`native_trap::trap_blocking_resume_with` is the selected typed blocking
+producer. Its worker closure publishes plain `T`, while separate success and
+dead constructors turn that value or terminal into one move-only recipe. The
+parked future owns cancellation, worker state, and those constructors only.
+Off-slot calls remain synchronous and use the caller's ordinary term builder;
+the recipe constructors are never captured or invoked on that path.
+
+The first file producer on this boundary is `prim_file:sync/1` and
+`prim_file:datasync/1`. Their workers publish only
+`Result<(), rustix::io::Errno>`, and their `SyncResumeRecipe` constructs `ok`,
+`{error, Reason}`, or the dead-worker `{error, closed}` result after scheduler
+re-entry. Remaining async helpers, generated dirty paths, deferred-message
+builders, and manual native producers keep their current explicit carriers.
+This section does not claim complete scheduler or producer cutover.
 
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing
 zero mutable process-word roots. Match, timeout, or interruption consumes it;
 cancellation or process exit drops it without invocation; await-install and
 builder failure leave no partial owner and release or roll back every resource
-once. Yielding continuations and deferred-message builders remain non-`Send`
-resident state with exact execution-word root counts and scans; they do not use
-this detached trap substrate.
+once. Selected yielding continuations retain opaque `YieldingRootId` values,
+while the interpreter-owned generational slab owns and enumerates the resident
+words. They have no selected execution-word visitor. Deferred-message builders
+remain a separate non-`Send` resident protocol with an exact execution-word
+root visitor; neither protocol uses this detached trap substrate.
 
 Empty-path costs matter because the scheduler polls several of these queues.
 Channels keep a pending count or equivalent fast check so an empty slot does
@@ -617,15 +635,16 @@ closures. Dropping the parked future flips the token, but a closure that never
 checks it cannot be interrupted. Current `native_trap` launches an admitted
 closure on Tokio's blocking workers when a runtime is entered, or on the VM's
 bounded standard-worker fallback otherwise. Both paths publish owned Rust data
-before waking the scheduler; the resumed process constructs its BEAM result
-while its arena is installed. Higher layers own operation-specific errors and
-result terms. The generic constructor retains the current copy-by-default
-disposition until V1a installs the owned-completion and resume-recipe contract
-above. The narrow process-local constructor certifies its ready result only
-after its builder runs inside the scheduler-scoped resume collector; a pending
-poll cannot leak that certification into another process. Runtime hosts which
-already own a reply or mailbox protocol use the same plain-data producer below
-the trap wrapper, passing an explicit VM
+before waking the scheduler. Higher layers own operation-specific errors and
+result construction. Legacy helpers build their ready result through the
+existing result-residency path. The selected
+`trap_blocking_resume_with` helper instead publishes only a recipe and defers
+all BEAM construction to `ResumeContext`. The narrow legacy process-local
+constructor certifies its ready result only after its builder runs inside the
+scheduler-scoped resume collector; a pending poll cannot leak that
+certification into another process. Runtime hosts which already own a reply or
+mailbox protocol use the same plain-data producer below the trap wrapper,
+passing an explicit VM
 accounting handle and retaining the cancellation guard for the service's
 lifetime. Tokio's own blocking queue is unbounded, so DREAM admits at most the
 configured worker allowance plus a short per-VM queue; host-lent runtimes with

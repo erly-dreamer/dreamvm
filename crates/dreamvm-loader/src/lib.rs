@@ -60,10 +60,11 @@
 //! another DREAM runtime crate.
 
 mod records;
-pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
+pub use records::{RawRecordDef, RawRecordDefault, RawRecordField, RecordChunkError};
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use erly_beam_disasm::{Disassembly, Function, Lambda};
 use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
@@ -74,7 +75,7 @@ use thiserror::Error;
 
 // Re-export disassembler types that appear in the public API so callers
 // don't need a direct erly-beam-disasm dependency to inspect function bodies.
-pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
+pub use erly_beam_disasm::{Instruction, LiteralIndex, Opcode, Operand, SourceLocation};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -159,6 +160,56 @@ pub struct LoadedModuleInfo {
     pub on_load: Option<Mfa>,
 }
 
+/// Portable LitT roots retained before any runtime VM identity exists.
+///
+/// Exact decoded table order is the root namespace. Instruction and record
+/// occurrences retain [`LiteralIndex`] values into this one immutable image;
+/// equal values at different indices therefore remain distinct roots. Runtime
+/// activation joins the image to one exact term domain and never wraps each
+/// occurrence in a separately owned term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableModuleLiteralImage {
+    roots: Arc<[Term]>,
+}
+
+impl PortableModuleLiteralImage {
+    /// Retain one exact decoded LitT table in wire order.
+    #[must_use]
+    pub fn new(roots: Vec<Term>) -> Self {
+        Self {
+            roots: roots.into(),
+        }
+    }
+
+    /// Number of exact LitT roots.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Whether the module carries no LitT roots.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Borrow the exact portable root named by one decoded occurrence.
+    #[must_use]
+    pub fn get(&self, index: LiteralIndex) -> Option<&Term> {
+        let index = usize::try_from(index.get()).ok()?;
+        self.roots.get(index)
+    }
+
+    /// Iterate exact LitT roots in source order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Term> {
+        self.roots.iter()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Term] {
+        &self.roots
+    }
+}
+
 /// In-memory representation of a loaded BEAM module.
 ///
 /// Produced by [`load_beam`] or [`parse_beam`] and consumed by `dreamvm-ir`.
@@ -197,8 +248,8 @@ pub struct ModuleRepr {
     /// uses it when deciding whether compiler-proven operand types are safe to
     /// consume. An absent version contributes no type facts.
     pub type_chunk_version: Option<u32>,
-    /// Literal table from `LitT`; empty when the module has no literals.
-    pub literals: Vec<Term>,
+    /// Exact portable literal image from `LitT`.
+    pub literal_image: PortableModuleLiteralImage,
     /// Source line table from the `Line` chunk; `None` when absent (for
     /// example, compiled with `+slim`) or when the chunk uses an unknown
     /// version that OTP accepts without line information.
@@ -207,8 +258,8 @@ pub struct ModuleRepr {
     pub attributes: Option<Term>,
     /// Compile info from the `CInf` chunk; `None` when stripped.
     ///
-    /// This is the raw ETF term emitted by the compiler. IR lowering converts
-    /// it to the runtime term used by `erlang:get_module_info/2`.
+    /// This is the raw ETF term emitted by the compiler. IR lowering appends
+    /// it to the module's portable image for later runtime activation.
     pub compile_info: Option<Term>,
     /// Module identity digest per `beam_lib:md5/1`.
     ///
@@ -217,9 +268,9 @@ pub struct ModuleRepr {
     /// `code:module_md5/1` returns for the same file.
     pub md5: [u8; 16],
     /// Native-record definitions from the `"Recs"` chunk (OTP 29 typed
-    /// records); empty when the module defines none. Defaults are carried as
-    /// raw `erly_etf::Term` literals; `dreamvm-ir` converts them to
-    /// `dreamvm_term::Term` and registers them per-VM at load time.
+    /// records); empty when the module defines none. Inline defaults retain
+    /// their portable ETF values, while `z=4` defaults retain the exact LitT
+    /// index and resolved value for provenance validation during lowering.
     pub records: Vec<RawRecordDef>,
 }
 
@@ -412,8 +463,9 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
 
     // Native-record definitions ("Recs" chunk, OTP 29). Absent for any module
     // that defines no native records -- the common case.
+    let literal_image = PortableModuleLiteralImage::new(literals);
     let records = match beam.chunk(b"Recs") {
-        Some(chunk) => records::decode_recs_chunk(chunk.data, &atoms, &literals)
+        Some(chunk) => records::decode_recs_chunk(chunk.data, &atoms, literal_image.as_slice())
             .map_err(LoaderError::RecordChunk)?,
         None => Vec::new(),
     };
@@ -435,7 +487,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         functions,
         lambdas,
         type_chunk_version,
-        literals,
+        literal_image,
         line_table,
         attributes,
         compile_info,

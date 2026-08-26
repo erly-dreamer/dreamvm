@@ -27,11 +27,11 @@ use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Term};
+use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "beam")]
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
@@ -104,21 +104,10 @@ fn fiber_pending_limit_exits_owner_with_typed_reason() {
 }
 
 #[cfg(feature = "beam")]
-struct TableLowerer<'a>(&'a AtomTable);
-
-#[cfg(feature = "beam")]
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
-#[cfg(feature = "beam")]
 fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(module);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver beam");
-    let lowered: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("lower resolver beam");
+    let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower resolver beam");
     sched.register_module(Arc::new(lowered));
 }
 

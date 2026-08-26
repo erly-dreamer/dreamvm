@@ -4,18 +4,16 @@
 //! metadata: `module_loaded`, `check_process_code`, `get_module_info`,
 //! `finish_loading`, `finish_after_on_load`, `load_nif`, and `check_old_code`.
 //!
-//! `module_info_answer` and `extract_prepared_code_bytes` live in
-//! `dispatch::runtime_module_info` (pulled out for size).
+//! `module_info_answer` lives in `dispatch::runtime_module_info`.
 
-use std::sync::Arc;
-
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
 use dreamvm_ir::DreamModule;
-use dreamvm_term::{Pid, Ref, ReprOwned, ReprView, Term};
+use dreamvm_term::{Pid, Ref, ReprView, Term};
 
-use crate::{AtomTableLowerer, ProcessBifCtx};
+use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 
-use super::runtime_module_info::{extract_prepared_code_bytes, module_info_answer};
+use super::runtime_module_info::module_info_answer;
 
 /// The real `load_nif/2` caller projected to Rustler's narrow load-callback
 /// process capability.
@@ -125,26 +123,38 @@ fn registered_nif_load_pid(
 /// must not be reconstructed from ambient VM state.
 pub(crate) struct CodeLoadingCaller<'a> {
     pub(crate) pid: &'a Pid,
-    pub(crate) direct_module: Option<&'a DreamModule>,
+    pub(crate) direct_module: Option<&'a ActivatedExecutionModule>,
     pub(crate) timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
 }
 
 pub(crate) fn declared_etf_entries(
-    module: &DreamModule,
+    module_ir: &DreamModule,
 ) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)> {
-    let mut entries = Vec::with_capacity(module.metadata.exports.len() + module.imports.len());
-    entries.extend(
-        module
-            .metadata
-            .exports
-            .iter()
-            .map(|(function, arity)| (module.name.atom().clone(), function.atom().clone(), *arity)),
-    );
-    entries.extend(
-        module.imports.iter().map(|(module, function, arity)| {
-            (module.atom().clone(), function.atom().clone(), *arity)
-        }),
-    );
+    let mut entries =
+        Vec::with_capacity(module_ir.metadata.exports.len() + module_ir.imports.len());
+    entries.extend(module_ir.metadata.exports.iter().map(|(function, arity)| {
+        (
+            module_ir.module_name().clone(),
+            module_ir
+                .atom(*function)
+                .expect("an export name belongs to its module atom image")
+                .clone(),
+            *arity,
+        )
+    }));
+    entries.extend(module_ir.imports.iter().map(|(module, function, arity)| {
+        (
+            module_ir
+                .atom(*module)
+                .expect("an import module belongs to its module atom image")
+                .clone(),
+            module_ir
+                .atom(*function)
+                .expect("an import function belongs to its module atom image")
+                .clone(),
+            *arity,
+        )
+    }));
     entries
 }
 
@@ -160,8 +170,44 @@ pub(crate) fn dispatch_code_loading_bif(
     arity: u32,
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
-    bif_resolver: &impl dreamvm_ir::BifResolver,
+    _bif_resolver: &impl dreamvm_ir::BifResolver,
+    caller: CodeLoadingCaller<'_>,
+) -> Option<RuntimeBifResult> {
+    let mut activation_retry = None;
+    let mut module_load = None;
+    let result = dispatch_code_loading_bif_complete(
+        func_name,
+        arity,
+        args,
+        ctx,
+        caller,
+        &mut activation_retry,
+        &mut module_load,
+    );
+    match activation_retry {
+        Some((retry, module)) => Some(RuntimeBifResult::ActivationReserved {
+            retry,
+            operation: ModuleActivationRetryOperation::LoadNif,
+            module,
+        }),
+        None => match module_load {
+            Some(module) => Some(RuntimeBifResult::ModuleNotLoaded { module }),
+            None => result.map(RuntimeBifResult::complete),
+        },
+    }
+}
+
+fn dispatch_code_loading_bif_complete(
+    func_name: &str,
+    arity: u32,
+    args: &[Term],
+    ctx: &mut ProcessBifCtx<'_>,
     mut caller: CodeLoadingCaller<'_>,
+    activation_retry: &mut Option<(
+        dreamvm_code_server::ModuleActivationRetry,
+        erly_symbols::Atom,
+    )>,
+    module_load: &mut Option<dreamvm_term::AtomIndex>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -254,8 +300,8 @@ pub(crate) fn dispatch_code_loading_bif(
                 }
             }
             if let Some(server) = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap()) {
-                for (name, entry) in server.iter() {
-                    if entry.curr.is_some() {
+                for (name, _) in server.iter() {
+                    if server.current_module(name).is_some() {
                         names.insert(name.clone());
                     }
                 }
@@ -305,9 +351,10 @@ pub(crate) fn dispatch_code_loading_bif(
             // the dispatch table (`init`, loaded from disk during boot) whose
             // on-disk `.beam` still carries the attribute / compile chunks.
             // Either way OTP's contract is the stripped shape, so handle the
-            // preloaded case uniformly: resolve a `DreamModule` (module table ->
-            // curr slot -> transient disk load) and blank attributes + compile
-            // before answering.
+            // preloaded case uniformly: resolve an activated module from the
+            // dispatch table or current generation and blank attributes plus
+            // compile before answering. A missing owner returns to the
+            // scheduler autoload lane.
             //
             // This is also why the gap matters: a consumer that branches on
             // `module_loaded/1` (now `true` for preloaded modules, matching OTP)
@@ -322,9 +369,10 @@ pub(crate) fn dispatch_code_loading_bif(
                 .as_deref()
                 .is_some_and(|cs| cs.is_preloaded(&m_atom));
 
-            // Resolve a `DreamModule`: dispatch table first (live cross-module
-            // surface), then the code-server `curr` generation. A module visible
-            // to `module_loaded` MUST be visible here too.
+            // Resolve an activated execution owner: dispatch table first, then
+            // the code-server current generation. A native preloaded module
+            // without either owner must enter the scheduler autoload lane; a
+            // transient raw DreamModule cannot satisfy execution ownership.
             let module_arc = ctx
                 .module_table
                 .as_ref()
@@ -339,217 +387,34 @@ pub(crate) fn dispatch_code_loading_bif(
                         .as_deref()
                         .map(|mu| mu.lock().unwrap())
                         .as_deref()
-                        .and_then(|cs| cs.lookup_current(&m_atom))
-                })
-                // Preloaded-but-native (e.g. `erlang`): no `DreamModule`
-                // anywhere, so read its `.beam` off the code path transiently.
-                .or_else(|| {
-                    is_preloaded
-                        .then(|| load_preloaded_module_transient(&m_atom, ctx, bif_resolver))
-                        .flatten()
+                        .and_then(|cs| cs.acquire_current_for_dispatch(&m_atom))
                 });
 
             if let Some(module_arc) = module_arc {
                 return Some(module_info_answer(
                     &m_atom,
-                    &module_arc,
+                    module_arc.as_ref(),
                     is_preloaded,
                     arity,
                     args.get(1),
                 ));
             }
 
+            if is_preloaded && let Ok(module) = ctx.atom_table.intern(m_atom.as_str()) {
+                *module_load = Some(module);
+            }
+
             Some(Err(Exception::badarg_no_interner()))
         }
 
-        // erlang:finish_loading([PreparedCode]) -> ok | {error, [{Mod, Reason}]}
-        //
-        // OTP: `erts/emulator/beam/erl_bif_code.c:finish_loading_1` (also
-        // `beam_load.c`). Takes a list of prepared-code handles from
-        // `erlang:prepare_loading/2`, validates all of them, and atomically
-        // commits them (all-or-nothing). Used by `erl_prim_loader` after every
-        // batch of `init:primLoad` modules.
-        //
-        // The direct external-call path consumes a validated handle batch and
-        // traps through `CodeService`, which parses and lowers off scheduler
-        // threads. This implementation remains for constructed interpreter
-        // contexts without a code service and for dynamic apply dispatch that
-        // cannot trap. It commits only after every candidate lowers.
-        //
-        // Module-table mirror: `module_table` in `ProcessBifCtx` is an
-        // `Arc<HashMap<...>>` snapshot -- we cannot mutate it in place from
-        // inside the dispatcher. The freshly-loaded modules land in
-        // `CodeServer` here; the auto-load hook in `Scheduler::ensure_module_loaded`
-        // will mirror them into the dispatch table on the next cross-module
-        // call that names one of them (see `crates/dreamvm-sched/src/lib.rs::
-        // ensure_module_loaded`). An explicit `code:ensure_loaded/1` call will
-        // also pick them up. TODO(Phase 3): if the Phase 3 boot loop shows that
-        // modules committed via `finish_loading` need to be callable *before*
-        // the auto-load hook fires, wire `ctx.module_table` update through the
-        // scheduler's `register_module` seam.
-        ("finish_loading", 1) => {
-            // Both code_server and atom_table must be present; without them we
-            // cannot lower or register modules.
-            if ctx.code_server.is_none() {
-                return Some(Ok(atom("ok")));
-            }
+        // Raw finish_loading and successful finish_after_on_load are trapped
+        // through the scheduler-owned CodeService by the CallExt/apply funnel.
+        // This Term-only dispatcher handles invalid finish_loading arguments
+        // and the synchronous failed-on-load arm without recreating either
+        // publication authority.
+        ("finish_loading", 1) => Some(Err(Exception::badarg_no_interner())),
 
-            // Walk the list, collecting (bytes, module_atom) for each handle.
-            // Fail fast on shape errors.
-            let mut prepared: Vec<(Vec<u8>, erly_symbols::Atom)> = Vec::new();
-            let mut cur = args[0].clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        match extract_prepared_code_bytes(&ctx.prepared_code, &head) {
-                            Ok((bytes, mod_atom)) => {
-                                prepared.push((bytes, mod_atom));
-                            }
-                            Err(_) => {
-                                return Some(Err(Exception::badarg_no_interner()));
-                            }
-                        }
-                        cur = tail;
-                    }
-                    _ => return Some(Err(Exception::badarg_no_interner())),
-                }
-            }
-
-            // Lower all modules. Accumulate failures; if any fail, return
-            // {error, [{Mod, badfile}]} and commit nothing.
-            let mut lowered: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::LoadedModuleInfo)> =
-                Vec::with_capacity(prepared.len());
-            let mut errors: Vec<Term> = Vec::new();
-
-            for (bytes, mod_atom) in &prepared {
-                let repr = match dreamvm_loader::parse_beam(bytes) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        let entry =
-                            Term::tuple(vec![Term::atom(mod_atom.clone()), atom("badfile")]);
-                        errors.push(entry);
-                        continue;
-                    }
-                };
-                let lower_result =
-                    dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver);
-                match lower_result {
-                    Ok(dm) => lowered.push((dm, repr.loaded_info())),
-                    Err(e) => {
-                        let reason = atom(&e.to_string());
-                        let entry = Term::tuple(vec![Term::atom(mod_atom.clone()), reason]);
-                        errors.push(entry);
-                    }
-                }
-            }
-
-            if !errors.is_empty() {
-                // Build {error, [Error]} and return without committing.
-                let mut err_list = Term::nil();
-                for e in errors.into_iter().rev() {
-                    err_list = Term::cons(e, err_list);
-                }
-                return Some(Ok(Term::tuple(vec![atom("error"), err_list])));
-            }
-
-            let mut server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref_mut().unwrap();
-
-            // BEAM-compat: `erlang:finish_loading/1` is all-or-nothing. A module
-            // whose `old` generation is still occupied cannot load until it is
-            // purged; OTP returns `{not_purged, [Mod, ...]}` and commits NONE
-            // (`erts/emulator/beam/beam_load.c`; the shape is documented in
-            // `erts/preloaded/src/erlang.erl` finish_loading/1's spec). Returning
-            // `ok` here (the prior behaviour) silently dropped the new code while
-            // telling `code_server` the load succeeded -- so `do_purge` never
-            // fired and every SECOND in-place reload served stale code. Probe all
-            // modules first; if any would be `NotPurged`, abort with the BEAM
-            // shape before mutating the registry.
-            let not_purged: Vec<erly_symbols::Atom> = lowered
-                .iter()
-                .filter(|(_, info)| !server.can_load(&info.name))
-                .map(|(_, info)| info.name.clone())
-                .collect();
-            if !not_purged.is_empty() {
-                let mut mod_list = Term::nil();
-                for name in not_purged.into_iter().rev() {
-                    mod_list = Term::cons(Term::atom(name), mod_list);
-                }
-                return Some(Ok(Term::tuple(vec![atom("not_purged"), mod_list])));
-            }
-
-            // Validate the complete batch before the code-server commit. Strict
-            // rejection is atomic and reports every broken MFA for the rejected
-            // module; ordinary loader errors retain their OTP precedence.
-            let mut import_diagnostics = Vec::new();
-            if let Some(state) = ctx.native_imports.as_deref() {
-                for (dm, _) in &lowered {
-                    match crate::check_native_imports_for_module(state, dm) {
-                        Ok(missing) => {
-                            import_diagnostics.push((dm.name.atom().as_str().to_owned(), missing));
-                        }
-                        Err(error) => {
-                            let entry = Term::tuple(vec![
-                                Term::atom(dm.name.atom().clone()),
-                                crate::native_import_violation_reason(&error),
-                            ]);
-                            return Some(Ok(Term::tuple(vec![
-                                atom("error"),
-                                Term::cons(entry, Term::nil()),
-                            ])));
-                        }
-                    }
-                }
-            }
-
-            let etf_entries = lowered
-                .iter()
-                .flat_map(|(module, _)| declared_etf_entries(module))
-                .collect::<Vec<_>>();
-
-            // All modules can load -- commit to CodeServer atomically.
-            for (dm, info) in lowered {
-                server.load_module(Arc::new(dm), info);
-            }
-            if let Some(lookup) = ctx.resident_ops.export_lookup() {
-                // Includes the empty-list flip, which promotes trusted-decode
-                // stubs already waiting in the staging table.
-                lookup.commit_etf_export_entries(&etf_entries);
-            }
-            if let Some(state) = ctx.native_imports.as_deref() {
-                for (module, missing) in import_diagnostics {
-                    crate::record_native_import_reload(state, &module, &missing);
-                }
-            }
-
-            Some(Ok(atom("ok")))
-        }
-
-        // erlang:finish_after_on_load(Module, Keep) -> ok
-        //
-        // OTP: `erts/emulator/beam/erl_bif_info.c:finish_after_on_load_2`
-        // (also `erl_bif_code.c`). Called by `erts_code_purger` after an
-        // `on_load` function has been executed: Keep=true commits the new code
-        // (module becomes callable), Keep=false rolls back to the old generation
-        // (or removes the module if there was no prior generation).
-        //
-        // DREAM architecture: `Scheduler::run_on_load_for_module` handles the
-        // on_load spawning and outcome entirely at the Rust level (before the
-        // module becomes visible in the dispatch table). It calls
-        // `PurgerState::finish_after_on_load` directly when the runner fails.
-        // When it succeeds, the module is already committed.
-        //
-        // This BIF is called by OTP's `erts_code_purger.erl` in response to
-        // the on_load process exiting. In DREAM's execution path the module
-        // state has already been resolved (committed or rolled back) by the
-        // Rust-level logic, so calling this BIF from interpreted code is a
-        // no-op in the common case. We wire it to the code server here for
-        // correctness on the failure path: if for any reason interpreted code
-        // calls `finish_after_on_load(Mod, false)`, we roll back the load.
         ("finish_after_on_load", 2) => {
-            // Validate Module is an atom and Keep is true|false; badarg otherwise.
             let mod_atom = match args[0].view() {
                 ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
@@ -559,30 +424,21 @@ pub(crate) fn dispatch_code_loading_bif(
                 ReprView::Atom(a) if a.atom().as_str() == "false" => false,
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-
-            // Wire to the real code server when available.
-            if let Some(mu) = ctx.code_server.as_deref() {
-                let mut server_guard = mu.lock().unwrap();
-                use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
-                let result = if keep {
-                    OnLoadResult::Ok
-                } else {
-                    OnLoadResult::Fail("finish_after_on_load(Mod, false)".to_string())
-                };
-                PurgerState::new().finish_after_on_load(&mod_atom, result, &mut server_guard);
-                if let Some(state) = ctx.native_imports.as_deref() {
-                    if let Some(dm) = server_guard.lookup_current(&mod_atom) {
-                        state.revalidate_module(mod_atom.as_str(), |_, function, arity| {
-                            crate::native_import_status(&dm, function, arity)
-                        });
-                    } else {
-                        state.revalidate_module(mod_atom.as_str(), |_, _, _| {
-                            dreamvm_nif::imports::ImportTargetStatus::ModuleNotLoaded
-                        });
-                    }
-                }
+            if keep {
+                return Some(Err(Exception::badarg_no_interner()));
             }
-            Some(Ok(atom("ok")))
+            let marked = ctx.code_server.as_deref().is_some_and(|server| {
+                server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_pending_on_load_failed(&mod_atom)
+                    .is_ok()
+            });
+            Some(if marked {
+                Ok(atom("true"))
+            } else {
+                Err(Exception::badarg_no_interner())
+            })
         }
 
         // erlang:load_nif/2 -- (Path :: string(), LoadInfo :: term())
@@ -665,8 +521,10 @@ pub(crate) fn dispatch_code_loading_bif(
                 let lifecycle = match ctx.code_server.as_deref() {
                     Some(server) => server.lock().unwrap().begin_module_nif_load(direct_module),
                     None => {
-                        if nif_interception::module_interception(direct_module.name.atom().as_str())
-                            .is_some()
+                        if nif_interception::module_interception(
+                            direct_module.module().module_name().as_str(),
+                        )
+                        .is_some()
                         {
                             ModuleNifLoadResult::UnknownGeneration
                         } else {
@@ -675,6 +533,11 @@ pub(crate) fn dispatch_code_loading_bif(
                     }
                 };
                 match lifecycle {
+                    ModuleNifLoadResult::ActivationReserved(retry) => {
+                        *activation_retry =
+                            Some((retry, direct_module.module().module_name().clone()));
+                        return Some(Ok(atom("ok")));
+                    }
                     ModuleNifLoadResult::Started(attempt) => {
                         let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
                             attempt.module(),
@@ -739,7 +602,10 @@ pub(crate) fn dispatch_code_loading_bif(
                             load_nif_error("load", "Library load-call unsuccessful (1).")
                         }
                     }
-                    other => module_nif_load_response(other, direct_module.name.atom().as_str()),
+                    other => module_nif_load_response(
+                        other,
+                        direct_module.module().module_name().as_str(),
+                    ),
                 }
             };
             Some(Ok(response))
@@ -796,143 +662,20 @@ pub(crate) fn dispatch_code_loading_bif(
         // OTP source: `erts/emulator/beam/beam_bif_load.c:679`
         //   (`delete_module_1`).
         ("delete_module", 1) => {
-            let m_atom = match args[0].view() {
-                ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-
-            // Clone the Arc so the guard does not borrow `ctx` (we need `ctx`
-            // mutably again for the dispatch desplice). Mirrors `code:delete`.
-            use dreamvm_code_server::DeleteResult;
-            let server_arc = ctx.code_server.clone();
-            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-            let outcome = match server_guard.as_deref_mut() {
-                // No code server -> nothing is loaded.
-                None => DeleteResult::NotLoaded,
-                Some(server) => server.delete_current(&m_atom),
-            };
-            if matches!(outcome, DeleteResult::Deleted)
-                && let Some(lookup) = ctx.resident_ops.export_lookup()
-            {
-                lookup.commit_etf_export_entries(&[]);
+            if !matches!(args[0].view(), ReprView::Atom(_)) {
+                return Some(Err(Exception::badarg_no_interner()));
             }
-            drop(server_guard);
-
-            match outcome {
-                DeleteResult::NotLoaded => Some(Ok(atom("undefined"))),
-                DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight => {
-                    Some(Err(Exception::badarg_no_interner()))
-                }
-                DeleteResult::Deleted => {
-                    // Invalidate the interp dispatch table for the deleted
-                    // module (the OTP delete-then-reload-on-next-call contract).
-                    if let Ok(idx) = ctx.atom_table.intern(m_atom.as_str()) {
-                        crate::desplice_and_track_deleted(ctx, idx);
-                    }
-                    Some(Ok(atom("true")))
-                }
-            }
+            None
         }
 
-        // erlang:call_on_load_function(Module) -> term()
-        //
-        // Invoked by `code_server:schedule_on_load/4` and `init`'s
-        // `run_on_load_handler/2`, each in a spawned process whose exit value
-        // is the result; the caller then drives `finish_after_on_load/2`. In
-        // OTP this runs the module's `-on_load` function and returns its value
-        // (`ok` on success), raising `badarg` if the module is not loaded or
-        // has no on_load function (`beam_bif_load.c:793`).
-        //
-        // DREAM does not execute user on_load bodies: the on_load side effects
-        // OTP modules rely on are NIF loads that DREAM supplies via native
-        // BIFs instead (crypto, prim_*, asn1rt_nif, ...), so running them would
-        // fail `load_nif` and unload modules DREAM serves correctly. DREAM's
-        // code-loading intercepts never enter `code_server:schedule_on_load/4`,
-        // so this BIF is never reached on the live load path; it exists so a
-        // `code_server` / `init` body that *does* reach it gets the
-        // load-context answer it expects (run on_load, use the result to decide
-        // keep vs unload) rather than an `undef` crash. The faithful behaviour
-        // for DREAM's model is to report on_load as succeeded for a loaded
-        // module that has one (so the caller's `finish_after_on_load(M, true)`
-        // keeps it), and to raise `badarg` otherwise -- matching OTP's badarg
-        // for an absent module / absent on_load.
-        //
-        // Known divergence: OTP's on_load slot is one-shot (cleared once the
-        // load finalises), so a *post-load* manual `call_on_load_function(M)`
-        // raises `badarg` in OTP whereas DREAM returns `ok`. No real program
-        // calls this BIF after a load completes -- only code_server/init call
-        // it, inside the load window -- so this does not affect any live path.
-        //
-        // OTP source: `erts/emulator/beam/beam_bif_load.c:793`
-        //   (`call_on_load_function_1`); `lib/kernel/src/code_server.erl:1392`,
-        //   `erts/preloaded/src/init.erl:1907` (callers).
-        ("call_on_load_function", 1) => {
-            let m_atom = match args[0].view() {
-                ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            // The module must be loaded and carry an on_load directive.
-            let has_on_load = ctx
-                .code_server
-                .as_deref()
-                .map(|mu| mu.lock().unwrap())
-                .as_deref()
-                .and_then(|cs| cs.entry(&m_atom))
-                .and_then(|entry| entry.info.as_ref())
-                .map(|info| info.on_load.is_some())
-                .unwrap_or(false);
-            if has_on_load {
-                // DREAM treats the on_load as succeeded (native BIFs supply the
-                // side effects); the caller's finish_after_on_load(M, true)
-                // keeps the module.
-                Some(Ok(atom("ok")))
-            } else {
-                Some(Err(Exception::badarg_no_interner()))
-            }
-        }
-
+        // Execution is handled by the dispatcher and dynamic-apply entry
+        // seams, which retain the exact PendingOnLoadExecutionLease as the
+        // active module owner. This Term-only boundary cannot root it.
         _ => None,
     }
 }
 
-// module_info_answer and extract_prepared_code_bytes live in
-// dispatch::runtime_module_info (imported above).
-
-/// Read, parse, and lower a preloaded module's `.beam` off the code path into a
-/// transient [`DreamModule`] -- WITHOUT registering it in the code server.
-///
-/// ERTS preloaded modules dispatched natively by DREAM (`erlang`,
-/// `erts_internal`, ...) never build a `DreamModule`, so `get_module_info` has
-/// nothing to answer from. OTP has these resident in its code index and answers
-/// `get_module_info(erlang, exports)` etc. with real data. To match OTP without
-/// polluting the code server (which would flip `code:which(erlang)` from
-/// `preloaded` to a path), this loads the `.beam` transiently: parse + lower,
-/// return the `Arc<DreamModule>`, discard.
-///
-/// The caller blanks `attributes` + `compile` to reproduce OTP's stripped
-/// preloaded image (see the `get_module_info` arm); this helper returns the
-/// freshly-lowered module verbatim.
-///
-/// Returns `None` if the module is not resolvable on the code path or fails to
-/// parse/lower -- the caller maps that to `badarg`, the same as an unloaded
-/// module.
-fn load_preloaded_module_transient(
-    module: &erly_symbols::Atom,
-    ctx: &ProcessBifCtx<'_>,
-    bif_resolver: &impl dreamvm_ir::BifResolver,
-) -> Option<Arc<dreamvm_ir::DreamModule>> {
-    let path_arc = ctx.code_path.clone()?;
-    let path_guard = path_arc.read().unwrap();
-    let resolved = path_guard.resolve_module(module).ok().flatten()?;
-    let prepared = dreamvm_code_server::prepare_resolved_module(
-        module,
-        &resolved,
-        &AtomTableLowerer(ctx.atom_table),
-        bif_resolver,
-    )
-    .ok()?;
-    Some(Arc::new(prepared.module))
-}
+// module_info_answer lives in dispatch::runtime_module_info (imported above).
 
 /// Decode a flat charlist `Term` into a Rust `String`.
 ///
@@ -974,6 +717,10 @@ fn module_nif_load_response(
         ModuleNifLoadResult::Started(_) => load_nif_error(
             "bad_lib",
             "The NIF load attempt was not finalized by the runtime.",
+        ),
+        ModuleNifLoadResult::ActivationReserved(_) => load_nif_error(
+            "bad_lib",
+            "The NIF load attempt is waiting for module activation.",
         ),
         ModuleNifLoadResult::Reload => load_nif_error(
             "reload",

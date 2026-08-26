@@ -21,9 +21,10 @@ use crate::vm_identity::ValidatedLocalIdentityPayload;
 use crate::{AtomIndex, FunKind};
 
 use super::{
-    BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedFragmentStorageWord, ExecutionWordProof,
-    FragmentReferenceKind, FragmentStorageWord, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
-    MAX_FRAGMENT_SEGMENT_ID, ObjectKind, SMALL_MAX, SMALL_MIN, SegmentId, WordCount, WordOffset,
+    BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, DecodedFragmentStorageWord,
+    ExecutionWordProof, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
+    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, ObjectKind, SMALL_MAX, SMALL_MIN,
+    SegmentId, WordCount, WordOffset,
 };
 
 const ROOT_SHAPE_BITS: u32 = 1;
@@ -98,6 +99,14 @@ impl FragmentRootLocation {
     const fn offset(self) -> u64 {
         self.0 >> ROOT_OFFSET_SHIFT
     }
+
+    pub(super) const fn from_region_set_detach(
+        shape: FragmentRootShape,
+        segment: SegmentId,
+        offset: WordOffset,
+    ) -> Self {
+        Self::new(shape, segment, offset)
+    }
 }
 
 impl fmt::Debug for FragmentRootLocation {
@@ -132,11 +141,13 @@ pub enum FragmentObjectShape {
     /// not certify BEAM key order or uniqueness; the private persistent-map
     /// semantic planner owns that later consumer validation.
     FlatMap,
-    /// Checked alternating key/value fields from one raw HAMT source.
+    /// Checked alternating key/value fields from a topology-erased source.
     ///
-    /// Structural sealing preserves source enumeration order only long enough
-    /// for the private persistent-map planner to validate and canonicalize it.
-    /// No source topology, routing hash, or cache becomes Fragment authority.
+    /// The source may be a raw resident HAMT enumeration or portable unordered
+    /// ETF pairs. Structural sealing preserves physical order only long enough
+    /// for the private persistent-map planner to validate and canonicalize it
+    /// with exact destination-VM semantics. No pair order, source topology,
+    /// routing hash, or cache becomes Fragment authority.
     HamtMap,
     /// Canonical binary value, either inline or backed by one manifest edge.
     Binary,
@@ -213,6 +224,12 @@ pub(super) enum FragmentBinaryProjection<'backing> {
         bit_start: u64,
         lease_id: NonZeroU32,
         lease_word_offset: u64,
+    },
+    Alias {
+        kind: ObjectKind,
+        bit_len: u64,
+        bit_start: u64,
+        carrier: FragmentReference,
     },
 }
 
@@ -315,6 +332,13 @@ impl FragmentObjectStart {
     const fn new(offset: WordOffset, shape: FragmentObjectShape) -> Self {
         Self { offset, shape }
     }
+
+    pub(super) const fn from_region_set_detach(
+        offset: WordOffset,
+        shape: FragmentObjectShape,
+    ) -> Self {
+        Self::new(offset, shape)
+    }
 }
 
 /// One unpublished structural segment input.
@@ -340,6 +364,67 @@ pub struct FragmentStorageSealCandidate {
     _thread_bound: PhantomData<Rc<()>>,
     #[cfg(test)]
     drop_probe: Option<Arc<()>>,
+}
+
+impl StructuralFragmentSegment {
+    pub(super) fn from_region_set_detach(
+        id: SegmentId,
+        published_words: WordCount,
+        words: Vec<FragmentStorageWord>,
+        object_starts: Vec<FragmentObjectStart>,
+    ) -> Self {
+        Self {
+            id,
+            published_words,
+            words,
+            object_starts,
+        }
+    }
+}
+
+impl FragmentStorageSealCandidate {
+    pub(super) fn from_region_set_detach(
+        segments: Vec<StructuralFragmentSegment>,
+        roots: Box<[FragmentRootLocation]>,
+    ) -> Self {
+        Self {
+            segments,
+            roots,
+            _thread_bound: PhantomData,
+            #[cfg(test)]
+            drop_probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_with_fault(
+        self,
+        fault: RegionSetDetachStructuralFault,
+    ) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
+        self.seal_with_fault(match fault {
+            RegionSetDetachStructuralFault::ObjectIndexAllocation => {
+                SealFault::ObjectIndexAllocation
+            }
+            RegionSetDetachStructuralFault::ColorAllocation => SealFault::ColorAllocation,
+            RegionSetDetachStructuralFault::WorklistAllocation => SealFault::WorklistAllocation,
+            RegionSetDetachStructuralFault::SealedSegmentAllocation => {
+                SealFault::SealedSegmentAllocation
+            }
+            RegionSetDetachStructuralFault::StartIndexAllocation => SealFault::StartIndexAllocation,
+            RegionSetDetachStructuralFault::CounterOverflow => SealFault::CounterOverflow,
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegionSetDetachStructuralFault {
+    ObjectIndexAllocation,
+    ColorAllocation,
+    WorklistAllocation,
+    SealedSegmentAllocation,
+    StartIndexAllocation,
+    CounterOverflow,
 }
 
 /// One fixed structural rejection class.
@@ -848,7 +933,8 @@ fn exact_boxed_shape_and_span(
         ObjectKind::Binary | ObjectKind::BitBinary => {
             match fragment_binary_payload(header.kind(), payload, offset).ok()? {
                 FragmentBinaryProjection::Inline { kind, .. }
-                | FragmentBinaryProjection::Leased { kind, .. } => match kind {
+                | FragmentBinaryProjection::Leased { kind, .. }
+                | FragmentBinaryProjection::Alias { kind, .. } => match kind {
                     ObjectKind::Binary => FragmentObjectShape::Binary,
                     ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
                     _ => unreachable!("binary validation returns a binary family"),
@@ -1019,6 +1105,29 @@ fn fragment_binary_payload(
                 bit_start,
                 lease_id,
                 lease_word_offset,
+            })
+        }
+        BINARY_WINDOW_ALIAS => {
+            if payload.len() != FRAGMENT_BINARY_LEASED_PAYLOAD_WORDS {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let bit_start = payload[2].scalar_payload_bits();
+            if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let carrier = match payload[3].decode() {
+                Ok(DecodedFragmentStorageWord::Local(reference))
+                    if reference.kind() == FragmentReferenceKind::Boxed =>
+                {
+                    reference
+                }
+                _ => return Err(FragmentProjectionRejection::MalformedObject),
+            };
+            Ok(FragmentBinaryProjection::Alias {
+                kind,
+                bit_len,
+                bit_start,
+                carrier,
             })
         }
         _ => Err(FragmentProjectionRejection::MalformedObject),
@@ -2109,14 +2218,12 @@ pub struct ValidatedFragmentStorageProof {
 }
 
 impl ValidatedFragmentStorageProof {
-    #[cfg(test)]
     pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
         retained_backing_report(&self._segments, &self._roots)
             .map(RetainedFragmentBackingReport::requested_bytes)
             .ok()
     }
 
-    #[cfg(test)]
     pub(super) fn retained_requested_allocations(&self) -> Option<u64> {
         retained_backing_report(&self._segments, &self._roots)
             .map(RetainedFragmentBackingReport::requested_allocations)
@@ -2290,6 +2397,20 @@ impl ExecutionWordProof {
         Ok(FragmentStorageWord::scalar_payload(lease_id.get() as u64))
     }
 
+    /// Encode the closed external-identity marker word.
+    #[must_use]
+    pub(super) const fn fragment_external_identity_marker(&self) -> FragmentStorageWord {
+        FragmentStorageWord::scalar_payload(FRAGMENT_EXTERNAL_IDENTITY_MARKER)
+    }
+
+    /// Encode one exact nonzero external-identity manifest lease ID.
+    pub(super) const fn fragment_external_identity_lease_id(
+        &self,
+        lease_id: NonZeroU32,
+    ) -> Result<FragmentStorageWord, FragmentResourcePayloadRejection> {
+        self.fragment_resource_lease_id(lease_id)
+    }
+
     /// Pack one proof-only typed Fragment root location.
     #[must_use]
     pub const fn fragment_root_location(
@@ -2350,6 +2471,7 @@ struct ObjectMetadata {
     shape: FragmentObjectShape,
     span_words: u64,
     segment_index: usize,
+    start: usize,
     field_start: usize,
     field_count: usize,
     adjacency_start: usize,
@@ -2413,6 +2535,10 @@ enum SealFault {
     WorklistAllocation,
     #[cfg(test)]
     SealedStartIndexAllocation,
+    #[cfg(test)]
+    SealedSegmentAllocation,
+    #[cfg(test)]
+    StartIndexAllocation,
     #[cfg(test)]
     CounterOverflow,
 }
@@ -2483,6 +2609,16 @@ fn reserve_exact<T>(
     values
         .try_reserve_exact(additional)
         .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)
+}
+
+fn finish_exact_box<T>(
+    values: Vec<T>,
+    expected: usize,
+) -> Result<Box<[T]>, StructuralFragmentSealRejection> {
+    if values.len() != expected || values.capacity() != expected {
+        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+    }
+    Ok(values.into_boxed_slice())
 }
 
 fn reserve_one<T>(values: &mut Vec<T>) -> Result<(), StructuralFragmentSealRejection> {
@@ -2666,6 +2802,10 @@ fn seal_validated_segments(
     fault: SealFault,
 ) -> Result<Box<[SealedFragmentSegment]>, StructuralFragmentSealRejection> {
     let mut sealed = Vec::new();
+    #[cfg(test)]
+    if fault == SealFault::SealedSegmentAllocation {
+        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+    }
     reserve_exact(&mut sealed, segments.len())?;
     for segment in segments {
         #[cfg(not(test))]
@@ -2673,6 +2813,10 @@ fn seal_validated_segments(
 
         let published_words = usize::try_from(segment.published_words.get())
             .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+        #[cfg(test)]
+        if fault == SealFault::StartIndexAllocation {
+            return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+        }
         let mut start_index = PackedFragmentStartIndex::new(published_words)?;
         for object in &segment.object_starts {
             let offset = usize::try_from(object.offset.get())
@@ -2709,7 +2853,8 @@ fn seal_validated_segments(
             start_index,
         });
     }
-    Ok(sealed.into_boxed_slice())
+    let sealed_len = sealed.len();
+    finish_exact_box(sealed, sealed_len)
 }
 
 fn retained_backing_report(
@@ -3021,6 +3166,7 @@ fn index_segments(
                 shape: object.shape,
                 span_words: usize_u64(span)?,
                 segment_index,
+                start,
                 field_start,
                 field_count,
                 adjacency_start: 0,
@@ -3097,8 +3243,6 @@ fn scan_object_layout(
         | FragmentObjectShape::Ref
         | FragmentObjectShape::Port
         | FragmentObjectShape::Pid
-        | FragmentObjectShape::Binary
-        | FragmentObjectShape::BitBinary
         | FragmentObjectShape::Resource
         | FragmentObjectShape::MagicRef => {
             let header_word = segment
@@ -3141,6 +3285,66 @@ fn scan_object_layout(
                 )?,
             )?;
             (start + 1, 0, span)
+        }
+        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+            let header = match segment.words.get(start).copied().and_then(|word| {
+                match word.decode().ok()? {
+                    DecodedFragmentStorageWord::Header(header) => Some(header),
+                    _ => None,
+                }
+            }) {
+                Some(header) => header,
+                None => return Err(StructuralFragmentSealRejection::MalformedWord),
+            };
+            add(&mut report.published_words_scanned, 1)?;
+            let expected = match object.shape {
+                FragmentObjectShape::Binary => ObjectKind::Binary,
+                FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
+                _ => unreachable!("the binary arm is exhaustive"),
+            };
+            if header.kind() != expected {
+                return Err(StructuralFragmentSealRejection::MalformedWord);
+            }
+            let payload_words = usize::try_from(header.payload_words())
+                .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+            let first = start
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let end = first
+                .checked_add(payload_words)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            if end > published {
+                return Err(StructuralFragmentSealRejection::ObjectCoverage);
+            }
+            let payload = segment
+                .words
+                .get(first..end)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            let projection = fragment_binary_payload(expected, payload, start)
+                .map_err(|_| StructuralFragmentSealRejection::MalformedWord)?;
+            let span = payload_words
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            match projection {
+                FragmentBinaryProjection::Alias { .. } => {
+                    let metadata_words = payload_words
+                        .checked_sub(1)
+                        .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+                    add(
+                        &mut report.published_words_scanned,
+                        usize_u64(metadata_words)?,
+                    )?;
+                    Ok((end - 1, 1, span))
+                }
+                FragmentBinaryProjection::Inline { .. }
+                | FragmentBinaryProjection::Leased { .. } => {
+                    add(
+                        &mut report.published_words_scanned,
+                        usize_u64(payload_words)?,
+                    )?;
+                    Ok((first, 0, span))
+                }
+            }?
         }
         FragmentObjectShape::NativeRecord => {
             let header_word = segment
@@ -3296,6 +3500,57 @@ fn scan_all_fields(
                         expected_shape,
                     )
                     .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+                    if matches!(
+                        object.shape,
+                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                    ) {
+                        let target_object = objects
+                            .get(target)
+                            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+                        let target_kind = match target_object.shape {
+                            FragmentObjectShape::Binary => ObjectKind::Binary,
+                            FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
+                            _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+                        };
+                        let target_segment = segments
+                            .get(target_object.segment_index)
+                            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+                        let target_header = match target_segment
+                            .words
+                            .get(target_object.start)
+                            .copied()
+                            .and_then(|word| match word.decode().ok()? {
+                                DecodedFragmentStorageWord::Header(header)
+                                    if header.kind() == target_kind =>
+                                {
+                                    Some(header)
+                                }
+                                _ => None,
+                            }) {
+                            Some(header) => header,
+                            None => return Err(StructuralFragmentSealRejection::MalformedWord),
+                        };
+                        let target_first = target_object
+                            .start
+                            .checked_add(1)
+                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                        let target_end = target_first
+                            .checked_add(
+                                usize::try_from(target_header.payload_words())
+                                    .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?,
+                            )
+                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                        let payload = target_segment
+                            .words
+                            .get(target_first..target_end)
+                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                        if !matches!(
+                            fragment_binary_payload(target_kind, payload, target_object.start),
+                            Ok(FragmentBinaryProjection::Leased { .. })
+                        ) {
+                            return Err(StructuralFragmentSealRejection::MalformedWord);
+                        }
+                    }
                     reserve_one(adjacency)?;
                     temporary.adjacency = requested_bytes::<usize>(adjacency.capacity())?;
                     adjacency.push(target);
@@ -3755,6 +4010,7 @@ mod tests {
     fn binary_modes_preserve_b5_tags_and_exact_shell_loci() {
         assert_eq!(BINARY_WINDOW_INLINE, 0x4249_4e41_5259_0001);
         assert_eq!(BINARY_WINDOW_LEASED, 0x4249_4e41_5259_0002);
+        assert_eq!(BINARY_WINDOW_ALIAS, 0x4249_4e41_5259_0003);
         let proof = super::super::execution_word_proof();
         let inline = binary_candidate(
             &proof,
@@ -3809,6 +4065,195 @@ mod tests {
                 lease_word_offset: 4,
             } if lease_id.get() == 1
         ));
+    }
+
+    #[test]
+    fn binary_alias_mode_requires_one_direct_leased_carrier_edge() {
+        let proof = super::super::execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let leased_words = || {
+            vec![
+                proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+                proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+                proof.fragment_bigint_limb(520),
+                proof.fragment_bigint_limb(0),
+                proof.fragment_bigint_limb(1),
+            ]
+        };
+        let alias_words = |target_kind, target_segment, target_offset| {
+            vec![
+                proof.fragment_header(ObjectKind::BitBinary, 4).unwrap(),
+                proof.fragment_bigint_limb(BINARY_WINDOW_ALIAS),
+                proof.fragment_bigint_limb(701),
+                proof.fragment_bigint_limb(3),
+                proof.fragment_local(target_kind, target_segment, target_offset),
+            ]
+        };
+
+        let mut words = leased_words();
+        words.extend(alias_words(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(0).unwrap(),
+        ));
+        let valid = candidate(
+            &proof,
+            vec![segment(
+                &proof,
+                1,
+                words,
+                vec![
+                    object(&proof, 0, FragmentObjectShape::Binary),
+                    object(&proof, 5, FragmentObjectShape::BitBinary),
+                ],
+                0,
+            )],
+            vec![root(&proof, 1, 5, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .unwrap()
+        .into_parts()
+        .0
+        .into_fragment_backing()
+        .unwrap()
+        .into_parts()
+        .0;
+        let alias_root = valid
+            .resolve_location(root(&proof, 1, 5, FragmentRootShape::Boxed))
+            .unwrap();
+        assert!(matches!(
+            valid.binary_projection(alias_root).unwrap(),
+            FragmentBinaryProjection::Alias {
+                kind: ObjectKind::BitBinary,
+                bit_len: 701,
+                bit_start: 3,
+                carrier,
+            } if carrier.segment() == segment_id
+                && carrier.word_offset() == WordOffset::new(0).unwrap()
+                && carrier.kind() == FragmentReferenceKind::Boxed
+        ));
+
+        let mut inline_target = vec![
+            proof.fragment_header(ObjectKind::Binary, 3).unwrap(),
+            proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+            proof.fragment_bigint_limb(8),
+            proof.fragment_bigint_limb(0xa5_u64 << 56),
+        ];
+        inline_target.extend(alias_words(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(0).unwrap(),
+        ));
+        assert_rejection(
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    inline_target,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::Binary),
+                        object(&proof, 4, FragmentObjectShape::BitBinary),
+                    ],
+                    0,
+                )],
+                vec![root(&proof, 1, 4, FragmentRootShape::Boxed)],
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+
+        for (target_kind, target_segment, target_offset, expected) in [
+            (
+                FragmentReferenceKind::Cons,
+                segment_id,
+                WordOffset::new(0).unwrap(),
+                StructuralFragmentSealRejection::MalformedWord,
+            ),
+            (
+                FragmentReferenceKind::Boxed,
+                SegmentId::new(2).unwrap(),
+                WordOffset::new(0).unwrap(),
+                StructuralFragmentSealRejection::EdgeTarget,
+            ),
+            (
+                FragmentReferenceKind::Boxed,
+                segment_id,
+                WordOffset::new(1).unwrap(),
+                StructuralFragmentSealRejection::EdgeTarget,
+            ),
+        ] {
+            let mut malformed = leased_words();
+            malformed.extend(alias_words(target_kind, target_segment, target_offset));
+            assert_rejection(
+                candidate(
+                    &proof,
+                    vec![segment(
+                        &proof,
+                        1,
+                        malformed,
+                        vec![
+                            object(&proof, 0, FragmentObjectShape::Binary),
+                            object(&proof, 5, FragmentObjectShape::BitBinary),
+                        ],
+                        0,
+                    )],
+                    vec![root(&proof, 1, 5, FragmentRootShape::Boxed)],
+                ),
+                expected,
+            );
+        }
+
+        let mut wrong_shape = vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+        wrong_shape.extend(alias_words(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(0).unwrap(),
+        ));
+        assert_rejection(
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    wrong_shape,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::Tuple),
+                        object(&proof, 1, FragmentObjectShape::BitBinary),
+                    ],
+                    0,
+                )],
+                vec![root(&proof, 1, 1, FragmentRootShape::Boxed)],
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
+
+        let mut alias_chain = alias_words(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(5).unwrap(),
+        );
+        alias_chain.extend(alias_words(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(0).unwrap(),
+        ));
+        assert_rejection(
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    alias_chain,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::BitBinary),
+                        object(&proof, 5, FragmentObjectShape::BitBinary),
+                    ],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            ),
+            StructuralFragmentSealRejection::MalformedWord,
+        );
     }
 
     #[test]

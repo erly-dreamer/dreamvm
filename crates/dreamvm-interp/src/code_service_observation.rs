@@ -31,6 +31,8 @@ pub enum CodeServiceOperationKind {
     AtomicLoad,
     /// `erlang:finish_loading/1`.
     FinishLoading,
+    /// Successful `erlang:finish_after_on_load/2` publication.
+    FinishAfterOnLoad,
     /// `code:all_available/0`.
     AllAvailable,
     /// `code:module_status/0`.
@@ -43,10 +45,20 @@ pub enum CodeServiceOperationKind {
     ModifiedModules,
     /// `code:stick_dir/1` or `code:unstick_dir/1`.
     StickDir,
+    /// `code:stick_mod/1` or `code:unstick_mod/1`.
+    StickModule,
     /// The `code:add_path*` family.
     AddPath,
+    /// The plural `code:add_paths*` family.
+    AddPaths,
     /// `code:replace_path/2`.
     ReplacePath,
+    /// `code:del_path/1`.
+    DelPath,
+    /// `code:set_path/1,2`.
+    SetPath,
+    /// `code:delete/1` or `erlang:delete_module/1`.
+    Delete,
     /// `code:which/1`.
     Which,
     /// `code:where_is_file/1`.
@@ -57,7 +69,7 @@ pub enum CodeServiceOperationKind {
 
 impl CodeServiceOperationKind {
     /// Number of closed operation classes.
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 24;
 
     /// Every operation class in stable report order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -68,14 +80,20 @@ impl CodeServiceOperationKind {
         Self::LoadBinary,
         Self::AtomicLoad,
         Self::FinishLoading,
+        Self::FinishAfterOnLoad,
         Self::AllAvailable,
         Self::ModuleStatusAll,
         Self::ModuleStatusOne,
         Self::ModuleStatusMany,
         Self::ModifiedModules,
         Self::StickDir,
+        Self::StickModule,
         Self::AddPath,
+        Self::AddPaths,
         Self::ReplacePath,
+        Self::DelPath,
+        Self::SetPath,
+        Self::Delete,
         Self::Which,
         Self::WhereIsFile,
         Self::ReleaseInstallCheck,
@@ -92,14 +110,20 @@ impl CodeServiceOperationKind {
             Self::LoadBinary => "load_binary",
             Self::AtomicLoad => "atomic_load",
             Self::FinishLoading => "finish_loading",
+            Self::FinishAfterOnLoad => "finish_after_on_load",
             Self::AllAvailable => "all_available",
             Self::ModuleStatusAll => "module_status_all",
             Self::ModuleStatusOne => "module_status_one",
             Self::ModuleStatusMany => "module_status_many",
             Self::ModifiedModules => "modified_modules",
             Self::StickDir => "stick_dir",
+            Self::StickModule => "stick_module",
             Self::AddPath => "add_path",
+            Self::AddPaths => "add_paths",
             Self::ReplacePath => "replace_path",
+            Self::DelPath => "del_path",
+            Self::SetPath => "set_path",
+            Self::Delete => "delete",
             Self::Which => "which",
             Self::WhereIsFile => "where_is_file",
             Self::ReleaseInstallCheck => "release_install_check",
@@ -121,20 +145,17 @@ pub enum CodeServiceFallback {
     CodeServiceUnavailable,
     /// A normalized `code:*` call had no current caller identity.
     CallerUnavailable,
-    /// `erlang:finish_loading/1` used its compatibility dispatcher.
-    FinishLoadingCompatibility,
 }
 
 impl CodeServiceFallback {
     /// Number of closed fallback classes.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 3;
 
     /// Every fallback in stable report order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::InvalidCodeArguments,
         Self::CodeServiceUnavailable,
         Self::CallerUnavailable,
-        Self::FinishLoadingCompatibility,
     ];
 
     /// Stable report name.
@@ -144,7 +165,6 @@ impl CodeServiceFallback {
             Self::InvalidCodeArguments => "invalid_code_arguments",
             Self::CodeServiceUnavailable => "code_service_unavailable",
             Self::CallerUnavailable => "caller_unavailable",
-            Self::FinishLoadingCompatibility => "finish_loading_compatibility",
         }
     }
 
@@ -904,7 +924,8 @@ impl CodeServiceOperation {
             Self::LoadAbs { .. } => CodeServiceOperationKind::LoadAbs,
             Self::LoadBinary { .. } => CodeServiceOperationKind::LoadBinary,
             Self::AtomicLoad(_) => CodeServiceOperationKind::AtomicLoad,
-            Self::FinishLoading(_) => CodeServiceOperationKind::FinishLoading,
+            Self::FinishLoading { .. } => CodeServiceOperationKind::FinishLoading,
+            Self::FinishAfterOnLoad(_) => CodeServiceOperationKind::FinishAfterOnLoad,
             Self::AllAvailable => CodeServiceOperationKind::AllAvailable,
             Self::ModuleStatus(ModuleStatusRequest::All) => {
                 CodeServiceOperationKind::ModuleStatusAll
@@ -917,8 +938,13 @@ impl CodeServiceOperation {
             }
             Self::ModifiedModules => CodeServiceOperationKind::ModifiedModules,
             Self::StickDir { .. } => CodeServiceOperationKind::StickDir,
+            Self::StickModule { .. } => CodeServiceOperationKind::StickModule,
             Self::AddPath { .. } => CodeServiceOperationKind::AddPath,
+            Self::AddPaths { .. } => CodeServiceOperationKind::AddPaths,
             Self::ReplacePath { .. } => CodeServiceOperationKind::ReplacePath,
+            Self::DelPath(_) => CodeServiceOperationKind::DelPath,
+            Self::SetPath(_) => CodeServiceOperationKind::SetPath,
+            Self::Delete { .. } => CodeServiceOperationKind::Delete,
             Self::Which(_) => CodeServiceOperationKind::Which,
             Self::WhereIsFile(_) => CodeServiceOperationKind::WhereIsFile,
             Self::ReleaseInstallCheck { .. } => CodeServiceOperationKind::ReleaseInstallCheck,
@@ -932,13 +958,19 @@ impl CodeServiceOperation {
             | Self::LoadAbs { .. }
             | Self::LoadBinary { .. } => 1,
             Self::EnsureModulesLoaded(modules) => modules.len(),
-            Self::AtomicLoad(inputs) | Self::FinishLoading(inputs) => inputs.len(),
+            Self::AtomicLoad(inputs) | Self::FinishLoading { inputs, .. } => inputs.len(),
+            Self::FinishAfterOnLoad(_) => 1,
             Self::AllAvailable
             | Self::ModuleStatus(_)
             | Self::ModifiedModules
             | Self::StickDir { .. }
+            | Self::StickModule { .. }
             | Self::AddPath { .. }
+            | Self::AddPaths { .. }
             | Self::ReplacePath { .. }
+            | Self::DelPath(_)
+            | Self::SetPath(_)
+            | Self::Delete { .. }
             | Self::Which(_)
             | Self::WhereIsFile(_)
             | Self::ReleaseInstallCheck { .. } => 0,

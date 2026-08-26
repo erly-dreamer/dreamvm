@@ -9,9 +9,73 @@
 
 use std::sync::Arc;
 
+use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
-use dreamvm_ir::DreamModule;
 use dreamvm_term::Pid;
+
+/// Typed scheduler destination retained by one hidden on-load coordinator.
+pub(crate) enum OnLoadCoordinatorDestination {
+    CodeService {
+        operation: crate::code_service::OperationId,
+    },
+    Autoload {
+        module: erly_symbols::Atom,
+        intent: crate::autoload::FlightId,
+    },
+}
+
+/// How the hidden coordinator reached its resident terminal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnLoadCoordinatorTerminalOutcome {
+    /// The hidden bytecode returned after its private finish intercept.
+    Returned,
+    /// Process teardown interrupted the hidden bytecode or a purge trap.
+    Terminated,
+}
+
+/// Root-free scheduler effect detached before one coordinator resident closes.
+///
+/// The effect deliberately carries no term, executable owner, lease, purge
+/// token, or resident pointer. Scheduler auxiliary work may retain it across a
+/// transient process-admission refusal without extending process or code
+/// liveness.
+pub(crate) struct OnLoadCoordinatorTerminalEffect {
+    pub(crate) destination: OnLoadCoordinatorDestination,
+    pub(crate) module: erly_symbols::Atom,
+    pub(crate) phase: dreamvm_interp::OnLoadCoordinatorPhase,
+    pub(crate) outcome: OnLoadCoordinatorTerminalOutcome,
+    /// `+P` release epoch observed before the last failed recovery admission.
+    ///
+    /// This is retry control only. It retains neither a seat nor a process.
+    pub(crate) retry_after_capacity_epoch: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnLoadCoordinatorTerminalAction {
+    Settle,
+    MarkFailedThenRecover,
+    RecoverFailedPurge,
+}
+
+impl OnLoadCoordinatorTerminalEffect {
+    pub(crate) fn action(&self) -> OnLoadCoordinatorTerminalAction {
+        match (self.phase, self.outcome) {
+            (dreamvm_interp::OnLoadCoordinatorPhase::PublishReady, _)
+            | (dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal, _)
+            | (
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Returned,
+            ) => OnLoadCoordinatorTerminalAction::Settle,
+            (dreamvm_interp::OnLoadCoordinatorPhase::CallingHook, _) => {
+                OnLoadCoordinatorTerminalAction::MarkFailedThenRecover
+            }
+            (
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Terminated,
+            ) => OnLoadCoordinatorTerminalAction::RecoverFailedPurge,
+        }
+    }
+}
 
 /// Per-process execution state co-owned by a resident body.
 ///
@@ -32,7 +96,7 @@ pub struct Task<P: SchedulingPolicy> {
     /// Tasks from the same code generation share this immutable value. Loading
     /// a new generation replaces the registry entry without changing tasks
     /// that still execute the old generation.
-    pub(crate) module: Arc<DreamModule>,
+    pub(crate) module: Arc<ActivatedExecutionModule>,
 
     /// Whether `system_profile(runnable_procs)` currently counts this task as
     /// active.
@@ -46,6 +110,83 @@ pub struct Task<P: SchedulingPolicy> {
     /// Emit sites first check whether runnable-process profiling is enabled, so
     /// ordinary scheduling does not read or update this field.
     pub(crate) profile_runnable: bool,
+
+    /// Original typed operation destination, absent from ordinary processes.
+    pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+        outcome: OnLoadCoordinatorTerminalOutcome,
+    ) -> OnLoadCoordinatorTerminalEffect {
+        OnLoadCoordinatorTerminalEffect {
+            destination: OnLoadCoordinatorDestination::CodeService { operation: 7 },
+            module: erly_symbols::Atom::from_utf8(b"on_load_terminal_test").expect("test atom"),
+            phase,
+            outcome,
+            retry_after_capacity_epoch: None,
+        }
+    }
+
+    #[test]
+    fn abnormal_hook_death_enters_failed_purge_recovery() {
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::CallingHook,
+                OnLoadCoordinatorTerminalOutcome::Terminated,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::MarkFailedThenRecover,
+        );
+    }
+
+    #[test]
+    fn death_during_failed_purge_reenters_after_token_drop() {
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Terminated,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::RecoverFailedPurge,
+        );
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Returned,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::Settle,
+        );
+    }
+
+    #[test]
+    fn publication_and_close_or_stale_terminals_settle_once() {
+        for phase in [
+            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady,
+            dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal,
+        ] {
+            assert_eq!(
+                effect(phase, OnLoadCoordinatorTerminalOutcome::Terminated).action(),
+                OnLoadCoordinatorTerminalAction::Settle,
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_retry_control_cannot_change_terminal_semantics() {
+        let mut retained = effect(
+            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+            OnLoadCoordinatorTerminalOutcome::Terminated,
+        );
+        let action = retained.action();
+        retained.retry_after_capacity_epoch = Some(41);
+        assert_eq!(retained.action(), action);
+    }
 }
 
 /// Scheduler task fields admitted to one process-GC inventory.
@@ -78,12 +219,17 @@ impl<P: SchedulingPolicy> Task<P> {
     ///
     /// Lifecycle state for this process lives in the co-owned resident body;
     /// `Task` does not own a `Process` copy.
-    pub(crate) fn new(pid: Pid, interp: ProcessImpl<P>, module: Arc<DreamModule>) -> Self {
+    pub(crate) fn new(
+        pid: Pid,
+        interp: ProcessImpl<P>,
+        module: Arc<ActivatedExecutionModule>,
+    ) -> Self {
         Self {
             pid,
             interp,
             module,
             profile_runnable: false,
+            on_load_destination: None,
         }
     }
 
@@ -97,13 +243,44 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             profile_runnable,
+            on_load_destination,
         } = self;
         let _: &Pid = pid;
-        let _: &Arc<DreamModule> = module;
+        let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
+        let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
         TaskGcRootParts {
             interp,
             detached: TaskDetachedRootAuthority { _private: () },
         }
+    }
+
+    /// Detach the sole scheduler effect owed by a hidden coordinator terminal.
+    ///
+    /// Every task-terminal path calls this before closing the resident. Taking
+    /// the destination makes settlement one-shot even if teardown itself is
+    /// observed through more than one scheduler boundary.
+    pub(crate) fn take_on_load_terminal_effect(
+        &mut self,
+        outcome: OnLoadCoordinatorTerminalOutcome,
+    ) -> Option<OnLoadCoordinatorTerminalEffect> {
+        self.on_load_destination.as_ref()?;
+        let state = self
+            .interp
+            .on_load_coordinator()
+            .expect("a typed on-load destination retains scalar coordinator state");
+        let module = state.module().clone();
+        let phase = state.phase();
+        let destination = self
+            .on_load_destination
+            .take()
+            .expect("validated on-load destination remains installed");
+        Some(OnLoadCoordinatorTerminalEffect {
+            destination,
+            module,
+            phase,
+            outcome,
+            retry_after_capacity_epoch: None,
+        })
     }
 }

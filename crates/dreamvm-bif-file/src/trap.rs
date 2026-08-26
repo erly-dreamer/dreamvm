@@ -38,11 +38,15 @@
 //! fatal/direct case is an explicit prompt-shutdown deviation and is excluded
 //! from the differential suites.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::ResumeRecipe;
 use dreamvm_error::{Exception, NativeOutcome};
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::CancelToken;
-use dreamvm_term::{OffHeapTerm, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Term;
 
 /// Offload a blocking prim_file op to a worker behind a cancellable trap.
 ///
@@ -59,6 +63,7 @@ use dreamvm_term::{OffHeapTerm, Term};
 /// - **Outside a scheduler slot** (focused unit tests and native re-entry): the
 ///   op runs synchronously on the current thread with a never-cancelled token
 ///   and returns directly via [`NativeOutcome::Return`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
@@ -83,6 +88,7 @@ where
 /// GC-reclaimable heap instead of the off-slot immortal `Box`-RAII form a
 /// worker-thread build strands. Single-result ops ([`trap_io_cancellable`])
 /// pass the identity build; only their term-build site moves.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn trap_io_cancellable_build<F, T, B>(
     op: F,
     build: B,
@@ -99,6 +105,29 @@ where
     )
 }
 
+/// Selected destination-scoped dirty-I/O trap boundary.
+///
+/// The synchronous builder remains off-slot only. Attributed future state
+/// carries plain worker data and a recipe constructor, never `Term` or an
+/// exception rooted in a process arena.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn trap_io_cancellable_resume_with<F, T, OffSlot, Build, Dead>(
+    op: F,
+    off_slot: OffSlot,
+    build: Build,
+    dead: Dead,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken) -> T + Send + 'static,
+    OffSlot: FnOnce(T) -> Result<Term, Exception>,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_resume_with(op, off_slot, build, dead)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn file_closed_dead() -> Result<Term, Exception> {
     let atom = |name: &[u8]| {
         Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom is valid UTF-8"))
@@ -144,7 +173,7 @@ where
     Ok(NativeOutcome::Return(result))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use erly_symbols::Atom;

@@ -147,7 +147,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         production
             .matches("PersistentMapSourceOrder::HamtDynamic")
             .count(),
-        6
+        7,
+        "ordinary HAMT construction plus the lineage-qualified module-literal builder share one source-order authority"
     );
     assert_eq!(
         production
@@ -217,8 +218,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(!production.contains("HamtMapNormalization"));
     assert_eq!(
         production.matches(".structural_map_projection(").count(),
-        7,
-        "one shared schedule and prepared semantic engine consume both structural map shapes"
+        8,
+        "one shared schedule, compact literal lineage, and prepared semantic engine consume both structural map shapes"
     );
     assert!(production.contains(
         "PersistentMapTermFamily::Ref\n        | PersistentMapTermFamily::MagicRef\n        | PersistentMapTermFamily::Port\n        | PersistentMapTermFamily::Pid => PersistentMapFamilyAdmission::FragmentScalar"
@@ -348,13 +349,13 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             "Store semantics must not acquire External identity authority {forbidden}"
         );
     }
-    assert_eq!(production.matches(".with_parts(").count(), 4);
+    assert_eq!(production.matches(".with_parts(").count(), 5);
     assert_eq!(production.matches(".with_local_node_creation(").count(), 1);
 
     let fragment_schedule = production
         .split_once("pub(super) struct CanonicalFragmentMapSchedule {")
         .map(|(_, tail)| tail)
-        .and_then(|tail| tail.split_once("impl CanonicalFragmentMapScheduleReport"))
+        .and_then(|tail| tail.split_once("\n}"))
         .map(|(schedule, _)| schedule)
         .expect("one ownerless canonical Fragment map schedule");
     for required in [
@@ -363,14 +364,26 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "map_indices: SemanticTable<ResolvedFragmentRoot, usize>",
         "orders: Box<[CanonicalFragmentMapOrder]>",
         "pair_indices: Box<[usize]>",
-        "#[cfg(test)]\n    pub(super) fn report(",
-        "pub(super) fn ordered_copy_pair(",
     ] {
         assert!(
             fragment_schedule.contains(required),
             "Fragment map schedule retains {required}"
         );
     }
+    assert_eq!(
+        production
+            .matches("pub(super) fn report(&self) -> CanonicalFragmentMapScheduleReport")
+            .count(),
+        1,
+        "the canonical schedule exposes one immutable accounting report"
+    );
+    assert_eq!(
+        production
+            .matches("pub(super) fn ordered_copy_pair(")
+            .count(),
+        1,
+        "the canonical schedule exposes one ordered pair projection"
+    );
     for forbidden in [
         "PersistentRoot",
         "PersistentMapStore",
@@ -515,12 +528,8 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .and_then(|tail| tail.split_once("enum SemanticValue"))
         .map(|(kernel, _)| kernel)
         .expect("one private Resource identity kernel");
-    let production_resource_arm = resource_kernel
-        .split_once("#[cfg(test)]")
-        .map(|(production, _)| production)
-        .expect("borrowed ResourceRef adapter stays test-only");
-    assert!(production_resource_arm.contains("Fragment(JoinedFragmentResourceIdentity<'source>)"));
-    assert!(!production_resource_arm.contains("ResourceRef"));
+    assert!(resource_kernel.contains("Fragment(JoinedFragmentResourceIdentity<'source>)"));
+    assert!(resource_kernel.contains("Borrowed(&'source ResourceRef)"));
     for forbidden in [
         ".clone()",
         ".clone_any_arc(",
@@ -734,9 +743,14 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         production
             .matches("PersistentRoot::from_nested_store_edge(")
             .count(),
-        1
+        3,
+        "ordinary construction, module literals, and the live semantic forest share one private root constructor"
     );
-    assert_eq!(roots_production.matches(".clone_for_root()").count(), 1);
+    assert_eq!(
+        roots_production.matches(".clone_for_root()").count(),
+        2,
+        "ordinary nested-root cloning and the purpose-bound map-pair import share one private Store-edge clone"
+    );
     assert_eq!(
         roots_production.matches("from_nested_store_edge(").count(),
         1
@@ -774,10 +788,10 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
     assert!(!nested_edge.contains("impl Clone for PersistentNestedStoreEdge"));
     assert!(!nested_edge.contains("derive(Clone)"));
     for (token, expected) in [
-        (".clone_for_root()", 1),
+        (".clone_for_root()", 2),
         (".nested_store_edge()", 7),
         (".into_nested_store_edge()", 1),
-        ("PersistentRoot::from_nested_store_edge(", 1),
+        ("PersistentRoot::from_nested_store_edge(", 3),
         (".is_nested_map()", 1),
         (".clone_for_semantic_operation()", 3),
         (".into_unique_store()", 1),
@@ -807,11 +821,15 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         "fn prepare_nested_maps(",
         "fn finish_nested_operation(",
         "fn clear_nested_operation(",
-        "self.prepare_nested_maps(&[left, right])?;",
-        "let result = self.hash_root_inner(routing, root).map(|(hash, _)| hash);",
+        "fn exact_hash_operation(",
+        "prepared.prepare_nested_maps(&[root], Some(budget))?;",
+        "exact_semantic_hash_using_budget(routing, &source, budget)?;",
+        "fn exact_equal_operation(",
+        "prepared.prepare_nested_maps(&[left, right], Some(budget))?;",
+        "semantic_kernel::semantic_equal_using_budget(",
         "fn run_prepared_hash(",
         "fn run_prepared_compare(",
-        "let nested_finish = self.finish_nested_operation();",
+        "prepared.finish_nested_operation()?;",
         "self.clear_nested_operation();",
         "PersistentMapRejection::CyclicNestedMapGraph",
         "entry_from_checkpoint(location.checkpoint)",
@@ -1116,7 +1134,7 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             .matches("PersistentMapBorrowedOrder::new")
             .count(),
         3,
-        "borrowed ordering serves only two comparison schedules and one materializer schedule"
+        "borrowed ordering serves two comparison schedules and one materializer"
     );
     assert_eq!(
         exact_compare
@@ -1227,7 +1245,9 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
         .expect("one pre-latch Fragment map schedule builder");
     assert_eq!(schedule_builder.matches("exact_semantic_hash(").count(), 1);
     assert_eq!(
-        schedule_builder.matches("exact_semantic_compare(").count(),
+        schedule_builder
+            .matches("exact_semantic_compare_using_budget(")
+            .count(),
         2
     );
     let definition = "fn exact_semantic_equal<Left, Right>";
@@ -1241,6 +1261,843 @@ fn persistent_map_store_has_one_shared_hamt_authority() {
             preceding.map(str::trim),
             Some("#[cfg(test)]"),
             "{definition} must remain test-only"
+        );
+    }
+}
+
+#[test]
+fn shared_semantic_kernel_scratch_uses_one_lexical_budget() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let store = fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
+        .expect("persistent-map store source");
+    let production = store
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("final persistent-map tests boundary");
+    let shared = fs::read_to_string(
+        manifest.join("src/execution_word/persistent_map_store/semantic_kernel.rs"),
+    )
+    .expect("shared semantic kernel source");
+
+    let envelope = production
+        .split_once("struct SemanticWorkspaceBudget {")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("#[cfg(test)]\npub(super) fn arm_fault"))
+        .map(|(envelope, _)| envelope)
+        .expect("one lexical semantic operation envelope");
+    for required in [
+        "struct PreparedSemanticOperation<P>",
+        "SemanticWorkspaceScratchBudget<'_>",
+        "configured_known_payload_bytes",
+        "PersistentMapRejection::SemanticWorkspaceLimit",
+        "impl Drop for SemanticWorkspaceScratchBudget<'_>",
+    ] {
+        assert!(
+            envelope.contains(required),
+            "semantic operation envelope must retain {required}"
+        );
+    }
+    for forbidden in ["thread_local!", "static mut", "impl Clone", "derive(Clone"] {
+        assert!(
+            !envelope.contains(forbidden),
+            "semantic operation budget must not acquire {forbidden}"
+        );
+    }
+
+    let hash_kernel = production
+        .split_once("fn exact_semantic_hash<Source>(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("#[cfg(test)]\nfn exact_semantic_hash_with_limit"))
+        .map(|(kernel, _)| kernel)
+        .expect("one budgeted exact semantic hash kernel");
+    for kernel in [&shared, hash_kernel] {
+        for forbidden in [
+            "reserve_semantic_vec(",
+            "reserve_semantic_table(",
+            ".try_reserve",
+            "thread_local!",
+            "static mut",
+        ] {
+            assert!(
+                !kernel.contains(forbidden),
+                "shared semantic scratch must not grow through {forbidden}"
+            );
+        }
+    }
+    for required in [
+        "PreparedSemanticOperation::new",
+        "budget.scratch()",
+        "scratch.reserve_stack(",
+        "scratch.reserve_seen(",
+    ] {
+        assert!(
+            shared.contains(required),
+            "shared equality kernel must retain {required}"
+        );
+    }
+    for required in [
+        "PreparedSemanticOperation::new",
+        "budget.scratch()",
+        "scratch.reserve_tasks(",
+        "scratch.reserve_digests(",
+        "scratch.reserve_memo(",
+    ] {
+        assert!(
+            hash_kernel.contains(required),
+            "shared exact-hash kernel must retain {required}"
+        );
+    }
+}
+
+#[test]
+fn store_semantic_operation_preparation_has_no_unbudgeted_growth_path() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let store = fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
+        .expect("persistent-map store source");
+    let production = store
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("final persistent-map tests boundary");
+    let mut crate_production = String::new();
+    collect_production_rust(&manifest.join("src"), &mut crate_production);
+
+    let section = |start, end| {
+        production
+            .split_once(start)
+            .map(|(_, tail)| tail)
+            .and_then(|tail| tail.split_once(end).map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("missing guarded semantic section {start} to {end}"))
+    };
+    let assert_ordered = |body: &str, tokens: &[&str], label: &str| {
+        let mut offset = 0;
+        for token in tokens {
+            let relative = body[offset..]
+                .find(token)
+                .unwrap_or_else(|| panic!("{label} must retain {token}"));
+            offset += relative + token.len();
+        }
+    };
+
+    let reserve_dispatch = section(
+        "fn reserve_semantic_vec_with_budget<T>(",
+        "/// One lexical known-payload authority for a prepared semantic operation.",
+    );
+    for required in [
+        "Some(budget) => budget.reserve_vec(values, additional, exact, stage)",
+        "None => reserve_semantic_vec(values, additional, exact, stage)",
+        "Some(budget) => budget.reserve_table(table, additional, stage)",
+        "None => reserve_semantic_table(table, additional, stage)",
+    ] {
+        assert!(
+            reserve_dispatch.contains(required),
+            "semantic reserve dispatch must retain {required}"
+        );
+    }
+    for forbidden in ["let _ = budget", "_budget:", ".try_reserve"] {
+        assert!(
+            !reserve_dispatch.contains(forbidden),
+            "semantic reserve dispatch must not bypass its budget through {forbidden}"
+        );
+    }
+    for (route, expected) in [
+        ("Some(budget) => budget.reserve_vec(", 1),
+        ("None => reserve_semantic_vec(", 1),
+        ("Some(budget) => budget.reserve_table(", 1),
+        ("None => reserve_semantic_table(", 1),
+    ] {
+        assert_eq!(
+            reserve_dispatch.matches(route).count(),
+            expected,
+            "semantic reserve dispatch census changed for {route}"
+        );
+    }
+
+    let budget_owner = section(
+        "impl SemanticWorkspaceBudget {",
+        "/// A transient scratch charge that restores its lexical owner's baseline on",
+    );
+    for required in [
+        "fn preflight_growth(",
+        "fn commit_growth(",
+        "let mut scratch = self.scratch();",
+        "scratch.reserve_vec(values, additional, exact, stage)?;",
+        "scratch.reserve_table(table, additional, stage)?;",
+        "scratch.retain_all();",
+    ] {
+        assert!(
+            budget_owner.contains(required),
+            "semantic budget owner must retain {required}"
+        );
+    }
+    for forbidden in ["let _ =", "thread_local!", "static mut", ".try_reserve"] {
+        assert!(
+            !budget_owner.contains(forbidden),
+            "semantic budget owner must not bypass its scratch authority through {forbidden}"
+        );
+    }
+    let preflight = budget_owner
+        .split_once("fn preflight_growth(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn commit_growth(").map(|(body, _)| body))
+        .expect("one semantic budget growth preflight");
+    assert_ordered(
+        preflight,
+        &[
+            "if required_known_payload_bytes > self.configured_known_payload_bytes",
+            "return Err(self.limit_rejection(required_known_payload_bytes));",
+            "Ok(())",
+        ],
+        "semantic budget growth preflight",
+    );
+    assert!(!preflight.contains("live_known_payload_bytes.set("));
+    let commit = budget_owner
+        .split_once("fn commit_growth(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn reserve_vec<T>(").map(|(body, _)| body))
+        .expect("one semantic budget growth commit");
+    assert_ordered(
+        commit,
+        &[
+            "if required_known_payload_bytes > self.configured_known_payload_bytes",
+            "return Err(self.limit_rejection(required_known_payload_bytes));",
+            ".live_known_payload_bytes",
+            ".set(required_known_payload_bytes);",
+        ],
+        "semantic budget growth commit",
+    );
+
+    let scratch_owner = section(
+        "impl SemanticWorkspaceScratchBudget<'_> {",
+        "impl Drop for SemanticWorkspaceScratchBudget<'_>",
+    );
+    let scratch_vec = scratch_owner
+        .split_once("fn reserve_vec<T>(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("fn reserve_table<K, V, S>(")
+                .map(|(body, _)| body)
+        })
+        .expect("one budgeted semantic Vec reserve helper");
+    assert_ordered(
+        scratch_vec,
+        &[
+            ".preflight_growth(",
+            "semantic_reserve_attempt(stage)?;",
+            ".try_reserve",
+            ".commit_growth(",
+        ],
+        "semantic Vec reserve helper",
+    );
+    let scratch_table = scratch_owner
+        .split_once("fn reserve_table<K, V, S>(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("fn reserve_set<K, S>(")
+                .map(|(body, _)| body)
+        })
+        .expect("one budgeted semantic table reserve helper");
+    assert_ordered(
+        scratch_table,
+        &[
+            ".preflight_growth(",
+            "semantic_reserve_attempt(stage)?;",
+            ".try_reserve(additional)",
+            ".commit_growth(",
+        ],
+        "semantic table reserve helper",
+    );
+    let scratch_set = scratch_owner
+        .split_once("fn reserve_set<K, S>(")
+        .map(|(_, tail)| tail)
+        .expect("one budgeted semantic set reserve helper");
+    assert_ordered(
+        scratch_set,
+        &[
+            ".preflight_growth(",
+            "semantic_reserve_attempt(stage)?;",
+            ".try_reserve(additional)",
+            ".commit_growth(",
+        ],
+        "semantic set reserve helper",
+    );
+    assert_eq!(scratch_vec.matches(".try_reserve").count(), 2);
+    assert_eq!(scratch_table.matches(".try_reserve").count(), 1);
+    assert_eq!(scratch_set.matches(".try_reserve").count(), 1);
+    for forbidden in [
+        "reserve_semantic_vec(",
+        "reserve_semantic_table(",
+        "let _ =",
+    ] {
+        assert!(
+            !scratch_owner.contains(forbidden),
+            "semantic scratch owner must not escape through {forbidden}"
+        );
+    }
+
+    let operations = production
+        .split_once("fn exact_hash_operation(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("fn begin_bulk_operation(")
+                .map(|(body, _)| body)
+        })
+        .expect("Store exact operation envelope");
+    for required in [
+        "PreparedSemanticOperation::with_limit(",
+        "prepared.prepare_nested_maps(&[root], Some(budget))?;",
+        "prepared.prepare_nested_maps(&[left, right], Some(budget))?;",
+        "exact_semantic_hash_using_budget(routing, &source, budget)?;",
+        "semantic_kernel::semantic_equal_using_budget(",
+        "prepared.finish_nested_operation()?;",
+    ] {
+        assert!(
+            operations.contains(required),
+            "Store exact operation must retain {required}"
+        );
+    }
+    for forbidden in [
+        "thread_local!",
+        "static mut",
+        "SemanticWorkspaceBudget::new(",
+    ] {
+        assert!(
+            !operations.contains(forbidden),
+            "prepared Store operation must not acquire {forbidden}"
+        );
+    }
+
+    let forest = section(
+        "impl PersistentSemanticForest {",
+        "impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_>",
+    );
+    for required in [
+        "budget: &SemanticWorkspaceBudget",
+        "let mut preparation_scratch = budget.scratch();",
+        "finish_semantic_exact_box(",
+        "\"live semantic Store roots box\"",
+        "Some(budget)",
+        "workspace.prepare_nested_maps(&root_refs, Some(budget))?;",
+        "preparation_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;",
+    ] {
+        assert!(
+            forest.contains(required),
+            "live Store forest must retain {required}"
+        );
+    }
+    for forbidden in [
+        "SemanticWorkspaceBudget::new(",
+        "prepare_nested_maps(&root_refs, None)",
+        "roots.into_boxed_slice()",
+        ".try_reserve",
+    ] {
+        assert!(
+            !forest.contains(forbidden),
+            "live Store forest must not acquire or bypass its budget through {forbidden}"
+        );
+    }
+
+    let fragment_registration =
+        section("fn register_fragment_root(", "fn prepared_source<'source>(");
+    for required in [
+        "budget: Option<&SemanticWorkspaceBudget>",
+        "Self::reserve_vec(",
+        "Self::reserve_table(",
+        "prepare_unreported_canonical_fragment_map_schedule(",
+        "FragmentMapValidationPolicy::CompleteRoots,\n                budget,",
+    ] {
+        assert!(
+            fragment_registration.contains(required),
+            "Fragment semantic registration must retain {required}"
+        );
+    }
+    for forbidden in [
+        ".try_reserve",
+        "reserve_semantic_vec(",
+        "reserve_semantic_table(",
+        "FragmentMapValidationPolicy::CompleteRoots,\n                None,",
+        "let _ = budget",
+        "_budget:",
+    ] {
+        assert!(
+            !fragment_registration.contains(forbidden),
+            "Fragment semantic registration must not bypass its budget through {forbidden}"
+        );
+    }
+    assert_eq!(
+        fragment_registration.matches("Self::reserve_vec(").count(),
+        3
+    );
+    assert_eq!(
+        fragment_registration
+            .matches("Self::reserve_table(")
+            .count(),
+        2
+    );
+    assert_eq!(fragment_registration.matches("budget,\n").count(), 6);
+
+    let nested_registration = section("fn register_nested_edge(", "fn nested_store_index(");
+    for required in [
+        "budget: Option<&SemanticWorkspaceBudget>",
+        "Self::reserve_vec(",
+        "Self::reserve_table(",
+        "self.register_nested_edge(edge, budget).map(Some)",
+    ] {
+        assert!(
+            nested_registration.contains(required),
+            "nested Store semantic registration must retain {required}"
+        );
+    }
+    for forbidden in [
+        ".try_reserve",
+        "reserve_semantic_vec(",
+        "reserve_semantic_table(",
+        "register_nested_edge(edge, None)",
+        "let _ = budget",
+        "_budget:",
+    ] {
+        assert!(
+            !nested_registration.contains(forbidden),
+            "nested Store semantic registration must not bypass its budget through {forbidden}"
+        );
+    }
+    assert_eq!(nested_registration.matches("Self::reserve_vec(").count(), 3);
+    assert_eq!(
+        nested_registration.matches("Self::reserve_table(").count(),
+        1
+    );
+    assert_eq!(nested_registration.matches("budget,\n").count(), 4);
+
+    let fragment_validation = section(
+        "fn validate_fragment_semantic_roots<'source, Owner>(",
+        "struct PreparedSemanticSource<'source>",
+    );
+    for required in [
+        "budget: Option<&SemanticWorkspaceBudget>",
+        "let mut validation_scratch = budget.map(SemanticWorkspaceBudget::scratch);",
+        "Some(scratch) => scratch.reserve_vec(",
+        "Some(scratch) => scratch.reserve_table(",
+        "None => reserve_semantic_vec(",
+        "None => reserve_semantic_table(",
+    ] {
+        assert!(
+            fragment_validation.contains(required),
+            "Fragment semantic validation must retain {required}"
+        );
+    }
+    for forbidden in [".try_reserve", "let _ = budget", "_budget:"] {
+        assert!(
+            !fragment_validation.contains(forbidden),
+            "Fragment semantic validation must not bypass its budget through {forbidden}"
+        );
+    }
+    for (route, expected) in [
+        ("Some(scratch) => scratch.reserve_vec(", 2),
+        ("None => reserve_semantic_vec(", 2),
+        ("Some(scratch) => scratch.reserve_table(", 1),
+        ("None => reserve_semantic_table(", 1),
+    ] {
+        assert_eq!(
+            fragment_validation.matches(route).count(),
+            expected,
+            "Fragment semantic validation reserve census changed for {route}"
+        );
+    }
+
+    let exact_box = section(
+        "fn finish_semantic_exact_box<T>(",
+        "fn record_exact_box_peak<T>(",
+    );
+    for required in [
+        "budget: Option<&SemanticWorkspaceBudget>",
+        "reserve_semantic_vec_with_budget(&mut exact, expected, true, stage, budget)?;",
+    ] {
+        assert!(
+            exact_box.contains(required),
+            "semantic exact boxing must retain {required}"
+        );
+    }
+    for forbidden in [
+        ".try_reserve",
+        "reserve_semantic_vec(",
+        "reserve_semantic_table(",
+        "stage, None",
+        "let _ = budget",
+        "_budget:",
+    ] {
+        assert!(
+            !exact_box.contains(forbidden),
+            "semantic exact boxing must not bypass its budget through {forbidden}"
+        );
+    }
+
+    let nested = production
+        .split_once("fn prepare_nested_maps(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("fn compare_nested_locations(")
+                .map(|(body, _)| body)
+        })
+        .expect("nested Store semantic planner");
+    for required in [
+        "budget: Option<&SemanticWorkspaceBudget>",
+        "self.register_fragment_root(root, budget)?;",
+        "self.register_nested_root(root, budget)?;",
+        "self.register_nested_edge(child, budget)?;",
+        "\"persistent nested semantic entry checkpoints\",\n                budget,",
+        "\"persistent nested semantic sort scratch\",\n                    budget,",
+        "\"persistent nested semantic ordered indices\",\n                budget,",
+    ] {
+        assert!(
+            nested.contains(required),
+            "nested Store planner must retain {required}"
+        );
+    }
+    for forbidden in [
+        "reserve_semantic_vec(",
+        "reserve_semantic_table(",
+        ".try_reserve",
+    ] {
+        assert!(
+            !nested.contains(forbidden),
+            "nested Store planner must not grow through {forbidden}"
+        );
+    }
+
+    let fragment = production
+        .split_once("fn prepare_unreported_canonical_fragment_map_schedule(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("fn prepare_canonical_fragment_map_schedule(")
+                .map(|(body, _)| body)
+        })
+        .expect("Fragment canonical semantic planner");
+    for required in [
+        "let mut planner_scratch = budget.map(SemanticWorkspaceBudget::scratch);",
+        "reserve_semantic_vec_with_budget(",
+        "reserve_semantic_table_with_budget(",
+        "exact_semantic_compare_using_budget(&left, &right, planner_budget)?;",
+        "exact_semantic_hash_using_budget(",
+        "validate_fragment_semantic_roots(&source, roots, planner_budget)?",
+        "finish_semantic_exact_box(",
+        "scratch.retain_known_payload_bytes(",
+    ] {
+        assert!(
+            fragment.contains(required),
+            "Fragment semantic planner must retain {required}"
+        );
+    }
+    for forbidden in ["thread_local!", "static mut", ".try_reserve"] {
+        assert!(
+            !fragment.contains(forbidden),
+            "Fragment semantic planner must not grow through {forbidden}"
+        );
+    }
+    assert_eq!(fragment.matches("finish_semantic_exact_box(").count(), 4);
+
+    let strict_eq = production
+        .split_once("fn strict_eq(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| tail.split_once("fn compare(").map(|(body, _)| body))
+        .expect("HAMT strict equality route");
+    assert!(strict_eq.contains(".exact_equal_operation("));
+    assert!(!strict_eq.contains(".compare_roots("));
+
+    let point_hash = section("fn hash_root(", "fn hash_root_bulk_preparation(");
+    assert!(point_hash.contains("self.exact_hash_operation("));
+    assert!(!point_hash.contains("hash_root_inner("));
+    let bulk_hash = section(
+        "fn hash_root_bulk_preparation(",
+        "#[cfg(test)]\n    fn hash_root_with_operation_limit(",
+    );
+    assert!(bulk_hash.contains("self.hash_root_inner("));
+    assert!(bulk_hash.contains("self.finish_nested_operation()"));
+    assert!(!bulk_hash.contains("exact_hash_operation("));
+    let bulk_signature = section("fn hash_root_with_signature(", "fn compare_roots(");
+    assert!(bulk_signature.contains(".hash_root_inner("));
+    assert!(bulk_signature.contains("self.finish_nested_operation()"));
+    assert!(!bulk_signature.contains("exact_hash_operation("));
+    let ordered_compare = section(
+        "fn compare_roots(",
+        "#[derive(Clone, Copy)]\nstruct PersistentSemantics;",
+    );
+    assert!(ordered_compare.contains("self.compare_roots_inner("));
+    assert!(ordered_compare.contains("self.finish_nested_operation()"));
+    assert!(!ordered_compare.contains("exact_equal_operation("));
+
+    for (definition, expected) in [
+        ("fn exact_hash_operation(", 1),
+        ("fn exact_equal_operation(", 1),
+        ("fn hash_root(", 1),
+        ("fn hash_root_bulk_preparation(", 1),
+        ("fn hash_root_with_signature(", 1),
+        ("fn compare_roots(", 1),
+        ("fn compare_roots_inner(", 1),
+    ] {
+        assert_eq!(
+            production.matches(definition).count(),
+            expected,
+            "semantic production route census changed for {definition}"
+        );
+    }
+    for (call, expected) in [
+        ("workspace.hash_root(", 4),
+        (".hash_root_bulk_preparation(", 1),
+        (".hash_root_with_signature(", 1),
+        ("workspace.compare_roots(", 7),
+    ] {
+        assert_eq!(
+            production.matches(call).count(),
+            expected,
+            "semantic production caller census changed for {call}"
+        );
+    }
+
+    let region = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
+        .expect("RegionSet storage source");
+    let region_production = region
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("final RegionSet tests boundary");
+    let region_section = |start, end| {
+        region_production
+            .split_once(start)
+            .map(|(_, tail)| tail)
+            .and_then(|tail| tail.split_once(end).map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("missing guarded live semantic section {start} to {end}"))
+    };
+    let live_exact = region_section(
+        "pub fn exact_equal(",
+        "/// Compare two lexical resident roots with BEAM `==` semantics.",
+    );
+    assert!(live_exact.contains("self.semantic_equal(other, SemanticEquality::Exact)"));
+    let live_equivalent = region_section(
+        "pub fn equivalent_equal(",
+        "/// Hash this lexical root under the same exact law used by resident",
+    );
+    assert!(live_equivalent.contains("self.semantic_equal(other, SemanticEquality::Equivalent)"));
+    let live_hash = region_section("pub fn exact_hash(", "fn semantic_equal(");
+    assert_eq!(
+        live_hash.matches("LiveRegionSemanticSource::new(").count(),
+        1
+    );
+    assert_eq!(
+        live_hash
+            .matches("PreparedSemanticOperation::try_prepare_with_limit(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        live_hash
+            .matches("semantic_hash_prepared_operation(")
+            .count(),
+        1
+    );
+    assert!(!live_hash.contains("semantic_hash_with("));
+    let live_equality = region_section(
+        "fn semantic_equal(",
+        "/// Project the arity of one direct tuple.",
+    );
+    assert_eq!(
+        live_equality
+            .matches("LiveRegionSemanticSource::new(")
+            .count(),
+        2
+    );
+    assert_eq!(
+        live_equality
+            .matches("PreparedSemanticOperation::try_prepare_with_limit(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        live_equality
+            .matches("semantic_equal_prepared_operation(")
+            .count(),
+        1
+    );
+    assert!(!live_equality.contains("semantic_equal_with("));
+
+    let live_preparation = region_section(
+        "impl<'owner> LiveRegionSemanticSource<'owner> {",
+        "fn direct_header(",
+    );
+    for required in [
+        "budget: &SemanticWorkspaceBudget",
+        "let mut discovery_scratch = budget.scratch();",
+        "discovery_scratch.reserve_vec(",
+        "discovery_scratch.reserve_set(",
+        "discovery_scratch.reserve_table(",
+        "PersistentSemanticForest::from_stores(stores, budget)?;",
+        "discovery_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;",
+        "FlatMapPhysicalOrder::CanonicalAtBuild",
+    ] {
+        assert!(
+            live_preparation.contains(required),
+            "live semantic preparation must retain {required}"
+        );
+    }
+    for forbidden in [
+        ".try_reserve",
+        "SemanticWorkspaceBudget::new(",
+        "check_scratch_bound",
+        "MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES",
+        "FlatMapPhysicalOrder::RetainedLifecycleOrder",
+    ] {
+        assert!(
+            !live_preparation.contains(forbidden),
+            "live semantic preparation must not bypass its operation through {forbidden}"
+        );
+    }
+    for (definition, expected) in [
+        ("pub fn exact_equal(", 1),
+        ("pub fn equivalent_equal(", 1),
+        ("pub fn exact_hash(", 1),
+        ("fn semantic_equal(", 1),
+        ("fn exact_hash_with_limit(", 1),
+        ("fn semantic_equal_with_limit(", 1),
+        ("semantic_hash_prepared_operation(", 1),
+        ("semantic_equal_prepared_operation(", 1),
+        ("PreparedSemanticOperation::try_prepare_with_limit(", 2),
+        ("LiveRegionSemanticSource::new(", 3),
+    ] {
+        assert_eq!(
+            region_production.matches(definition).count(),
+            expected,
+            "live semantic route census changed for {definition}"
+        );
+    }
+    assert_eq!(
+        crate_production
+            .matches("LiveRegionSemanticSource::new(")
+            .count(),
+        3,
+        "recursive term source census must retain only the prepared live callers"
+    );
+    assert_eq!(
+        crate_production
+            .matches("PersistentSemanticForest::from_stores(")
+            .count(),
+        1,
+        "recursive term source census must retain one live Store forest caller"
+    );
+}
+
+#[test]
+fn selected_maps_snapshot_continuations_retain_only_opaque_roots_and_scalars() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm workspace");
+    let snapshot = fs::read_to_string(workspace.join("crates/dreamvm-bif-maps/src/snapshot.rs"))
+        .expect("selected maps snapshot source");
+    let production = snapshot
+        .split_once("#[cfg(test)]\nmod tests")
+        .map(|(production, _)| production)
+        .expect("selected maps snapshot test boundary");
+
+    for required in [
+        "snapshot: YieldingMapSnapshotId",
+        "accumulator: YieldingRootId",
+        "YieldingMapSnapshotSeed::new(",
+        "YieldingMapSnapshotDirection::Reverse",
+        "context.advance_map_snapshot(self.snapshot, self.accumulator)?",
+        "context.return_root(self.accumulator)?",
+    ] {
+        assert!(
+            production.contains(required),
+            "selected maps snapshot continuation must retain {required}"
+        );
+    }
+    for forbidden in [
+        "HamtIterationSnapshotBuilder",
+        "HamtIterationSnapshot",
+        "HamtMapStorage",
+        "PersistentRoot",
+        "SharedFragmentRoot",
+        "ExecutionWord",
+        "OwnedTerm",
+        "OffHeapTerm",
+        "Arc<",
+        "map: YieldingRootId",
+        "ordinal: usize",
+        "role: YieldingMapSnapshotRole",
+        ".resume()",
+    ] {
+        assert!(
+            !production.contains(forbidden),
+            "selected maps snapshot continuation must not retain or call {forbidden}"
+        );
+    }
+    for raw_term_spelling in ["Term,", "Term)", "Term>", "-> Term", ": Term"] {
+        assert!(
+            !production.contains(raw_term_spelling),
+            "selected maps snapshot continuation must not expose raw Term through {raw_term_spelling}"
+        );
+    }
+
+    let construction =
+        fs::read_to_string(workspace.join("crates/dreamvm-bif-maps/src/construction.rs"))
+            .expect("maps construction source");
+    let iteration = fs::read_to_string(workspace.join("crates/dreamvm-bif-maps/src/iteration.rs"))
+        .expect("maps iteration source");
+    for (source, role) in [
+        (&construction, "YieldingMapSnapshotRole::Association"),
+        (&iteration, "YieldingMapSnapshotRole::Key"),
+        (&iteration, "YieldingMapSnapshotRole::Value"),
+    ] {
+        assert!(
+            source.contains(role),
+            "each selected direct-map consumer must use its purpose-bound snapshot role"
+        );
+    }
+    let module = fs::read_to_string(workspace.join("crates/dreamvm-bif-maps/src/lib.rs"))
+        .expect("maps module source");
+    assert!(
+        module
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nmod erts_internal;")
+    );
+    assert!(module.contains("#[cfg(feature = \"term-heap-kernel-migration\")]\nmod snapshot;"));
+}
+
+#[test]
+fn yielding_map_snapshot_selector_uses_only_bounded_physical_progress() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let store = fs::read_to_string(manifest.join("src/execution_word/persistent_map_store.rs"))
+        .expect("persistent-map store source");
+    let selector = store
+        .split_once("pub(super) fn prepare_representation_snapshot_import(")
+        .map(|(_, tail)| tail)
+        .and_then(|tail| {
+            tail.split_once("pub(super) fn belongs_to_vm(")
+                .map(|(body, _)| body)
+        })
+        .expect("one purpose-bound representation snapshot selector");
+
+    for required in [
+        "PersistentMapSnapshotCheckpoint::Flat",
+        "PersistentMapSnapshotCheckpoint::Hamt",
+        "self.map.cursor_from_checkpoint(checkpoint)",
+        "self.map.cursor_rev()",
+        "self.map.iter().nth(physical_ordinal)",
+        "PERSISTENT_FLAT_MAP_LIMIT",
+    ] {
+        assert!(
+            selector.contains(required),
+            "snapshot selector must retain {required}"
+        );
+    }
+    for forbidden in [
+        "PersistentMapBorrowedOrder",
+        "stable_sort_indices",
+        ".sort(",
+        "Vec::<",
+        "try_reserve",
+        "materialize_beam_key_order",
+    ] {
+        assert!(
+            !selector.contains(forbidden),
+            "snapshot selector must not allocate or sort through {forbidden}"
         );
     }
 }

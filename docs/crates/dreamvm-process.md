@@ -2,15 +2,18 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
-ADR 0049 amends the future C1 resident-message contract in this scope. Slice
-5b stores only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice
-5c may later select and introduce the heap-or-attached schema after its
-independent tracing, quiescence, cleanup, retirement, reuse, and density gates.
-A valid BEAM graph cannot be rejected at a migrated or durable process
-boundary. Slice 5b also replaces every reachable process-side `OffHeapTerm`
-and owning-`Term` carrier; C2 may optimize Fragment policy but cannot retain an
-unconverted correctness boundary. Any conflicting 5b enum-arm,
-later-holder-conversion, or rejection description below is superseded.
+ADR 0049 selects the C1 resident-message target in this scope. Slice 5b stores
+only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice 5c may
+later select and introduce a heap-or-attached schema after its independent
+tracing, quiescence, cleanup, retirement, reuse, and density gates. A valid
+BEAM graph cannot be rejected at a migrated or durable process boundary.
+
+The migration feature currently contains the bounded process-owned holder and
+publication protocols described below. It has not yet joined every upper
+scheduler publisher or removed every legacy `ResidentOwner`, `OffHeapTerm`, and
+owning-`Term` route. The complete Slice 5b target still requires those producer
+and consumer cutovers; the saved process-local types are not a second runtime
+authority or a claim that the atomic cut is finished.
 
 ## Purpose
 
@@ -90,6 +93,12 @@ result through its concrete table row or `RunLease`. Neither surface absorbs
 the other: distribution queues, the name registry, and the alias table stay on
 `ProcessState` rather than joining the curated BIF boundary.
 
+The raw seam still contains legacy term-bearing methods used by upper
+scheduler publishers. The selected process holders below do not certify those
+callers as migrated. Removing or narrowing that surface must land with each
+complete scheduler producer, rather than hiding a raw caller behind a second
+process-layer adapter.
+
 The two removal walks are the first bodies on the seam: `exit_process`, which
 propagates exit signals and DOWNs before retiring the process, and
 `remove_process_halted`, which retires the same relationships during VM halt
@@ -151,9 +160,10 @@ The types that carry a process across the process/scheduler layer boundary are
 move-only and prevalidated, so the fallible half always finishes before the
 visible half starts:
 
-- `RuntimeResidentCandidate` holds one still-private `Process` plus its exact
-  directory stamps. `into_process` releases the record only when paired with
-  the matching `RuntimePidPublication`, and answers `RuntimeAdmissionMismatch`
+- `RuntimeResidentCandidate` holds one still-private resident admission plus
+  its exact directory stamps. Legacy `into_process`, or selected
+  `into_process_parts`, releases the physical record only when paired with the
+  matching `RuntimePidPublication`, and answers `RuntimeAdmissionMismatch`
   otherwise. `prepare_beam_child` preflights the parent mutation for a linked
   child while both halves are still private.
 - `RuntimePidPublication` performs the final directory publication. It stays
@@ -181,8 +191,14 @@ visible half starts:
   ingress under one producer lock acquisition, returning the staged batch that
   won admission plus an allocation-complete `PreparedExitSignals`. Filling it
   afterwards cannot allocate, so exit cannot fail after ingress is sealed.
+- Under `term-heap-kernel-migration`, `ProcessAdmission` owns the still-private
+  nonheap `Process` and its exact `ProcessHeap` together. Only the standalone
+  table or scheduler resident transaction may consume the pair for one seat.
+  Active execution later borrows disjoint lifecycle and heap capabilities; a
+  caller cannot publish the lifecycle record while dropping or substituting
+  its heap.
 
-A `Process` owns:
+A legacy `Process` owns:
 
 - its canonical pid and lifecycle status;
 - its current process heap, including young and old `Vec<Term>` storage, the
@@ -192,6 +208,12 @@ A `Process` owns:
 - receive-timer metadata;
 - lazily allocated state for links, monitors, suspension, tracing, process
   dictionary operations, and other uncommon features.
+
+In the selected configuration, the seated heap is not a `Process` field.
+`ProcessAdmission` carries `Process` and `ProcessHeap` through private
+publication, and the physical resident owner keeps them as one disjoint
+cohort. This lets one active slice lend the exact current heap without giving
+term allocation or collection authority to the lifecycle record.
 
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume
@@ -516,9 +538,11 @@ that arrived before and after it.
 An owner-resident deferred message uses the same rule. The inbox holds a small
 placeholder while the process record owns the non-`Send` builder. Each
 scheduler turn advances a bounded slice; completion replaces that exact slot,
-including adjacent data and passive notifications. On-heap partial terms are GC
-roots, while off-heap fragments remain outside the process root set. Exit drops
-the builder with the process, and migration is refused while one is live.
+including adjacent data and passive notifications. Legacy on-heap partial terms
+are GC roots, while independently owned fragments remain outside that root set.
+Selected builders expose their actual resident execution-word fields through
+the process's typed root census. Exit drops the builder with the process, and
+migration is refused while one is live.
 
 Direct untrappable `kill` uses a small high-priority lane because it may preempt
 the ordinary arrival stream. Other signals do not bypass older messages simply
@@ -547,25 +571,19 @@ and message roots needed by garbage collection. Sequence-trace intent travels
 with each message entry; there is no parallel token queue whose indices can
 drift from the messages it describes.
 
-`Inbox::visit_roots_mut` is the only mutable GC-root seam for inbox storage. It
-exhaustively destructures the inbox and every entry, visits the message and
-token-label slots of on-heap entries, and returns a sealed fragment authority.
-Off-heap entries and signals are classified in that same traversal. Its exact
-message and root counts share the former message-count word, so O(1) capacity
-planning adds no universal process-record word. The outer
-`Process::split_gc_roots` similarly exhausts `Process`, `ProcessFlags`, the
-active sequential-trace token, and `ProcessRareState` before exposing the heap,
-inbox, and rare root-bearing fields to the scheduler. These are compile-time
-owner-shape tripwires rather than runtime queue scans.
+`Inbox::visit_roots_mut` is the only mutable root seam for inbox storage. It
+exhaustively destructures the inbox and every entry. The legacy configuration
+visits each on-heap `Term` payload and token label and classifies independent
+fragments in the same traversal. The selected configuration visits every
+resident message, live token label, and term-bearing signal as a typed
+`ExecutionWord` role. Its immutable counts and later mutable traversal must
+match exactly. Both return a sealed inbox authority rather than exposing a
+field or root slice.
 
-The scheduler consumes that one aggregate root count directly. During the
-single mutable traversal, message slots fill the aggregate reservation from the
-front and sequence-label slots fill it from the back; only the completed label
-subrange is reversed to recover provider order. This keeps the inbox at one
-O(1) count rather than adding separate message and label scans or hot fields.
-The returned fragment authority is retained in the typed zero-root bundle for
-the full collector borrow instead of being acknowledged and discarded during
-enumeration.
+Legacy `Process::split_gc_roots` also exposes the heap and classified process
+fields under one owner split. The selected configuration instead uses the
+opaque per-category process census described below. These are compile-time
+owner-shape tripwires rather than runtime lane scans.
 
 `ProcessState` mints its detached-state, outbound-distribution, and timer
 authorities only after exhaustively destructuring its own fields. The timer
@@ -578,125 +596,94 @@ pattern. These are compile-time owner-shape tripwires rather than runtime lane
 scans.
 
 Terms crossing a process-ownership or scheduler boundary must be detached from
-the sender's movable heap. `OffHeapTerm`, `StagedEntry`, and the staged
-sequence-token forms carry that ownership transition. Do not place a term that
-still borrows the sender's heap into another process's inbox.
+the sender's movable heap. Legacy `OffHeapTerm`, `StagedEntry`, and staged
+sequence-token forms carry that ownership transition. The selected mailbox
+uses the exact-current coupled cohort below. Neither form may place a value
+that still borrows the sender heap into another process's inbox.
 
 Spawn intents are another ownership boundary: the parent constructs their
 arguments or error payload, but the child consumes them after the parent may
-have collected. Every term-shaped spawn-intent payload is therefore an
-`OffHeapTerm`, and callers must use the typed constructors rather than retain a
-raw parent-owned `Term`.
+have collected. Legacy payloads use `OffHeapTerm`; selected payloads use the
+purpose-specific `OwnedTerm` or `OwnedTermCohort` variants already admitted by
+`SpawnIntent`. Callers must use those typed constructors rather than retain a
+raw parent-owned value.
 
 ### Selected term-boundary migration
 
-The paragraphs above describe current production ownership. C1 slice 5b
-replaces the signal carriers and resident mailbox schema atomically. Every
-term-bearing field in `Signal`,
-`StagedSignal`, `StagedEntry`, `StagedToken`, `CrossSchedSignal`, and their
-reply cells uses move-only `DetachedTerm`, which is either a portable small
-integer, atom, or nil, or a unique sealed Fragment root. This includes message
-and alias payloads, exit, port-exit, and down reasons, system-task ids,
-sequence-trace labels, introspection results, dictionary keys and values, and
-request values. Identity-only pid, port, reference, and atom fields stay typed
-as identities. `Signal::detach_payloads` and every signal-side `OffHeapTerm`
-field are deleted in the same series.
+The selected `Inbox` stores one `ExecutionWord` payload for each resident
+message. A live sequential-trace token stores its label as a second
+`ExecutionWord` beside scalar token metadata; preserve and reset are scalar
+states. There is no selected off-heap message arm, separate live-label flag, or
+parallel token queue.
 
-The same V1a boundary covers the current fiber-side `OffHeapTerm` fields.
-`FiberPark::MultiCall` owns accumulated replies and server-down reasons as
-move-only `DetachedTerm` while parked. Re-parking moves the complete gather;
-normal or timeout completion consumes its carriers through the resume builder,
-and interruption, cancellation, process exit, replacement, or drop retires
-every unconsumed carrier exactly once. `FiberDeliver::EvalReturn` owns an
-`OwnedTerm`; `FiberDeliver::EvalRaised` owns its reason and stacktrace as
-`OwnedTerm` beside the typed class. The next poll consumes the completion, and
-cancellation, process exit, replacement, failed resume installation, or drop
-releases its owned roots exactly once.
+Cross-owner preparation does not stage those words independently.
+`ResidentStagedMessage` couples one source-detached mailbox cohort, its exact
+preserve, reset, or live token state, and priority. Only the purpose-named
+`ResidentOps` exact-current operations may detach this shape from the current
+`ProcessTermScope`. The token is lent through one lexical call, and the
+sender's sequence clock and active token commit only after detachment succeeds.
+A failed detach therefore restores the complete sender state. Drain installs
+the payload and optional label together or retires their one cohort.
 
-For cross-owner staging, the stable `InboxProducer` retains the queued V1a
-carrier until drain or retirement. Slice 5b drain uses the receiver's
-`TermBuilder` to produce exactly `Heap(ExecutionWord)`, an exact mutable
-`RootInventory` slot. There is no dormant attached arm, ownership Boolean, or
-parallel Fragment queue. Slice 5c may later select a heap-or-attached schema
-only after complete major or explicit full trace, typed quiescence,
-receiver-exit cleanup, retirement, reuse, current-main layout, and density
-evidence. Slice 5b completes durable-holder correctness; sharing, integration,
-adoption, attachment, and placement remain later policy only.
-ADR 0043 does not require unrelated owner-local arrivals to enter or drain one
-global staged stream; it requires per-sender-target FIFO and a causal transfer
-fence when a path changes.
+`Process::execution_root_counts` returns opaque exact counts by
+`ProcessExecutionRootKind`, including active and inbox sequence labels, inbox
+messages and signal roles, deferred-message roots, pending dictionary keys and
+values, and I/O options. `visit_execution_roots_mut` performs the matching
+per-category mutable census and returns only a proof that those selected
+owners were exhausted. Neither API exposes a word slice or process field. This
+is deliberately a selected process-holder census, not yet the scheduler's
+terminal all-holder root authority.
 
-Slice 5a now proves the root side without changing this storage. Its
-migration-only HRTB grant starts at the scheduler's existing exclusive
-process, task, and heap split, then retains that split through one verified
-execution-word visit. The paired RegionSet admission checks exact owner
-identity and starting loci without embedding the owner in `ProcessHeap` or
-converting a process holder. Those physical changes remain atomic in 5b; no
-same-pid process convergence or mailbox schema change is pulled into 5a.
+Term-bearing signals cross the process boundary as one
+`ResidentSignalPublicationRecipe`, not independent `DetachedTerm` fields. The
+recipe joins scalar signal identity and flags to zero, one, or two ordered
+roots in one optional `OwnedTermCohort`:
 
-The historical Slice-4 attachment proof was never a 5b prerequisite and is
-deleted; repository history retains it. No inbox, public constructor,
-retirement, or reuse path exists for attachment. The
-[resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
-is historical 5c evidence for a direct 16-byte candidate with 8-byte
-alignment. Its proof-only attached locator is one external `ExecutionWord`
-plus one nonzero proof slot generation; the complete historical common
-entry measured 32 bytes with 8-byte alignment. ADR 0049 carries none of those
-figures or the two-arm shape forward as a selection. Production mailboxes
-remain unchanged, and Slice 5c must remeasure current main before choosing a
-schema. A selected attachment must extend the neutral
-`DescriptorSlotGeneration` law rather than carrying this proof generation
-forward as a second clock.
+- scalar normal, kill, and port exits require no root;
+- a trace label, abnormal reason, DOWN reason, system-task id, alias payload,
+  or abnormal port reason requires one root; and
+- an abnormal reason or alias payload followed by a live trace label requires
+  two roots in that semantic order.
 
-Before any selected integration, the same packet measures the empty owner, one
-attached root, tiny cons and tuple backings, first attachment-page allocation,
-backing retained bytes, and pointer indirections. A favorable large-fragment
-result cannot hide a per-message tiny-backing density cliff.
+Arity rejection returns the complete draft, including scalar metadata and the
+cohort. Inbox preparation reserves the target lane and counters and constructs
+the boxed signal before any source roots are consumed. Zero-root signals can
+complete inside the process layer. A root-bearing candidate remains opaque
+until the upper scheduler supplies the exact `ProcessTermScope` and complete
+root inventory, installs every role, and returns an installed publication. The
+final inbox publish is allocation-free and infallible. There is no
+process-layer raw slot constructor or panic fallback.
 
-`RegionSetOwner` lives only inside `ProcessHeap`. It atomically replaces the
-safe young and old vectors and old `HeapRegions` in C1 slice 5b. It is never an
-additive field in `Process`, a `ProcessRareState` member, a scheduler side table,
-or a PID-indexed table. `ProcessRareState` continues to hold the term-bearing
-cold process fields enumerated by `RootInventory`, but never heap ownership.
-During VM teardown, the owning scheduler drops each process and its
-`ProcessHeap` while that scheduler's term-domain lease remains live.
-`TermDomainState` coordinates closure but never owns, discovers, or projects
-this process RegionSet. Its current proof-only guard accounting is historical
-5c candidate evidence; production 5b carries no publication guard or guard
-accounting. Under the temporary `term-heap-kernel-migration` selection, that
-lease is now a real move-only scheduler field. The VM-wide environment seal
-stops new admission, while a sibling's local drain and drop release only that
-sibling's lease and cannot close a still-live scheduler set.
+Cold process holders use ownership according to their lifecycle. I/O and
+introspection reply cells hold one move-only `DetachedTerm`. Fiber multicall
+replies and server-down reasons are detached while parked. Eval results,
+raised reason and stacktrace values, bad-fun operands, and callable argument
+cohorts use `OwnedTerm` or `OwnedTermCohort` when they must survive without a
+resident slot. These owners retire on cancellation, replacement, process exit,
+or drop and do not enter the execution-word census.
 
-The process stores a `TrapFuture` only under the selected owned-completion
-contract. The `Send` future returns a complete `OwnedTerm` or `OwnedException`,
-or a `Send` resume recipe containing typed plain data and exact detached
-resources. Scheduler re-entry gives the recipe a `ResumeContext` and
-`TermBuilder`; no future may capture or return an execution word or borrowed
-term handle.
+A selected parked `TrapFuture` resolves only to
+`TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)`. It has no owned-term or
+owned-exception completion arm and may not capture a resident word or borrowed
+term handle. The process retains the future while the scheduler later consumes
+its recipe under `ResumeContext`. Selected yielding BIF continuations retain
+opaque `YieldingRootId` values instead of owning execution-word fields or a
+root visitor. The interpreter's generational slab owns their resident words
+and contributes only occupied slots to the complete root inventory.
 
-The process's `MailboxAwaitState` owns one move-only `MailboxResumeRecipe` while
-parked, beside identities, deadline, cleanup authority, and scan state. The
-recipe contains no raw execution word or borrowed term handle, but may own typed
-plain data and exact detached resources. Its root class has zero mutable
-process-word roots; that does not make the state scalar-only or ownership-free.
-Wake takes the complete state before match, timeout, or interruption consumes
-the recipe. Cancellation and process exit take and drop it without invocation.
-Await-install failure consumes and retires the candidate recipe exactly once,
-returns a typed failure without the recipe, and leaves no parked owner. Builder
-or destination-install failure rolls back unpublished allocations and releases
-every acquired or untransferred resource exactly once. No terminal may both
-invoke the recipe and drop it as unconsumed ownership.
+The selected process types do not complete every publisher. Root-bearing
+staged signals still require the named upper scheduler install transaction,
+and direct, staged, exit, distribution, timer, socket, native-inbox, spawn, and
+remaining raw `ResidentOwner` routes must each join the same holder law before
+the feature is a complete production cut. No fallback claim treats these
+process-local protocols as all-holder or scheduler authority.
 
-Yielding BIF and deferred-message continuations remain process-owned and
-non-`Send`. Their term-bearing state becomes exact resident execution-word
-slots with an immutable declared count and one complete mutable enumeration.
-They are not fragmented, hidden behind an opaque proof, or rejected. Slice 5b
-also converts spawn, distribution, timers, sockets, native inboxes, ETS,
-persistent terms, resource-retained state, VM settings, and every other
-durable inventory owner to canonical Fragment or an exact named owner. C2
-reuses those already-correct carriers only to optimize sharing, integration,
-adoption, chunking, and placement; it converts no remaining holder.
+`RegionSetOwner` lives only inside `ProcessHeap`; it is never an additive field
+in `Process`, a `ProcessRareState` member, a scheduler side table, or a
+PID-indexed table. During VM teardown, the owning scheduler must drop each
+process and its heap while that scheduler's term-domain lease remains live.
+`TermDomainState` coordinates closure but never owns, discovers, or projects a
+process RegionSet. Slice 5c attachment remains outside this heap-only schema.
 
 ### Cross-scheduler delivery
 
@@ -1155,6 +1142,11 @@ operations. `PendingDistSend`, `PendingDistLink`, `PendingDistMonitor`, and the
 other pending distribution values describe work that a higher layer must put on
 a connection or route to another node.
 
+The detached-term forms described in this section are current legacy and
+upper-layer carriers. They remain named work for the selected all-holder
+cutover; the process-local mailbox and signal protocols above do not silently
+convert or certify them.
+
 Wire framing, connection ownership, cookies, transport I/O, and node admission
 belong above this layer. A `ProcessTable` may decide that a target is remote and
 emit a typed pending operation; it must not open a socket or block on transport
@@ -1369,8 +1361,9 @@ The common process and message paths deliberately avoid paying for uncommon
 features:
 
 - `ProcessRareState` groups cold collections behind one lazy allocation.
-- Rare signal payloads and sequence tokens are boxed so the ordinary inbox
-  entry remains small.
+- Signals are boxed so the ordinary inbox entry remains small. Under the
+  selected feature, their zero-, one-, or two-root recipe installs resident
+  words into that box while token metadata remains scalar.
 - `InboxProducer` is created on first route publication; an empty producer
   avoids its staging lock. A single-scheduler runtime uses the same stable
   liveness cells with empty route fields and does not construct the read-only
@@ -1441,8 +1434,10 @@ and I/O reply interceptions are separate counters. Mailbox enqueues carry the
 target's exact lifecycle-state bucket, with mailbox-eligible and ordinary I/O
 trap waits separated. Payload `copy_into`, live sequence-token label
 `copy_into`, and `OffHeapTerm::detach` calls are counted only at the observed
-send-path call sites that actually invoke them. The counters do not inspect
-term contents or infer scheduler placement.
+legacy send-path call sites that actually invoke them. The selected coupled
+detachment path retains its own typed lifecycle evidence rather than being
+inferred from those copy counters. The counters do not inspect term contents
+or infer scheduler placement.
 
 Alias replies have a separate two-stage contract because sender resolution is
 not mailbox admission. After a live alias resolves, the sender classifies one
@@ -1457,12 +1452,13 @@ for every stopped aggregate:
 - conversion copies equal conversions because each accepted signal performs
   one receiver-home payload copy before mailbox admission.
 
-The alias copy counters also record structural heap words. Signal-detach calls
-exist only with `unsafe-arena`, matching the physical detach boundary. Receiver
-conversion always calls `Term::copy_into`; the snapshot collector implements
-that ownership transfer as a clone. Monitor setup and accepted demonitor
-operations, successful alias registration and removal, and receive-after timer
-arm and cancellation counts expose the surrounding `gen:call` lifecycle.
+The legacy alias copy counters also record structural heap words.
+Signal-detach calls exist only with `unsafe-arena`, matching that physical
+boundary. Legacy receiver conversion calls `Term::copy_into`; the snapshot
+collector implements that ownership transfer as a clone. Monitor setup and
+accepted demonitor operations, successful alias registration and removal, and
+receive-after timer arm and cancellation counts expose the surrounding
+`gen:call` lifecycle.
 
 Selective-receive scan, hit, and removal counters cover both typed bytecode and
 process-aware JIT helpers. Hidden macros inherit the process crate's feature
@@ -1517,12 +1513,20 @@ staged delivery, timers, and distribution handoff values. Each
 module with a shared lock also has a test that poisons it from a panicking
 thread and then drives the structure from the survivor.
 
-`tests/offheap_msg_fragment.rs` exercises message roots in both safe and
-`unsafe-arena` configurations. The process oracle in `tests/oracle.rs` uses
-committed cases; entries with executable OTP expressions are regenerated with
-`cargo xtask gen-process-oracle`, while explicitly documented status cases are
-checked against pinned OTP source. Higher-level scheduler tests verify actual
-draining, waking, fixed residency, and `.beam` execution.
+`tests/offheap_msg_fragment.rs` exercises legacy message roots in both safe and
+`unsafe-arena` configurations.
+The selected `process.rs` migration rows cover VM-qualified process admission,
+the opaque count and visitor census, and sequence-token rollback after a
+rejected exact-current detach. Selected inbox rows cover empty-root and
+identity-only staging. `tests/resident_ops_source_guard.rs` pins the
+exact-current detachment, opaque root census, signal mint/install/publish,
+reply-cell, and cold-owner capability boundaries. The process oracle in
+`tests/oracle.rs` uses committed cases; entries with executable OTP expressions
+are regenerated with `cargo xtask gen-process-oracle`, while explicitly
+documented status cases are checked against pinned OTP source. Higher-level
+scheduler tests verify actual draining, waking, fixed residency, and `.beam`
+execution. Root-bearing signal publisher closure remains an upper-layer gate
+rather than process-only evidence.
 
 Useful focused commands are:
 

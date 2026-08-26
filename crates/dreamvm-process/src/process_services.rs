@@ -247,7 +247,7 @@ pub(crate) fn registered_atoms(name_registry: &SharedNameRegistry) -> Vec<erly_s
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::Arc;
 

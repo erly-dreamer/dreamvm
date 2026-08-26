@@ -7,7 +7,6 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use dreamvm_term::ReprView;
 use erly_symbols::Mfa;
 use thiserror::Error;
 
@@ -1721,9 +1720,11 @@ fn timeout_outcomes(timeout: &Operand) -> TimeoutOutcomes {
     let Operand::Literal(timeout) = timeout else {
         return TimeoutOutcomes::MessageTimeoutAndException;
     };
-    match timeout.view() {
-        ReprView::Atom(atom) if atom.atom().as_str() == "infinity" => TimeoutOutcomes::Message,
-        ReprView::Int(value) if (0..=crate::MAX_RECEIVE_TIMEOUT_MS as i64).contains(&value) => {
+    match timeout.as_ref() {
+        crate::ModuleValue::Atom(atom) if atom.as_str() == "infinity" => TimeoutOutcomes::Message,
+        crate::ModuleValue::Small(value)
+            if (0..=crate::MAX_RECEIVE_TIMEOUT_MS as i64).contains(value) =>
+        {
             TimeoutOutcomes::MessageAndTimeout
         }
         _ => TimeoutOutcomes::MessageAndException,
@@ -2674,8 +2675,8 @@ impl DreamModule {
             },
         )?;
         let function_mfa = Mfa::new(
-            self.name.atom().clone(),
-            function.name.atom().clone(),
+            self.own_atom(self.name).clone(),
+            self.own_atom(function.name).clone(),
             function.arity,
         );
         let source = FunctionSourceIdentity {
@@ -3252,7 +3253,7 @@ fn analyze_instruction(
         crate::InstructionFlow::Jump => analyze_jump(module, range, instruction, source, state),
         crate::InstructionFlow::Call => {
             let target = next_offset(range, source)?;
-            let call_target = call_target(instruction, function);
+            let call_target = call_target(module, instruction, function);
             Ok(vec![
                 Outcome {
                     edge: ControlFlowEdge {
@@ -3273,7 +3274,7 @@ fn analyze_instruction(
                 source,
                 target: None,
                 kind: ControlFlowEdgeKind::TailTransfer {
-                    target: call_target(instruction, function),
+                    target: call_target(module, instruction, function),
                 },
                 transfer: success_transfer(instruction),
             },
@@ -3337,7 +3338,7 @@ fn atomic_tail_call_dependency(
         tail_call_instruction: InstructionOffset::new(tail_call),
         deallocate_slots: *n,
         open_slots: frame.slots,
-        target: call_target(tail_instruction, function),
+        target: call_target(module, tail_instruction, function),
     };
     let mut transfer = success_transfer(&module.instructions[offset]);
     transfer.frame = FrameTransfer::ProofDependent {
@@ -3378,7 +3379,7 @@ fn analyze_proof_dependent_instruction(
             instruction,
             Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. }
         )
-        || call_target(instruction, function) != *target
+        || call_target(module, instruction, function) != *target
     {
         return Err(AnalysisError::MalformedLoweringProvenance {
             instruction: source,
@@ -3955,7 +3956,7 @@ fn validate_call_target(
     } else {
         Err(AnalysisError::InvalidCallTarget {
             instruction: source,
-            target: call_target(instruction, function),
+            target: call_target(module, instruction, function),
         })
     }
 }
@@ -4425,7 +4426,11 @@ fn branch_fail_label(instruction: &Instruction) -> Label {
     }
 }
 
-fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarget {
+fn call_target(
+    module: &DreamModule,
+    instruction: &Instruction,
+    containing_function: &Mfa,
+) -> CallTarget {
     match instruction {
         Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
             CallTarget::Local {
@@ -4436,8 +4441,8 @@ fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarg
         Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
             CallTarget::External {
                 target: Mfa::new(
-                    dest.module.atom().clone(),
-                    dest.function.atom().clone(),
+                    module.own_atom(dest.module).clone(),
+                    module.own_atom(dest.function).clone(),
                     dest.arity,
                 ),
             }
@@ -4460,13 +4465,12 @@ fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarg
 mod tests {
     use std::cell::Cell;
 
-    use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
     use erly_symbols::Atom;
 
     use super::*;
 
     fn literal_int(value: i64) -> Operand {
-        Operand::Literal(OffHeapTerm::detach(&Term::from(value)))
+        Operand::Literal(Box::new(crate::ModuleValue::Small(value)))
     }
 
     #[test]
@@ -4487,8 +4491,13 @@ mod tests {
     }
 
     fn catch_end_module(initialize_frame: bool, may_raise: bool) -> (DreamModule, usize) {
-        let module_name = AtomIndex::pack(Atom::from_utf8(b"catch_end_facts").unwrap(), 0, 0);
-        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let module_atom = Atom::from_utf8(b"catch_end_facts").unwrap();
+        let function_atom = Atom::from_utf8(b"run").unwrap();
+        let atom_image =
+            crate::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+                .unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let function_name = atom_image.locus_of(&function_atom).unwrap();
         let mut labels = crate::LabelOffsets::new();
         labels.insert(Label(1), 0);
         let mut instructions = vec![
@@ -4522,6 +4531,7 @@ mod tests {
         let catch_end = catch_end + 1;
         (
             DreamModule::with_defaults(
+                atom_image,
                 module_name,
                 vec![FunctionIr {
                     name: function_name,
@@ -4947,14 +4957,20 @@ mod tests {
 
     #[test]
     fn internal_subsite_analysis_observes_only_a_completed_structural_cfg() {
-        let module_name = AtomIndex::pack(Atom::from_utf8(b"completed_cfg").unwrap(), 0, 0);
-        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let module_atom = Atom::from_utf8(b"completed_cfg").unwrap();
+        let function_atom = Atom::from_utf8(b"run").unwrap();
+        let atom_image =
+            crate::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+                .unwrap();
+        let module_name = atom_image.locus_of(&module_atom).unwrap();
+        let function_name = atom_image.locus_of(&function_atom).unwrap();
         let mut labels = crate::LabelOffsets::new();
         labels.insert(Label(1), 0);
         labels.insert(Label(2), 4);
         labels.insert(Label(3), 7);
         labels.insert(Label(4), 10);
         let mut module = DreamModule::with_defaults(
+            atom_image,
             module_name,
             vec![FunctionIr {
                 name: function_name,

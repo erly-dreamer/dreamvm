@@ -32,17 +32,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Load a fixture, spawn `Module:run/0`, and drive to completion.
 /// Returns the exit value (X[0] at normal exit) or panics.
@@ -52,8 +45,7 @@ fn run_fixture(fixture_name: &str) -> Term {
 
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower module");
+    let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     let arc_mod = Arc::new(module.clone());
@@ -206,8 +198,7 @@ fn max_heap_size_kill_terminates_process() {
     // Spawn the full 500-step GC workload.
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse gc_stress");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower gc_stress");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower gc_stress");
     let arc_mod = Arc::new(module.clone());
     sched.register_module(Arc::clone(&arc_mod));
 
@@ -289,8 +280,7 @@ fn max_heap_size_log_only_does_not_kill_process() {
     // Load the gc_stress fixture (allocates heavily, exercises GC).
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse gc_stress");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower gc_stress");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower gc_stress");
     let arc_mod = Arc::new(module.clone());
     sched.register_module(Arc::clone(&arc_mod));
 

@@ -9,8 +9,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::nif_interception::{ModuleNifInterception, VerifiedAgainst};
 use dreamvm_code_server::{
-    CodeServer, DeleteResult, LoadResult, ModuleNifLoadResult, OnLoadResult, PrepareCallablePurge,
-    PurgerState, RollbackResult,
+    CodeServer, DeleteResult, LoadResult, ModuleNifLoadResult, PrepareCallablePurge, RollbackResult,
 };
 use dreamvm_error::BifDeclaration;
 use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
@@ -314,34 +313,6 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
 }
 
 #[test]
-fn failed_legacy_on_load_restores_the_predecessor_binding() {
-    let mut server = CodeServer::new();
-    let (previous, previous_info) = module(MODULE, 1);
-    server.load_module(Arc::clone(&previous), previous_info);
-    load_successfully(&mut server, &previous);
-
-    let (rejected, rejected_info) = module(MODULE, 2);
-    assert_eq!(
-        server.load_module(Arc::clone(&rejected), rejected_info),
-        LoadResult::Upgraded
-    );
-    assert_eq!(
-        server.begin_module_nif_load(&rejected),
-        ModuleNifLoadResult::Upgrade
-    );
-
-    PurgerState::new().finish_after_on_load(
-        &atom(MODULE),
-        OnLoadResult::Fail("rejected".to_owned()),
-        &mut server,
-    );
-    assert_eq!(
-        server.begin_module_nif_load(&previous),
-        ModuleNifLoadResult::Reload
-    );
-}
-
-#[test]
 fn explicit_rollback_unlinks_the_discarded_resource_generation() {
     let mut server = CodeServer::new();
     let name = atom(RESOURCE_ONLY_MODULE);
@@ -382,54 +353,6 @@ fn explicit_rollback_unlinks_the_discarded_resource_generation() {
             .unwrap()
             .is_resource_type_searchable("registered-only"),
         "rollback must leave the CREATE key reusable"
-    );
-}
-
-#[test]
-fn failed_legacy_on_load_unlinks_the_rejected_resource_generation() {
-    let mut server = CodeServer::new();
-    let name = atom(RESOURCE_ONLY_MODULE);
-    let (previous, previous_info) = module(RESOURCE_ONLY_MODULE, 1);
-    assert_eq!(
-        server.load_module(Arc::clone(&previous), previous_info),
-        LoadResult::Loaded
-    );
-
-    let (rejected, rejected_info) = module(RESOURCE_ONLY_MODULE, 2);
-    assert_eq!(
-        server.load_module(Arc::clone(&rejected), rejected_info),
-        LoadResult::Upgraded
-    );
-    load_registered_resources(&mut server, &rejected);
-    let rejected_resources = server.module_nif_resources(&rejected).unwrap();
-    assert!(rejected_resources.is_resource_type_searchable("registered-only"));
-
-    PurgerState::new().finish_after_on_load(
-        &name,
-        OnLoadResult::Fail("rejected".to_owned()),
-        &mut server,
-    );
-    assert!(Arc::ptr_eq(
-        &server.lookup_current(&name).expect("predecessor restored"),
-        &previous
-    ));
-    assert!(
-        !rejected_resources.is_resource_type_searchable("registered-only"),
-        "failed outer load must unlink the exact rejected generation"
-    );
-
-    let (retry, retry_info) = module(RESOURCE_ONLY_MODULE, 3);
-    assert_eq!(
-        server.load_module(Arc::clone(&retry), retry_info),
-        LoadResult::Upgraded
-    );
-    load_registered_resources(&mut server, &retry);
-    assert!(
-        server
-            .module_nif_resources(&retry)
-            .unwrap()
-            .is_resource_type_searchable("registered-only"),
-        "failed outer load must leave the CREATE key reusable"
     );
 }
 

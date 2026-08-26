@@ -62,7 +62,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::RegName;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -100,14 +100,6 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
         .status()
         .expect("spawn erlc");
     assert!(status.success(), "erlc compilation failed for {name}");
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
 }
 
 /// Drive the scheduler until the entry process exits, raises, or the
@@ -288,12 +280,7 @@ run() ->
 
     let beam_bytes = std::fs::read(dir.join("mnesia_smoke_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe .beam");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern `run`");

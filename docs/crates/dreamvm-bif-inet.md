@@ -259,7 +259,16 @@ The byte order and error-propagation problem is
 
 `gen_udp:connect/3` connects the host datagram socket as well as recording the
 default peer for `send/2`. The host therefore discards datagrams from other
-peers in both passive and active modes, as OTP specifies. UDP receive lengths
+peers in both passive and active modes, as OTP specifies. On Linux, reconnecting
+an already-connected IP socket first dissolves the old association with an
+`AF_UNSPEC` connect, allowing the kernel to select a source address for the new
+route. A failed connect returns its original errno and leaves the socket
+unconnected rather than restoring the old peer; address resolution that fails
+before the syscall leaves the association unchanged. `send/2` without a peer
+returns `einval`, while `inet:peername/1` returns `enotconn`.
+`inet:sockname/1` reads the live descriptor, so wildcard-bound sockets expose
+the route-selected source address after connect while retaining the cached bind
+address only as a fallback if `getsockname(2)` fails. UDP receive lengths
 do not truncate datagrams, but the inet-driver argument boundary still accepts
 only its unsigned 32-bit length field. `recv/2` retains its public integer
 guard; `recv/3` reports invalid lengths and timeouts as `{error, einval}`. A
@@ -286,6 +295,44 @@ OTP. The default no-`reuseport` open keeps the plain `bind` fast path.
 reads these at `IPPROTO_IP` with no socket-type or family branch), the read
 succeeds on TCP and IPv6 descriptors too, returning the IPv4 defaults (TTL 1,
 loop on) rather than `{error, einval}`.
+
+Classic TCP applies its modeled kernel options from a connect option list to
+the descriptor before `connect(2)`, including `SO_LINGER`. The last occurrence
+of each named option wins at its final source position, while every raw option
+tuple remains in source order. An abortive `{linger, {true, 0}}` close
+suppresses Tokio's implicit write-half shutdown so the peer receives a reset
+rather than an orderly FIN. Positive linger retains the ordinary close path
+and already-written data remains readable first.
+
+Reset handling is one serialized descriptor transition shared by reads and
+writes. The peer observes the terminal result as `closed` by default;
+`{show_econnreset, true}` reports `econnreset`. A passive send-side reset leaves
+one matching delayed receive result before later operations report `enotconn`.
+An active reset publishes exactly one `tcp_error` followed by `tcp_closed`
+sequence when visible, or one `tcp_closed` when hidden. A read-side transition
+respects `exit_on_close`: false keeps the write direction available. An
+immediate successful `shutdown(write)` leaves a later `EPIPE` behind the same
+`show_econnreset` gate, matching OTP 29.0.5. OTP exempts `EPIPE` only after its
+queued asynchronous shutdown completion sets `TCP_ADDF_SHUTDOWN_WR_DONE`;
+DREAM's immediate syscall API has no corresponding queued completion event, so
+it does not invent that state.
+
+Orderly peer EOF uses the same serialized directional state for active, raw,
+exact-length, framed, and HTTP reads. With `exit_on_close` enabled, the first
+receive observes `closed`, later operations observe `enotconn`, and the first
+opposite send retains OTP's delayed `closed`. With it disabled, later receives
+continue to observe `closed` while the write direction remains available. An
+active reader publishes one close only while it has delivery credit; exhausted
+`active, once` and `active, N` readers retain the close for the next passive
+receive.
+
+Read-side resets follow the same active-credit boundary. With
+`exit_on_close` disabled, a visible reset is reported as `econnreset` once and
+later receives report `closed`; a hidden reset reports `closed` throughout.
+The write direction remains available in either case. Orderly EOF and hidden
+reset retain a dormant opposite `closed`, but an open write does not consume
+it: the send reaches the kernel, and only a later terminal write exposes that
+delayed result before `enotconn`.
 
 ### Classic `gen_sctp`
 
@@ -750,7 +797,7 @@ claims that the behavior is permanently out of scope.
     (sub-follow-on, design-gated).
   Every other classic `setopts` name round-trips through `getopts`, including
   the driver-local `low_msgq_watermark`, `high_msgq_watermark`, `read_packets`,
-  `show_econnreset`, `read_ahead`, `user_timeout`, `debug`, and `nopush`.
+  `read_ahead`, `user_timeout`, `debug`, and `nopush`.
   `getopts` answers a different *set* of names per descriptor kind, matching the
   driver: the send-queue watermarks, `send_timeout`, `send_timeout_close`,
   `delay_send`, `show_econnreset`, `read_ahead`, `user_timeout`, and `nopush`

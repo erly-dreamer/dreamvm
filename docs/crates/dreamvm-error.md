@@ -52,12 +52,26 @@ class bits, reserved bits, or an undefined code index.
 
 ## Ownership
 
-In current production, an ordinary `Exception` may contain terms backed by a
-process arena and must not cross an ownership boundary unchanged.
+In the legacy configuration, an ordinary `Exception` may contain terms backed
+by a process arena and must not cross an ownership boundary unchanged.
 `OffHeapException::detach` copies every term into owned storage;
-`into_exception` materializes it for the receiving owner. Dirty scheduler work
-uses this pair. The selected migration replaces that dirty and trap transfer
-with `OwnedException` in V1a.
+`into_exception` materializes it for the receiving owner. Unconverted dirty,
+code-service, and manual producer paths still use that pair.
+
+Under `term-heap-kernel-migration`, `ResidentException` is the process-local
+holder. Its required reason and optional stacktrace-related values occupy one
+fixed inline array of owner-qualified `ExecutionWord` slots. One schema names
+the live roles in order, and the complete `RootInventory` visitor is the only
+consumer allowed to borrow those slots. The holder exposes neither a raw word
+nor a root slice.
+
+`OwnedException` is the move-only transfer form for selected detached work. It
+joins scalar class, flags, stack metadata, and the same ordered role schema to
+one validated `OwnedTermCohort`. Compound fields therefore share at most one
+immutable Fragment backing and preserve aliases. Construction rejects a
+cohort whose arity does not match the schema. Resident installation consumes
+the intact cohort and scalar metadata together, so callers cannot publish
+exception fields through separate heap transactions.
 
 With `unsafe-arena` enabled, `Exception::detach_from_arena` performs the same
 copy for an escaping in-place exception. `term_roots_mut` visits every
@@ -89,14 +103,20 @@ yielding outcome is a caller invariant violation and panics.
 
 `YieldingBifContinuation` is the process-owned protocol for bounded CPU work.
 Each `resume` reports reductions for the completed slice and either yields or
-returns a term or exception. It also enumerates every retained term through
-`term_roots_mut`, allowing the scheduler's collector to trace and rewrite the
-state between turns. These continuations remain runnable; they are not async
-trap futures and do not enter `TrapWaiting`. `term_root_count` is the immutable
-exact-count half of the same contract: it must not change continuation state
-and must equal the next complete mutable enumeration. The scheduler reserves
-from that declaration and rejects the inventory before collection if they
-disagree.
+finishes. These continuations remain runnable; they are not async trap futures
+and do not enter `TrapWaiting`. The legacy configuration enumerates retained
+`Term` fields through `term_roots_mut` and pairs that visitor with the immutable
+`term_root_count` declaration.
+
+The selected configuration instead admits a scalar or host-owned
+`YieldingBifSeed` and binds its declared argument or nil sources to opaque
+`YieldingRootId` values. The interpreter owns the generational slab and every
+resident execution word behind those IDs. Only occupied slab slots enter the
+complete root inventory. A continuation has no selected term or
+execution-word visitor. It operates through one nonescaping
+`YieldingResumeContext`, which provides purpose-bound projection, comparison,
+retention, release, build, return, and raise operations without revealing a
+resident word.
 
 `DeferredMessageBuilder` is the corresponding internal protocol for a message
 whose payload must be constructed directly in the receiving mailbox's
@@ -116,28 +136,31 @@ protocol and must be released on match, timeout, or interruption.
 
 ### Selected term-boundary migration
 
-V1a keeps resident and suspended ownership as separate protocols.
-`Exception` term fields become resident `ExecutionWord` roots.
-`OwnedException` has the same BEAM-visible information but stores every term
-field as `OwnedTerm`; it is the only exception shape a future or detached
-completion may own.
+The selected feature keeps resident and suspended ownership as separate
+protocols. `ResidentException` owns process-local execution-word roles, while
+`OwnedException` owns one process-independent term cohort for a later atomic
+resident install. The latter enters a native resume only through a recipe's
+`ResumeContext::raise_owned_exception` call. It is not a trap-completion arm.
 
-`TrapFuture` is a `Send` future whose output is exactly one of:
+`TrapFuture` is a `Send` future whose only completion shape is:
 
 ```text
-TrapCompletion::Owned(Result<OwnedTerm, OwnedException>)
 TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
 ```
 
 `ResumeRecipe` owns typed `Send + 'static` plain data and may own exact detached
 resources. It consumes itself under `ResumeContext<'_>`. That context supplies
-the exact destination and a `TermBuilder`. The recipe installs its result and
-returns only the `Returned` or `Raised` disposition. It cannot return or retain
-an `ExecutionWord` or borrowed `TermRef`. Generic producer helpers require
-every capture and builder to satisfy the exact owned `Send + 'static` contract,
-so resident word capture fails at the type boundary. This preserves both
-efficient producer forms: a complete owned graph, or typed data and detached
-resources constructed or transferred only after scheduler re-entry.
+one exact scheduler destination and can atomically return a
+`PreparedTermBuildPlan` or raise one `OwnedException`. It cannot return or
+retain an `ExecutionWord`, `TermRef`, process heap, or root handle.
+
+`ResumeContext` is single-use and thread-bound. Its independent terminal latch
+moves from `Unattempted` to `Failed` before an install, then to `Returned` or
+`Raised` only after destination publication commits. The scheduler consumes
+that latch after ordinary return or unwind, so dropping a disposition or
+returning a contradictory error cannot hide a committed result. Build,
+destination, or exception-install rejection leaves the terminal failed and
+publishes no partial X0 or exception holder.
 
 The process's `MailboxAwait` state owns one move-only `MailboxResumeRecipe`
 while parked, beside reference identities, deadline, cleanup authority, and
@@ -153,15 +176,22 @@ back unpublished allocations and releases acquired or untransferred resources
 once. Cancellation and process exit take and drop the recipe without invoking
 it. Await-install failure consumes and retires the candidate recipe exactly
 once, returns a typed failure without the recipe, and leaves no parked owner.
-Raw and state-returning built-ins
-construct through the context builder. The old raw trap and mailbox-result
-constructors are deleted in the V1a migration build; neither trap nor mailbox
-await support is disabled.
+Raw and state-returning built-ins construct through the context builder. The
+old raw trap and mailbox-result constructors are deleted in the selected
+migration build; neither trap nor mailbox-await support is disabled.
 
-`YieldingBifContinuation` and `DeferredMessageBuilder` remain non-`Send`,
-process-owned state. Their term fields become resident execution-word slots,
-and `term_root_count` must equal the next complete mutable root enumeration.
-They do not become opaque futures or Fragment owners.
+Selected `YieldingBifContinuation` implementations remain non-`Send`, but
+retain only scalar or host state plus opaque `YieldingRootId` values. The
+interpreter slab, not the continuation, owns and enumerates their execution
+words. `DeferredMessageBuilder` is a separate process-owned protocol: selected
+builders still expose their actual resident execution-word fields through its
+exact root visitor. Neither protocol becomes an async future or a Fragment
+owner.
+
+This vocabulary is a bounded authority cut. It does not claim that every
+dirty, code-service, mailbox, or manual native producer has joined the recipe
+and resident-exception boundary. Those routes retain their existing explicit
+owners until their complete producer and consumer boundary migrates.
 
 `ApplyFunContinuation` stores resumable state for higher-order list, map, and
 ETS operations. Algorithm drivers live in their BIF crates. Every stored term

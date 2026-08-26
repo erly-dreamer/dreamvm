@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprView, Term};
@@ -21,23 +21,10 @@ use dreamvm_term::{ReprView, Term};
 const FIXTURE: &str = "registered_name_monitor_identity";
 const EXPECTED: &str = "{ok,name_shape,reassigned_exit,one_down,replacement_alive,demonitor_flush}";
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn lower_fixture(scheduler: &Scheduler) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse registered-name monitor fixture");
-    lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower registered-name monitor fixture")
+    lower(&repr, &BifTable::new()).expect("lower registered-name monitor fixture")
 }
 
 fn tuple_atoms(term: &Term) -> Vec<String> {

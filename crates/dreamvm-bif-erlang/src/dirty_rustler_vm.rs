@@ -21,16 +21,14 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
-use dreamvm_bif_traits::LocalPidDomain;
+use dreamvm_bif_traits::{ExportLookup, LocalPidDomain};
 use dreamvm_error::{Exception, NativeOutcome, OffHeapException};
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 
-use crate::ExportRegistry;
-
 pub(crate) struct DirtyRustlerVm {
     atom_table: Arc<AtomTable>,
-    export_registry: Arc<ExportRegistry>,
+    export_lookup: Arc<dyn ExportLookup>,
     identity_domain: VmIdentityDomain,
     process: Option<DirtyRustlerProcess>,
 }
@@ -187,7 +185,7 @@ impl<'call> RustlerDirtyVm<'call> {
             data,
             safe,
             &self.vm.atom_table,
-            Some(self.vm.export_registry.as_ref()),
+            Some(self.vm.export_lookup.as_ref()),
             &self.vm.identity_domain,
         )
     }
@@ -296,12 +294,12 @@ inventory::collect!(RustlerDirtyRegistration);
 
 pub(crate) fn bind(
     atom_table: Arc<AtomTable>,
-    export_registry: Arc<ExportRegistry>,
+    export_lookup: Arc<dyn ExportLookup>,
     identity_domain: VmIdentityDomain,
 ) -> Arc<DirtyRustlerVm> {
     Arc::new(DirtyRustlerVm {
         atom_table,
-        export_registry,
+        export_lookup,
         identity_domain,
         process: None,
     })

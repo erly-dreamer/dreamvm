@@ -85,7 +85,9 @@ impl std::fmt::Debug for InboxDirectory {
 mod tests {
     use super::*;
     use crate::live_set::{PublicationPhase, PublicationReservationError, new_shared};
-    use dreamvm_term::{Term, VmIdentityDomain};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    use dreamvm_term::Term;
+    use dreamvm_term::VmIdentityDomain;
 
     fn pid(domain: &VmIdentityDomain, n: u32) -> Pid {
         domain.mint_pid(n, 0).expect("valid local test pid")
@@ -276,6 +278,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fetched_producer_stages_into_the_owning_inbox() {
         let domain = VmIdentityDomain::new();
         let (live_set, directory) = publication_views(&domain);

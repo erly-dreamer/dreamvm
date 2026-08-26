@@ -91,18 +91,24 @@ impl std::error::Error for ProcessLimitError {}
 /// concurrent limit update atomic with spawn admission.
 pub(crate) struct ProcessAdmission {
     state: AtomicU64,
+    capacity_epoch: AtomicU64,
 }
 
 impl ProcessAdmission {
     /// Compile-time ownership contract for VM-wide process admission state.
     pub(crate) fn assert_gc_field_contract(&self) {
-        let Self { state } = self;
+        let Self {
+            state,
+            capacity_epoch,
+        } = self;
         let _: &AtomicU64 = state;
+        let _: &AtomicU64 = capacity_epoch;
     }
 
     pub(crate) fn new(limit: u32) -> Self {
         Self {
             state: AtomicU64::new(Self::pack(limit, 0)),
+            capacity_epoch: AtomicU64::new(0),
         }
     }
 
@@ -115,20 +121,30 @@ impl ProcessAdmission {
         Self::unpack(self.state.load(Ordering::Acquire)).1
     }
 
-    pub(crate) fn set_limit(&self, limit: u32) {
+    pub(crate) fn set_limit(&self, limit: u32) -> bool {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
-            let (_, count) = Self::unpack(state);
+            let (old_limit, count) = Self::unpack(state);
+            let creates_capacity = count >= old_limit && count < limit;
             match self.state.compare_exchange_weak(
                 state,
                 Self::pack(limit, count),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if creates_capacity {
+                        self.advance_capacity_epoch();
+                    }
+                    return creates_capacity;
+                }
                 Err(observed) => state = observed,
             }
         }
+    }
+
+    pub(crate) fn capacity_epoch(&self) -> u64 {
+        self.capacity_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_reserve(self: &std::sync::Arc<Self>) -> Option<ProcessAdmissionReservation> {
@@ -166,10 +182,21 @@ impl ProcessAdmission {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.advance_capacity_epoch();
+                    return;
+                }
                 Err(observed) => state = observed,
             }
         }
+    }
+
+    fn advance_capacity_epoch(&self) {
+        self.capacity_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .expect("process-capacity release epoch exhausted");
     }
 
     const fn pack(limit: u32, count: u32) -> u64 {
@@ -233,11 +260,31 @@ mod tests {
         let first = admission.try_reserve().expect("first reservation");
         let second = admission.try_reserve().expect("second reservation");
         assert!(admission.try_reserve().is_none());
-        admission.set_limit(3);
+        let full_epoch = admission.capacity_epoch();
+        assert!(admission.set_limit(3));
+        assert_eq!(admission.capacity_epoch(), full_epoch + 1);
         let third = admission.try_reserve().expect("third reservation");
         assert!(admission.try_reserve().is_none());
         drop(second);
+        assert_eq!(admission.capacity_epoch(), full_epoch + 2);
         let replacement = admission.try_reserve().expect("released reservation");
         drop((first, third, replacement));
+    }
+
+    #[test]
+    fn limit_epoch_moves_only_when_a_full_admission_gains_capacity() {
+        let admission = std::sync::Arc::new(ProcessAdmission::new(2));
+        let first = admission.try_reserve().expect("first reservation");
+        let epoch = admission.capacity_epoch();
+        assert!(!admission.set_limit(3));
+        assert_eq!(admission.capacity_epoch(), epoch);
+        let second = admission.try_reserve().expect("second reservation");
+        let third = admission.try_reserve().expect("third reservation");
+        let full_epoch = admission.capacity_epoch();
+        assert!(!admission.set_limit(2));
+        assert_eq!(admission.capacity_epoch(), full_epoch);
+        assert!(admission.set_limit(4));
+        assert_eq!(admission.capacity_epoch(), full_epoch + 1);
+        drop((first, second, third));
     }
 }

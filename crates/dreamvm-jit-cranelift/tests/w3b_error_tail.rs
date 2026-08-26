@@ -20,17 +20,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
 
 /// Run `func(args)` through both the interpreter and `run_or_interpret`, assert
 /// the results match, and assert the JIT compiled the function (so W3b admission
@@ -119,7 +112,7 @@ fn w3b_error_tail_shapes_admit_and_match_interpreter() {
     let bif = Arc::new(BifTable::new());
     let repr =
         parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_error_tail")).expect("parse_beam");
-    let module = lower(&repr, &TableLowerer(&atoms), bif.as_ref()).expect("lower");
+    let module = lower(&repr, bif.as_ref()).expect("lower");
 
     let sum_pos = atoms.intern("sum_pos").expect("sum_pos");
     let prod = atoms.intern("prod").expect("prod");

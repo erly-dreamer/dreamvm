@@ -21,17 +21,10 @@ use erly_symbols::Atom;
 /// Preload `otp/lists` into the scheduler's module table. Required by tests
 /// that exercise `lists:foldl/3`; the call dispatches through `lists.beam`.
 fn preload_otp_lists(sched: &mut Scheduler) {
-    use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-    struct L<'a>(&'a dreamvm_atom_table::AtomTable);
-    impl AtomLowerer for L<'_> {
-        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-            self.0.intern(atom.as_str()).expect("atom table cap")
-        }
-    }
+    use dreamvm_ir::{DreamModule, lower};
     let bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse otp/lists");
-    let module: DreamModule =
-        lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower otp/lists");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower otp/lists");
     sched.register_module(std::sync::Arc::new(module));
 }
 

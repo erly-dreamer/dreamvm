@@ -15,6 +15,7 @@
 //! [`ResourceDropHook`]. Production call sites install
 //! `ForceCloseResourceDropHook`; focused tests may pass `None`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::collections::HashMap;
 // FxHash over the internal set of heap addresses: keys are `usize` box
 // addresses, never adversarial, so the cheap non-crypto hash beats SipHash.
@@ -23,8 +24,1695 @@ use std::collections::HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::time::Instant;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    ActivatedModuleLiteralValue, AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError,
+    ModuleLiteralValueBatchPreparationRejection, ModuleLiteralValuePreparationRejection, OwnedTerm,
+    OwnedTermAtomResolver, OwnedTermCohort, OwnedTermCohortAtomResolver,
+    OwnedTermCohortPreparationRejection, OwnedTermImportBatchPreparationRejection,
+    OwnedTermInstallPreparationRejection, PreparedModuleLiteralValue,
+    PreparedModuleLiteralValueBatch, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermImportBatch, PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus,
+    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetCollectionKind,
+    RegionSetCollectionRejection, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
+    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
+    RegionSetFragmentInstallVHeapBase, RegionSetOwner, RegionSetOwnerBuildRejection,
+    RegionSetPersistentMapPairFailure, RegionSetPersistentMapSnapshotCheckpoint,
+    RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
+    RegionSetPersistentMapSnapshotStep, RegionSetResidentListCell, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    SchedulerTermLease, SealedUniqueFragment, TermBuildAtomResolver,
+    TermBuildPlanPreparationRejection, TermBuildRootMap, TermDomainClockRejection,
+};
 
+/// Irreversible production RegionSet collection outcome.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetGcCommit {
+    /// OTP generation-attributed collection counters.
+    pub stats: GcStats,
+    /// An unreachable contained payload panicked while retiring after commit.
+    pub retirement_incident: bool,
+}
+
+/// Owned scalar observation of one process heap.
+///
+/// The value carries no heap, RegionSet, root, word, or collection authority.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessHeapObservation {
+    pub young_limit: usize,
+    pub old_limit: usize,
+    pub young_len: usize,
+    pub old_len: usize,
+    pub bin_vheap: usize,
+    pub bin_vheap_size: usize,
+    pub bin_old_vheap: usize,
+    pub bin_old_vheap_size: usize,
+    pub min_bin_vheap_size: usize,
+    pub minor_gcs: u16,
+    pub max_minor_gcs: u16,
+}
+
+/// One nonescaping controller for a process's exact heap.
+///
+/// Holder fields retain inert [`ExecutionWord`] values. Construction and
+/// semantic projection, scalar policy updates, and stopped collection require
+/// this scope, so no bare word can recover heap authority and no second owner
+/// or ambient process lookup is introduced. Named operations never return the
+/// heap or its RegionSet owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessTermScope<'scope> {
+    heap: &'scope mut ProcessHeap,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessTermScope<'_> {
+    /// Construct the nil immediate in this process scope.
+    #[must_use]
+    pub const fn nil(&self) -> ExecutionWord {
+        self.heap.region_set.nil_word()
+    }
+
+    /// Construct one signed small immediate in this process scope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects values outside the signed i61 immediate range.
+    pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
+        self.heap.region_set.small_word(value)
+    }
+
+    /// Construct one canonical atom immediate in this process scope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an atom index outside the execution-word payload.
+    pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
+        self.heap.region_set.atom_word(atom)
+    }
+
+    /// Lend one exact owner-joined term to a lexical read callback.
+    ///
+    /// Nested tuple and cons children remain inside this callback family. No
+    /// borrowed view, raw word, owner, or storage projection is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact term-domain, owner-root, or non-value rejection
+    /// before the callback runs.
+    pub fn with_term_ref<R>(
+        &mut self,
+        word: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        self.heap.region_set.with_owner_term_ref(word, read)
+    }
+
+    /// Lend two sibling holder words through this exact heap scope.
+    ///
+    /// The pair is validated against one owner before the higher-ranked
+    /// callback runs. Neither view nor either raw word is returned.
+    pub fn with_term_ref_pair<R>(
+        &mut self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        self.heap
+            .region_set
+            .with_owner_term_ref_pair(left, right, read)
+    }
+
+    /// Classify one resident list cursor and atomically advance a cons into the
+    /// caller's pre-reserved head slot.
+    ///
+    /// The owner projects both children before either slot changes. Nil,
+    /// improper values, and rejection leave both slots unchanged. No child
+    /// execution word crosses this scope.
+    pub fn project_list_cell_into(
+        &mut self,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_list_cell_into(source_slot, head_slot)
+    }
+
+    /// Copy one resident tuple element into a pre-reserved output slot.
+    ///
+    /// Returns `Ok(false)` for a non-tuple. Rejection and a non-tuple leave the
+    /// output slot unchanged. The child word never escapes this scope.
+    pub fn project_tuple_element_into(
+        &mut self,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_tuple_element_into(tuple, index, output_slot)
+    }
+
+    /// Snapshot heap-only scalar state without exposing its owner.
+    #[must_use]
+    pub fn observation(&self) -> ProcessHeapObservation {
+        self.heap.observation()
+    }
+
+    /// Replace the full-sweep threshold on this exact heap.
+    pub fn set_max_minor_gcs(&mut self, value: u16) {
+        self.heap.set_max_minor_gcs(value);
+    }
+
+    /// Replace the binary virtual-heap floor on this exact heap.
+    pub fn set_min_bin_vheap_size(&mut self, value: usize) {
+        self.heap.set_min_bin_vheap_size(value);
+    }
+
+    /// Detach one mailbox payload and its optional live trace label together.
+    ///
+    /// The two-root form is one Fragment graph, so aliases and lease loci
+    /// shared by the payload and label remain shared. The source heap and both
+    /// source words remain valid after this read-only operation. The returned
+    /// owner is move-only and carries no source heap or root authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact term-domain, source-root, allocation, representation,
+    /// structural, or Fragment publication rejection.
+    pub fn detach_message_root_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        live_label: Option<ExecutionWord>,
+        io_reply_tag: &AtomIndex,
+    ) -> Result<ProcessDetachedMessageRootBatch, RegionSetFragmentDetachRejection> {
+        let commit = self.heap.region_set.detach_process_message_root_batch(
+            lease,
+            payload,
+            live_label,
+            io_reply_tag,
+        )?;
+        Ok(ProcessDetachedMessageRootBatch { commit })
+    }
+
+    /// Prepare one complete stopped root inventory for atomic Fragment import.
+    ///
+    /// Preparation consumes no Fragment. The caller retains its staged source
+    /// until this method has validated the exact owner-bound inventory and
+    /// reserved all root-value scratch. The returned move-only installer is
+    /// the sole ProcessHeap path to the RegionSet batch-import kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term-domain, inventory, or scratch-allocation failure before
+    /// any staged Fragment source is consumed.
+    pub fn prepare_fragment_root_install<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionFragmentInstaller<'heap, 'roots>,
+        ProcessRegionFragmentInstallPreparationFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionFragmentInstaller {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Prepare the complete destination inventory for one direct term build.
+    ///
+    /// The returned move-only transaction owns exact root scratch but no
+    /// result word. Its later branded builder callback may link new nodes to
+    /// admitted resident values, and its sole terminal installs into one
+    /// caller-owned unpublished holder slot.
+    pub fn prepare_term_build<'heap, 'roots, InventoryError, ResolveError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        root_map: TermBuildRootMap,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionTermBuilder<'heap, 'roots>,
+        ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
+        let prepared = plan
+            .prepare_same_vm_process_term_build(resolve_atom, root_map)
+            .map_err(ProcessRegionTermBuildPreparationFailure::Plan)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots =
+            build(&mut admission).map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure)?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure);
+        }
+        Ok(ProcessRegionTermBuilder {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            prepared,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Execute one bounded persistent-map snapshot step against the complete
+    /// process root inventory.
+    ///
+    /// The RegionSet replacement and role-specific result cons commit together.
+    /// All five binary-vheap policy fields are captured before the term kernel
+    /// can mutate and are assigned without allocation after the swap. The
+    /// returned value is opaque and must publish into a reserved holder.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the destination operation keeps the exact inventory, pair roles, and atom authority explicit"
+    )]
+    pub fn install_persistent_map_snapshot_step<'roots, InventoryError, ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        map_root_ordinal: usize,
+        accumulator_root_ordinal: usize,
+        checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
+        direction: RegionSetPersistentMapSnapshotDirection,
+        role: RegionSetPersistentMapSnapshotRole,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionPersistentMapSnapshotStep,
+        ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let mut roots =
+            build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
+        drop(admission);
+        let mut root_words = Vec::new();
+        root_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure)?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure);
+        }
+
+        let prior_bin_vheap_size = self.heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = self.heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = self.heap.min_bin_vheap_size;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let step = self
+            .heap
+            .region_set
+            .install_persistent_map_snapshot_step(
+                lease,
+                root_words.into_boxed_slice(),
+                map_root_ordinal,
+                accumulator_root_ordinal,
+                checkpoint,
+                direction,
+                role,
+                resolve_atom,
+                base,
+            )
+            .map_err(ProcessRegionPersistentMapPairFailure::Install)?;
+        let RegionSetPersistentMapSnapshotStep::Advanced {
+            commit,
+            next_checkpoint,
+            has_more,
+        } = step
+        else {
+            let RegionSetPersistentMapSnapshotStep::End = step else {
+                unreachable!("persistent snapshot step variants are exhaustive")
+            };
+            return Ok(ProcessRegionPersistentMapSnapshotStep::End);
+        };
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        self.heap.bin_vheap = commit.replacement_young_binary_words;
+        self.heap.bin_vheap_sz = prior_bin_vheap_size;
+        self.heap.bin_old_vheap = commit.replacement_old_binary_words;
+        self.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        self.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        Ok(ProcessRegionPersistentMapSnapshotStep::Advanced {
+            commit: ProcessRegionTermBuildCommit {
+                built_result: ProcessBuiltTerm {
+                    word: commit.exported_root,
+                    _thread_bound: core::marker::PhantomData,
+                },
+                constructed_objects: commit.constructed_objects,
+                constructed_words: commit.constructed_words,
+                retirement_incident: commit.retirement_incident,
+            },
+            next_checkpoint,
+            has_more,
+        })
+    }
+
+    /// Prepare one same-VM owned value and the complete destination roots.
+    ///
+    /// The destination atom resolver is called exactly once for an atom and
+    /// never for a small integer, nil, or shared Fragment root. Resolution,
+    /// root validation, and all root scratch allocation finish before the
+    /// returned installer may enter Fragment heap-copy transit.
+    pub fn prepare_same_vm_owned_term_install<'heap, 'roots, InventoryError, ResolveError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        owned: OwnedTerm,
+        resolve_atom: impl OwnedTermAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionOwnedTermInstaller<'heap, 'roots>,
+        ProcessRegionOwnedTermInstallPreparationFailure<InventoryError, ResolveError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionOwnedTermInstallPreparationFailure::TermDomain)?;
+        let prepared = owned
+            .prepare_same_vm_process_install(resolve_atom)
+            .map_err(ProcessRegionOwnedTermInstallPreparationFailure::OwnedTerm)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionOwnedTermInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionOwnedTermInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+        })
+    }
+
+    /// Prepare one activated module literal and the complete destination root
+    /// inventory before its shared backing enters heap-copy transit.
+    pub fn prepare_same_vm_module_literal_install<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        literal: ActivatedModuleLiteralValue,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionModuleLiteralInstaller<'heap, 'roots>,
+        ProcessRegionModuleLiteralInstallPreparationFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionModuleLiteralInstallPreparationFailure::TermDomain)?;
+        let prepared = literal
+            .prepare_same_vm_module_literal_process_import(lease)
+            .map_err(ProcessRegionModuleLiteralInstallPreparationFailure::Literal)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionModuleLiteralInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionModuleLiteralInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionModuleLiteralInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionModuleLiteralInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+        })
+    }
+
+    /// Prepare one ordered activated-module value batch and the complete
+    /// destination root inventory.
+    ///
+    /// VM qualification, exact activation/backing/root grouping, map-lineage
+    /// validation, and root scratch allocation all finish before the returned
+    /// installer may enter Fragment transit. The installer owns its output
+    /// cohort and accepts no caller-provided word slots.
+    pub fn prepare_same_vm_module_literal_batch_install<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        literals: Vec<ActivatedModuleLiteralValue>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionModuleLiteralBatchInstaller<'heap, 'roots>,
+        ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::TermDomain)?;
+        let prepared =
+            ActivatedModuleLiteralValue::prepare_same_vm_process_module_literal_batch_import(
+                literals, lease,
+            )
+            .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::Literal)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionModuleLiteralBatchInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionModuleLiteralBatchInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionModuleLiteralBatchInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+        })
+    }
+
+    /// Prepare one ordered owned-value cohort and its complete destination roots.
+    ///
+    /// The unpublished output slots are joined during preparation, so arity,
+    /// atom resolution, root validation, and root scratch allocation all
+    /// complete before the optional shared Fragment enters transit. Compound
+    /// values must share one backing and commit through one copy plan.
+    pub fn prepare_same_vm_owned_term_cohort_install<
+        'heap,
+        'roots,
+        'outputs,
+        InventoryError,
+        ResolveError,
+    >(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        owned: OwnedTermCohort,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        output_slots: &'outputs mut [ExecutionWord],
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionOwnedTermCohortInstaller<'heap, 'roots, 'outputs>,
+        ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, ResolveError>,
+    > {
+        if owned.len() != output_slots.len() {
+            return Err(
+                ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity {
+                    expected: owned.len(),
+                    observed: output_slots.len(),
+                },
+            );
+        }
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
+        let prepared = owned
+            .prepare_same_vm_process_cohort_install(resolve_atom)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionOwnedTermCohortInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+            output_slots,
+        })
+    }
+
+    /// Prepare one independently backed owned-value import batch and complete
+    /// destination inventory.
+    ///
+    /// The output slots are unpublished and excluded from `build`. Atom
+    /// resolution, source grouping, output arity, root validation, and exact
+    /// root scratch all complete before any Fragment source enters transit.
+    pub fn prepare_same_vm_owned_term_import_batch_install<
+        'heap,
+        'roots,
+        'outputs,
+        InventoryError,
+        ResolveError,
+    >(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        owned: Vec<OwnedTerm>,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        output_slots: &'outputs mut [ExecutionWord],
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs>,
+        ProcessRegionOwnedTermImportBatchInstallPreparationFailure<InventoryError, ResolveError>,
+    > {
+        if owned.len() != output_slots.len() {
+            return Err(
+                ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OutputArity {
+                    expected: owned.len(),
+                    observed: output_slots.len(),
+                },
+            );
+        }
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, resolve_atom)
+            .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory)?;
+        drop(admission);
+
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        Ok(ProcessRegionOwnedTermImportBatchInstaller {
+            inner: ProcessRegionFragmentInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words: root_words.into_boxed_slice(),
+                _thread_bound: core::marker::PhantomData,
+            },
+            prepared,
+            output_slots,
+        })
+    }
+}
+
+/// One move-only payload plus optional live-label Fragment transit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessDetachedMessageRootBatch {
+    commit: RegionSetDetachedMessageCommit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessDetachedMessageRootBatch {
+    /// Borrow the same-VM Internal ReplyAs identity, when classified.
+    #[must_use]
+    pub fn io_reply_as(&self) -> Option<&dreamvm_term::Ref> {
+        self.commit.io_reply_as()
+    }
+
+    /// Consume a classified io reply into its sole selected detached value.
+    #[must_use]
+    pub fn into_selected_reply(
+        self,
+    ) -> Option<(
+        dreamvm_term::Ref,
+        DetachedTerm,
+        Option<RegionSetFragmentDetachReport>,
+    )> {
+        self.commit
+            .into_selected_reply()
+            .map(|reply| reply.into_parts())
+    }
+
+    /// Consume the whole typed Payload and SeqTraceLabel cohort for ordinary
+    /// mailbox installation.
+    #[must_use]
+    pub fn into_mailbox(self) -> RegionSetDetachedMailboxCohort {
+        self.commit.into_mailbox()
+    }
+}
+
+/// Narrow owner-bound validator for one process root enumeration.
+///
+/// The admission carries no projection, construction, collection, import,
+/// retirement, or raw owner access. It exists only while preparing one exact
+/// collection or Fragment-import root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionRootAdmission<'scan> {
+    owner: &'scan mut RegionSetOwner,
+    identity: RegionRootScanIdentity,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative capability proof"
+)]
+fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessDetachedMessageRootBatch as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionModuleLiteralInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfClone<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionModuleLiteralInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfSend<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionModuleLiteralInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfSync<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfSync<_>>::check;
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionRootAdmission<'_> {
+    /// Validate one root word against the exact process owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact malformed, stale, foreign, or missing-locus
+    /// rejection before the root inventory can seal.
+    pub fn admit(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        self.owner.shallow_validate_root_word(&self.identity, word)
+    }
+}
+
+/// Terminal of one process root-inventory collection operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionCollectionFailure<InventoryError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// The exact holder inventory rejected before collection.
+    Inventory(InventoryError),
+    /// The RegionSet collector rejected before publication.
+    Collection(RegionSetCollectionRejection),
+}
+
+/// Preparation failure before a staged Fragment message is consumed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionFragmentInstallPreparationFailure<InventoryError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// The exact holder inventory rejected before source consumption.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before source consumption.
+    RootScratchAllocationFailure,
+}
+
+/// Preparation failure before one direct destination build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// Semantic-plan atom or local-root preparation rejected before mutation.
+    Plan(TermBuildPlanPreparationRejection<ResolveError>),
+    /// The exact holder inventory rejected before builder construction.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before builder construction.
+    RootScratchAllocationFailure,
+}
+
+/// Failure before one persistent-map pair result becomes publishable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
+    /// The scheduler lease cannot operate on this process term domain.
+    TermDomain(TermDomainClockRejection),
+    /// The complete holder inventory could not be produced.
+    Inventory(InventoryError),
+    /// Exact root scratch could not be reserved before mutation.
+    RootScratchAllocationFailure,
+    /// The purpose-bound RegionSet transaction rejected before publication.
+    Install(RegionSetPersistentMapPairFailure<ResolveError>),
+}
+
+/// Opaque result and scalar progress from one persistent-map snapshot step.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionPersistentMapSnapshotStep {
+    End,
+    Advanced {
+        commit: ProcessRegionTermBuildCommit,
+        next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
+        has_more: bool,
+    },
+}
+
+/// Preparation failure before a same-VM owned value can enter a process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionOwnedTermInstallPreparationFailure<InventoryError, ResolveError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// Portable atom preparation rejected before root inventory construction.
+    OwnedTerm(OwnedTermInstallPreparationRejection<ResolveError>),
+    /// The exact holder inventory rejected before heap-copy transit.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before heap-copy transit.
+    RootScratchAllocationFailure,
+}
+
+/// Preparation failure before an activated literal can enter one process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionModuleLiteralInstallPreparationFailure<InventoryError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// The activated value belongs to another VM or retained an invalid role.
+    Literal(ModuleLiteralValuePreparationRejection),
+    /// The exact holder inventory rejected before heap-copy transit.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before heap-copy transit.
+    RootScratchAllocationFailure,
+}
+
+/// Preparation failure before an activated-literal batch can enter one
+/// process transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// Exact value qualification, grouping, or map lineage rejected.
+    Literal(ModuleLiteralValueBatchPreparationRejection),
+    /// The exact holder inventory rejected before heap-copy transit.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before heap-copy transit.
+    RootScratchAllocationFailure,
+}
+
+/// Preparation failure before an owned-value cohort enters one process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, ResolveError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// Owned-value preparation rejected before root inventory construction.
+    OwnedTerm(OwnedTermCohortPreparationRejection<ResolveError>),
+    /// The unpublished destination slot cohort has a different arity.
+    OutputArity {
+        /// Number of values supplied by the completion.
+        expected: usize,
+        /// Number of unpublished destination slots supplied by the caller.
+        observed: usize,
+    },
+    /// The exact holder inventory rejected before heap-copy transit.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before heap-copy transit.
+    RootScratchAllocationFailure,
+}
+
+/// Preparation failure before an independently backed owned-value batch enters
+/// one process transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionOwnedTermImportBatchInstallPreparationFailure<InventoryError, ResolveError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// Owned-value source preparation rejected before root enumeration.
+    OwnedTerm(OwnedTermImportBatchPreparationRejection<ResolveError>),
+    /// The unpublished destination slot cohort has a different arity.
+    OutputArity { expected: usize, observed: usize },
+    /// The exact holder inventory rejected before source transit.
+    Inventory(InventoryError),
+    /// Root-value scratch allocation failed before source transit.
+    RootScratchAllocationFailure,
+}
+
+/// Irreversible process-heap publication of one Fragment root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRegionFragmentInstallCommit {
+    /// Imported graph and binary virtual-heap accounting.
+    pub report: RegionSetFragmentInstallReport,
+    /// A contained owner panicked while retiring after publication.
+    pub retirement_incident: bool,
+}
+
+/// Prepared sole-owner transaction for one complete process root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionFragmentInstaller<'heap, 'roots> {
+    heap: &'heap mut ProcessHeap,
+    lease: &'heap SchedulerTermLease,
+    roots: Rootset<'roots>,
+    root_words: Box<[ExecutionWord]>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Prepared one-shot direct construction under a complete process inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionTermBuilder<'heap, 'roots> {
+    heap: &'heap mut ProcessHeap,
+    lease: &'heap SchedulerTermLease,
+    roots: Rootset<'roots>,
+    root_words: Box<[ExecutionWord]>,
+    prepared: PreparedTermBuild,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Opaque destination-owned result of one committed direct term build.
+///
+/// The value grants no execution-word projection. Its sole production
+/// consumer is the scheduler's move-only unpublished X0/result partition.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a built process term must publish into its reserved holder"]
+pub struct ProcessBuiltTerm {
+    word: ExecutionWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessBuiltTerm {
+    /// Fill the exact private holder slot owned by a scheduler publication
+    /// partition.
+    ///
+    /// This method is guarded to the sole scheduler partition implementation
+    /// and focused authority tests. It exposes no word by value.
+    #[doc(hidden)]
+    pub fn publish_into(self, slot: &mut ExecutionWord) {
+        *slot = self.word;
+    }
+
+    /// Join one freshly built reason to generic exception metadata.
+    ///
+    /// The fixed-capacity holder is filled and finished without allocating.
+    /// No execution word is projected through this semantic boundary.
+    #[must_use]
+    pub fn into_fresh_resident_exception(
+        self,
+        metadata: dreamvm_error::ResidentExceptionInstallMetadata,
+        owner_nil: ExecutionWord,
+    ) -> dreamvm_error::ResidentException {
+        assert_eq!(
+            metadata.term_count(),
+            1,
+            "fresh exception metadata must name exactly one reason role"
+        );
+        let mut installed = [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+        self.publish_into(&mut installed[0]);
+        metadata.finish_installed(installed, owner_nil)
+    }
+}
+
+/// Opaque ordered destination-owned results from one module-literal commit.
+///
+/// The cohort is move-only and exposes no word, root identity, Fragment
+/// owner, Store, or caller output slot. Consuming traversal retains the exact
+/// input role order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a built process term cohort must publish every ordered role"]
+pub struct ProcessBuiltTermCohort {
+    words: Box<[ExecutionWord]>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Allocation-free consuming traversal of one built process-term cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessBuiltTermCohortIter {
+    words: std::vec::IntoIter<ExecutionWord>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessBuiltTermCohort {
+    /// Number of ordered roles produced by the atomic import.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Whether the committed cohort contains no roles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Consume the cohort into opaque destination-owned values in exact role
+    /// order.
+    #[must_use]
+    pub fn into_values(self) -> ProcessBuiltTermCohortIter {
+        ProcessBuiltTermCohortIter {
+            words: self.words.into_vec().into_iter(),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Iterator for ProcessBuiltTermCohortIter {
+    type Item = ProcessBuiltTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.words.next().map(|word| ProcessBuiltTerm {
+            word,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.words.size_hint()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ExactSizeIterator for ProcessBuiltTermCohortIter {}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ProcessBuiltTermCohort {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ProcessBuiltTermCohort")
+            .field("len", &self.words.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Irreversible publication of one directly constructed resident value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessRegionTermBuildCommit {
+    built_result: ProcessBuiltTerm,
+    /// Number of direct objects constructed by the transaction.
+    pub constructed_objects: usize,
+    /// Number of direct words constructed by the transaction.
+    pub constructed_words: usize,
+    /// A contained old owner panicked while retiring after publication.
+    pub retirement_incident: bool,
+}
+
+/// Irreversible publication of one ordered activated-module value cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessRegionModuleLiteralBatchInstallCommit {
+    built_results: ProcessBuiltTermCohort,
+    /// Exact imported graph and binary virtual-heap observation.
+    pub report: RegionSetFragmentInstallReport,
+    /// A contained old or source owner panicked while retiring after commit.
+    pub retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionModuleLiteralBatchInstallCommit {
+    /// Consume the commit into its opaque ordered values and observations.
+    #[must_use]
+    pub fn into_parts(self) -> (ProcessBuiltTermCohort, RegionSetFragmentInstallReport, bool) {
+        (self.built_results, self.report, self.retirement_incident)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionTermBuildCommit {
+    /// Consume the committed heap transaction into its unpublished result and
+    /// scalar report.
+    ///
+    /// The scheduler is the sole production caller. It drops the complete root
+    /// inventory first, then gives `built_result` to its private one-shot X0
+    /// partition before making the resident runnable.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (ProcessBuiltTerm, usize, usize, bool) {
+        (
+            self.built_result,
+            self.constructed_objects,
+            self.constructed_words,
+            self.retirement_incident,
+        )
+    }
+}
+
+/// Prepared same-VM owned-value installation under one complete root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionOwnedTermInstaller<'heap, 'roots> {
+    inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
+    prepared: PreparedOwnedTerm,
+}
+
+/// Prepared activated-literal installation under one complete root cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionModuleLiteralInstaller<'heap, 'roots> {
+    inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
+    prepared: PreparedModuleLiteralValue,
+}
+
+/// Prepared ordered activated-literal batch under one complete root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionModuleLiteralBatchInstaller<'heap, 'roots> {
+    inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
+    prepared: PreparedModuleLiteralValueBatch,
+}
+
+/// Prepared same-VM owned-value cohort under one complete root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionOwnedTermCohortInstaller<'heap, 'roots, 'outputs> {
+    inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
+    prepared: PreparedOwnedTermCohort,
+    output_slots: &'outputs mut [ExecutionWord],
+}
+
+/// Prepared multi-backing owned import under one complete root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
+    inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
+    prepared: PreparedOwnedTermImportBatch,
+    output_slots: &'outputs mut [ExecutionWord],
+}
+
+/// Irreversible process-heap publication of one owned-value cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRegionOwnedTermCohortInstallCommit {
+    /// Number of resident holder slots installed atomically.
+    pub installed_values: usize,
+    /// Imported graph and binary virtual-heap accounting.
+    pub report: RegionSetFragmentInstallReport,
+    /// A contained owner panicked while retiring after publication.
+    pub retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionTermBuilder<'_, '_> {
+    /// Publish one prepared value into an unpublished resident slot.
+    ///
+    /// Semantic construction and atom resolution completed during preparation.
+    /// A successful RegionSet swap is followed only by infallible old-root,
+    /// policy, and result-slot assignments. Every rejection leaves all holder
+    /// slots and all five binary-vheap policy words unchanged.
+    pub fn build(self) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        let Self {
+            heap,
+            lease,
+            mut roots,
+            root_words,
+            prepared,
+            _thread_bound: _,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: heap.bin_vheap,
+            old_binary_words: heap.bin_old_vheap,
+        };
+        let prior_bin_vheap_size = heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let commit = heap
+            .region_set
+            .install_prepared_term_build(lease, root_words, base, prepared)?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        heap.bin_vheap = commit.replacement_young_binary_words;
+        heap.bin_vheap_sz = prior_bin_vheap_size;
+        heap.bin_old_vheap = commit.replacement_old_binary_words;
+        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        Ok(ProcessRegionTermBuildCommit {
+            built_result: ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionOwnedTermInstaller<'_, '_> {
+    /// Consume the prepared source and fill one unpublished resident slot.
+    pub fn install(
+        self,
+        exported_slot: &mut ExecutionWord,
+    ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            mut inner,
+            prepared,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: inner.heap.bin_vheap,
+            old_binary_words: inner.heap.bin_old_vheap,
+        };
+        let commit = inner.heap.region_set.install_prepared_same_vm_owned_term(
+            inner.lease,
+            inner.root_words,
+            prepared,
+            base,
+        )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        *exported_slot = commit.exported_root;
+        Ok(ProcessRegionFragmentInstallCommit {
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionModuleLiteralInstaller<'_, '_> {
+    /// Consume the prepared literal and fill one unpublished resident slot.
+    pub fn install(
+        self,
+        exported_slot: &mut ExecutionWord,
+    ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            mut inner,
+            prepared,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: inner.heap.bin_vheap,
+            old_binary_words: inner.heap.bin_old_vheap,
+        };
+        let commit = inner
+            .heap
+            .region_set
+            .install_prepared_same_vm_module_literal(
+                inner.lease,
+                inner.root_words,
+                prepared,
+                base,
+            )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        *exported_slot = commit.exported_root;
+        Ok(ProcessRegionFragmentInstallCommit {
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
+    /// Commit all activated values and return their opaque ordered cohort.
+    ///
+    /// The RegionSet swap is the sole irreversible point. After it succeeds,
+    /// existing-root rewrites, all five binary-vheap policy assignments, and
+    /// cohort construction are allocation-free and infallible.
+    pub fn install(
+        self,
+    ) -> Result<ProcessRegionModuleLiteralBatchInstallCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            mut inner,
+            prepared,
+        } = self;
+        let prior_bin_vheap_size = inner.heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = inner.heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = inner.heap.min_bin_vheap_size;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: inner.heap.bin_vheap,
+            old_binary_words: inner.heap.bin_old_vheap,
+        };
+        let commit = inner
+            .heap
+            .region_set
+            .install_prepared_same_vm_module_literal_batch(
+                inner.lease,
+                inner.root_words,
+                prepared,
+                base,
+            )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        inner.heap.bin_vheap_sz = prior_bin_vheap_size;
+        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        inner.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        inner.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        Ok(ProcessRegionModuleLiteralBatchInstallCommit {
+            built_results: ProcessBuiltTermCohort {
+                words: commit.exported_roots,
+                _thread_bound: core::marker::PhantomData,
+            },
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
+    /// Commit every owned field and fill the prepared unpublished slots.
+    pub fn install(
+        self,
+    ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            mut inner,
+            prepared,
+            output_slots,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: inner.heap.bin_vheap,
+            old_binary_words: inner.heap.bin_old_vheap,
+        };
+        let commit = inner
+            .heap
+            .region_set
+            .install_prepared_same_vm_owned_term_cohort(
+                inner.lease,
+                inner.root_words,
+                prepared,
+                base,
+            )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
+        output_slots.copy_from_slice(&commit.exported_roots);
+        Ok(ProcessRegionOwnedTermCohortInstallCommit {
+            installed_values: output_slots.len(),
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
+    /// Commit all imported sources and fill the unpublished output cohort.
+    pub fn install_import_batch(
+        self,
+    ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        let Self {
+            mut inner,
+            prepared,
+            output_slots,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: inner.heap.bin_vheap,
+            old_binary_words: inner.heap.bin_old_vheap,
+        };
+        let commit = inner
+            .heap
+            .region_set
+            .install_prepared_same_vm_owned_term_import_batch(
+                inner.lease,
+                inner.root_words,
+                prepared,
+                base,
+            )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
+        output_slots.copy_from_slice(&commit.exported_roots);
+        Ok(ProcessRegionOwnedTermCohortInstallCommit {
+            installed_values: output_slots.len(),
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionFragmentInstaller<'_, '_> {
+    /// Install one whole heap-only mailbox payload and optional live label.
+    ///
+    /// The caller supplies unpublished holder slots whose shape was reserved
+    /// from this exact cohort before root-inventory preparation. After the
+    /// RegionSet commit, every holder, root, and policy assignment is
+    /// infallible.
+    pub fn install_prepared_mailbox_cohort(
+        mut self,
+        cohort: RegionSetDetachedMailboxCohort,
+        payload_slot: &mut ExecutionWord,
+        mut live_label_slot: Option<&mut ExecutionWord>,
+    ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
+        assert_eq!(
+            cohort.has_live_label(),
+            live_label_slot.is_some(),
+            "a prepared mailbox publication reserves the exact typed role slots"
+        );
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let commit = self.heap.region_set.install_detached_mailbox_cohort(
+            self.lease,
+            self.root_words,
+            cohort,
+            base,
+        )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        *payload_slot = commit.payload_root;
+        if let Some(slot) = live_label_slot.as_mut() {
+            **slot = commit
+                .live_label_root
+                .expect("the prepared live-label role has one destination root");
+        }
+        Ok(ProcessRegionFragmentInstallCommit {
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    /// Install one move-only detached value into one unpublished holder slot.
+    ///
+    /// Inline values mint directly in the already validated owner. A selected
+    /// Fragment value replaces the owner atomically while traversing only its
+    /// selected reachable graph. Both arms preserve the complete existing
+    /// root inventory and all five binary-vheap policy words on rejection.
+    pub fn install_prepared_detached_term(
+        mut self,
+        detached: DetachedTerm,
+        exported_slot: &mut ExecutionWord,
+    ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let commit = self.heap.region_set.install_detached_term(
+            self.lease,
+            self.root_words,
+            detached,
+            base,
+        )?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        *exported_slot = commit.exported_root;
+        Ok(ProcessRegionFragmentInstallCommit {
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    /// Consume one unique Fragment and atomically install all declared roots.
+    ///
+    /// `exported_slots` must be the already reserved, unpublished holder
+    /// cohort. Its length is checked by the RegionSet planner before owner
+    /// publication. After that publication every assignment here is
+    /// infallible: the complete old inventory is rewritten, both binary
+    /// virtual-heap totals are replaced, and every exported slot is filled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact prepublication RegionSet failure. Existing roots,
+    /// exported slots, and every heap-policy word remain unchanged.
+    pub fn install_prepared_fragment(
+        mut self,
+        fragment: SealedUniqueFragment,
+        exported_slots: &mut [ExecutionWord],
+    ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.heap.bin_vheap,
+            old_binary_words: self.heap.bin_old_vheap,
+        };
+        let commit = self.heap.region_set.install_fragment_root_batch(
+            self.lease,
+            self.root_words,
+            fragment,
+            exported_slots.len(),
+            base,
+        )?;
+        assert_eq!(
+            commit.exported_roots.len(),
+            exported_slots.len(),
+            "the RegionSet planner validates the reserved export arity before publication"
+        );
+        for (slot, word) in self
+            .roots
+            .slots_mut()
+            .zip(commit.rewritten_existing_roots.iter().copied())
+        {
+            **slot = word;
+        }
+        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
+        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        exported_slots.copy_from_slice(&commit.exported_roots);
+        Ok(ProcessRegionFragmentInstallCommit {
+            report: commit.report,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::hook::ResourceDropHook;
 use crate::rootset::Rootset;
 use crate::stats::GcStats;
@@ -43,6 +1731,7 @@ pub const INITIAL_HEAP_SIZE: usize = 233;
 
 /// Bytes per BEAM word on the supported 64-bit targets, matching the
 /// `sizeof(Eterm)` divisor OTP applies when charging binary overhead.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const BEAM_WORD_BYTES: usize = 8;
 
 /// Off-heap binary payload reachable from `term`, in BEAM words.
@@ -56,6 +1745,7 @@ const BEAM_WORD_BYTES: usize = 8;
 /// Repeated references are counted repeatedly. Two sub-binaries retaining one
 /// allocation are two off-heap headers on OTP's list and are charged twice, so
 /// the sum tracks header count rather than unique allocations.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn binary_overhead_words(term: &Term) -> usize {
     let mut words = 0usize;
     term.for_each_refc_binary(|info| {
@@ -72,6 +1762,11 @@ fn young_binary_vheap_is_full(used: usize, limit: usize) -> bool {
 #[inline]
 fn old_binary_vheap_is_full(used: usize, limit: usize) -> bool {
     used >= limit
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn hibernate_region_set_young_limit(live_words: usize) -> usize {
+    INITIAL_HEAP_SIZE.max(live_words.saturating_add(1))
 }
 
 /// Resize a binary virtual heap after a collection has measured what survived.
@@ -286,9 +1981,14 @@ pub fn next_bin_vheap_size_with_floor(requested: usize, floor: usize) -> usize {
 /// itself is never shared.
 pub struct ProcessHeap {
     /// Terms allocated since the last minor GC (new-space).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     young: Vec<Term>,
     /// Terms that have survived at least one minor GC.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     old: Vec<Term>,
+    /// Sole owner of both direct generations and every cold descriptor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    region_set: RegionSetOwner,
     /// Capacity limit for the young generation before triggering GC.
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
@@ -357,13 +2057,6 @@ pub struct ProcessHeap {
     /// the snapshot vectors above.
     #[cfg(feature = "unsafe-arena")]
     regions: Box<HeapRegions>,
-    /// Zero-sized proof that this safe ProcessHeap is the sole heap authority
-    /// for the temporary non-owning family-migration build. This witness is not
-    /// the selected RegionSet layout. C1 slice 5b replaces the legacy heap
-    /// fields with one `ProcessHeap`-owned authority rather than adding a
-    /// sidecar.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    migration_authority: crate::migration_authority::MigrationHeapAuthority,
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -397,6 +2090,28 @@ impl Drop for ProcessHeap {
 }
 
 impl ProcessHeap {
+    /// Snapshot heap-only scalar state without exposing its owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn observation(&self) -> ProcessHeapObservation {
+        Self::observe_fields(self)
+    }
+
+    fn observe_fields(&self) -> ProcessHeapObservation {
+        ProcessHeapObservation {
+            young_limit: self.young_limit(),
+            old_limit: self.old_limit(),
+            young_len: self.young_len(),
+            old_len: self.old_len(),
+            bin_vheap: self.bin_vheap(),
+            bin_vheap_size: self.bin_vheap_size(),
+            bin_old_vheap: self.bin_old_vheap(),
+            bin_old_vheap_size: self.bin_old_vheap_size(),
+            min_bin_vheap_size: self.min_bin_vheap_size,
+            minor_gcs: self.minor_gc_count(),
+            max_minor_gcs: self.max_minor_gcs(),
+        }
+    }
     /// Create a new `ProcessHeap` with BEAM-default initial limits.
     ///
     /// Young-generation limit: `INITIAL_HEAP_SIZE` (233 slots). The young
@@ -404,8 +2119,22 @@ impl ProcessHeap {
     /// [`with_capacity`][ProcessHeap::with_capacity]). Old-generation limit:
     /// `0` -- the old heap is unallocated at spawn (matching OTP's
     /// `OLD_HEAP(p) == NULL`), sized on the first tenuring minor GC.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn new() -> Self {
         Self::with_capacity(INITIAL_HEAP_SIZE)
+    }
+
+    /// Create the sole process heap inside one scheduler term domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact term-domain, allocation, or RegionSet layout
+    /// rejection before publishing a process heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn new_in_term_domain(
+        lease: &SchedulerTermLease,
+    ) -> Result<Self, RegionSetOwnerBuildRejection> {
+        Self::with_capacity_in_term_domain(lease, INITIAL_HEAP_SIZE)
     }
 
     /// Create a heap with the given initial young-generation limit.
@@ -418,8 +2147,28 @@ impl ProcessHeap {
     /// Snapshot backing vectors start empty and grow on demand. The configured
     /// limit remains the value reported through process introspection; it is not
     /// a Rust allocation capacity.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn with_capacity(initial_young: usize) -> Self {
         Self::with_capacity_and_min_bin_vheap_size(initial_young, BIN_VH_MIN_SIZE, BIN_VH_MIN_SIZE)
+    }
+
+    /// Create a process heap with an exact young-generation policy limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact term-domain, allocation, or RegionSet layout
+    /// rejection before publishing a process heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn with_capacity_in_term_domain(
+        lease: &SchedulerTermLease,
+        initial_young: usize,
+    ) -> Result<Self, RegionSetOwnerBuildRejection> {
+        Self::with_capacity_and_min_bin_vheap_size_in_term_domain(
+            lease,
+            initial_young,
+            BIN_VH_MIN_SIZE,
+            BIN_VH_MIN_SIZE,
+        )
     }
 
     /// Create a fresh heap with a requested binary virtual-heap floor.
@@ -434,6 +2183,7 @@ impl ProcessHeap {
     /// OTP 29.0.5 source: `erts/emulator/beam/erl_process.c`, process
     /// initialization of `min_vheap_size`, `bin_vheap_sz`, and
     /// `bin_old_vheap_sz`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn with_capacity_and_min_bin_vheap_size(
         initial_young: usize,
         requested_min_bin_vheap_size: usize,
@@ -462,9 +2212,182 @@ impl ProcessHeap {
             // remain stable if the containing Process moves.
             #[cfg(feature = "unsafe-arena")]
             regions: Box::new(HeapRegions::new()),
-            #[cfg(feature = "term-heap-kernel-migration")]
-            migration_authority: crate::migration_authority::MigrationHeapAuthority::new(),
         }
+    }
+
+    /// Create a fresh RegionSet-backed heap with binary virtual-heap policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact term-domain, allocation, or RegionSet layout
+    /// rejection before publishing a process heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn with_capacity_and_min_bin_vheap_size_in_term_domain(
+        lease: &SchedulerTermLease,
+        initial_young: usize,
+        requested_min_bin_vheap_size: usize,
+        vm_min_bin_vheap_size: usize,
+    ) -> Result<Self, RegionSetOwnerBuildRejection> {
+        let min_bin_vheap_size =
+            next_bin_vheap_size_with_floor(requested_min_bin_vheap_size, vm_min_bin_vheap_size);
+        Ok(Self {
+            region_set: RegionSetOwner::new_empty(lease)?,
+            young_limit: initial_young,
+            old_limit: 0,
+            bin_vheap: 0,
+            bin_vheap_sz: min_bin_vheap_size,
+            bin_old_vheap: 0,
+            bin_old_vheap_sz: min_bin_vheap_size,
+            min_bin_vheap_size,
+            minor_gc_count: 0,
+            max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+        })
+    }
+
+    /// Run one operation under the sole process term scope.
+    ///
+    /// The higher-ranked callback prevents the owner borrow from escaping or
+    /// coexisting with collection. The scope exposes value operations, never
+    /// the raw RegionSet owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(ProcessTermScope<'scope>) -> R,
+    ) -> R {
+        run(ProcessTermScope {
+            heap: self,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Compact the selected RegionSet from one complete mutable root view.
+    ///
+    /// This is the stopped collector boundary used while the holder inventory
+    /// moves to execution words. It rewrites the caller's exact slots only
+    /// after the replacement RegionSet publishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact prepublication RegionSet domain, root, allocation,
+    /// or storage rejection with the original heap authority restored.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    fn collect_region_set_roots(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut Rootset<'_>,
+    ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
+        let started = Instant::now();
+        let young_before = self.region_set.young_word_len();
+        let old_before = self.region_set.old_word_len();
+        let binary_young_before = self.bin_vheap;
+        let mut words = Vec::<ExecutionWord>::new();
+        words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
+        words.extend(roots.iter().copied());
+        let commit = self
+            .region_set
+            .compact_stopped_roots(lease, kind, &mut words)?;
+        for (slot, word) in roots.slots_mut().zip(words) {
+            **slot = word;
+        }
+        let report = commit.report;
+        match kind {
+            RegionSetCollectionKind::Minor => {
+                let old_after = self.region_set.old_word_len();
+                size_limits_after_minor(
+                    young_before,
+                    &mut self.young_limit,
+                    &mut self.old_limit,
+                    report.reachable_young_words,
+                    old_before,
+                    old_after,
+                );
+                self.bin_vheap = report.young_binary_words;
+                self.bin_old_vheap = report.old_binary_words;
+                self.bin_vheap_sz =
+                    do_next_bin_vheap_size(report.young_binary_words, self.bin_vheap_sz)
+                        .max(self.min_bin_vheap_size);
+                self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+            }
+            RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
+                self.old_limit = 0;
+                self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
+                    hibernate_region_set_young_limit(self.region_set.young_word_len())
+                } else {
+                    adjust_after_fullsweep(self.young_limit, self.region_set.young_word_len())
+                };
+                self.bin_old_vheap_sz =
+                    do_next_bin_vheap_size(binary_young_before, self.bin_old_vheap_sz)
+                        .max(self.min_bin_vheap_size);
+                self.bin_old_vheap = report.old_binary_words;
+                self.bin_vheap = report.young_binary_words;
+                self.bin_vheap_sz =
+                    do_next_bin_vheap_size(report.young_binary_words, self.bin_vheap_sz)
+                        .max(self.min_bin_vheap_size);
+                self.minor_gc_count = 0;
+            }
+        }
+        let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
+            (0, 0)
+        } else {
+            (
+                report.reachable_old_words,
+                old_before.saturating_sub(report.reachable_old_words),
+            )
+        };
+        Ok(RegionSetGcCommit {
+            stats: GcStats {
+                young_kept: report.reachable_young_words,
+                young_dropped: young_before.saturating_sub(report.reachable_young_words),
+                old_kept,
+                old_dropped,
+                elapsed: started.elapsed(),
+            },
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+
+    /// Validate, seal, and collect one complete process root inventory.
+    ///
+    /// The builder runs while the exact RegionSet owner is borrowed only for
+    /// shallow root admission. Returning the finished rootset ends that borrow
+    /// before collection begins. The private scheduler sink is the sole caller
+    /// and couples each admission to one category placement. The collector
+    /// independently revalidates every returned slot before publication. No
+    /// caller can obtain the owner, root-scan identity, or collector
+    /// independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term-domain failure, the caller's typed inventory failure, or
+    /// the exact prepublication collection rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        let identity = self
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let mut roots = build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        self.collect_region_set_roots(lease, kind, &mut roots)
+            .map_err(ProcessRegionCollectionFailure::Collection)
     }
 
     /// Run with the safe heap's exclusive temporary family-migration authority.
@@ -473,17 +2396,6 @@ impl ProcessHeap {
     /// cannot escape the callback or enter a different heap's scope. The scope
     /// exposes no migrated-word constructor and keeps every other mutable heap
     /// operation borrowed out until the callback ends.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn with_family_migration_scope<R>(
-        &mut self,
-        run: impl for<'scope> FnOnce(crate::FamilyMigrationScope<'_, 'scope>) -> R,
-    ) -> R {
-        run(crate::FamilyMigrationScope::new(
-            &mut self.migration_authority,
-        ))
-    }
-
     /// Override the maximum minor GC count before a forced major GC.
     ///
     /// Useful in tests or to replicate specific OTP spawn options
@@ -626,6 +2538,7 @@ impl ProcessHeap {
     /// generation has reached its limit, the caller is expected to run
     /// `gc_minor` before the next allocation (the scheduler handles this
     /// decision; `ProcessHeap` does not auto-collect).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn alloc(&mut self, term: Term) {
         // The snapshot model's allocation unit is a whole value, so the payload
         // it brings is charged here. The walk costs what this collector already
@@ -648,7 +2561,14 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.young.len() > self.young_limit
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.young.len() > self.young_limit
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.region_set.young_word_len() > self.young_limit
+            }
         }
     }
 
@@ -755,6 +2675,7 @@ impl ProcessHeap {
     ///
     /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
     /// `minor_collection` and `sweep_off_heap`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn binary_vheaps_after_minor(&mut self, promoted: usize) {
         self.bin_vheap = 0;
         self.bin_old_vheap = promoted;
@@ -772,6 +2693,7 @@ impl ProcessHeap {
     /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
     /// `major_collection` around the `do_next_vheap_size` calls, and
     /// `sweep_off_heap`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn binary_vheaps_after_full_sweep(&mut self, young_before: usize, surviving_young: usize) {
         self.bin_old_vheap_sz = do_next_bin_vheap_size(young_before, self.bin_old_vheap_sz)
             .max(self.min_bin_vheap_size);
@@ -801,7 +2723,14 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.old.len() >= self.old_limit
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.old.len() >= self.old_limit
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.region_set.old_word_len() >= self.old_limit
+            }
         }
     }
 
@@ -834,7 +2763,14 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.young.len()
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.young.len()
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.region_set.young_word_len()
+            }
         }
     }
 
@@ -846,7 +2782,14 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.old.len()
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                self.old.len()
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.region_set.old_word_len()
+            }
         }
     }
 
@@ -909,6 +2852,7 @@ impl ProcessHeap {
     /// The optional hook runs before each dead term is dropped. Collection
     /// escalates to a major sweep when old space is full or the configured minor
     /// count has been reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         #[cfg(feature = "test-observability")]
         crate::observability::record_request(
@@ -929,6 +2873,7 @@ impl ProcessHeap {
     /// in-place-rewritable slots, not cloned into a value snapshot. The
     /// snapshot collector reads them through `roots.iter()`; the arena
     /// collector rewrites them through `roots.slots_mut()`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn gc_minor_roots(
         &mut self,
         roots: &mut Rootset<'_>,
@@ -1083,6 +3028,7 @@ impl ProcessHeap {
     }
 
     /// Minor-GC core over borrowed root references.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn gc_minor_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let start = Instant::now();
 
@@ -1174,6 +3120,7 @@ impl ProcessHeap {
     /// most one equal snapshot entry. Dead terms pass through the optional drop
     /// hook. The old generation is discarded and the minor counter resets.
     /// Runtime integration should use [`gc_major_roots`](Self::gc_major_roots).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         #[cfg(feature = "test-observability")]
         crate::observability::record_request(
@@ -1189,6 +3136,7 @@ impl ProcessHeap {
 
     /// Major GC from the complete mutable-slot [`Rootset`]. See
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn gc_major_roots(
         &mut self,
         roots: &mut Rootset<'_>,
@@ -1322,6 +3270,7 @@ impl ProcessHeap {
     }
 
     /// Inner major-GC logic (no timing), over borrowed root references.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn gc_major_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let binary_young_before = self.bin_vheap();
         let young_before = self.young.len();
@@ -1431,6 +3380,7 @@ impl ProcessHeap {
     ///
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         #[cfg(feature = "test-observability")]
         crate::observability::record_request(
@@ -1455,6 +3405,7 @@ impl ProcessHeap {
 
     /// Hibernate from the complete mutable-slot [`Rootset`]. See
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn hibernate_roots(
         &mut self,
         roots: &mut Rootset<'_>,
@@ -1488,6 +3439,7 @@ impl ProcessHeap {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Default for ProcessHeap {
     fn default() -> Self {
         Self::new()
@@ -1503,6 +3455,7 @@ impl Default for ProcessHeap {
 /// Safe-mode `Term` values own their storage and clone into independent
 /// storage. The snapshot heap cannot use arena addresses, but it can preserve
 /// the same cardinality: each owned root accounts for one live candidate.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn root_occurrences<'a>(roots: &[&'a Term]) -> HashMap<&'a Term, usize> {
     let mut occurrences = HashMap::with_capacity(roots.len());
     for &root in roots {
@@ -1512,6 +3465,7 @@ fn root_occurrences<'a>(roots: &[&'a Term]) -> HashMap<&'a Term, usize> {
 }
 
 /// Consume one root occurrence structurally equal to `candidate`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn claim_root_occurrence(occurrences: &mut HashMap<&Term, usize>, candidate: &Term) -> bool {
     let Some(count) = occurrences.get_mut(candidate) else {
         return false;
@@ -1725,6 +3679,14 @@ mod tests {
 
     fn int(n: i64) -> Term {
         Term::from(n)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn region_set_hibernate_keeps_the_logical_floor_and_one_spare_word() {
+        assert_eq!(hibernate_region_set_young_limit(0), INITIAL_HEAP_SIZE);
+        assert_eq!(hibernate_region_set_young_limit(232), INITIAL_HEAP_SIZE);
+        assert_eq!(hibernate_region_set_young_limit(400), 401);
     }
 
     #[cfg(feature = "unsafe-arena")]

@@ -23,22 +23,13 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, lower,
-};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
 fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
-    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+    lower(&repr, bif).expect("lower")
 }
 
 /// The whole live-hook recursion gate in one test: references first (pure

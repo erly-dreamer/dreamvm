@@ -25,7 +25,7 @@ use dreamvm_host_runtime::{
     NativeFiber, NoMessage, SchedulerRuntime, TypedGenServer, install_native_spawner,
     register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, Resource, resource};
@@ -126,19 +126,10 @@ fn resource_planner(resource: Resource<NativeInitProbe>) -> Result<ResourcePlann
 
 register_native_typed_gen_server!(resource_planner, ResourcePlanner, resource_planner);
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn load_fixture(sched: &mut Scheduler, name: &str) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .expect("fixture parses");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("fixture lowers");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("fixture lowers");
     sched.register_module(Arc::new(module));
 }
 

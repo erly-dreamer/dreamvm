@@ -5,22 +5,23 @@
 //! To prevent deadlock, locks must always be acquired in this fixed order:
 //!
 //!   `Environment::ets_registry` → `Environment::code_server` →
-//!   `Environment::code_path` → `Environment::modules` (innermost)
+//!   `Environment::code_path`
 //!
 //! Any acquisition that inverts this order is a deadlock.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{
-    Arc, Condvar, Mutex, RwLock,
+    Arc, Condvar, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
-use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
+use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_bif_ssl::SslHoBifTable;
-use dreamvm_code_server::{CodePath, CodeServer, LoadResult};
+use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
@@ -29,6 +30,7 @@ use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+use erly_symbols::{Atom, Mfa};
 
 use crate::autoload::AutoloadCoordinator;
 use crate::module_registry::ModuleRegistry;
@@ -265,24 +267,84 @@ pub struct BifDispatch {
 }
 
 impl BifDispatch {
-    /// Whether an MFA is implemented by any native dispatch table.
+    /// Return the complete canonical MFA inventory in dispatch precedence order.
     ///
-    /// Call sites that enter an MFA without first executing a bytecode call
-    /// instruction use this to preserve the same native-before-stub precedence
-    /// as the interpreter. The inventory itself lives once, on
-    /// [`dreamvm_interp::NativeMfaTables`], because the interpreter's hibernate
-    /// resume point asks the same question about the same tables.
-    pub(crate) fn is_native_target(&self, module: &str, function: &str, arity: u32) -> bool {
-        dreamvm_interp::NativeMfaTables {
-            bif_table: Some(&self.bif_table),
-            process_bif_table: Some(&self.process_bif_table),
-            lists_ho_bif_table: Some(&self.lists_ho_bif_table),
-            maps_ho_bif_table: Some(&self.maps_ho_bif_table),
-            ets_bif_table: Some(&self.ets_bif_table),
-            ets_ho_bif_table: Some(&self.ets_ho_bif_table),
-            ssl_ho_bif_table: Some(&self.ssl_ho_bif_table),
+    /// Insertion into the ordered set collapses an exact MFA implemented by
+    /// more than one authority. Its trampoline still enters the ordinary
+    /// native dispatcher, whose intercept and table precedence stays
+    /// authoritative for the selected body.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    pub(crate) fn native_mfa_inventory(&self) -> BTreeSet<Mfa> {
+        let inventory = dreamvm_interp::iter_native_entry_intercept_mfas()
+            .chain(self.process_bif_table.iter_native_mfas())
+            .chain(self.bif_table.iter_native_mfas())
+            .chain(self.lists_ho_bif_table.iter_native_mfas())
+            .chain(self.maps_ho_bif_table.iter_native_mfas())
+            .chain(self.ets_bif_table.iter_native_mfas())
+            .chain(self.ets_ho_bif_table.iter_native_mfas())
+            .chain(self.ssl_ho_bif_table.iter_native_mfas());
+
+        inventory
+            .map(|(module, function, arity)| {
+                let module = Atom::from_utf8(module.as_bytes())
+                    .expect("a registered native module name is a valid BEAM atom");
+                let function = Atom::from_utf8(function.as_bytes())
+                    .expect("a registered native function name is a valid BEAM atom");
+                Mfa::new(module, function, arity)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct NativeEntry {
+    module: Arc<ActivatedExecutionModule>,
+    entry_ip: usize,
+}
+
+/// Exact hidden native-entry modules activated for one VM.
+///
+/// The catalog never enters the loaded-module registry or a code query. Its
+/// keys are the canonical identities admitted by the frozen native dispatch
+/// authorities, and its values retain only VM-qualified activated execution
+/// owners.
+struct NativeEntryCatalog {
+    entries: HashMap<Mfa, NativeEntry>,
+}
+
+impl NativeEntryCatalog {
+    fn from_activated(entries: Vec<(Mfa, Arc<ActivatedExecutionModule>, usize)>) -> Self {
+        let mut by_mfa = HashMap::with_capacity(entries.len());
+        for (mfa, module, entry_ip) in entries {
+            assert_eq!(
+                module.module().module_name(),
+                &mfa.module,
+                "a native catalog entry retains its canonical module owner"
+            );
+            assert_eq!(
+                module.module().resolve_function(&mfa.function, mfa.arity),
+                Some(entry_ip),
+                "a native catalog entry retains its exact function entry"
+            );
+            assert!(
+                by_mfa
+                    .insert(mfa.clone(), NativeEntry { module, entry_ip })
+                    .is_none(),
+                "the canonical native inventory contains conflicting entry {mfa}"
+            );
         }
-        .implements(module, function, arity)
+        Self { entries: by_mfa }
+    }
+
+    fn lookup(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Option<(Arc<ActivatedExecutionModule>, usize)> {
+        self.entries
+            .get(&Mfa::new(module.clone(), function.clone(), arity))
+            .map(|entry| (Arc::clone(&entry.module), entry.entry_ip))
     }
 }
 
@@ -463,32 +525,12 @@ pub struct Environment {
     /// `Environment` borrow.
     pub ets_registry: Arc<RwLock<EtsRegistry>>,
 
-    /// Per-VM module and export view.
+    /// Per-VM atomic module, export, and ETF publication owner.
     ///
-    /// Bundles the cross-module dispatch table (used by `CallExt` /
-    /// `CallExtOnly` and by `register_module`) with the per-Scheduler
-    /// `erlang:function_exported/3` answer-set.
-    ///
-    /// The lock disciplines the OTP code-index reader-snapshot invariant: callers that
-    /// need the dispatch table for a slot take a **read** lock only long enough
-    /// to `Arc::clone` the inner `Arc<HashMap>`, then release the lock and run
-    /// against that lock-free snapshot for the rest of the slot. A load / purge
-    /// takes a **write** lock only across the `Arc<HashMap>` swap -- held for
-    /// microseconds. Readers never block readers; a load briefly blocks new
-    /// snapshot-takers (identical to OTP's active code-index flip).
-    ///
-    /// Lock ordering (per the design doc):
-    ///   controllers → ets_registry → code_server → code_path → **modules**
-    pub modules: RwLock<ModuleRegistry>,
-
-    /// Generation for the cross-module dispatch snapshot.
-    ///
-    /// Incremented after every dispatch-table swap. A scheduler slot caches the
-    /// last `Arc<HashMap<...>>` it cloned and refreshes only when this generation
-    /// changes, so compute slots do not take the `modules` read lock just to
-    /// clone an unchanged snapshot. The module lock still owns the authoritative
-    /// table and preserves the OTP code-index snapshot rule.
-    pub module_generation: AtomicU64,
+    /// The narrow BIF projection and scheduler dispatch readers load the same
+    /// immutable generation. Publication writers serialize inside the owner;
+    /// this environment adds no second lock or mirror.
+    pub(crate) modules: ModuleRegistry,
 
     /// VM-owned invalidation generation for interpreter and JIT code caches.
     /// Scheduler siblings and every process slot share this exact handle.
@@ -513,6 +555,28 @@ pub struct Environment {
     /// The inner `Arc` lets a slot own the handle without retaining an
     /// `Environment` borrow.
     pub code_server: Arc<Mutex<CodeServer>>,
+
+    /// Immutable VM-private native-entry catalog.
+    ///
+    /// Construction activates the complete frozen BIF inventory before any
+    /// ordinary support module is published. Consumers can resolve only an
+    /// exact canonical MFA; the backing modules are not code-server registry
+    /// members and cannot be enumerated through public code queries.
+    native_entries: OnceLock<NativeEntryCatalog>,
+
+    /// Sole VM-private owner of the noncallable fiber entry trampoline.
+    ///
+    /// The module is activated through the CodeServer reservation protocol,
+    /// but deliberately enters no loaded-code or public dispatch registry.
+    /// Sibling schedulers share this exact owner through their Environment.
+    fiber_module: OnceLock<Arc<ActivatedExecutionModule>>,
+
+    /// Sole VM-private owner of the ordinary-process on-load coordinator.
+    ///
+    /// This module is activated through the direct CodeServer transaction but
+    /// deliberately enters no loaded-code or public dispatch registry. Only
+    /// the scheduler's typed coordinator spawn path can acquire it.
+    on_load_coordinator_module: OnceLock<Arc<ActivatedExecutionModule>>,
 
     /// The ordered list of `ebin` directories searched for `<module>.beam`.
     ///
@@ -730,6 +794,56 @@ impl Environment {
         &self.atom_table
     }
 
+    /// Install the VM's exact hidden fiber entry owner during construction.
+    pub(crate) fn install_fiber_module(
+        &self,
+        module: Arc<ActivatedExecutionModule>,
+    ) -> Result<(), Arc<ActivatedExecutionModule>> {
+        self.fiber_module.set(module)
+    }
+
+    /// Acquire the shared hidden fiber entry owner.
+    pub(crate) fn fiber_module(&self) -> Option<Arc<ActivatedExecutionModule>> {
+        self.fiber_module.get().map(Arc::clone)
+    }
+
+    /// Install the VM's exact hidden on-load coordinator owner.
+    pub(crate) fn install_on_load_coordinator_module(
+        &self,
+        module: Arc<ActivatedExecutionModule>,
+    ) -> Result<(), Arc<ActivatedExecutionModule>> {
+        self.on_load_coordinator_module.set(module)
+    }
+
+    /// Acquire the shared hidden on-load coordinator owner.
+    pub(crate) fn on_load_coordinator_module(&self) -> Option<Arc<ActivatedExecutionModule>> {
+        self.on_load_coordinator_module.get().map(Arc::clone)
+    }
+
+    /// Install the complete activated native-entry catalog once.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    pub(crate) fn install_native_entries(
+        &self,
+        entries: Vec<(Mfa, Arc<ActivatedExecutionModule>, usize)>,
+    ) {
+        self.native_entries
+            .set(NativeEntryCatalog::from_activated(entries))
+            .unwrap_or_else(|_| panic!("the native-entry catalog is installed exactly once"));
+    }
+
+    /// Resolve one canonical native MFA to its hidden activated owner and IP.
+    pub(crate) fn native_entry(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Option<(Arc<ActivatedExecutionModule>, usize)> {
+        self.native_entries
+            .get()
+            .expect("the native-entry catalog is installed before VM use")
+            .lookup(module, function, arity)
+    }
+
     /// Enter the one-way VM-wide shutdown phase.
     ///
     /// This is the shared authority used by external runtime owners, node
@@ -739,10 +853,27 @@ impl Environment {
     /// idempotently seals new term publication and scheduler-lease admission;
     /// existing scheduler leases drain without blocking this call.
     pub(crate) fn begin_vm_shutdown(&self) {
+        let code_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close();
+        }));
+        let mut first_panic = code_close.err();
         let native_close = self.native_code_service.close();
+        if first_panic.is_none() {
+            first_panic = native_close.err();
+        }
         #[cfg(feature = "term-heap-kernel-migration")]
-        self.term_domain_owner.begin_close();
-        if let Err(payload) = native_close {
+        {
+            let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.term_domain_owner.begin_close();
+            }));
+            if first_panic.is_none() {
+                first_panic = term_close.err();
+            }
+        }
+        if let Some(payload) = first_panic {
             std::panic::resume_unwind(payload);
         }
     }
@@ -774,11 +905,10 @@ impl Environment {
     /// Construct the VM environment from its constituent parts.
     ///
     /// Called once from `Scheduler::build`. The atom table, BIF tables, and
-    /// registries are all pre-built by the caller. Construction admits every
-    /// BEAM-visible embedded support module from the initial dispatch table
-    /// into the fresh code server using the same module `Arc` and loaded
-    /// metadata, then bundles the joined authorities under the `Environment`
-    /// seam before the scheduler becomes observable.
+    /// registries are all pre-built by the caller. The primary scheduler starts
+    /// with an empty activated dispatch table, then admits its embedded support
+    /// batch after this environment and its exact scheduler term lease have
+    /// been joined.
     ///
     /// # Panics
     ///
@@ -791,21 +921,15 @@ impl Environment {
     /// fires if a caller reuses the same `Arc<VmRegistries>` across two
     /// `Environment::new` calls. It also panics when a configured native-code
     /// owner has already surrendered its one-shot code-server construction
-    /// grant, because such an owner cannot be paired safely with this VM, or
-    /// when the fresh code server reports anything other than `Loaded` for an
-    /// initial support module. The latter means construction supplied a
-    /// duplicate or otherwise non-fresh embedded generation.
+    /// grant, because such an owner cannot be paired safely with this VM.
     // These are distinct pre-built VM services. A construction options bag
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         mut native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
-        dispatch_table: Arc<
-            std::collections::HashMap<dreamvm_term::AtomIndex, Arc<dreamvm_ir::DreamModule>>,
-        >,
-        export_registry: Arc<ExportRegistry>,
+        modules: ModuleRegistry,
         ets_registry: EtsRegistry,
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
@@ -842,38 +966,36 @@ impl Environment {
             .install_logging(Arc::clone(&logging_backend))
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
-        let mut code_server = match native_code_service.as_mut() {
+        let code_server = match native_code_service.as_mut() {
             Some(owner) => {
                 let grant = owner.take_code_server_grant().expect(
                     "native-code owner retains its one-shot code-server construction grant",
                 );
-                CodeServer::new_with_native_code(grant)
+                CodeServer::new_with_native_code(
+                    identity_domain.clone(),
+                    Arc::clone(&atom_table),
+                    grant,
+                )
             }
-            None => CodeServer::new(),
+            None => CodeServer::new(identity_domain.clone(), Arc::clone(&atom_table)),
         };
-        for module in dispatch_table.values() {
-            assert!(
-                matches!(
-                    code_server.load_module(Arc::clone(module), module.loaded_info()),
-                    LoadResult::Loaded
-                ),
-                "a fresh code server admits each embedded support module once"
-            );
-        }
 
         #[cfg(feature = "test-observability")]
         let code_service_observation =
             Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());
 
+        let code_load_epoch = modules.code_load_epoch();
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
             bifs,
             ets_registry: Arc::new(RwLock::new(ets_registry)),
-            modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
-            module_generation: AtomicU64::new(0),
-            code_load_epoch: Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
+            modules,
+            code_load_epoch,
             code_server: Arc::new(Mutex::new(code_server)),
+            native_entries: OnceLock::new(),
+            fiber_module: OnceLock::new(),
+            on_load_coordinator_module: OnceLock::new(),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             autoload: Mutex::new(AutoloadCoordinator::new(identity_domain.clone())),
             code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new(
@@ -919,14 +1041,47 @@ impl Environment {
     }
 }
 
+impl dreamvm_interp::NativeEntryLookup for Environment {
+    fn lookup_native_entry(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Option<(Arc<ActivatedExecutionModule>, usize)> {
+        self.native_entry(module, function, arity)
+    }
+}
+
 impl Drop for Environment {
     fn drop(&mut self) {
         // Fail-safe teardown preserves the same order as explicit shutdown.
         // Consume the opaque service so its worker joins and text retires
         // before the term-domain owner begins its terminal transition.
-        let _ = self.native_code_service.close();
+        let code_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close();
+        }));
+        let mut first_panic = code_close.err();
+        let native_close = self.native_code_service.close();
+        if first_panic.is_none() {
+            first_panic = native_close.err();
+        }
         #[cfg(feature = "term-heap-kernel-migration")]
-        self.term_domain_owner.begin_close();
+        {
+            let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.term_domain_owner.begin_close();
+            }));
+            if first_panic.is_none() {
+                first_panic = term_close.err();
+            }
+        }
+        if let Some(payload) = first_panic
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 

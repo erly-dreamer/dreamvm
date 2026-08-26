@@ -15,7 +15,7 @@ use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
@@ -54,13 +54,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// Build a scheduler, lower + register `<caller>.beam`, spawn `caller:run()`,
 /// and drive to completion. Returns the entry pid's exit value.
 fn drive_caller(dir: &Path, caller: &str) -> Term {
@@ -69,8 +62,7 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

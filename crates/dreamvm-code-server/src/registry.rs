@@ -38,14 +38,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::{ExitReason, ProcessTable, Signal};
-use dreamvm_term::FunClosure;
+use dreamvm_term::{FunClosure, VmIdentityDomain};
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
 
-use crate::code_path::{CodePath, ModuleReadError};
+use crate::ActivatedExecutionModule;
+use crate::code_path::ModuleReadError;
 
 // ---------------------------------------------------------------------------
 // ModuleGeneration
@@ -90,6 +92,26 @@ impl CandidateGenerationCursor {
             .map(Self::Next)
             .unwrap_or(Self::Exhausted);
         Some(current)
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn can_issue(self, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Self::Next(next) = self else {
+            return false;
+        };
+        let Ok(count) = u64::try_from(count) else {
+            return false;
+        };
+        count <= u64::MAX - next.get() + 1
+    }
+}
+
+impl Drop for CodeServer {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -144,9 +166,12 @@ impl LoadedFilename {
 /// metadata. A pending module is visible only through
 /// [`CodeServer::pending_module`]; current-module lookup and loaded-state
 /// reporting deliberately ignore it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PendingModule {
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
+    /// Exact callable-generation record shared with every pending hook lease
+    /// and later moved unchanged into current publication or failed purge.
+    callable: Arc<CallableGenerationRecord>,
     info: LoadedModuleInfo,
     source_path: Option<LoadedFilename>,
     /// Module-keyed Rustler registration attached to this exact candidate.
@@ -156,12 +181,73 @@ pub struct PendingModule {
     /// candidate through commit or abort.
     nif: Option<ModuleNifBinding>,
     generation: NonZeroU64,
+    on_load: Option<PendingOnLoadState>,
+}
+
+/// Registry state retained while a staged generation exposes an `on_load`
+/// function but is not yet callable.
+///
+/// OTP keeps the prepared generation in `Module::on_load` after
+/// `finish_after_on_load(Mod, false)`. The later
+/// `purge_module(Mod, prepare_on_load)` transition moves that exact generation
+/// into the purge slot. Recording the false result therefore must not discard
+/// the pending candidate or prevent another direct on-load call in the
+/// meantime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingOnLoadState {
+    /// No `finish_after_on_load/2` call has recorded `Keep = false`.
+    AwaitingResult,
+    /// `Keep = false` cleared deferred publication state, but the exact
+    /// candidate remains available for `prepare_on_load` purge.
+    FailedAwaitingPurge,
+}
+
+/// One exact invocation owner for a pending `on_load` generation.
+///
+/// The lease is intentionally non-`Clone`. Each successful
+/// `call_on_load_function(Mod)` acquisition creates a distinct lease while the
+/// registry retains the single pending candidate. This matches OTP, which
+/// permits more than one caller to enter the on-load function before a
+/// successful finalization consumes the pending slot.
+#[must_use = "a pending on-load execution lease must be retained through the invocation"]
+pub struct PendingOnLoadExecutionLease {
+    record: Arc<CallableGenerationRecord>,
+    entry_ip: usize,
+    code_server_id: u64,
+    generation: NonZeroU64,
+}
+
+impl PendingOnLoadExecutionLease {
+    /// Borrow the exact activated generation admitted for this invocation.
+    #[must_use]
+    pub fn module(&self) -> &ActivatedExecutionModule {
+        &self.record.module
+    }
+
+    /// Entry instruction of the candidate's validated zero-arity hook.
+    #[must_use]
+    pub fn entry_ip(&self) -> usize {
+        self.entry_ip
+    }
+}
+
+impl std::fmt::Debug for PendingOnLoadExecutionLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingOnLoadExecutionLease")
+            .field("module", &self.record.module.module().module_name())
+            .field("code_server", &self.code_server_id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingModule {
-    /// The executable candidate. Clone the `Arc` when a hook runner needs to
-    /// execute it without making the candidate current.
-    pub fn module(&self) -> &Arc<DreamModule> {
+    /// Borrow the executable candidate for a read-only query.
+    ///
+    /// An `on_load` runner obtains its direct execution owner through
+    /// [`CodeServer::acquire_pending_for_on_load`] and the exact staged token.
+    pub fn module(&self) -> &ActivatedExecutionModule {
         &self.module
     }
 
@@ -173,6 +259,12 @@ impl PendingModule {
     /// The candidate's loaded-from filename, preserving path-versus-atom type.
     pub fn source_path(&self) -> Option<&LoadedFilename> {
         self.source_path.as_ref()
+    }
+
+    /// Current on-load protocol state, when this candidate has a hook.
+    #[must_use]
+    pub fn on_load_state(&self) -> Option<PendingOnLoadState> {
+        self.on_load
     }
 }
 
@@ -202,6 +294,575 @@ impl std::fmt::Debug for StagedModuleToken {
         f.debug_struct("StagedModuleToken")
             .field("module", &self.module)
             .finish_non_exhaustive()
+    }
+}
+
+const ACTIVATION_RESERVED: u8 = 0;
+const ACTIVATION_ABORTED: u8 = 1;
+const ACTIVATION_COMPLETED: u8 = 2;
+
+/// Terminal state of one out-of-lock module activation reservation.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleActivationResolution {
+    /// The claim or prepared candidate was abandoned before staging.
+    Aborted,
+    /// The complete activated generation entered the pending slot.
+    Completed,
+}
+
+#[derive(Debug)]
+struct ModuleActivationControl {
+    state: AtomicU8,
+    resolved: tokio::sync::watch::Sender<Option<ModuleActivationResolution>>,
+}
+
+impl ModuleActivationControl {
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn new() -> Self {
+        let (resolved, _) = tokio::sync::watch::channel(None);
+        Self {
+            state: AtomicU8::new(ACTIVATION_RESERVED),
+            resolved,
+        }
+    }
+
+    fn resolution(&self) -> Option<ModuleActivationResolution> {
+        match self.state.load(Ordering::Acquire) {
+            ACTIVATION_RESERVED => None,
+            ACTIVATION_ABORTED => Some(ModuleActivationResolution::Aborted),
+            ACTIVATION_COMPLETED => Some(ModuleActivationResolution::Completed),
+            _ => unreachable!("module activation control has a closed state set"),
+        }
+    }
+
+    fn resolve(&self, resolution: ModuleActivationResolution) -> bool {
+        let target = match resolution {
+            ModuleActivationResolution::Aborted => ACTIVATION_ABORTED,
+            ModuleActivationResolution::Completed => ACTIVATION_COMPLETED,
+        };
+        let changed = self
+            .state
+            .compare_exchange(
+                ACTIVATION_RESERVED,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if changed {
+            self.resolved.send_replace(Some(resolution));
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MODULE_ACTIVATION_RETRY_PROBE_RESOLUTION: std::cell::Cell<Option<ModuleActivationResolution>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn resolve_module_activation_during_retry_probe(resolution: ModuleActivationResolution) {
+    MODULE_ACTIVATION_RETRY_PROBE_RESOLUTION.with(|armed| {
+        assert!(
+            armed.replace(Some(resolution)).is_none(),
+            "one test thread arms at most one activation-retry probe resolution"
+        );
+    });
+}
+
+/// Wakeable observation of one exact module activation reservation.
+///
+/// This value owns no portable or activated module state and grants no stage
+/// authority. A rejected same-module mutator may wait and retry after the
+/// claim either aborts or installs its complete pending candidate.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ModuleActivationRetry {
+    control: Arc<ModuleActivationControl>,
+    resolution: tokio::sync::watch::Receiver<Option<ModuleActivationResolution>>,
+}
+
+impl ModuleActivationRetry {
+    /// Wait until the exact reservation reaches one terminal state.
+    pub async fn wait(mut self) -> ModuleActivationResolution {
+        loop {
+            if let Some(resolution) = *self.resolution.borrow_and_update() {
+                return resolution;
+            }
+            if self.resolution.changed().await.is_err() {
+                return self
+                    .control
+                    .resolution()
+                    .unwrap_or(ModuleActivationResolution::Aborted);
+            }
+        }
+    }
+
+    /// Observe a terminal already published by the claim or stage operation.
+    #[must_use]
+    pub fn current_resolution(&self) -> Option<ModuleActivationResolution> {
+        self.control.resolution()
+    }
+}
+
+impl std::fmt::Debug for ModuleActivationRetry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleActivationRetry")
+            .field("resolution", &self.current_resolution())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct ModuleActivationReservation {
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    generation: NonZeroU64,
+    control: Arc<ModuleActivationControl>,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+struct ModuleActivationClaimPayload {
+    module: Arc<DreamModule>,
+    info: LoadedModuleInfo,
+    source_path: Option<LoadedFilename>,
+}
+
+/// Exact VM construction pair retained by CodeServer and every external
+/// activation claim.
+///
+/// The scheduler Environment is the sole production join point for these
+/// existing owners. Keeping the pair private prevents an activation caller
+/// from substituting another VM's atom table after reservation.
+#[derive(Clone)]
+struct CodeServerVmDomain {
+    identity: VmIdentityDomain,
+    atoms: Arc<dreamvm_atom_table::AtomTable>,
+}
+
+impl CodeServerVmDomain {
+    fn identity(&self) -> &VmIdentityDomain {
+        // Retaining the atom table is part of this paired capability even in
+        // a build where module activation is not selected.
+        let _ = &self.atoms;
+        &self.identity
+    }
+}
+
+/// Exclusive out-of-lock activation authority for one reserved module load.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "dropping a module activation claim aborts its reservation"]
+pub struct ModuleActivationClaim {
+    module_name: Atom,
+    domain: CodeServerVmDomain,
+    code_server_id: NonZeroU64,
+    generation: NonZeroU64,
+    control: Arc<ModuleActivationControl>,
+    payload: Option<ModuleActivationClaimPayload>,
+    activated: Option<Arc<ActivatedExecutionModule>>,
+    owns_reservation: bool,
+}
+
+/// Unforgeable witness that the exact claim invoked wrapper preparation.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+pub(crate) struct ModuleActivationBindingAuthority {
+    _private: (),
+}
+
+/// Why an exact claim could not prepare its activated executable owner.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ModuleActivationFailure {
+    /// The reservation was aborted by shutdown or explicit cancellation.
+    #[error("the module activation reservation is already {resolution:?}")]
+    TerminalReservation {
+        /// Terminal state observed before or after preparation.
+        resolution: ModuleActivationResolution,
+    },
+    /// Caller supplied a scheduler term lease from another VM.
+    #[error("the scheduler term lease belongs to another VM")]
+    ForeignVmLease,
+    /// Exact activation scratch or retained storage could not be reserved.
+    #[error("module activation storage allocation failed")]
+    Allocation,
+    /// Destination VM atom admission failed.
+    #[error("destination atom admission failed")]
+    AtomResolution(#[from] dreamvm_atom_table::AtomTableError),
+    /// Destination atom admission did not validate against the exact table.
+    #[error("destination atom admission returned an invalid packed identity")]
+    AtomIdentity,
+    /// The portable term image could not activate in the destination VM.
+    #[error("portable module term activation failed: {0}")]
+    Literal(dreamvm_term::ModuleLiteralActivationRejection<ModuleActivationAtomImageError>),
+}
+
+/// The complete atom image did not contain an identity reached by its term
+/// image. Lowering closes this set before activation, so this reports an IR
+/// construction invariant rather than destination atom-table failure.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[error("portable module atom image is missing {atom}")]
+pub struct ModuleActivationAtomImageError {
+    atom: Atom,
+}
+
+/// Allocation-complete activated owner for one exact reserved generation.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "dropping a prepared activated candidate aborts its reservation"]
+pub struct PreparedActivatedModuleCandidate {
+    module_name: Atom,
+    code_server_id: NonZeroU64,
+    generation: NonZeroU64,
+    control: Arc<ModuleActivationControl>,
+    activated: Option<Arc<ActivatedExecutionModule>>,
+    info: Option<LoadedModuleInfo>,
+    source_path: Option<Option<LoadedFilename>>,
+    owns_reservation: bool,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl PreparedActivatedModuleCandidate {
+    pub(crate) fn take_activated_for_binding(&mut self) -> Arc<ActivatedExecutionModule> {
+        self.activated
+            .take()
+            .expect("a prepared activation candidate retains its exact wrapper")
+    }
+}
+
+/// Complete all-or-none set of reserved module activation claims.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "dropping an activation batch aborts every reserved member"]
+pub struct ModuleActivationBatchClaim {
+    claims: Vec<ModuleActivationClaim>,
+    prepared: Vec<PreparedActivatedModuleCandidate>,
+    tokens: Vec<StagedModuleToken>,
+}
+
+/// Complete allocation-ready set for one atomic pending-stage operation.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "dropping a prepared activation batch aborts every member"]
+pub struct PreparedActivatedModuleBatchCandidate {
+    candidates: Vec<PreparedActivatedModuleCandidate>,
+    tokens: Vec<StagedModuleToken>,
+}
+
+/// Fully activated batch whose final stage container is already allocated.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "dropping an activated batch aborts every member"]
+pub struct ActivatedModuleBatchClaim {
+    candidates: Vec<PreparedActivatedModuleCandidate>,
+    tokens: Vec<StagedModuleToken>,
+}
+
+/// Why complete batch activation did not reach its infallible conversion.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Error)]
+pub enum ModuleActivationBatchPreparationFailure {
+    /// One member rejected destination activation.
+    #[error(transparent)]
+    Activation(#[from] ModuleActivationFailure),
+    /// Private batch state was incomplete after every activation succeeded.
+    #[error("module activation batch retained an incomplete private member")]
+    IncompleteClaim,
+}
+
+/// Failed batch activation retaining every raw or activated owner.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "retain this rejection to retain or explicitly abort the batch owners"]
+pub struct ModuleActivationBatchPreparationRejection {
+    failure: ModuleActivationBatchPreparationFailure,
+    batch: ModuleActivationBatchClaim,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl ModuleActivationBatchPreparationRejection {
+    /// Typed reason the complete batch did not activate.
+    #[must_use]
+    pub fn failure(&self) -> &ModuleActivationBatchPreparationFailure {
+        &self.failure
+    }
+
+    /// Recover the complete batch owner for explicit abort or inspection.
+    pub fn into_batch(self) -> ModuleActivationBatchClaim {
+        self.batch
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl std::fmt::Debug for ModuleActivationBatchPreparationRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleActivationBatchPreparationRejection")
+            .field("failure", &self.failure)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A claim cannot become allocation-complete before activation succeeds.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
+#[error("the module activation claim has no complete activated owner")]
+pub struct ModuleActivationNotPrepared;
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl ModuleActivationClaim {
+    fn map_build_rejection(
+        rejection: crate::activated_module::ActivatedExecutionModuleBuildRejection,
+    ) -> ModuleActivationFailure {
+        match rejection {
+            crate::activated_module::ActivatedExecutionModuleBuildRejection::Allocation => {
+                ModuleActivationFailure::Allocation
+            }
+            crate::activated_module::ActivatedExecutionModuleBuildRejection::SourceVmMismatch => {
+                ModuleActivationFailure::ForeignVmLease
+            }
+            crate::activated_module::ActivatedExecutionModuleBuildRejection::AtomIdentity
+            | crate::activated_module::ActivatedExecutionModuleBuildRejection::AtomImageArity {
+                ..
+            }
+            | crate::activated_module::ActivatedExecutionModuleBuildRejection::LiteralImageArity {
+                ..
+            } => ModuleActivationFailure::AtomIdentity,
+        }
+    }
+
+    fn ensure_preparation_open(&self) -> Result<(), ModuleActivationFailure> {
+        match self.control.resolution() {
+            None => Ok(()),
+            Some(resolution) => Err(ModuleActivationFailure::TerminalReservation { resolution }),
+        }
+    }
+
+    fn try_into_prepared(
+        mut self,
+    ) -> Result<PreparedActivatedModuleCandidate, ModuleActivationClaim> {
+        let Some(activated) = self.activated.take() else {
+            return Err(self);
+        };
+        let Some(payload) = self.payload.take() else {
+            self.activated = Some(activated);
+            return Err(self);
+        };
+        self.owns_reservation = false;
+        Ok(PreparedActivatedModuleCandidate {
+            module_name: self.module_name.clone(),
+            code_server_id: self.code_server_id,
+            generation: self.generation,
+            control: Arc::clone(&self.control),
+            activated: Some(activated),
+            info: Some(payload.info),
+            source_path: Some(payload.source_path),
+            owns_reservation: true,
+        })
+    }
+
+    /// Module name whose load this claim reserves.
+    #[must_use]
+    pub fn module(&self) -> &Atom {
+        &self.module_name
+    }
+
+    /// Activate the claim-owned portable image in its exact VM.
+    ///
+    /// The claim supplies the stored module to both atom and literal
+    /// activation. Callers provide only the lexical scheduler term lease; the
+    /// claim retains the exact VM atom-admission table selected at CodeServer
+    /// construction, so independently prepared same-arity data cannot be
+    /// paired with this reservation.
+    pub fn prepare_activation(
+        &mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), ModuleActivationFailure> {
+        assert!(
+            self.owns_reservation,
+            "a transferred module activation claim cannot prepare"
+        );
+        assert!(
+            self.activated.is_none(),
+            "a module activation claim prepares at most once"
+        );
+        self.ensure_preparation_open()?;
+        if !lease.belongs_to_vm(self.domain.identity()) {
+            return Err(ModuleActivationFailure::ForeignVmLease);
+        }
+        let payload = self
+            .payload
+            .as_ref()
+            .expect("a live activation claim retains its portable module");
+
+        let mut atoms = HashMap::new();
+        atoms
+            .try_reserve(payload.module.atom_image.len())
+            .map_err(|_| ModuleActivationFailure::Allocation)?;
+        for canonical in payload.module.atom_image.iter() {
+            let activated = self.domain.atoms.intern(canonical.as_str())?;
+            if activated.atom() != canonical
+                || self.domain.atoms.by_index(activated.clone()).as_deref()
+                    != Some(canonical.as_str())
+            {
+                return Err(ModuleActivationFailure::AtomIdentity);
+            }
+            atoms.insert(canonical.clone(), activated);
+        }
+
+        let local_fun_count = payload
+            .module
+            .literal_image
+            .iter()
+            .filter(|entry| matches!(entry, dreamvm_ir::PortableModuleTermRef::LocalFun(_)))
+            .count();
+        let mut local_funs = Vec::new();
+        local_funs
+            .try_reserve_exact(local_fun_count)
+            .map_err(|_| ModuleActivationFailure::Allocation)?;
+        for entry in payload.module.literal_image.iter() {
+            if let dreamvm_ir::PortableModuleTermRef::LocalFun(fun) = entry {
+                local_funs.push(dreamvm_term::ModuleLiteralLocalFun::new(
+                    fun.module.clone(),
+                    fun.function.clone(),
+                    fun.arity,
+                    fun.fun_label,
+                    fun.index,
+                    fun.old_index,
+                    fun.old_uniq,
+                    fun.new_uniq,
+                ));
+            }
+        }
+
+        let mut inputs = Vec::new();
+        inputs
+            .try_reserve_exact(payload.module.literal_image.len())
+            .map_err(|_| ModuleActivationFailure::Allocation)?;
+        let mut next_local_fun = 0usize;
+        for entry in payload.module.literal_image.iter() {
+            match entry {
+                dreamvm_ir::PortableModuleTermRef::Etf(term) => {
+                    inputs.push(dreamvm_term::ModuleLiteralInput::etf(term));
+                }
+                dreamvm_ir::PortableModuleTermRef::LocalFun(_) => {
+                    inputs.push(dreamvm_term::ModuleLiteralInput::local_fun(
+                        &local_funs[next_local_fun],
+                    ));
+                    next_local_fun += 1;
+                }
+            }
+        }
+        let literals = lease
+            .activate_module_literal_image(&inputs, |atom: Atom| {
+                atoms
+                    .get(&atom)
+                    .cloned()
+                    .ok_or(ModuleActivationAtomImageError { atom })
+            })
+            .map_err(ModuleActivationFailure::Literal)?;
+        let activated = crate::activated_module::ActivatedExecutionModule::prepare_candidate(
+            ModuleActivationBindingAuthority { _private: () },
+            self.domain.identity(),
+            self.code_server_id,
+            self.generation,
+            Arc::clone(&payload.module),
+            atoms,
+            literals,
+        )
+        .map_err(Self::map_build_rejection)?;
+        self.ensure_preparation_open()?;
+        self.activated = Some(activated);
+        Ok(())
+    }
+
+    /// Consume a successfully activated claim into its allocation-complete
+    /// pending-stage candidate.
+    pub fn into_prepared(
+        self,
+    ) -> Result<PreparedActivatedModuleCandidate, ModuleActivationNotPrepared> {
+        self.try_into_prepared()
+            .map_err(|_claim| ModuleActivationNotPrepared)
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl Drop for ModuleActivationClaim {
+    fn drop(&mut self) {
+        if self.owns_reservation {
+            self.control.resolve(ModuleActivationResolution::Aborted);
+        }
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl Drop for PreparedActivatedModuleCandidate {
+    fn drop(&mut self) {
+        if self.owns_reservation {
+            self.control.resolve(ModuleActivationResolution::Aborted);
+        }
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl ModuleActivationBatchClaim {
+    /// Activate every reserved member outside the CodeServer lock.
+    ///
+    /// Failure returns every claim in an owner-bearing rejection. Success
+    /// fills only containers allocated during reservation and returns a
+    /// typestate whose final conversion is infallible.
+    pub fn prepare_all(
+        mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<ActivatedModuleBatchClaim, ModuleActivationBatchPreparationRejection> {
+        for claim in &mut self.claims {
+            if let Err(error) = claim.prepare_activation(lease) {
+                return Err(ModuleActivationBatchPreparationRejection {
+                    failure: ModuleActivationBatchPreparationFailure::Activation(error),
+                    batch: self,
+                });
+            }
+        }
+
+        while let Some(claim) = self.claims.pop() {
+            match claim.try_into_prepared() {
+                Ok(candidate) => self.prepared.push(candidate),
+                Err(claim) => {
+                    self.claims.push(claim);
+                    return Err(ModuleActivationBatchPreparationRejection {
+                        failure: ModuleActivationBatchPreparationFailure::IncompleteClaim,
+                        batch: self,
+                    });
+                }
+            }
+        }
+        self.prepared.reverse();
+        Ok(ActivatedModuleBatchClaim {
+            candidates: self.prepared,
+            tokens: self.tokens,
+        })
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl ActivatedModuleBatchClaim {
+    /// Move the allocation-complete activated batch into final stage authority.
+    ///
+    /// This operation performs no validation, allocation, or fallible work.
+    #[must_use]
+    pub fn into_prepared(self) -> PreparedActivatedModuleBatchCandidate {
+        PreparedActivatedModuleBatchCandidate {
+            candidates: self.candidates,
+            tokens: self.tokens,
+        }
     }
 }
 
@@ -247,7 +908,7 @@ struct NativeGenerationAuthority {
 struct GenerationRecord {
     authority: Arc<NativeGenerationAuthority>,
     _generation: NonZeroU64,
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
     lifecycle: Mutex<GenerationLifecycleState>,
 }
 
@@ -264,7 +925,7 @@ impl GenerationRecord {
     fn prepared(
         authority: Arc<NativeGenerationAuthority>,
         generation: NonZeroU64,
-        module: Arc<DreamModule>,
+        module: Arc<ActivatedExecutionModule>,
     ) -> Self {
         Self {
             authority,
@@ -494,14 +1155,14 @@ struct CallableGenerationIdentity {
 /// module name, or digest cannot reconstruct this record.
 struct CallableGenerationRecord {
     identity: CallableGenerationIdentity,
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
 }
 
 impl std::fmt::Debug for CallableGenerationRecord {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CallableGenerationRecord")
-            .field("module", &self.module.name)
+            .field("module", &self.module.module().module_name())
             .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
@@ -521,7 +1182,7 @@ pub struct CallableGenerationLease {
 
 impl CallableGenerationLease {
     /// Borrow the exact module this activation may execute.
-    pub fn module(&self) -> &DreamModule {
+    pub fn module(&self) -> &ActivatedExecutionModule {
         &self.record.module
     }
 }
@@ -530,7 +1191,7 @@ impl std::fmt::Debug for CallableGenerationLease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CallableGenerationLease")
-            .field("module", &self.record.module.name)
+            .field("module", &self.record.module.module().module_name())
             .finish_non_exhaustive()
     }
 }
@@ -543,17 +1204,23 @@ impl std::fmt::Debug for CallableGenerationLease {
 #[doc(hidden)]
 pub struct OldCodeScanIdentity {
     identity: CallableGenerationIdentity,
-    module: Arc<DreamModule>,
+    module: Arc<ActivatedExecutionModule>,
 }
 
 impl OldCodeScanIdentity {
     /// Whether a Direct holder names the exact old module object.
-    pub fn matches_direct_module(&self, module: &DreamModule) -> bool {
+    pub fn matches_direct_module(&self, module: &ActivatedExecutionModule) -> bool {
         std::ptr::eq(self.module.as_ref(), module)
     }
 
     /// Whether `lease` belongs to this exact code server and generation.
     pub fn matches_callable_lease(&self, lease: &CallableGenerationLease) -> bool {
+        self.identity == lease.record.identity
+    }
+
+    /// Whether a pending on-load execution lease belongs to this exact
+    /// generation after the rejected candidate moved into the old purge lane.
+    pub fn matches_pending_on_load_lease(&self, lease: &PendingOnLoadExecutionLease) -> bool {
         self.identity == lease.record.identity
     }
 }
@@ -562,7 +1229,7 @@ impl std::fmt::Debug for OldCodeScanIdentity {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("OldCodeScanIdentity")
-            .field("module", &self.module.name)
+            .field("module", &self.module.module().module_name())
             .finish_non_exhaustive()
     }
 }
@@ -672,6 +1339,8 @@ impl Drop for CallablePurgeToken {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum PrepareCallablePurge {
+    /// An out-of-lock module activation claim owns the mutation lane.
+    ActivationReserved(ModuleActivationRetry),
     /// The module has no old generation.
     NoOldGeneration,
     /// Another purge attempt already closed entry to this old generation.
@@ -696,6 +1365,87 @@ pub enum CallablePurgeTokenError {
     Stale,
 }
 
+/// Why a failed `on_load` candidate could not enter hard-purge preparation.
+///
+/// The operation is module-keyed because OTP's `prepare_on_load` BIF resolves
+/// `Module::on_load` under the global code-operation permission. Rejection is
+/// detected before the new attempt changes the pending candidate, old lane,
+/// or purge-attempt cursor. A previous abandoned token may first have its
+/// already-terminal lane change physically reconciled.
+#[doc(hidden)]
+#[derive(Debug, Clone, Error)]
+pub enum PrepareFailedOnLoadPurgeError {
+    /// VM shutdown closed the code server to new operations.
+    #[error("code server is closed")]
+    CodeServerClosed,
+    /// An out-of-lock activation claim owns this module's mutation lane.
+    #[error("module {module} has an activation reservation")]
+    ActivationReserved {
+        /// Reserved module name.
+        module: Atom,
+        /// Exact lock-held reservation observation.
+        retry: ModuleActivationRetry,
+    },
+    /// The module no longer has the failed pending candidate.
+    #[error("module {module} has no pending candidate")]
+    NoCandidate {
+        /// Module whose candidate is absent or was already moved.
+        module: Atom,
+    },
+    /// The pending candidate has no `on_load` entry.
+    #[error("module {module} has no pending on_load function")]
+    NoOnLoad {
+        /// Module whose pending candidate is not an on-load generation.
+        module: Atom,
+    },
+    /// `finish_after_on_load(Mod, false)` has not rejected the candidate.
+    #[error("pending on_load candidate for module {module} has not failed")]
+    NotFailed {
+        /// Module whose candidate still awaits an on-load result.
+        module: Atom,
+    },
+    /// The candidate still has an out-of-lock NIF initialization callback.
+    #[error("pending on_load candidate for module {module} has a NIF load in flight")]
+    NifLoadInFlight {
+        /// Module whose pending NIF state is not terminal.
+        module: Atom,
+    },
+    /// Another purge operation already owns the visible old lane.
+    #[error("module {module} already has a purge in progress")]
+    PurgeInProgress {
+        /// Module whose old lane cannot be displaced safely.
+        module: Atom,
+    },
+    /// This server exhausted its nonwrapping purge-attempt identity space.
+    #[error("callable purge attempt identity space is exhausted")]
+    AttemptIdentityExhausted,
+}
+
+impl PartialEq for PrepareFailedOnLoadPurgeError {
+    fn eq(&self, other: &Self) -> bool {
+        use PrepareFailedOnLoadPurgeError as Error;
+
+        match (self, other) {
+            (Error::CodeServerClosed, Error::CodeServerClosed)
+            | (Error::AttemptIdentityExhausted, Error::AttemptIdentityExhausted) => true,
+            (
+                Error::ActivationReserved { module: left, .. },
+                Error::ActivationReserved { module: right, .. },
+            )
+            | (Error::NoCandidate { module: left }, Error::NoCandidate { module: right })
+            | (Error::NoOnLoad { module: left }, Error::NoOnLoad { module: right })
+            | (Error::NotFailed { module: left }, Error::NotFailed { module: right })
+            | (Error::NifLoadInFlight { module: left }, Error::NifLoadInFlight { module: right })
+            | (Error::PurgeInProgress { module: left }, Error::PurgeInProgress { module: right }) => {
+                left == right
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PrepareFailedOnLoadPurgeError {}
+
 #[derive(Debug)]
 enum CallableOldGeneration {
     Old(Arc<CallableGenerationRecord>),
@@ -709,6 +1459,23 @@ enum CallableOldGeneration {
         attempt: NonZeroU64,
         control: Arc<CallablePurgeControl>,
     },
+}
+
+/// Complete old-generation lane displaced by `prepare_on_load`.
+///
+/// OTP retains this as `purge_state.saved_old` while the rejected on-load
+/// generation temporarily occupies `Module::old`. DREAM keeps every piece of
+/// generation-coupled registry state together so completion cannot restore
+/// code with mismatched metadata or authority.
+#[derive(Debug)]
+struct SavedOldGeneration {
+    module: Option<Arc<ActivatedExecutionModule>>,
+    info: Option<LoadedModuleInfo>,
+    source_path: Option<LoadedFilename>,
+    nif: Option<ModuleNifBinding>,
+    native_generation_record: Option<Arc<GenerationRecord>>,
+    native_generation: Option<CommittedGenerationSeal>,
+    callable: Option<CallableOldGeneration>,
 }
 
 const CALLABLE_PURGE_PENDING: u8 = 0;
@@ -935,6 +1702,12 @@ pub enum GenerationSealError {
         /// Duplicated module name.
         module: Atom,
     },
+    /// A later activation claim owns one module in this receipt.
+    #[error("module {module} has an activation reservation")]
+    ActivationReserved {
+        /// Module whose postcommit publication must finish before reloading.
+        module: Atom,
+    },
 }
 
 /// A publication-aware staged commit could not complete.
@@ -959,16 +1732,17 @@ pub enum GenerationCommitError {
 /// A registered module's callable generations and pending candidate.
 ///
 /// At most one `curr` and one `old` may exist simultaneously.
-/// The `Arc<DreamModule>` allows the code server and the interpreter
+/// The activated owner lets the code server and interpreter share one exact
+/// VM-qualified generation
 /// to share a reference without copying.
 #[derive(Debug)]
 pub struct ModuleEntry {
     /// The module name atom.
     pub name: Atom,
     /// Current (active) generation.
-    pub curr: Option<Arc<DreamModule>>,
+    curr: Option<Arc<ActivatedExecutionModule>>,
     /// Old generation awaiting purge.
-    pub old: Option<Arc<DreamModule>>,
+    old: Option<Arc<ActivatedExecutionModule>>,
     /// Durable format metadata for `curr`.
     ///
     /// Symmetric with `curr`: updated in step with `curr` on every load/upgrade.
@@ -1029,9 +1803,22 @@ pub struct ModuleEntry {
     /// Kept private so callers cannot publish or discard a candidate without
     /// using the code server's stage/commit/abort transaction.
     pending: Option<PendingModule>,
+    /// Ordinary old lane displaced while a failed on-load candidate is purged.
+    ///
+    /// `Some` is also meaningful when every saved field is empty: it marks
+    /// that the visible old lane is the rejected candidate and must not be
+    /// confused with an ordinary old generation.
+    saved_old_during_on_load_purge: Option<SavedOldGeneration>,
+    /// Invisible out-of-lock activation reservation for this module name.
+    ///
+    /// Portable and activated owners remain in the external claim or
+    /// prepared candidate. The registry retains only scalar identity and the
+    /// shared one-shot terminal control.
+    activation_reservation: Option<ModuleActivationReservation>,
 }
 
 impl ModuleEntry {
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn new(name: Atom) -> Self {
         Self {
             name,
@@ -1050,11 +1837,27 @@ impl ModuleEntry {
             callable: None,
             callable_old: None,
             pending: None,
+            saved_old_during_on_load_purge: None,
+            activation_reservation: None,
         }
     }
 
     fn has_generation(&self) -> bool {
         self.curr.is_some() || self.old.is_some() || self.pending.is_some()
+    }
+
+    /// Borrow the current executable generation without acquiring authority
+    /// to retain or execute it.
+    #[must_use]
+    pub fn current_module(&self) -> Option<&ActivatedExecutionModule> {
+        self.curr.as_deref()
+    }
+
+    /// Borrow the old executable generation without acquiring authority to
+    /// retain or execute it.
+    #[must_use]
+    pub fn old_module(&self) -> Option<&ActivatedExecutionModule> {
+        self.old.as_deref()
     }
 
     /// Each callable record names exactly the generation in its own slot.
@@ -1077,6 +1880,61 @@ impl ModuleEntry {
                 .is_some_and(|old| Arc::ptr_eq(old, &generation.record().module))),
             "the old callable record must name the old generation"
         );
+    }
+
+    fn take_old_lane(&mut self) -> SavedOldGeneration {
+        SavedOldGeneration {
+            module: self.old.take(),
+            info: self.info_old.take(),
+            source_path: self.source_path_old.take(),
+            nif: self.nif_old.take(),
+            native_generation_record: self.native_generation_record_old.take(),
+            native_generation: self.native_generation_old.take(),
+            callable: self.callable_old.take(),
+        }
+    }
+
+    fn restore_old_lane(&mut self, saved: SavedOldGeneration) {
+        self.old = saved.module;
+        self.info_old = saved.info;
+        self.source_path_old = saved.source_path;
+        self.nif_old = saved.nif;
+        self.native_generation_record_old = saved.native_generation_record;
+        self.native_generation_old = saved.native_generation;
+        self.callable_old = saved.callable;
+        self.debug_assert_callable_pairing();
+    }
+
+    fn restore_failed_on_load_candidate(
+        &mut self,
+        record: Arc<CallableGenerationRecord>,
+        saved_old: SavedOldGeneration,
+    ) {
+        let module = self
+            .old
+            .take()
+            .expect("a failed on-load purge retains its candidate owner");
+        debug_assert!(Arc::ptr_eq(&module, &record.module));
+        let info = self
+            .info_old
+            .take()
+            .expect("a failed on-load purge retains candidate metadata");
+        let source_path = self.source_path_old.take();
+        let nif = self.nif_old.take();
+        debug_assert!(self.native_generation_record_old.is_none());
+        debug_assert!(self.native_generation_old.is_none());
+        self.native_generation_record_old = None;
+        self.native_generation_old = None;
+        self.pending = Some(PendingModule {
+            module,
+            callable: Arc::clone(&record),
+            info,
+            source_path,
+            nif,
+            generation: record.identity.generation,
+            on_load: Some(PendingOnLoadState::FailedAwaitingPurge),
+        });
+        self.restore_old_lane(saved_old);
     }
 }
 
@@ -1127,8 +1985,12 @@ impl ModuleNifBinding {
 }
 
 enum ModuleNifLoadTarget {
-    Pending { generation: NonZeroU64 },
-    Current { module: Arc<DreamModule> },
+    Pending {
+        generation: NonZeroU64,
+    },
+    Current {
+        module: Arc<ActivatedExecutionModule>,
+    },
 }
 
 /// Exclusive authority to finalize one module-generation NIF load attempt.
@@ -1201,6 +2063,45 @@ pub enum LoadResult {
 /// Why [`CodeServer::stage_module`] rejected a candidate.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StageModuleError {
+    /// VM shutdown closed this CodeServer to new activation claims.
+    #[error("code server is closed")]
+    CodeServerClosed,
+    /// Reservation-side control storage could not be allocated.
+    #[error("module activation reservation storage allocation failed")]
+    ActivationStorage,
+    /// The portable module and durable metadata name different modules.
+    #[error("module payload names {actual} but metadata names {expected}")]
+    ModuleNameMismatch {
+        /// Name supplied by durable loader metadata.
+        expected: Atom,
+        /// Name retained by the portable module.
+        actual: Atom,
+    },
+    /// One atomic claim batch names the same module more than once.
+    #[error("module activation batch contains duplicate module {module}")]
+    DuplicateModule {
+        /// Repeated module name.
+        module: Atom,
+    },
+    /// Another out-of-lock activation claim owns this module's mutation lane.
+    #[error("module {module} already has an activation reservation")]
+    ActivationReserved {
+        /// Reserved module name.
+        module: Atom,
+    },
+    /// Native initialization is running for a generation whose state the
+    /// claim validated.
+    #[error("module {module} has an in-flight NIF load")]
+    NifLoadInFlight {
+        /// Module whose NIF state is changing outside the registry lock.
+        module: Atom,
+    },
+    /// A committed generation has not finished its publication transaction.
+    #[error("module {module} has a generation publication in flight")]
+    PublicationInFlight {
+        /// Module whose current publication must settle before reservation.
+        module: Atom,
+    },
     /// The module is loaded and carries OTP's sticky flag.
     #[error("module {module} resides in a sticky directory")]
     StickyDirectory {
@@ -1227,6 +2128,193 @@ pub enum StageModuleError {
     },
 }
 
+/// Complete typed reason an atomic activation batch reserved no module.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum ModuleActivationBatchReservationFailure {
+    /// VM shutdown closed activation admission for the complete batch.
+    #[error("code server is closed")]
+    CodeServerClosed,
+    /// Planning storage could not be allocated before reservation.
+    #[error("module activation batch planning storage allocation failed")]
+    ActivationStorage,
+    /// Stable input-order failures found by the complete validation scan.
+    #[error("module activation batch validation rejected one or more requested modules")]
+    Rejected(Vec<StageModuleError>),
+}
+
+/// Batch reservation rejection retaining every requested portable owner.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "retain this rejection until requested portable owners may be destroyed"]
+pub struct ModuleActivationBatchReservationRejection {
+    failure: ModuleActivationBatchReservationFailure,
+    requested: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl ModuleActivationBatchReservationRejection {
+    /// Complete typed batch validation result.
+    #[must_use]
+    pub fn failure(&self) -> &ModuleActivationBatchReservationFailure {
+        &self.failure
+    }
+
+    /// Requested module names in stable input order.
+    pub fn requested_modules(&self) -> impl ExactSizeIterator<Item = &Atom> {
+        self.requested.iter().map(|(_, info, _)| &info.name)
+    }
+
+    /// Recover every requested preactivation owner in stable input order.
+    pub fn into_requested(
+        self,
+    ) -> Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)> {
+        self.requested
+    }
+
+    fn into_single_error(self) -> StageModuleError {
+        match self.failure {
+            ModuleActivationBatchReservationFailure::CodeServerClosed => {
+                StageModuleError::CodeServerClosed
+            }
+            ModuleActivationBatchReservationFailure::ActivationStorage => {
+                StageModuleError::ActivationStorage
+            }
+            ModuleActivationBatchReservationFailure::Rejected(errors) => errors
+                .into_iter()
+                .next()
+                .unwrap_or(StageModuleError::ActivationStorage),
+        }
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl std::fmt::Debug for ModuleActivationBatchReservationRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleActivationBatchReservationRejection")
+            .field("failure", &self.failure)
+            .field("requested_count", &self.requested.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A prepared candidate no longer matches its private reservation record.
+///
+/// Ordinary code cannot construct this error. It reports a framework bug,
+/// foreign CodeServer pairing, or internal lifecycle corruption.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum StageModuleInvariantError {
+    /// Candidate belongs to another CodeServer.
+    #[error("prepared activation candidate belongs to another code server")]
+    ForeignCodeServer,
+    /// Candidate's exact reservation no longer exists.
+    #[error("prepared activation candidate has no matching reservation")]
+    StaleReservation,
+    /// Candidate's one-shot control already reached a terminal state.
+    #[error("prepared activation candidate reservation is already terminal")]
+    TerminalReservation,
+    /// One prepared batch contains the same module more than once.
+    #[error("prepared activation batch repeats module {module}")]
+    DuplicateModule {
+        /// Repeated module name.
+        module: Atom,
+    },
+}
+
+/// Rejected single-module stage retaining every prepared owner for
+/// destruction after the CodeServer lock is released.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "retain this rejection until after releasing the code-server lock"]
+pub struct StageActivatedRejection {
+    error: StageModuleInvariantError,
+    _candidate: PreparedActivatedModuleCandidate,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl StageActivatedRejection {
+    /// Framework invariant that rejected the prepared owner.
+    #[must_use]
+    pub fn error(&self) -> &StageModuleInvariantError {
+        &self.error
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl std::fmt::Debug for StageActivatedRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StageActivatedRejection")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Rejected hidden direct completion retaining the prepared owner for
+/// destruction after the CodeServer lock is released.
+///
+/// This terminal exists only for VM-internal executable records that must not
+/// enter pending, current, old, callable, native, NIF, or source state.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "retain this rejection until after releasing the code-server lock"]
+pub struct CompleteActivatedDirectRejection {
+    error: StageModuleInvariantError,
+    _candidate: PreparedActivatedModuleCandidate,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl CompleteActivatedDirectRejection {
+    /// Framework invariant that rejected the prepared owner.
+    #[must_use]
+    pub fn error(&self) -> &StageModuleInvariantError {
+        &self.error
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl std::fmt::Debug for CompleteActivatedDirectRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompleteActivatedDirectRejection")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Rejected batch stage retaining every prepared owner for destruction after
+/// the CodeServer lock is released.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+#[must_use = "retain this rejection until after releasing the code-server lock"]
+pub struct StageActivatedBatchRejection {
+    error: StageModuleInvariantError,
+    _batch: PreparedActivatedModuleBatchCandidate,
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl StageActivatedBatchRejection {
+    /// Framework invariant that rejected the prepared batch.
+    #[must_use]
+    pub fn error(&self) -> &StageModuleInvariantError {
+        &self.error
+    }
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+impl std::fmt::Debug for StageActivatedBatchRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StageActivatedBatchRejection")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Exact pre-stage state for canonical `code:load_binary/3`.
 ///
 /// This classifier exists so only the ordinary two-callable-slot case enters
@@ -1237,6 +2325,9 @@ pub enum StageModuleError {
 pub enum LoadBinaryStageState {
     /// The candidate may proceed to sticky validation and staging.
     Ready,
+    /// An out-of-lock activation claim must finish before staging can mutate
+    /// this module.
+    ActivationReserved(ModuleActivationRetry),
     /// Current and ordinary old generations occupy both callable slots.
     OccupiedOld,
     /// Another candidate is awaiting its `on_load` decision.
@@ -1252,10 +2343,19 @@ pub enum LoadBinaryStageState {
 /// A staged-module token could not finalize its candidate.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PendingModuleError {
+    /// VM shutdown closed pending-candidate execution and publication.
+    #[error("code server is closed")]
+    CodeServerClosed,
     /// The module no longer has any staged candidate.
     #[error("module {module} has no pending candidate")]
     NoCandidate {
         /// Module with no staged candidate.
+        module: Atom,
+    },
+    /// The pending candidate has no `on_load` function.
+    #[error("module {module} has no pending on_load function")]
+    NoOnLoad {
+        /// Module whose pending candidate has no on-load entry.
         module: Atom,
     },
     /// The token belongs to another code server or an earlier candidate.
@@ -1297,6 +2397,8 @@ pub enum RollbackResult {
     /// A hard purge has claimed the old generation and may have killed holders.
     /// Rollback cannot reopen or promote that generation.
     PurgeInProgress,
+    /// An out-of-lock activation claim owns the module mutation lane.
+    ActivationReserved,
 }
 
 /// Outcome of loading a linked, module-keyed Rustler registration.
@@ -1324,6 +2426,8 @@ pub enum ModuleNifLoadResult {
     UnknownGeneration,
     /// The declaration has no owned BIF, resource declaration, or callback.
     UnsupportedEmptyRegistration,
+    /// An out-of-lock activation claim owns the module mutation lane.
+    ActivationReserved(ModuleActivationRetry),
 }
 
 impl std::fmt::Debug for ModuleNifLoadResult {
@@ -1334,6 +2438,10 @@ impl std::fmt::Debug for ModuleNifLoadResult {
             Self::Reload => formatter.write_str("Reload"),
             Self::Upgrade => formatter.write_str("Upgrade"),
             Self::OldCode => formatter.write_str("OldCode"),
+            Self::ActivationReserved(retry) => formatter
+                .debug_tuple("ActivationReserved")
+                .field(retry)
+                .finish(),
             Self::UnknownGeneration => formatter.write_str("UnknownGeneration"),
             Self::UnsupportedEmptyRegistration => {
                 formatter.write_str("UnsupportedEmptyRegistration")
@@ -1351,6 +2459,7 @@ impl PartialEq for ModuleNifLoadResult {
                 | (Self::Reload, Self::Reload)
                 | (Self::Upgrade, Self::Upgrade)
                 | (Self::OldCode, Self::OldCode)
+                | (Self::ActivationReserved(_), Self::ActivationReserved(_))
                 | (Self::UnknownGeneration, Self::UnknownGeneration)
                 | (
                     Self::UnsupportedEmptyRegistration,
@@ -1394,6 +2503,8 @@ pub enum DeleteResult {
     OldOccupied,
     /// The current generation has a NIF load callback in flight.
     NifLoadInFlight,
+    /// An out-of-lock activation claim owns the module mutation lane.
+    ActivationReserved,
     /// The complete current generation moved to old.
     Deleted,
 }
@@ -1524,8 +2635,9 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// # Concurrency
 ///
 /// `CodeServer` itself carries no interior mutability or locking: it is a plain
-/// `HashMap<Atom, ModuleEntry>` whose generations pair `Arc<DreamModule>` with
-/// small [`LoadedModuleInfo`] values. Under the multi-scheduler runtime the
+/// `HashMap<Atom, ModuleEntry>` whose generations retain exact activated
+/// execution owners with small [`LoadedModuleInfo`] values. Under the
+/// multi-scheduler runtime the
 /// scheduler threads share one instance as `Arc<Mutex<CodeServer>>` on the
 /// shared environment, and the mutex serialises every load, purge, rollback,
 /// and finish-after-on-load, matching OTP's global staging model where code
@@ -1544,6 +2656,13 @@ pub struct CodeServer {
     /// Map from module name atom to entry (current + old + pending).
     modules: HashMap<Atom, ModuleEntry>,
 
+    /// Exact VM identity and atom-admission pair for every activated
+    /// generation in this registry.
+    domain: CodeServerVmDomain,
+
+    /// Idempotent shutdown gate for out-of-lock activation claims.
+    closed: bool,
+
     /// Opaque resource identity shared by generations committed in this VM.
     ///
     /// Native allocations retain their exact generation set while this token
@@ -1556,6 +2675,7 @@ pub struct CodeServer {
     code_server_id: u64,
 
     /// Nonwrapping candidate generation within this code server.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     candidate_generation: CandidateGenerationCursor,
 
     /// Monotonic identity for callbacks that temporarily release this lock.
@@ -1619,6 +2739,41 @@ impl CodeServer {
         NonZeroU64::new(self.code_server_id).expect("code server ids start at one")
     }
 
+    /// Exact VM identity domain shared by every executable generation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn vm_identity_domain(&self) -> &VmIdentityDomain {
+        self.domain.identity()
+    }
+
+    /// Close activation admission and abort every outstanding reservation.
+    ///
+    /// Repeated closure is a no-op. Claim and retry owners may outlive the
+    /// CodeServer, but each observes `Aborted` before this method returns.
+    #[doc(hidden)]
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for reservation in self
+            .modules
+            .values()
+            .filter_map(|entry| entry.activation_reservation.as_ref())
+        {
+            reservation
+                .control
+                .resolve(ModuleActivationResolution::Aborted);
+        }
+    }
+
+    /// Whether this server has entered its one-way terminal phase.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// Create an empty code server.
     ///
     /// # Panics
@@ -1630,8 +2785,12 @@ impl CodeServer {
     /// These are linked-application configuration errors fixed at compile
     /// time, not conditions an ordinary caller of `new()` can trigger or
     /// recover from at runtime.
-    pub fn new() -> Self {
-        Self::new_inner(None)
+    ///
+    /// The scheduler Environment must pass the atom table owned by this exact
+    /// VM construction. `AtomTable` has no independent VM-identity brand, so
+    /// this constructor is the sole production join point for the pair.
+    pub fn new(vm: VmIdentityDomain, atoms: Arc<dreamvm_atom_table::AtomTable>) -> Self {
+        Self::new_inner(vm, atoms, None)
     }
 
     /// Create one code server paired to the exact native-code service owner
@@ -1641,22 +2800,40 @@ impl CodeServer {
     /// same service. The resulting witness remains private to generation
     /// records and exposes no semantic VM identity.
     #[doc(hidden)]
-    pub fn new_with_native_code(grant: dreamvm_native_code::NativeCodeCodeServerGrant) -> Self {
-        Self::new_inner(Some(Arc::new(NativeGenerationAuthority {
-            _service: grant.into_witness(),
-        })))
+    pub fn new_with_native_code(
+        vm: VmIdentityDomain,
+        atoms: Arc<dreamvm_atom_table::AtomTable>,
+        grant: dreamvm_native_code::NativeCodeCodeServerGrant,
+    ) -> Self {
+        Self::new_inner(
+            vm,
+            atoms,
+            Some(Arc::new(NativeGenerationAuthority {
+                _service: grant.into_witness(),
+            })),
+        )
     }
 
-    fn new_inner(native_generation_authority: Option<Arc<NativeGenerationAuthority>>) -> Self {
+    fn new_inner(
+        vm: VmIdentityDomain,
+        atoms: Arc<dreamvm_atom_table::AtomTable>,
+        native_generation_authority: Option<Arc<NativeGenerationAuthority>>,
+    ) -> Self {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            domain: CodeServerVmDomain {
+                identity: vm,
+                atoms,
+            },
+            closed: false,
             native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
             code_server_id: NEXT_CODE_SERVER_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                     current.checked_add(1)
                 })
                 .expect("code server identity space exhausted"),
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             candidate_generation: CandidateGenerationCursor::new(),
             next_module_nif_attempt: 1,
             callable_purge_attempt: CandidateGenerationCursor::new(),
@@ -1677,7 +2854,10 @@ impl CodeServer {
     fn validate_staged_publication_token(
         &self,
         token: &StagedModuleToken,
-    ) -> Result<Arc<DreamModule>, PendingModuleError> {
+    ) -> Result<Arc<ActivatedExecutionModule>, PendingModuleError> {
+        if self.closed {
+            return Err(PendingModuleError::CodeServerClosed);
+        }
         if token.code_server_id != self.code_server_id {
             return Err(PendingModuleError::StaleCandidate {
                 module: token.module.clone(),
@@ -1707,6 +2887,134 @@ impl CodeServer {
         Ok(Arc::clone(&pending.module))
     }
 
+    /// Acquire the exact pending execution owner named by an `on_load` token.
+    ///
+    /// A module-name query never grants this authority. The non-cloneable
+    /// token pins the originating CodeServer and candidate generation, so a
+    /// late hook cannot acquire a replacement candidate.
+    #[doc(hidden)]
+    pub fn acquire_pending_for_on_load(
+        &self,
+        token: &StagedModuleToken,
+    ) -> Result<Arc<ActivatedExecutionModule>, PendingModuleError> {
+        self.validate_staged_publication_token(token)
+    }
+
+    fn pending_on_load_token(&self, name: &Atom) -> Result<StagedModuleToken, PendingModuleError> {
+        if self.closed {
+            return Err(PendingModuleError::CodeServerClosed);
+        }
+        let pending = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.pending.as_ref())
+            .ok_or_else(|| PendingModuleError::NoCandidate {
+                module: name.clone(),
+            })?;
+        if pending.on_load.is_none() {
+            return Err(PendingModuleError::NoOnLoad {
+                module: name.clone(),
+            });
+        }
+        Ok(StagedModuleToken {
+            module: name.clone(),
+            code_server_id: self.code_server_id,
+            generation: pending.generation,
+        })
+    }
+
+    /// Acquire one exact execution lease for the pending hook named by `Mod`.
+    ///
+    /// This is deliberately module-keyed. OTP's
+    /// `erlang:call_on_load_function/1` accepts any caller and resolves the
+    /// single `Module::on_load` slot by canonical module identity. The pending
+    /// slot and the registry's module activation reservation prevent another
+    /// candidate for the same module from overtaking this acquisition.
+    #[doc(hidden)]
+    pub fn acquire_pending_on_load(
+        &self,
+        name: &Atom,
+    ) -> Result<PendingOnLoadExecutionLease, PendingModuleError> {
+        let token = self.pending_on_load_token(name)?;
+        let pending = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.pending.as_ref())
+            .expect("an on-load token was derived from this pending candidate");
+        let on_load = pending
+            .info
+            .on_load
+            .as_ref()
+            .expect("an on-load state retains loader metadata");
+        debug_assert_eq!(&on_load.module, name);
+        debug_assert_eq!(on_load.arity, 0);
+        let entry_ip = pending
+            .module
+            .module()
+            .resolve_function(&on_load.function, 0)
+            .expect("loader-validated on-load metadata retains an executable entry");
+        Ok(PendingOnLoadExecutionLease {
+            record: Arc::clone(&pending.callable),
+            entry_ip,
+            code_server_id: token.code_server_id,
+            generation: token.generation,
+        })
+    }
+
+    /// Record `finish_after_on_load(Mod, false)` without consuming the
+    /// candidate.
+    ///
+    /// OTP clears deferred export publication in this operation but leaves the
+    /// prepared generation in `Module::on_load`. The purger's later
+    /// `prepare_on_load` operation owns the move into the purge slot. Repeated
+    /// false calls and direct on-load calls therefore remain valid until that
+    /// later transition.
+    #[doc(hidden)]
+    pub fn mark_pending_on_load_failed(&mut self, name: &Atom) -> Result<(), PendingModuleError> {
+        let token = self.pending_on_load_token(name)?;
+        self.mark_pending_on_load_failed_token(token)
+    }
+
+    pub(crate) fn mark_pending_on_load_failed_token(
+        &mut self,
+        token: StagedModuleToken,
+    ) -> Result<(), PendingModuleError> {
+        self.validate_staged_publication_token(&token)?;
+        let pending = self
+            .modules
+            .get_mut(&token.module)
+            .and_then(|entry| entry.pending.as_mut())
+            .expect("a validated on-load token retains its pending candidate");
+        if pending.on_load.is_none() {
+            return Err(PendingModuleError::NoOnLoad {
+                module: token.module,
+            });
+        }
+        debug_assert_eq!(pending.generation, token.generation);
+        pending.on_load = Some(PendingOnLoadState::FailedAwaitingPurge);
+        Ok(())
+    }
+
+    /// Commit the single pending on-load candidate selected by canonical
+    /// module identity and retain its exact postcommit publication receipt.
+    ///
+    /// The caller must publish the activated generation into scheduler
+    /// dispatch, advance the VM generation and code-cache epoch, then consume
+    /// the returned receipt through [`Self::finish_generation_publication`].
+    #[doc(hidden)]
+    pub fn commit_pending_on_load_for_publication(
+        &mut self,
+        name: &Atom,
+    ) -> Result<(LoadResult, GenerationCommitReceipt), GenerationCommitError> {
+        let token = self.pending_on_load_token(name)?;
+        let (mut results, receipt) = self.commit_staged_modules_for_publication(vec![token])?;
+        let result = results
+            .pop()
+            .expect("one pending on-load token produces one load result");
+        debug_assert!(results.is_empty());
+        Ok((result, receipt))
+    }
+
     fn prepare_staged_module_metadata(&self, token: &StagedModuleToken) -> PreparedStagedCommit {
         let pending = self
             .modules
@@ -1715,14 +3023,16 @@ impl CodeServer {
             .expect("a validated publication token retains its candidate");
         debug_assert_eq!(pending.generation, token.generation);
         let interception_module = pending.info.name.as_str().to_owned();
-        let vsn = crate::nif_interception::vsn_from_attributes(
-            pending
-                .module
-                .metadata
-                .attributes
-                .as_ref()
-                .map(|attributes| attributes.as_term()),
-        );
+        let attributes = pending
+            .module
+            .module()
+            .metadata
+            .attributes
+            .and_then(|index| pending.module.module().literal_image.get(index));
+        let vsn = crate::nif_interception::vsn_from_portable_attributes(match attributes {
+            Some(dreamvm_ir::PortableModuleTermRef::Etf(attributes)) => Some(attributes),
+            Some(dreamvm_ir::PortableModuleTermRef::LocalFun(_)) | None => None,
+        });
         PreparedStagedCommit {
             interception_module,
             vsn,
@@ -1878,13 +3188,10 @@ impl CodeServer {
             } else {
                 LoadResult::Loaded
             };
-            entry.callable = Some(Arc::new(CallableGenerationRecord {
-                identity: CallableGenerationIdentity {
-                    code_server,
-                    generation,
-                },
-                module: Arc::clone(&candidate.module),
-            }));
+            debug_assert_eq!(candidate.callable.identity.code_server, code_server);
+            debug_assert_eq!(candidate.callable.identity.generation, generation);
+            debug_assert!(Arc::ptr_eq(&candidate.callable.module, &candidate.module));
+            entry.callable = Some(candidate.callable);
             entry.curr = Some(candidate.module);
             entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
@@ -1918,7 +3225,7 @@ impl CodeServer {
 
     fn reserve_generation_records(
         &mut self,
-        modules: Vec<(Atom, Arc<DreamModule>)>,
+        modules: Vec<(Atom, Arc<ActivatedExecutionModule>)>,
     ) -> (Vec<ReservedGenerationRecord>, GenerationCommitReceipt) {
         let Some(authority) = self.native_generation_authority.as_ref().map(Arc::clone) else {
             return (
@@ -2089,6 +3396,11 @@ impl CodeServer {
                     module: prepared.module.clone(),
                 });
             }
+            if self.module_activation_is_reserved(&prepared.module) {
+                return Err(GenerationSealError::ActivationReserved {
+                    module: prepared.module.clone(),
+                });
+            }
             let Some(entry) = self.modules.get(&prepared.module) else {
                 return Err(GenerationSealError::StaleGeneration {
                     module: prepared.module.clone(),
@@ -2204,14 +3516,14 @@ impl CodeServer {
         };
         let digest = closure.new_uniq.as_deref();
         if let Some(record) = entry.callable.as_ref()
-            && record.module.owns_local_fun(digest)
+            && record.module.module().owns_local_fun(digest)
         {
             return CallableGenerationAdmission::Callable(CallableGenerationLease {
                 record: Arc::clone(record),
             });
         }
         if let Some(old) = entry.callable_old.as_ref()
-            && old.record().module.owns_local_fun(digest)
+            && old.record().module.module().owns_local_fun(digest)
         {
             return match old {
                 CallableOldGeneration::Old(record) => {
@@ -2264,110 +3576,712 @@ impl CodeServer {
     // Module loading
     // -----------------------------------------------------------------------
 
-    /// Stage a candidate generation without changing the callable module.
-    ///
-    /// A module may have one pending candidate. Staging is rejected when a
-    /// candidate is already pending or both callable slots are occupied. A
-    /// deleted module has an empty current slot and a retained old generation;
-    /// that shape may stage a replacement into the empty current slot.
-    /// Rejection leaves every existing generation untouched. `source_path`
-    /// travels with the candidate so commit publishes executable code, durable
-    /// metadata, and filename as one generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StageModuleError`] when the module is loaded and sticky
-    /// (`StickyDirectory`), already has a candidate awaiting an `on_load`
-    /// decision (`PendingCandidate`), or has both callable slots occupied so
-    /// the old generation must be purged first (`NotPurged`). Once this code
-    /// server has issued every candidate generation, an otherwise admissible
-    /// stage returns `GenerationExhausted`. Rejection leaves the clock and all
-    /// module entries unchanged.
-    pub fn stage_module(
+    /// Reserve one module's mutation lane for out-of-lock VM activation.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn reserve_module_activation(
         &mut self,
         module: Arc<DreamModule>,
         info: LoadedModuleInfo,
         source_path: Option<LoadedFilename>,
-    ) -> Result<StagedModuleToken, StageModuleError> {
-        let name = info.name.clone();
-        self.reconcile_abandoned_hard_purge(&name);
-        let activates_preloaded_wrapper =
-            self.preloaded_set.contains(&name) && !self.is_curr_loaded(&name);
-        if self.is_sticky(&name) && !activates_preloaded_wrapper {
-            return Err(StageModuleError::StickyDirectory { module: name });
+    ) -> Result<ModuleActivationClaim, StageModuleError> {
+        let mut batch = self
+            .reserve_module_activation_batch(vec![(module, info, source_path)])
+            .map_err(ModuleActivationBatchReservationRejection::into_single_error)?;
+        batch
+            .claims
+            .pop()
+            .ok_or(StageModuleError::ActivationStorage)
+    }
+
+    /// Validate and reserve a complete all-or-none activation batch.
+    ///
+    /// Validation scans the complete request in stable input order and
+    /// reports every prepublication conflict before reserving any member.
+    /// Generation planning mutates only a local cursor until every result,
+    /// control, token, and final candidate container is allocated.
+    ///
+    /// No portable module owner enters registry state. Each affected
+    /// `ModuleEntry` retains only a shared scalar control and the generation
+    /// already burned from the nonwrapping clock.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn reserve_module_activation_batch(
+        &mut self,
+        candidates: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
+    ) -> Result<ModuleActivationBatchClaim, ModuleActivationBatchReservationRejection> {
+        if self.closed {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::CodeServerClosed,
+                requested: candidates,
+            });
         }
-        if let Some(entry) = self.modules.get(&name) {
-            if entry.pending.is_some() {
-                return Err(StageModuleError::PendingCandidate { module: name });
-            }
-            if entry
-                .callable_old
-                .as_ref()
-                .is_some_and(CallableOldGeneration::is_retiring)
-                || entry.curr.is_some() && entry.old.is_some()
+
+        let Some(max_failures) = candidates.len().checked_mul(9) else {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        };
+        let mut failures = Vec::new();
+        if failures.try_reserve_exact(max_failures).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+
+        for (position, (_, info, _)) in candidates.iter().enumerate() {
+            if candidates[..position]
+                .iter()
+                .any(|(_, earlier, _)| earlier.name == info.name)
             {
-                return Err(StageModuleError::NotPurged { module: name });
+                continue;
+            }
+            self.reconcile_module_activation(&info.name);
+            self.reconcile_abandoned_hard_purge(&info.name);
+        }
+
+        let generation_space_available = self.candidate_generation.can_issue(candidates.len());
+        for (position, (module, info, _)) in candidates.iter().enumerate() {
+            let name = &info.name;
+            let actual = module.module_name();
+            if actual != name {
+                failures.push(StageModuleError::ModuleNameMismatch {
+                    expected: name.clone(),
+                    actual: actual.clone(),
+                });
+            }
+            if candidates
+                .iter()
+                .enumerate()
+                .any(|(other_position, (_, other, _))| {
+                    other_position != position && other.name == *name
+                })
+            {
+                failures.push(StageModuleError::DuplicateModule {
+                    module: name.clone(),
+                });
+            }
+            let activates_preloaded_wrapper =
+                self.preloaded_set.contains(name) && !self.is_curr_loaded(name);
+            if self.is_sticky(name) && !activates_preloaded_wrapper {
+                failures.push(StageModuleError::StickyDirectory {
+                    module: name.clone(),
+                });
+            }
+            if let Some(entry) = self.modules.get(name) {
+                if entry.activation_reservation.is_some() {
+                    failures.push(StageModuleError::ActivationReserved {
+                        module: name.clone(),
+                    });
+                }
+                if entry.pending.is_some() {
+                    failures.push(StageModuleError::PendingCandidate {
+                        module: name.clone(),
+                    });
+                }
+                if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading)
+                    || entry
+                        .nif_old
+                        .as_ref()
+                        .is_some_and(ModuleNifBinding::is_loading)
+                {
+                    failures.push(StageModuleError::NifLoadInFlight {
+                        module: name.clone(),
+                    });
+                }
+                if entry
+                    .native_generation_record
+                    .as_ref()
+                    .is_some_and(|record| record.is_prepared())
+                    || entry
+                        .native_generation_record_old
+                        .as_ref()
+                        .is_some_and(|record| record.is_prepared())
+                {
+                    failures.push(StageModuleError::PublicationInFlight {
+                        module: name.clone(),
+                    });
+                }
+                if entry
+                    .callable_old
+                    .as_ref()
+                    .is_some_and(|old| !matches!(old, CallableOldGeneration::Old(_)))
+                    || entry
+                        .callable_old
+                        .as_ref()
+                        .is_some_and(CallableOldGeneration::is_retiring)
+                    || entry.curr.is_some() && entry.old.is_some()
+                {
+                    failures.push(StageModuleError::NotPurged {
+                        module: name.clone(),
+                    });
+                }
+            }
+            if !generation_space_available {
+                failures.push(StageModuleError::GenerationExhausted {
+                    module: name.clone(),
+                });
             }
         }
-        let generation = self.candidate_generation.issue().ok_or_else(|| {
-            StageModuleError::GenerationExhausted {
+        if !failures.is_empty() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::Rejected(failures),
+                requested: candidates,
+            });
+        }
+
+        let mut claims = Vec::new();
+        if claims.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut prepared = Vec::new();
+        if prepared.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut tokens = Vec::new();
+        if tokens.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut generations = Vec::new();
+        if generations.try_reserve_exact(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+        let mut planned_generation = self.candidate_generation;
+        for _ in &candidates {
+            let Some(generation) = planned_generation.issue() else {
+                for (_, info, _) in &candidates {
+                    failures.push(StageModuleError::GenerationExhausted {
+                        module: info.name.clone(),
+                    });
+                }
+                return Err(ModuleActivationBatchReservationRejection {
+                    failure: ModuleActivationBatchReservationFailure::Rejected(failures),
+                    requested: candidates,
+                });
+            };
+            generations.push(generation);
+        }
+        if self.modules.try_reserve(candidates.len()).is_err() {
+            return Err(ModuleActivationBatchReservationRejection {
+                failure: ModuleActivationBatchReservationFailure::ActivationStorage,
+                requested: candidates,
+            });
+        }
+
+        let code_server_id = self.code_server_identity();
+        for ((module, info, source_path), generation) in candidates.into_iter().zip(generations) {
+            let name = info.name.clone();
+            let control = Arc::new(ModuleActivationControl::new());
+            tokens.push(StagedModuleToken {
                 module: name.clone(),
-            }
-        })?;
-        let entry = self
-            .modules
-            .entry(name.clone())
-            .or_insert_with(|| ModuleEntry::new(name.clone()));
-        entry.pending = Some(PendingModule {
-            module,
-            info,
-            source_path,
-            nif: None,
-            generation,
-        });
-        Ok(StagedModuleToken {
-            module: name,
-            code_server_id: self.code_server_id,
-            generation,
+                code_server_id: self.code_server_id,
+                generation,
+            });
+            claims.push(ModuleActivationClaim {
+                module_name: name,
+                domain: self.domain.clone(),
+                code_server_id,
+                generation,
+                control,
+                payload: Some(ModuleActivationClaimPayload {
+                    module,
+                    info,
+                    source_path,
+                }),
+                activated: None,
+                owns_reservation: true,
+            });
+        }
+
+        self.candidate_generation = planned_generation;
+        for claim in &claims {
+            let entry = self
+                .modules
+                .entry(claim.module_name.clone())
+                .or_insert_with(|| ModuleEntry::new(claim.module_name.clone()));
+            debug_assert!(entry.activation_reservation.is_none());
+            entry.activation_reservation = Some(ModuleActivationReservation {
+                generation: claim.generation,
+                control: Arc::clone(&claim.control),
+            });
+        }
+        Ok(ModuleActivationBatchClaim {
+            claims,
+            prepared,
+            tokens,
         })
     }
 
-    /// Stage a complete all-or-none candidate batch.
-    ///
-    /// Every candidate uses the same validation and nonwrapping generation
-    /// clock as [`Self::stage_module`]. If one candidate fails, this method
-    /// aborts every earlier candidate staged by this call before returning the
-    /// exact error. Issued generations remain burned, so a rollback cannot
-    /// resurrect a stale token.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`StageModuleError`] in input order after removing
-    /// every pending candidate created by this batch.
+    /// Observe the exact reservation currently blocking a module mutation.
     #[doc(hidden)]
-    pub fn stage_modules_atomically(
-        &mut self,
-        candidates: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
-    ) -> Result<Vec<StagedModuleToken>, StageModuleError> {
-        let mut staged = Vec::with_capacity(candidates.len());
-        for (module, info, source_path) in candidates {
-            match self.stage_module(module, info, source_path) {
-                Ok(token) => staged.push(token),
-                Err(error) => {
-                    for token in staged {
-                        self.abort_staged_module(token)
-                            .expect("an atomic stage prefix retains its exact candidates");
+    pub fn module_activation_retry(&self, name: &Atom) -> Option<ModuleActivationRetry> {
+        let reservation = self.modules.get(name)?.activation_reservation.as_ref()?;
+        (reservation.control.resolution().is_none()).then(|| ModuleActivationRetry {
+            control: Arc::clone(&reservation.control),
+            resolution: reservation.control.resolved.subscribe(),
+        })
+    }
+
+    /// Classify and retain the exact reservation blocking one locked mutation.
+    ///
+    /// The control is cloned from the occupied entry before a receiver is
+    /// created. If its out-of-lock owner resolves between that classification
+    /// and receiver creation, `watch::subscribe` observes the already-published
+    /// terminal and the rejected mutator wakes immediately.
+    fn probe_module_activation_retry(&mut self, name: &Atom) -> Option<ModuleActivationRetry> {
+        use std::collections::hash_map::Entry;
+
+        let control = match self.modules.entry(name.clone()) {
+            Entry::Vacant(_) => return None,
+            Entry::Occupied(mut occupied) => {
+                let Some(reservation) = occupied.get().activation_reservation.as_ref() else {
+                    return None;
+                };
+                let control = Arc::clone(&reservation.control);
+                if control.resolution().is_some() {
+                    let remove_entry = {
+                        let entry = occupied.get_mut();
+                        entry.activation_reservation = None;
+                        !entry.has_generation()
+                    };
+                    if remove_entry {
+                        occupied.remove();
                     }
-                    return Err(error);
+                    return None;
                 }
+                control
+            }
+        };
+
+        #[cfg(test)]
+        MODULE_ACTIVATION_RETRY_PROBE_RESOLUTION.with(|armed| {
+            if let Some(resolution) = armed.take() {
+                assert!(
+                    control.resolve(resolution),
+                    "the armed retry probe resolves the classified reservation"
+                );
+            }
+        });
+
+        let resolution = control.resolved.subscribe();
+        Some(ModuleActivationRetry {
+            control,
+            resolution,
+        })
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn validate_prepared_activation(
+        &self,
+        candidate: &PreparedActivatedModuleCandidate,
+    ) -> Result<(), StageModuleInvariantError> {
+        if candidate.code_server_id.get() != self.code_server_id {
+            return Err(StageModuleInvariantError::ForeignCodeServer);
+        }
+        let reservation = self
+            .modules
+            .get(&candidate.module_name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .ok_or(StageModuleInvariantError::StaleReservation)?;
+        if reservation.generation != candidate.generation
+            || !Arc::ptr_eq(&reservation.control, &candidate.control)
+        {
+            return Err(StageModuleInvariantError::StaleReservation);
+        }
+        if candidate.control.resolution().is_some() {
+            return Err(StageModuleInvariantError::TerminalReservation);
+        }
+        let activated = candidate
+            .activated
+            .as_ref()
+            .expect("a prepared candidate retains its activated owner");
+        let info = candidate
+            .info
+            .as_ref()
+            .expect("a prepared candidate retains its metadata");
+        assert!(
+            activated.belongs_to_vm(self.domain.identity()),
+            "a prepared candidate must belong to its CodeServer VM"
+        );
+        assert_eq!(
+            activated.module().module_name(),
+            &candidate.module_name,
+            "a prepared candidate must retain its reserved module"
+        );
+        assert_eq!(
+            &info.name, &candidate.module_name,
+            "a prepared candidate's metadata must retain its reserved module"
+        );
+        Ok(())
+    }
+
+    /// Install one allocation-complete activated generation as non-callable
+    /// pending code.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn stage_activated(
+        &mut self,
+        mut candidate: PreparedActivatedModuleCandidate,
+    ) -> Result<StagedModuleToken, StageActivatedRejection> {
+        if let Err(error) = self.validate_prepared_activation(&candidate) {
+            return Err(StageActivatedRejection {
+                error,
+                _candidate: candidate,
+            });
+        }
+        let module = ActivatedExecutionModule::bind_candidate(&mut candidate);
+        let callable = Arc::new(CallableGenerationRecord {
+            identity: CallableGenerationIdentity {
+                code_server: self.code_server_identity(),
+                generation: candidate.generation,
+            },
+            module: Arc::clone(&module),
+        });
+        let info = candidate
+            .info
+            .take()
+            .expect("a validated candidate retains metadata");
+        let on_load = info
+            .on_load
+            .as_ref()
+            .map(|_| PendingOnLoadState::AwaitingResult);
+        let source_path = candidate
+            .source_path
+            .take()
+            .expect("a validated candidate retains loaded-filename state");
+        let entry = self
+            .modules
+            .get_mut(&candidate.module_name)
+            .expect("a validated candidate retains its reserved entry");
+        assert!(
+            entry.pending.is_none(),
+            "a reservation excludes pending code"
+        );
+        entry.pending = Some(PendingModule {
+            module,
+            callable,
+            info,
+            source_path,
+            nif: None,
+            generation: candidate.generation,
+            on_load,
+        });
+        let reservation = entry
+            .activation_reservation
+            .take()
+            .expect("a validated candidate retains its reservation");
+        assert!(
+            reservation
+                .control
+                .resolve(ModuleActivationResolution::Completed),
+            "a validated reservation completes exactly once"
+        );
+        candidate.owns_reservation = false;
+        Ok(StagedModuleToken {
+            module: candidate.module_name.clone(),
+            code_server_id: self.code_server_id,
+            generation: candidate.generation,
+        })
+    }
+
+    /// Complete one VM-internal activated owner without publishing code.
+    ///
+    /// The exact reservation, VM, code-server identity, and generation are
+    /// validated before the prepared owner is moved. Success removes the
+    /// invisible reservation and leaves any previously committed generation
+    /// for the same name unchanged. The returned owner is not pending,
+    /// current, old, callable, native-capable, NIF-associated, source-backed,
+    /// or visible to ordinary code queries.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn complete_activated_direct(
+        &mut self,
+        mut candidate: PreparedActivatedModuleCandidate,
+    ) -> Result<Arc<ActivatedExecutionModule>, CompleteActivatedDirectRejection> {
+        if let Err(error) = self.validate_prepared_activation(&candidate) {
+            return Err(CompleteActivatedDirectRejection {
+                error,
+                _candidate: candidate,
+            });
+        }
+
+        let activated = ActivatedExecutionModule::bind_candidate(&mut candidate);
+        let remove_entry = {
+            let entry = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .expect("a validated candidate retains its reserved entry");
+            let reservation = entry
+                .activation_reservation
+                .take()
+                .expect("a validated candidate retains its reservation");
+            assert!(
+                reservation
+                    .control
+                    .resolve(ModuleActivationResolution::Completed),
+                "a validated reservation completes exactly once"
+            );
+            !entry.has_generation()
+        };
+        if remove_entry {
+            self.modules.remove(&candidate.module_name);
+        }
+        candidate.owns_reservation = false;
+        Ok(activated)
+    }
+
+    /// Install a complete prepared batch without exposing a partial pending
+    /// subset.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn stage_activated_batch(
+        &mut self,
+        mut batch: PreparedActivatedModuleBatchCandidate,
+    ) -> Result<Vec<StagedModuleToken>, StageActivatedBatchRejection> {
+        let validation_error =
+            batch
+                .candidates
+                .iter()
+                .enumerate()
+                .find_map(|(position, candidate)| {
+                    if batch.candidates[..position]
+                        .iter()
+                        .any(|earlier| earlier.module_name == candidate.module_name)
+                    {
+                        return Some(StageModuleInvariantError::DuplicateModule {
+                            module: candidate.module_name.clone(),
+                        });
+                    }
+                    self.validate_prepared_activation(candidate).err()
+                });
+        if let Some(error) = validation_error {
+            return Err(StageActivatedBatchRejection {
+                error,
+                _batch: batch,
+            });
+        }
+
+        for (position, candidate) in batch.candidates.iter().enumerate() {
+            let token = &batch.tokens[position];
+            assert_eq!(token.module, candidate.module_name);
+            assert_eq!(token.code_server_id, self.code_server_id);
+            assert_eq!(token.generation, candidate.generation);
+        }
+
+        let code_server = self.code_server_identity();
+        for candidate in &mut batch.candidates {
+            let module = ActivatedExecutionModule::bind_candidate(candidate);
+            let callable = Arc::new(CallableGenerationRecord {
+                identity: CallableGenerationIdentity {
+                    code_server,
+                    generation: candidate.generation,
+                },
+                module: Arc::clone(&module),
+            });
+            let info = candidate
+                .info
+                .take()
+                .expect("a validated candidate retains metadata");
+            let on_load = info
+                .on_load
+                .as_ref()
+                .map(|_| PendingOnLoadState::AwaitingResult);
+            let source_path = candidate
+                .source_path
+                .take()
+                .expect("a validated candidate retains loaded-filename state");
+            let entry = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .expect("a validated candidate retains its reserved entry");
+            assert!(
+                entry.pending.is_none(),
+                "a reservation excludes pending code"
+            );
+            entry.pending = Some(PendingModule {
+                module,
+                callable,
+                info,
+                source_path,
+                nif: None,
+                generation: candidate.generation,
+                on_load,
+            });
+        }
+        for candidate in &mut batch.candidates {
+            let reservation = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .and_then(|entry| entry.activation_reservation.take())
+                .expect("a validated candidate retains its reservation");
+            assert!(
+                reservation
+                    .control
+                    .resolve(ModuleActivationResolution::Completed),
+                "a validated reservation completes exactly once"
+            );
+            candidate.owns_reservation = false;
+        }
+        Ok(std::mem::take(&mut batch.tokens))
+    }
+
+    /// Abort one exact live claim without dropping its portable owner while
+    /// the registry lock is held. The caller drops `claim` after releasing the
+    /// CodeServer lock.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn abort_module_activation(
+        &mut self,
+        claim: &mut ModuleActivationClaim,
+    ) -> Result<(), StageModuleInvariantError> {
+        if claim.code_server_id.get() != self.code_server_id {
+            return Err(StageModuleInvariantError::ForeignCodeServer);
+        }
+        let reservation = self
+            .modules
+            .get(&claim.module_name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .ok_or(StageModuleInvariantError::StaleReservation)?;
+        if reservation.generation != claim.generation
+            || !Arc::ptr_eq(&reservation.control, &claim.control)
+        {
+            return Err(StageModuleInvariantError::StaleReservation);
+        }
+        match claim.control.resolution() {
+            None => {
+                assert!(claim.control.resolve(ModuleActivationResolution::Aborted));
+            }
+            Some(ModuleActivationResolution::Aborted) => {}
+            Some(ModuleActivationResolution::Completed) => {
+                return Err(StageModuleInvariantError::TerminalReservation);
             }
         }
-        Ok(staged)
+        claim.owns_reservation = false;
+        self.reconcile_module_activation(&claim.module_name);
+        Ok(())
+    }
+
+    /// Abort every still-live reservation in one exact activation batch.
+    ///
+    /// Validation completes for the whole batch before any control reaches a
+    /// terminal state. The caller may therefore release the CodeServer lock
+    /// before dropping the portable module owners retained by `batch`.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[doc(hidden)]
+    pub fn abort_module_activation_batch(
+        &mut self,
+        batch: &mut ModuleActivationBatchClaim,
+    ) -> Result<(), StageModuleInvariantError> {
+        for (position, claim) in batch.claims.iter().enumerate() {
+            if batch.claims[..position]
+                .iter()
+                .any(|earlier| earlier.module_name == claim.module_name)
+            {
+                return Err(StageModuleInvariantError::DuplicateModule {
+                    module: claim.module_name.clone(),
+                });
+            }
+            if claim.code_server_id.get() != self.code_server_id {
+                return Err(StageModuleInvariantError::ForeignCodeServer);
+            }
+            let reservation = self
+                .modules
+                .get(&claim.module_name)
+                .and_then(|entry| entry.activation_reservation.as_ref())
+                .ok_or(StageModuleInvariantError::StaleReservation)?;
+            if reservation.generation != claim.generation
+                || !Arc::ptr_eq(&reservation.control, &claim.control)
+            {
+                return Err(StageModuleInvariantError::StaleReservation);
+            }
+            if claim.control.resolution() == Some(ModuleActivationResolution::Completed) {
+                return Err(StageModuleInvariantError::TerminalReservation);
+            }
+        }
+        for (position, candidate) in batch.prepared.iter().enumerate() {
+            if batch.prepared[..position]
+                .iter()
+                .any(|earlier| earlier.module_name == candidate.module_name)
+                || batch
+                    .claims
+                    .iter()
+                    .any(|claim| claim.module_name == candidate.module_name)
+            {
+                return Err(StageModuleInvariantError::DuplicateModule {
+                    module: candidate.module_name.clone(),
+                });
+            }
+            if candidate.code_server_id.get() != self.code_server_id {
+                return Err(StageModuleInvariantError::ForeignCodeServer);
+            }
+            let reservation = self
+                .modules
+                .get(&candidate.module_name)
+                .and_then(|entry| entry.activation_reservation.as_ref())
+                .ok_or(StageModuleInvariantError::StaleReservation)?;
+            if reservation.generation != candidate.generation
+                || !Arc::ptr_eq(&reservation.control, &candidate.control)
+            {
+                return Err(StageModuleInvariantError::StaleReservation);
+            }
+            if candidate.control.resolution() == Some(ModuleActivationResolution::Completed) {
+                return Err(StageModuleInvariantError::TerminalReservation);
+            }
+        }
+
+        for claim in &mut batch.claims {
+            match claim.control.resolution() {
+                None => {
+                    if !claim.control.resolve(ModuleActivationResolution::Aborted) {
+                        return Err(StageModuleInvariantError::TerminalReservation);
+                    }
+                }
+                Some(ModuleActivationResolution::Aborted) => {}
+                Some(ModuleActivationResolution::Completed) => {
+                    return Err(StageModuleInvariantError::TerminalReservation);
+                }
+            }
+            claim.owns_reservation = false;
+            self.reconcile_module_activation(&claim.module_name);
+        }
+        for candidate in &mut batch.prepared {
+            match candidate.control.resolution() {
+                None => {
+                    if !candidate
+                        .control
+                        .resolve(ModuleActivationResolution::Aborted)
+                    {
+                        return Err(StageModuleInvariantError::TerminalReservation);
+                    }
+                }
+                Some(ModuleActivationResolution::Aborted) => {}
+                Some(ModuleActivationResolution::Completed) => {
+                    return Err(StageModuleInvariantError::TerminalReservation);
+                }
+            }
+            candidate.owns_reservation = false;
+            self.reconcile_module_activation(&candidate.module_name);
+        }
+        Ok(())
     }
 
     /// Return the candidate awaiting an `on_load` decision for `name`.
     ///
-    /// This lookup is intentionally separate from [`Self::lookup_current`]: a
+    /// This query is intentionally separate from [`Self::current_module`]: a
     /// pending candidate is not callable and does not make `is_loaded` true.
     pub fn pending_module(&self, name: &Atom) -> Option<&PendingModule> {
         self.modules.get(name)?.pending.as_ref()
@@ -2447,45 +4361,6 @@ impl CodeServer {
         self.abort_staged_module_ref(&token)
     }
 
-    /// Load a `DreamModule` + [`LoadedModuleInfo`] pair immediately.
-    ///
-    /// This compatibility operation stages and commits in one call for callers
-    /// that do not yet run an `on_load` transaction. New hook-aware callers use
-    /// [`Self::stage_module`] and finalize explicitly.
-    ///
-    /// Implements the existing two-version result contract:
-    /// - No existing entry:   install as `curr`. Returns `Loaded`.
-    /// - `curr` exists, no `old`: promote `curr` -> `old`, install new `curr`.
-    ///   Returns `Upgraded`.
-    /// - Both `curr` and `old`, or `pending`, are occupied: finalize or purge
-    ///   first. Returns `NotPurged`.
-    /// - Candidate generation is exhausted: preserve every module entry and
-    ///   return the compatibility surface's collapsed `NotPurged` result.
-    ///
-    /// This mirrors OTP's `code_server` prepare-old path and its `not_purged`
-    /// return when the old slot is occupied.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic under ordinary use. The internal
-    /// `self.commit_staged_module(token).expect(...)` covers the whole
-    /// [`PendingModuleError`] set, but only [`Self::stage_module`]'s own
-    /// freshly minted token is ever passed to it, with no NIF binding
-    /// attached yet, and no other call can run in between (this method
-    /// holds `&mut self` throughout): `NoCandidate` and `StaleCandidate`
-    /// cannot fire because nothing else touched the entry since staging, and
-    /// `NifLoadInFlight` / `ResourceType` cannot fire because `stage_module`
-    /// always sets the fresh candidate's `nif` field to `None`.
-    pub fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
-        let name = info.name.clone();
-        let Ok(token) = self.stage_module(module, info, None) else {
-            return LoadResult::NotPurged;
-        };
-        debug_assert_eq!(token.module(), &name);
-        self.commit_staged_module(token)
-            .expect("a candidate staged by this operation remains pending")
-    }
-
     /// Announce and record a native NIF-package interception when its module
     /// loads. Loud-once on the collision; warn-not-fail on version drift.
     ///
@@ -2549,7 +4424,11 @@ impl CodeServer {
         match self.modules.get(name) {
             None => true,
             Some(entry) => {
-                entry.pending.is_none()
+                entry
+                    .activation_reservation
+                    .as_ref()
+                    .is_none_or(|reservation| reservation.control.resolution().is_some())
+                    && entry.pending.is_none()
                     && !entry
                         .callable_old
                         .as_ref()
@@ -2562,6 +4441,9 @@ impl CodeServer {
     /// Classify canonical load-binary staging before sticky validation.
     #[doc(hidden)]
     pub fn load_binary_stage_state(&mut self, name: &Atom) -> LoadBinaryStageState {
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return LoadBinaryStageState::ActivationReserved(retry);
+        }
         self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get(name) else {
             return LoadBinaryStageState::Ready;
@@ -2604,10 +4486,17 @@ impl CodeServer {
     /// Rustler compatibility seam. DREAM-native extensions should use the
     /// basename-keyed interception and ordinary code-loading path.
     #[doc(hidden)]
-    pub fn begin_module_nif_load(&mut self, caller: &DreamModule) -> ModuleNifLoadResult {
+    pub fn begin_module_nif_load(
+        &mut self,
+        caller: &ActivatedExecutionModule,
+    ) -> ModuleNifLoadResult {
         use crate::nif_interception::{module_has_owned_native_surface, module_interception};
 
-        let module = caller.name.atom().as_str();
+        let caller_module = caller.module().module_name();
+        if let Some(retry) = self.probe_module_activation_retry(caller_module) {
+            return ModuleNifLoadResult::ActivationReserved(retry);
+        }
+        let module = caller_module.as_str();
         let Some(interception) = module_interception(module) else {
             return ModuleNifLoadResult::NotIntercepted;
         };
@@ -2621,7 +4510,7 @@ impl CodeServer {
             .checked_add(1)
             .expect("one code server cannot begin u64::MAX module NIF loads");
 
-        let Some(entry) = self.modules.get_mut(caller.name.atom()) else {
+        let Some(entry) = self.modules.get_mut(caller.module().module_name()) else {
             return ModuleNifLoadResult::UnknownGeneration;
         };
 
@@ -2664,7 +4553,7 @@ impl CodeServer {
             let generation = pending.generation;
             pending.nif = Some(ModuleNifBinding::Loading { attempt_id });
             return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
-                module: caller.name.atom().clone(),
+                module: caller.module().module_name().clone(),
                 code_server_id: self.code_server_id,
                 attempt_id,
                 target: ModuleNifLoadTarget::Pending { generation },
@@ -2681,7 +4570,7 @@ impl CodeServer {
             }
             entry.nif = Some(ModuleNifBinding::Loading { attempt_id });
             return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
-                module: caller.name.atom().clone(),
+                module: caller.module().module_name().clone(),
                 code_server_id: self.code_server_id,
                 attempt_id,
                 target: ModuleNifLoadTarget::Current {
@@ -2806,7 +4695,7 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn module_nif_resources(
         &self,
-        module: &DreamModule,
+        module: &ActivatedExecutionModule,
     ) -> Option<Arc<dreamvm_resources::NativeResourceSet>> {
         match self.module_nif_binding(module)? {
             ModuleNifBinding::Loaded { resources, .. } => Some(Arc::clone(resources)),
@@ -2829,8 +4718,8 @@ impl CodeServer {
     pub fn module_nif_interception_ready(&self, module: &Atom) -> Option<bool> {
         crate::nif_interception::module_interception(module.as_str())?;
         Some(
-            self.lookup_current(module)
-                .is_some_and(|current| self.module_nif_resources(&current).is_some()),
+            self.current_module(module)
+                .is_some_and(|current| self.module_nif_resources(current).is_some()),
         )
     }
 
@@ -2840,7 +4729,7 @@ impl CodeServer {
     /// This is Rustler compatibility introspection; DREAM-native resources use
     /// their explicit resource handles and registries.
     #[doc(hidden)]
-    pub fn module_nif_resource_count(&self, module: &DreamModule) -> Option<usize> {
+    pub fn module_nif_resource_count(&self, module: &ActivatedExecutionModule) -> Option<usize> {
         match self.module_nif_binding(module)? {
             ModuleNifBinding::Loaded { resources, .. } => Some(resources.len()),
             ModuleNifBinding::Loading { .. } => None,
@@ -2848,8 +4737,8 @@ impl CodeServer {
     }
 
     /// Native binding attached to one exact current, old, or pending module.
-    fn module_nif_binding(&self, module: &DreamModule) -> Option<&ModuleNifBinding> {
-        let entry = self.modules.get(module.name.atom())?;
+    fn module_nif_binding(&self, module: &ActivatedExecutionModule) -> Option<&ModuleNifBinding> {
+        let entry = self.modules.get(module.module().module_name())?;
         if entry
             .curr
             .as_deref()
@@ -2882,6 +4771,9 @@ impl CodeServer {
     /// Pending candidates are independent and remain staged. Callers map the
     /// typed outcome to `code:delete/1` or raw `erlang:delete_module/1` terms.
     pub fn delete_current(&mut self, name: &Atom) -> DeleteResult {
+        if self.module_activation_is_reserved(name) {
+            return DeleteResult::ActivationReserved;
+        }
         self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get_mut(name) else {
             return DeleteResult::NotLoaded;
@@ -2920,67 +4812,6 @@ impl CodeServer {
         DeleteResult::Deleted
     }
 
-    /// Discard an immediately committed generation after a failed legacy
-    /// `on_load`, restoring the complete old generation when one exists.
-    pub(crate) fn discard_failed_current(&mut self, name: &Atom) {
-        self.reconcile_abandoned_hard_purge(name);
-        let remove_entry = {
-            let Some(entry) = self.modules.get_mut(name) else {
-                return;
-            };
-            let hard_purge_claimed = matches!(
-                entry.callable_old,
-                Some(CallableOldGeneration::PurgeKilling { .. })
-            );
-            entry.curr = None;
-            entry.info = None;
-            entry.source_path = None;
-            // A rejected publication retires exactly the generation it
-            // published. Dropping the owner closes it, so no later reload,
-            // rollback, or identical byte sequence can resurrect it.
-            entry.callable = None;
-            if let Some(nif) = &mut entry.nif {
-                nif.unlink_resource_types();
-            }
-            entry.nif = None;
-            if entry.native_generation.is_none()
-                && let Some(record) = &entry.native_generation_record
-            {
-                record.abandon_prepared();
-            }
-            if let Some(seal) = entry.native_generation.take()
-                && seal
-                    .record
-                    .transition(CommittedGenerationLifecycle::Replaced)
-            {
-                let _ = seal
-                    .record
-                    .transition(CommittedGenerationLifecycle::Retired);
-            }
-            entry.native_generation_record = None;
-            if entry.old.is_some() && !hard_purge_claimed {
-                entry.curr = entry.old.take();
-                entry.info = entry.info_old.take();
-                entry.source_path = entry.source_path_old.take();
-                entry.nif = entry.nif_old.take();
-                if let Some(callable) = entry.callable_old.take() {
-                    entry.callable = Some(callable.restore_to_current());
-                }
-                entry.native_generation_record = entry.native_generation_record_old.take();
-                entry.native_generation = entry.native_generation_old.take().and_then(|seal| {
-                    seal.record
-                        .transition(CommittedGenerationLifecycle::Current)
-                        .then_some(seal)
-                });
-            }
-            entry.debug_assert_callable_pairing();
-            !entry.has_generation()
-        };
-        if remove_entry {
-            self.modules.remove(name);
-        }
-    }
-
     /// Reverse the most recent [`LoadResult::Upgraded`] swap: re-promote `old`
     /// back to `curr`, discarding the current generation.
     ///
@@ -2999,11 +4830,13 @@ impl CodeServer {
     ///   restore, and silently leaving the broken `curr` in place is the hazard
     ///   the resilience guidance says to fail loud on.
     ///
-    /// There is no single `code:rollback/1` BIF; this mirrors the
-    /// `finish_after_on_load` Keep=false restore path, which re-promotes the
-    /// previous current version when a load is rejected. DREAM reuses that
-    /// restore mechanic for a post-commit cluster rollback.
+    /// There is no single OTP `code:rollback/1` BIF. This explicit operator
+    /// transaction is distinct from `on_load`, whose exact pending token
+    /// commits or aborts before publication.
     pub fn rollback_to_old(&mut self, name: &Atom) -> RollbackResult {
+        if self.module_activation_is_reserved(name) {
+            return RollbackResult::ActivationReserved;
+        }
         self.reconcile_abandoned_hard_purge(name);
         let entry = match self.modules.get_mut(name) {
             Some(e) => e,
@@ -3014,7 +4847,10 @@ impl CodeServer {
         }
         if matches!(
             entry.callable_old,
-            Some(CallableOldGeneration::PurgeKilling { .. })
+            Some(
+                CallableOldGeneration::PurgePending { .. }
+                    | CallableOldGeneration::PurgeKilling { .. }
+            )
         ) {
             return RollbackResult::PurgeInProgress;
         }
@@ -3061,103 +4897,29 @@ impl CodeServer {
     }
 
     // -----------------------------------------------------------------------
-    // Lazy on-disk loading (the code search path)
-    // -----------------------------------------------------------------------
-
-    /// Ensure `module` is loaded, resolving it lazily from the code path if
-    /// not already registered.
-    ///
-    /// This is DREAM's `code:ensure_loaded/1`. If the module already has a
-    /// `curr` generation, it returns [`EnsureLoaded::AlreadyLoaded`] without
-    /// touching the filesystem (OTP short-circuits on `is_loaded/1`).
-    /// Otherwise it:
-    ///
-    /// 1. Resolves `<module>.beam` on `path` ([`CodePath::which`]). A miss is
-    ///    [`CodeServerError::NoFile`] (OTP `{error, nofile}`).
-    /// 2. Reads the file (synchronous `std::fs::read`).
-    /// 3. Consults an exact-source boot-image candidate when one is attached,
-    ///    otherwise parses and lowers the selected raw BEAM bytes.
-    /// 4. Registers both via [`CodeServer::load_module`].
-    ///
-    /// # Sync vs async I/O
-    ///
-    /// This path uses a synchronous file read. It is the eager-resolution
-    /// entry point (boot-time `primLoad`, `code:ensure_loaded/1` from a BIF).
-    /// The async, scheduler-friendly read for hot reload lives in
-    /// [`crate::async_loader::load_beam_file`]; callers on the scheduler hot
-    /// path use that and then call [`CodeServer::load_module`] directly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodeServerError::NoFile`] when no `.beam` is found on the
-    /// path, [`CodeServerError::SourceRead`] for an unreadable source, and
-    /// [`CodeServerError::Parse`] or [`CodeServerError::Lower`] when the
-    /// selected bytes fail decoding or IR lowering.
-    pub fn ensure_loaded(
-        &mut self,
-        module: &Atom,
-        path: &CodePath,
-        atoms: &impl dreamvm_ir::AtomLowerer,
-        bifs: &impl dreamvm_ir::BifResolver,
-    ) -> Result<EnsureLoaded, CodeServerError> {
-        // Use `is_curr_loaded` (physical `curr` slot only), NOT `is_loaded`:
-        // `is_loaded` includes `preloaded_set` entries that have no `curr` slot,
-        // which would cause `ensure_loaded` to return `AlreadyLoaded` before the
-        // `.beam` is read from disk. The scheduler's `ensure_module_loaded` would
-        // then return `Ok(true)` while `lookup_current` is `None`, failing to
-        // register the module in the dispatch table, and every subsequent dispatch
-        // attempt raises `ModuleNotLoaded` -> infinite loop. See `is_curr_loaded`
-        // doc for the full invariant.
-        if self.is_curr_loaded(module) {
-            return Ok(EnsureLoaded::AlreadyLoaded);
-        }
-
-        let resolved = path
-            .resolve_module(module)
-            .map_err(|source| CodeServerError::SourceRead {
-                module: module.as_str().to_string(),
-                source,
-            })?
-            .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
-        let prepared =
-            crate::prepare_resolved_module(module, &resolved, atoms, bifs).map_err(|error| {
-                match error {
-                    crate::PrepareResolvedModuleError::RawParse { module, detail } => {
-                        CodeServerError::Parse { module, detail }
-                    }
-                    crate::PrepareResolvedModuleError::RawModuleName { expected, actual } => {
-                        let detail = format!(
-                            "code path resolved {expected} but the BEAM file defines {actual}"
-                        );
-                        CodeServerError::Parse {
-                            module: expected,
-                            detail,
-                        }
-                    }
-                    other => CodeServerError::Lower {
-                        module: module.as_str().to_owned(),
-                        detail: other.to_string(),
-                    },
-                }
-            })?;
-        self.load_module(Arc::new(prepared.module), prepared.info);
-        // Record the resolved path so `code:is_loaded/1` can return it.
-        // For .ez archive entries the path is the virtual path (archive + in-archive
-        // sub-path); for regular files it is the absolute on-disk path.
-        self.set_source_path(module, resolved.filename);
-        Ok(EnsureLoaded::Loaded)
-    }
-
-    // -----------------------------------------------------------------------
     // Lookup
     // -----------------------------------------------------------------------
 
-    /// Look up the current (active) module by name.
+    /// Borrow the current module for a read-only query.
     ///
     /// Returns `None` if the module is not loaded (not registered, pending
     /// first load, or only the old generation remains).
-    pub fn lookup_current(&self, name: &Atom) -> Option<Arc<DreamModule>> {
-        self.modules.get(name)?.curr.clone()
+    #[must_use]
+    pub fn current_module(&self, name: &Atom) -> Option<&ActivatedExecutionModule> {
+        self.modules.get(name)?.curr.as_deref()
+    }
+
+    /// Acquire direct execution authority for ordinary current MFA dispatch.
+    ///
+    /// This is the sole name-based direct-owner acquisition. Fun-originated
+    /// execution uses [`Self::admit_current_module`] and retains its callable
+    /// generation lease instead.
+    #[doc(hidden)]
+    pub fn acquire_current_for_dispatch(
+        &self,
+        name: &Atom,
+    ) -> Option<Arc<ActivatedExecutionModule>> {
+        self.modules.get(name)?.curr.as_ref().map(Arc::clone)
     }
 
     /// Obtain a move-only exact identity for one logical old-code scan.
@@ -3184,7 +4946,9 @@ impl CodeServer {
 
     /// Look up the module entry by name.
     pub fn entry(&self, name: &Atom) -> Option<&ModuleEntry> {
-        self.modules.get(name)
+        self.modules
+            .get(name)
+            .filter(|entry| entry.has_generation())
     }
 
     /// Whether a module name has any current, old, or pending generation.
@@ -3227,7 +4991,7 @@ impl CodeServer {
     /// Used as the short-circuit gate in `ensure_loaded` to avoid a wedge where
     /// a `preloaded_set` module that is not yet physically loaded causes
     /// `ensure_loaded` to return `AlreadyLoaded` before the `.beam` is read from
-    /// disk, which means `lookup_current` returns `None`, which means the scheduler
+    /// disk, which means `current_module` returns `None`, which means the scheduler
     /// cannot register it in the dispatch table, which means every dispatch attempt
     /// raises `ModuleNotLoaded` and `ensure_module_loaded` loops forever.
     pub fn is_curr_loaded(&self, name: &Atom) -> bool {
@@ -3283,16 +5047,28 @@ impl CodeServer {
     /// Mirrors OTP's `code:stick_dir/1`, which inserts one `{{sticky, M},
     /// true}` record per `.beam` in the directory. The per-module flag is the
     /// unit of stickiness, not the directory.
-    pub fn stick_module(&mut self, name: Atom) {
+    pub fn stick_module(&mut self, name: Atom) -> Result<(), ModuleActivationRetry> {
+        if self.module_activation_is_reserved(&name) {
+            return Err(self
+                .module_activation_retry(&name)
+                .expect("a reserved activation has one retry control"));
+        }
         self.sticky_modules.insert(name);
+        Ok(())
     }
 
     /// Clear the sticky flag on `name`.
     ///
     /// Mirrors OTP's `code:unstick_dir/1`, which deletes the `{sticky, M}`
     /// record per `.beam`.
-    pub fn unstick_module(&mut self, name: &Atom) {
+    pub fn unstick_module(&mut self, name: &Atom) -> Result<(), ModuleActivationRetry> {
+        if self.module_activation_is_reserved(name) {
+            return Err(self
+                .module_activation_retry(name)
+                .expect("a reserved activation has one retry control"));
+        }
         self.sticky_modules.remove(name);
+        Ok(())
     }
 
     /// Return the recorded loaded-from filename for the current generation of
@@ -3334,9 +5110,15 @@ impl CodeServer {
     /// are never passed through `load_module/2`. Registering them here makes
     /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly. OTP
     /// marks every preloaded module sticky as part of the same startup insert.
-    pub fn register_preloaded(&mut self, name: Atom) {
+    pub fn register_preloaded(&mut self, name: Atom) -> Result<(), ModuleActivationRetry> {
+        if self.module_activation_is_reserved(&name) {
+            return Err(self
+                .module_activation_retry(&name)
+                .expect("a reserved activation has one retry control"));
+        }
         self.sticky_modules.insert(name.clone());
         self.preloaded_set.insert(name);
+        Ok(())
     }
 
     /// Iterator over all module names registered as ERTS preloaded.
@@ -3363,8 +5145,12 @@ impl CodeServer {
     ///
     /// Called by `ensure_loaded` after a successful on-disk load so that
     /// `code:is_loaded/1` can return the absolute path (a charlist).
-    pub fn set_source_path(&mut self, name: &Atom, path: PathBuf) {
-        self.set_loaded_filename(name, LoadedFilename::Path(path));
+    pub fn set_source_path(
+        &mut self,
+        name: &Atom,
+        path: PathBuf,
+    ) -> Result<(), ModuleActivationRetry> {
+        self.set_loaded_filename(name, LoadedFilename::Path(path))
     }
 
     /// Record the loaded-from filename for the current generation of `name`,
@@ -3375,25 +5161,40 @@ impl CodeServer {
     /// `cover_compiled`). OTP records `File` verbatim in the module database;
     /// this preserves the distinction so `code:which/1` reports an atom for an
     /// atom filename.
-    pub fn set_loaded_filename(&mut self, name: &Atom, filename: LoadedFilename) {
+    pub fn set_loaded_filename(
+        &mut self,
+        name: &Atom,
+        filename: LoadedFilename,
+    ) -> Result<(), ModuleActivationRetry> {
+        if self.module_activation_is_reserved(name) {
+            return Err(self
+                .module_activation_retry(name)
+                .expect("a reserved activation has one retry control"));
+        }
         if let Some(entry) = self.modules.get_mut(name) {
             entry.source_path = Some(filename);
         }
+        Ok(())
     }
 
     /// Iterator over all registered module entries.
     pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleEntry)> {
-        self.modules.iter()
+        self.modules
+            .iter()
+            .filter(|(_, entry)| entry.has_generation())
     }
 
     /// Number of module names with any current, old, or pending generation.
     pub fn len(&self) -> usize {
-        self.modules.len()
+        self.modules
+            .values()
+            .filter(|entry| entry.has_generation())
+            .count()
     }
 
     /// True if no module has a current, old, or pending generation.
     pub fn is_empty(&self) -> bool {
-        self.modules.is_empty()
+        self.modules.values().all(|entry| !entry.has_generation())
     }
 
     /// Snapshot the loaded module table for crashdump capture.
@@ -3421,11 +5222,11 @@ impl CodeServer {
             let current_size_bytes = entry
                 .curr
                 .as_ref()
-                .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
+                .map(|dm| (dm.module().instructions.len() * std::mem::size_of::<usize>()) as u64);
             let old_size_bytes = old_is_resident
                 .then_some(entry.old.as_ref())
                 .flatten()
-                .map(|dm| (dm.instructions.len() * std::mem::size_of::<usize>()) as u64);
+                .map(|dm| (dm.module().instructions.len() * std::mem::size_of::<usize>()) as u64);
             out.push(ModuleSnapshot {
                 name,
                 current_size_bytes,
@@ -3447,6 +5248,9 @@ impl CodeServer {
     /// lease, matching OTP's pending-purger suspension protocol.
     #[doc(hidden)]
     pub fn prepare_old_callable_purge(&mut self, name: &Atom) -> PrepareCallablePurge {
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return PrepareCallablePurge::ActivationReserved(retry);
+        }
         self.reconcile_abandoned_hard_purge(name);
         let Some(entry) = self.modules.get(name) else {
             return PrepareCallablePurge::NoOldGeneration;
@@ -3524,6 +5328,121 @@ impl CodeServer {
         })
     }
 
+    /// Move one rejected on-load candidate into the hard-purge old lane.
+    ///
+    /// This is OTP's `purge_module(Mod, prepare_on_load)` registry transition.
+    /// The exact pending owner becomes the visible old generation only after
+    /// every precondition and the nonwrapping attempt identity have succeeded.
+    /// Any ordinary old generation is retained privately and restored when the
+    /// rejected candidate leaves the purge protocol.
+    #[doc(hidden)]
+    pub fn prepare_failed_on_load_purge(
+        &mut self,
+        name: &Atom,
+    ) -> Result<CallablePurgeToken, PrepareFailedOnLoadPurgeError> {
+        if self.closed {
+            return Err(PrepareFailedOnLoadPurgeError::CodeServerClosed);
+        }
+        if let Some(retry) = self.probe_module_activation_retry(name) {
+            return Err(PrepareFailedOnLoadPurgeError::ActivationReserved {
+                module: name.clone(),
+                retry,
+            });
+        }
+        // Token abandonment is terminal immediately in the shared control but
+        // physical lane restoration is serialized by the next CodeServer
+        // mutation. Reconcile it before resolving the module-keyed retry.
+        self.reconcile_abandoned_hard_purge(name);
+        let entry =
+            self.modules
+                .get(name)
+                .ok_or_else(|| PrepareFailedOnLoadPurgeError::NoCandidate {
+                    module: name.clone(),
+                })?;
+        if entry.saved_old_during_on_load_purge.is_some() {
+            return Err(PrepareFailedOnLoadPurgeError::PurgeInProgress {
+                module: name.clone(),
+            });
+        }
+        let pending =
+            entry
+                .pending
+                .as_ref()
+                .ok_or_else(|| PrepareFailedOnLoadPurgeError::NoCandidate {
+                    module: name.clone(),
+                })?;
+        match pending.on_load {
+            None => {
+                return Err(PrepareFailedOnLoadPurgeError::NoOnLoad {
+                    module: name.clone(),
+                });
+            }
+            Some(PendingOnLoadState::AwaitingResult) => {
+                return Err(PrepareFailedOnLoadPurgeError::NotFailed {
+                    module: name.clone(),
+                });
+            }
+            Some(PendingOnLoadState::FailedAwaitingPurge) => {}
+        }
+        if pending
+            .nif
+            .as_ref()
+            .is_some_and(ModuleNifBinding::is_loading)
+        {
+            return Err(PrepareFailedOnLoadPurgeError::NifLoadInFlight {
+                module: name.clone(),
+            });
+        }
+        if entry
+            .callable_old
+            .as_ref()
+            .is_some_and(|old| !matches!(old, CallableOldGeneration::Old(_)) || old.is_retiring())
+        {
+            return Err(PrepareFailedOnLoadPurgeError::PurgeInProgress {
+                module: name.clone(),
+            });
+        }
+        let Some(attempt) = self.callable_purge_attempt.issue() else {
+            return Err(PrepareFailedOnLoadPurgeError::AttemptIdentityExhausted);
+        };
+        let code_server = self.code_server_identity();
+        let control = Arc::new(CallablePurgeControl::new());
+        let entry = self
+            .modules
+            .get_mut(name)
+            .expect("the validated failed on-load candidate remains registered");
+        let pending = entry
+            .pending
+            .take()
+            .expect("the validated failed on-load candidate remains pending");
+        let generation = pending.generation;
+        let saved_old = entry.take_old_lane();
+        let record = pending.callable;
+        debug_assert_eq!(record.identity.code_server, code_server);
+        debug_assert_eq!(record.identity.generation, generation);
+        debug_assert!(Arc::ptr_eq(&record.module, &pending.module));
+        entry.old = Some(pending.module);
+        entry.info_old = Some(pending.info);
+        entry.source_path_old = pending.source_path;
+        entry.nif_old = pending.nif;
+        entry.native_generation_record_old = None;
+        entry.native_generation_old = None;
+        entry.callable_old = Some(CallableOldGeneration::PurgePending {
+            record,
+            attempt,
+            control: Arc::clone(&control),
+        });
+        entry.saved_old_during_on_load_purge = Some(saved_old);
+        entry.debug_assert_callable_pairing();
+        Ok(CallablePurgeToken {
+            module: name.clone(),
+            code_server,
+            generation,
+            attempt,
+            control,
+        })
+    }
+
     /// Reopen an exact pending old generation after a false process-code scan.
     #[doc(hidden)]
     pub fn abort_old_callable_purge(
@@ -3554,7 +5473,11 @@ impl CodeServer {
                     return Err(CallablePurgeTokenError::Stale);
                 }
                 control.resolve(CallablePurgeResolution::Aborted);
-                entry.callable_old = Some(CallableOldGeneration::Old(record));
+                if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                    entry.restore_failed_on_load_candidate(record, saved_old);
+                } else {
+                    entry.callable_old = Some(CallableOldGeneration::Old(record));
+                }
                 Ok(())
             }
             other => {
@@ -3729,6 +5652,40 @@ impl CodeServer {
     }
 
     fn reconcile_abandoned_hard_purge(&mut self, name: &Atom) {
+        let aborted_pending = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.callable_old.as_ref())
+            .is_some_and(|old| {
+                matches!(
+                    old,
+                    CallableOldGeneration::PurgePending { control, .. }
+                        if control.current() == Some(CallablePurgeResolution::Aborted)
+                )
+            });
+        if aborted_pending {
+            let entry = self
+                .modules
+                .get_mut(name)
+                .expect("the observed aborted purge remains registered");
+            let old = entry
+                .callable_old
+                .take()
+                .expect("the observed aborted purge retains old callable code");
+            let CallableOldGeneration::PurgePending {
+                record, control, ..
+            } = old
+            else {
+                unreachable!("the observed aborted purge remains pending")
+            };
+            if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                entry.restore_failed_on_load_candidate(record, saved_old);
+            } else {
+                debug_assert_eq!(control.current(), Some(CallablePurgeResolution::Aborted));
+                entry.callable_old = Some(CallableOldGeneration::Old(record));
+            }
+        }
+
         let completed = self
             .modules
             .get(name)
@@ -3743,6 +5700,32 @@ impl CodeServer {
         if completed {
             self.clear_old_generation(name, CallablePurgeResolution::Completed);
         }
+    }
+
+    fn reconcile_module_activation(&mut self, name: &Atom) {
+        let resolved = self
+            .modules
+            .get(name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .is_some_and(|reservation| reservation.control.resolution().is_some());
+        if !resolved {
+            return;
+        }
+        let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
+            entry.activation_reservation = None;
+            !entry.has_generation()
+        });
+        if remove_entry {
+            self.modules.remove(name);
+        }
+    }
+
+    fn module_activation_is_reserved(&mut self, name: &Atom) -> bool {
+        self.reconcile_module_activation(name);
+        self.modules
+            .get(name)
+            .and_then(|entry| entry.activation_reservation.as_ref())
+            .is_some_and(|reservation| reservation.control.resolution().is_none())
     }
 
     fn clear_old_generation(&mut self, name: &Atom, resolution: CallablePurgeResolution) {
@@ -3778,18 +5761,15 @@ impl CodeServer {
                     .transition(CommittedGenerationLifecycle::Retired);
             }
             entry.native_generation_record_old = None;
+            if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
+                entry.restore_old_lane(saved_old);
+            }
             entry.debug_assert_callable_pairing();
             !entry.has_generation()
         });
         if remove_entry {
             self.modules.remove(name);
         }
-    }
-}
-
-impl Default for CodeServer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -3863,6 +5843,14 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(all(
+    test,
+    feature = "term-heap-kernel-migration",
+    target_pointer_width = "64"
+))]
+#[path = "registry_activation_claim_tests.rs"]
+mod activation_claim_tests;
 
 #[cfg(test)]
 mod tests {

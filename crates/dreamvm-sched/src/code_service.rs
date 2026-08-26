@@ -1,10 +1,15 @@
 //! Scheduler-owned execution for explicit `code:*` operations.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use dreamvm_code_server::{
-    CodePath, CodeServer, LoadedFilename, StageModuleError, StagedModuleToken,
+    ActivatedExecutionModule, CodePath, CodeServer, LoadedFilename,
+    ModuleActivationBatchPreparationFailure, ModuleActivationBatchReservationFailure,
+    ModuleActivationFailure, ModuleActivationRetry, StageModuleError, StagedModuleToken,
 };
 use dreamvm_error::{Exception, OffHeapException};
 #[cfg(feature = "test-observability")]
@@ -18,13 +23,11 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
 use erly_symbols::Atom;
+use futures_util::task::{ArcWake, waker_ref};
 
-use crate::run_loop::helpers::SchedAtomLowerer;
-use dreamvm_process::{ExitReason, SpawnOpts};
-
-use crate::{EntryPoint, RunResult, Scheduler, SchedulerId};
+use crate::{Scheduler, SchedulerId};
 
 macro_rules! code_server_lock {
     ($server:expr, $observation:expr, $kind:expr) => {{
@@ -335,9 +338,7 @@ impl SchedulerCodeService {
             let mut receive = receive;
             let received = std::future::poll_fn(move |_cx| match receive.try_recv() {
                 Ok(reply) => std::task::Poll::Ready(Some(reply)),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    std::task::Poll::Pending
-                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::task::Poll::Pending,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     std::task::Poll::Ready(None)
                 }
@@ -368,10 +369,7 @@ impl CodeService for SchedulerCodeService {
         module: Atom,
         filename: LoadedFilename,
         binary: OffHeapTerm,
-    ) -> (
-        dreamvm_interp::LoadBinaryPurgeClient,
-        TrapFuture,
-    ) {
+    ) -> (dreamvm_interp::LoadBinaryPurgeClient, TrapFuture) {
         let (client, service) = dreamvm_interp::load_binary_purge_control(module.clone());
         let future = self.submit_inner(
             caller,
@@ -386,11 +384,54 @@ impl CodeService for SchedulerCodeService {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedCandidate {
     module: Atom,
     candidate: Arc<DreamModule>,
     info: LoadedModuleInfo,
     source: LoadedFilename,
+}
+
+struct StagedCodeCandidate {
+    module: Atom,
+    token: StagedModuleToken,
+    activated: Arc<ActivatedExecutionModule>,
+    on_load: Option<ActivatedOnLoadHook>,
+}
+
+pub(super) struct AutoloadStagedCandidate {
+    pub(super) module: Atom,
+    pub(super) token: StagedModuleToken,
+    pub(super) activated: Arc<ActivatedExecutionModule>,
+    pub(super) has_on_load: bool,
+}
+
+pub(super) enum AutoloadActivationAttempt {
+    Staged(AutoloadStagedCandidate),
+    Retry(ModuleActivationRetryFuture),
+    Rejected(String),
+}
+
+#[derive(Clone, Copy)]
+struct PreparedOnLoadHook {
+    function: dreamvm_ir::ModuleAtomIndex,
+    entry_ip: usize,
+}
+
+#[derive(Clone)]
+struct ActivatedOnLoadHook {
+    function: AtomIndex,
+    entry_ip: usize,
+}
+
+pub(super) type ModuleActivationRetryFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct CodeOperationWake(Arc<tokio::sync::Notify>);
+
+impl ArcWake for CodeOperationWake {
+    fn wake_by_ref(wake: &Arc<Self>) {
+        wake.0.notify_one();
+    }
 }
 
 pub(crate) enum SingleLoadKind {
@@ -419,10 +460,19 @@ pub(crate) enum PreparedCodeOperation {
     },
     Finish {
         candidates: Vec<PreparedCandidate>,
+        claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
         reductions: u32,
+    },
+    FinishAfterOnLoad {
+        module: Atom,
     },
     StickDir {
         modules: Vec<Atom>,
+        stick: bool,
+        reductions: u32,
+    },
+    StickModule {
+        module: Atom,
         stick: bool,
         reductions: u32,
     },
@@ -431,9 +481,27 @@ pub(crate) enum PreparedCodeOperation {
         prepend: bool,
         reductions: u32,
     },
+    AddPaths {
+        paths: Vec<std::path::PathBuf>,
+        prepend: bool,
+        reductions: u32,
+    },
     ReplacePath {
         application: String,
         path: std::path::PathBuf,
+        reductions: u32,
+    },
+    DelPath {
+        target: String,
+        reductions: u32,
+    },
+    SetPath {
+        paths: Vec<std::path::PathBuf>,
+        reductions: u32,
+    },
+    Delete {
+        module: Atom,
+        raw: bool,
         reductions: u32,
     },
 }
@@ -447,9 +515,15 @@ fn prepared_module_count(operation: &Result<PreparedCodeOperation, String>) -> u
         | Ok(PreparedCodeOperation::Finish { candidates, .. }) => candidates.len(),
         Ok(
             PreparedCodeOperation::Reply(_)
+            | PreparedCodeOperation::FinishAfterOnLoad { .. }
             | PreparedCodeOperation::StickDir { .. }
+            | PreparedCodeOperation::StickModule { .. }
             | PreparedCodeOperation::AddPath { .. }
-            | PreparedCodeOperation::ReplacePath { .. },
+            | PreparedCodeOperation::AddPaths { .. }
+            | PreparedCodeOperation::ReplacePath { .. }
+            | PreparedCodeOperation::DelPath { .. }
+            | PreparedCodeOperation::SetPath { .. }
+            | PreparedCodeOperation::Delete { .. },
         )
         | Err(_) => 0,
     }
@@ -474,20 +548,73 @@ struct ActiveOperation {
 
 enum ActivePhase {
     Preparing,
+    AwaitingModuleActivation {
+        retry: ModuleActivationRetryFuture,
+        pending: PendingActivation,
+    },
     AwaitingLoadBinaryPurge {
         candidate: PreparedCandidate,
         reductions: u32,
     },
-    Hook {
-        runner: dreamvm_term::Pid,
-        token: StagedModuleToken,
-        candidate: Arc<DreamModule>,
-        continuation: HookContinuation,
+    AwaitingOnLoadCoordinator {
+        runner: Option<DreamPid>,
+        module: Atom,
+        continuation: OnLoadContinuation,
         reductions: u32,
     },
 }
 
-enum HookContinuation {
+enum PendingActivation {
+    Single {
+        kind: SingleLoadKind,
+        candidate: PreparedCandidate,
+        reductions: u32,
+    },
+    EnsureMany {
+        candidates: Vec<PreparedCandidate>,
+        errors: Vec<(Atom, &'static str)>,
+        reductions: u32,
+    },
+    EnsureHooks {
+        remaining: VecDeque<PreparedCandidate>,
+        errors: Vec<(Atom, &'static str)>,
+        reductions: u32,
+    },
+    Atomic {
+        candidates: Vec<PreparedCandidate>,
+        reductions: u32,
+    },
+    Finish {
+        candidates: Vec<PreparedCandidate>,
+        claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
+        reductions: u32,
+    },
+    StickDir {
+        modules: Vec<Atom>,
+        stick: bool,
+        reductions: u32,
+    },
+    StickModule {
+        module: Atom,
+        stick: bool,
+        reductions: u32,
+    },
+}
+
+enum ModuleActivationAttempt<T> {
+    Staged(T),
+    Retry(ModuleActivationRetryFuture),
+    Rejected(Vec<StageModuleError>),
+    Failed(Result<Term, Exception>),
+}
+
+fn module_activation_retry_future(retry: ModuleActivationRetry) -> ModuleActivationRetryFuture {
+    Box::pin(async move {
+        let _ = retry.wait().await;
+    })
+}
+
+enum OnLoadContinuation {
     Single {
         success: Term,
         failure: Term,
@@ -529,37 +656,126 @@ fn code_error(reason: &str) -> Term {
 
 fn stage_module_error_reason(error: &StageModuleError) -> &'static str {
     match error {
+        StageModuleError::CodeServerClosed
+        | StageModuleError::ActivationStorage
+        | StageModuleError::GenerationExhausted { .. } => "system_limit",
+        StageModuleError::ModuleNameMismatch { .. } => "badfile",
+        StageModuleError::DuplicateModule { .. } => "duplicated",
+        StageModuleError::ActivationReserved { .. } => {
+            unreachable!("activation reservations are scheduler retry state")
+        }
+        StageModuleError::NifLoadInFlight { .. }
+        | StageModuleError::PublicationInFlight { .. }
+        | StageModuleError::PendingCandidate { .. } => "pending_on_load",
         StageModuleError::StickyDirectory { .. } => "sticky_directory",
         StageModuleError::NotPurged { .. } => "not_purged",
-        StageModuleError::PendingCandidate { .. } => "pending_on_load",
-        StageModuleError::GenerationExhausted { .. } => "system_limit",
     }
 }
 
-fn stage_module_error_module(error: &StageModuleError) -> &Atom {
+fn stage_module_error_module(error: &StageModuleError) -> Option<&Atom> {
     match error {
-        StageModuleError::StickyDirectory { module }
+        StageModuleError::CodeServerClosed | StageModuleError::ActivationStorage => None,
+        StageModuleError::ModuleNameMismatch { expected, .. } => Some(expected),
+        StageModuleError::DuplicateModule { module }
+        | StageModuleError::ActivationReserved { module }
+        | StageModuleError::NifLoadInFlight { module }
+        | StageModuleError::PublicationInFlight { module }
+        | StageModuleError::StickyDirectory { module }
         | StageModuleError::NotPurged { module }
         | StageModuleError::PendingCandidate { module }
-        | StageModuleError::GenerationExhausted { module } => module,
+        | StageModuleError::GenerationExhausted { module } => Some(module),
     }
 }
 
-fn atomic_stage_error(error: &StageModuleError) -> Term {
-    error_list(vec![(
-        stage_module_error_module(error).clone(),
-        stage_module_error_reason(error),
-    )])
+fn stage_module_error_is_system_limit(error: &StageModuleError) -> bool {
+    matches!(
+        error,
+        StageModuleError::CodeServerClosed
+            | StageModuleError::ActivationStorage
+            | StageModuleError::GenerationExhausted { .. }
+    )
 }
 
-fn finish_loading_stage_error(error: &StageModuleError) -> Result<Term, Exception> {
-    if matches!(error, StageModuleError::GenerationExhausted { .. }) {
+fn single_stage_error(error: &StageModuleError) -> Result<Term, Exception> {
+    if stage_module_error_is_system_limit(error) {
         Err(Exception::system_limit_no_interner())
     } else {
-        Ok(module_exception(
-            stage_module_error_reason(error),
-            [stage_module_error_module(error).clone()],
-        ))
+        Ok(code_error(stage_module_error_reason(error)))
+    }
+}
+
+fn atomic_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Exception> {
+    if errors.iter().any(stage_module_error_is_system_limit) {
+        return Err(Exception::system_limit_no_interner());
+    }
+    Ok(error_list(
+        errors
+            .into_iter()
+            .map(|error| {
+                (
+                    stage_module_error_module(&error)
+                        .expect("a non-resource activation error names its module")
+                        .clone(),
+                    stage_module_error_reason(&error),
+                )
+            })
+            .collect(),
+    ))
+}
+
+fn finish_loading_stage_errors(errors: Vec<StageModuleError>) -> Result<Term, Exception> {
+    let selected_reason = [
+        "pending_on_load",
+        "sticky_directory",
+        "duplicated",
+        "not_purged",
+        "badfile",
+        "system_limit",
+    ]
+    .into_iter()
+    .find(|reason| {
+        errors
+            .iter()
+            .any(|error| stage_module_error_reason(error) == *reason)
+    })
+    .expect("a rejected activation batch retains at least one error");
+    if selected_reason == "system_limit" {
+        return Err(Exception::system_limit_no_interner());
+    }
+    let mut modules = Vec::new();
+    for error in &errors {
+        if stage_module_error_reason(error) == selected_reason {
+            let module = stage_module_error_module(error)
+                .expect("a non-resource activation error names its module");
+            modules.push(module.clone());
+        }
+    }
+    Ok(module_exception(selected_reason, modules))
+}
+
+fn repeated_modules<'a>(modules: impl IntoIterator<Item = &'a Atom>) -> Vec<Atom> {
+    let mut seen = Vec::new();
+    let mut repeated = Vec::new();
+    for module in modules {
+        if seen.contains(module) {
+            repeated.push(module.clone());
+        } else {
+            seen.push(module.clone());
+        }
+    }
+    repeated
+}
+
+fn module_activation_failure_result(error: &ModuleActivationFailure) -> Result<Term, Exception> {
+    match error {
+        ModuleActivationFailure::Allocation
+        | ModuleActivationFailure::AtomResolution(_)
+        | ModuleActivationFailure::Literal(_) => Err(Exception::system_limit_no_interner()),
+        ModuleActivationFailure::TerminalReservation { .. }
+        | ModuleActivationFailure::ForeignVmLease
+        | ModuleActivationFailure::AtomIdentity => {
+            panic!("reserved module activation violated its VM invariant: {error}")
+        }
     }
 }
 
@@ -623,7 +839,7 @@ fn prepare_candidate(
         return Err("badfile");
     }
     let info = repr.loaded_info();
-    let candidate = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
+    let candidate = dreamvm_ir::lower(&repr, bif_table)
         .map(Arc::new)
         .map_err(|_| "badfile")?;
     Ok(PreparedCandidate {
@@ -645,13 +861,8 @@ fn resolved_candidate(
         .map_err(|_| "nofile")?
         .ok_or("nofile")?;
     let source = LoadedFilename::Path(resolved.filename.clone());
-    let prepared = dreamvm_code_server::prepare_resolved_module(
-        &module,
-        &resolved,
-        &SchedAtomLowerer(atom_table),
-        bif_table,
-    )
-    .map_err(|_| "badfile")?;
+    let prepared = dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
+        .map_err(|_| "badfile")?;
     Ok(PreparedCandidate {
         module,
         candidate: Arc::new(prepared.module),
@@ -865,6 +1076,13 @@ fn prepare_query(
                 reductions,
             })
         }
+        CodeServiceOperation::StickModule { module, stick } => {
+            Some(PreparedCodeOperation::StickModule {
+                module,
+                stick,
+                reductions: 1,
+            })
+        }
         // `code_server:add_path/6` gates on `check_path/1`, which asks
         // `erl_prim_loader:read_file_info/1` -- archive-aware, so an `.ez`
         // interior or an embedded virtual `ebin` is a directory there.
@@ -884,6 +1102,24 @@ fn prepare_query(
                 path: added,
                 prepend,
                 reductions: 1,
+            })
+        }
+        CodeServiceOperation::AddPaths {
+            paths: candidates,
+            prepend,
+        } => {
+            let mut reductions = 0u32;
+            let paths = candidates
+                .into_iter()
+                .filter(|candidate| {
+                    reductions = reductions.saturating_add(1);
+                    path.is_valid_path_entry(candidate)
+                })
+                .collect();
+            Some(PreparedCodeOperation::AddPaths {
+                paths,
+                prepend,
+                reductions,
             })
         }
         CodeServiceOperation::ReplacePath {
@@ -922,6 +1158,28 @@ fn prepare_query(
                 reductions: 1,
             })
         }
+        CodeServiceOperation::DelPath(target) => Some(PreparedCodeOperation::DelPath {
+            target,
+            reductions: 1,
+        }),
+        CodeServiceOperation::SetPath(paths) => {
+            let mut reductions = 0u32;
+            if !paths.iter().all(|candidate| {
+                reductions = reductions.saturating_add(1);
+                path.is_valid_path_entry(candidate)
+            }) {
+                return Some(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error("bad_directory")),
+                    reductions,
+                )));
+            }
+            Some(PreparedCodeOperation::SetPath { paths, reductions })
+        }
+        CodeServiceOperation::Delete { module, raw } => Some(PreparedCodeOperation::Delete {
+            module,
+            raw,
+            reductions: 1,
+        }),
         CodeServiceOperation::Which(module) => {
             let loaded = {
                 let server = code_server_lock!(code_server, observation, observation_kind);
@@ -987,8 +1245,13 @@ fn prepare_operation(
             | CodeServiceOperation::ModuleStatus(_)
             | CodeServiceOperation::ModifiedModules
             | CodeServiceOperation::StickDir { .. }
+            | CodeServiceOperation::StickModule { .. }
             | CodeServiceOperation::AddPath { .. }
+            | CodeServiceOperation::AddPaths { .. }
             | CodeServiceOperation::ReplacePath { .. }
+            | CodeServiceOperation::DelPath(_)
+            | CodeServiceOperation::SetPath(_)
+            | CodeServiceOperation::Delete { .. }
             | CodeServiceOperation::Which(_)
             | CodeServiceOperation::WhereIsFile(_)
             | CodeServiceOperation::ReleaseInstallCheck { .. }
@@ -1111,10 +1374,13 @@ fn prepare_operation(
             })
         }
         CodeServiceOperation::AtomicLoad(inputs) => {
-            prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table, false)
+            prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table)
         }
-        CodeServiceOperation::FinishLoading(inputs) => {
-            prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table, true)
+        CodeServiceOperation::FinishLoading { inputs, claim } => {
+            prepare_finish_loading_inputs(inputs, claim, &atom_table, &bif_table)
+        }
+        CodeServiceOperation::FinishAfterOnLoad(module) => {
+            Ok(PreparedCodeOperation::FinishAfterOnLoad { module })
         }
         _ => Err("unrecognized code operation".to_string()),
     }
@@ -1125,7 +1391,6 @@ fn prepare_atomic_inputs(
     path: &CodePath,
     atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    finish_loading: bool,
 ) -> Result<PreparedCodeOperation, String> {
     let mut names = inputs
         .iter()
@@ -1144,16 +1409,8 @@ fn prepare_atomic_inputs(
     }
     let mut reductions = 0u32;
     if !duplicates.is_empty() {
-        let result = if finish_loading {
-            module_exception(
-                "duplicated",
-                duplicates.into_iter().map(|(module, _)| module),
-            )
-        } else {
-            error_list(duplicates)
-        };
         return Ok(PreparedCodeOperation::Reply(code_reply(
-            Ok(result),
+            Ok(error_list(duplicates)),
             reductions,
         )));
     }
@@ -1194,30 +1451,51 @@ fn prepare_atomic_inputs(
         .map(|candidate| (candidate.module.clone(), "on_load_not_allowed"))
         .collect::<Vec<_>>();
     if !on_load.is_empty() {
-        if finish_loading {
-            if candidates.len() > 1 {
-                return Ok(PreparedCodeOperation::Reply(code_reply(
-                    Err(Exception::system_limit_no_interner()),
-                    reductions,
-                )));
-            }
-        } else {
-            return Ok(PreparedCodeOperation::Reply(code_reply(
-                Ok(error_list(on_load)),
-                reductions,
-            )));
+        return Ok(PreparedCodeOperation::Reply(code_reply(
+            Ok(error_list(on_load)),
+            reductions,
+        )));
+    }
+    Ok(PreparedCodeOperation::Atomic {
+        candidates,
+        reductions,
+    })
+}
+
+fn prepare_finish_loading_inputs(
+    inputs: Vec<AtomicLoadInput>,
+    claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<PreparedCodeOperation, String> {
+    let mut reductions = 0u32;
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
+    for input in inputs {
+        reductions = reductions.saturating_add(1);
+        let AtomicLoadInput::Binary {
+            module,
+            filename,
+            bytes,
+        } = input
+        else {
+            return Err("finish_loading received a non-prepared input".to_owned());
+        };
+        match prepare_candidate(module.clone(), filename, &bytes, atom_table, bif_table) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(reason) => errors.push((module, reason)),
         }
     }
-    Ok(if finish_loading {
-        PreparedCodeOperation::Finish {
-            candidates,
+    if !errors.is_empty() {
+        return Ok(PreparedCodeOperation::Reply(code_reply(
+            Ok(error_list(errors)),
             reductions,
-        }
-    } else {
-        PreparedCodeOperation::Atomic {
-            candidates,
-            reductions,
-        }
+        )));
+    }
+    Ok(PreparedCodeOperation::Finish {
+        candidates,
+        claim,
+        reductions,
     })
 }
 
@@ -1242,6 +1520,36 @@ impl Default for CodeOperationState {
 }
 
 impl Scheduler {
+    fn prepare_on_load_hook(candidate: &PreparedCandidate) -> Option<PreparedOnLoadHook> {
+        let on_load = candidate.info.on_load.as_ref()?;
+        debug_assert_eq!(on_load.module, candidate.module);
+        debug_assert_eq!(on_load.arity, 0);
+        let function = candidate
+            .candidate
+            .atom_image
+            .locus_of(&on_load.function)
+            .expect("lowered on-load function belongs to the portable atom image");
+        let entry_ip = candidate
+            .candidate
+            .resolve_function(&on_load.function, 0)
+            .expect("loader-proved on-load function has an executable entry");
+        Some(PreparedOnLoadHook { function, entry_ip })
+    }
+
+    fn activate_on_load_hook(
+        activated: &ActivatedExecutionModule,
+        hook: PreparedOnLoadHook,
+    ) -> ActivatedOnLoadHook {
+        let function = activated
+            .atom(hook.function)
+            .expect("activated on-load function retains its exact atom locus")
+            .clone();
+        ActivatedOnLoadHook {
+            function,
+            entry_ip: hook.entry_ip,
+        }
+    }
+
     #[cfg(feature = "test-observability")]
     fn active_code_service_observation_kind(
         &self,
@@ -1249,27 +1557,33 @@ impl Scheduler {
         self.code_operations
             .active
             .as_ref()
-            .expect("code-server lock belongs to an active code operation")
-            .observation
-            .kind()
+            .map(|active| active.observation.kind())
+            .unwrap_or(
+                dreamvm_interp::code_service_observation::CodeServiceOperationKind::EnsureLoaded,
+            )
     }
 
     fn check_code_candidate(
         &self,
-        module: &Arc<DreamModule>,
+        module: &DreamModule,
     ) -> Result<
         Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
         dreamvm_nif::imports::StrictImportViolation,
     > {
         self.env.native_imports.check_module_reload(
-            module.name.atom().as_str(),
+            module.module_name().as_str(),
             |_, function, arity| {
                 if module
                     .metadata
                     .exports
                     .iter()
                     .any(|(export, export_arity)| {
-                        export.atom().as_str() == function && *export_arity == arity
+                        module
+                            .atom(*export)
+                            .expect("an export belongs to its module atom image")
+                            .as_str()
+                            == function
+                            && *export_arity == arity
                     })
                 {
                     dreamvm_nif::imports::ImportTargetStatus::Ok
@@ -1280,10 +1594,369 @@ impl Scheduler {
         )
     }
 
+    /// Reserve, activate, and stage one prepared module without retaining a
+    /// portable owner in CodeServer state or holding its lock across term
+    /// activation.
+    fn activate_code_candidate(
+        &mut self,
+        candidate: &PreparedCandidate,
+    ) -> ModuleActivationAttempt<StagedCodeCandidate> {
+        let module = candidate.module.clone();
+        let on_load = Self::prepare_on_load_hook(candidate);
+        let mut claim = {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            match server.reserve_module_activation(
+                Arc::clone(&candidate.candidate),
+                candidate.info.clone(),
+                Some(candidate.source.clone()),
+            ) {
+                Ok(claim) => claim,
+                Err(StageModuleError::ActivationReserved { module }) => {
+                    let retry = server
+                        .module_activation_retry(&module)
+                        .expect("an activation reservation rejection retains its retry control");
+                    drop(server);
+                    return ModuleActivationAttempt::Retry(module_activation_retry_future(retry));
+                }
+                Err(error) => {
+                    drop(server);
+                    return ModuleActivationAttempt::Rejected(vec![error]);
+                }
+            }
+        };
+
+        if let Err(error) = claim.prepare_activation(self.kernel.state().term_domain_lease()) {
+            let abort = {
+                let mut server = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                );
+                server.abort_module_activation(&mut claim)
+            };
+            drop(claim);
+            if let Err(abort_error) = abort {
+                panic!(
+                    "module activation failed ({error}) and its exact abort was rejected: {abort_error}"
+                );
+            }
+            return ModuleActivationAttempt::Failed(module_activation_failure_result(&error));
+        }
+
+        let prepared = claim
+            .into_prepared()
+            .expect("a successfully activated claim is allocation-complete");
+        let staged = {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            match server.stage_activated(prepared) {
+                Ok(token) => {
+                    let activated = server
+                        .acquire_pending_for_on_load(&token)
+                        .expect("the exact staged token retains its activated pending owner");
+                    let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                    Ok(StagedCodeCandidate {
+                        module,
+                        token,
+                        activated,
+                        on_load,
+                    })
+                }
+                Err(rejection) => Err(rejection),
+            }
+        };
+        match staged {
+            Ok(staged) => ModuleActivationAttempt::Staged(staged),
+            Err(rejection) => {
+                let error = rejection.error().to_string();
+                drop(rejection);
+                panic!("the exact prepared module activation must stage: {error}");
+            }
+        }
+    }
+
+    pub(super) fn activate_autoload_candidate(
+        &mut self,
+        candidate: Arc<DreamModule>,
+        info: LoadedModuleInfo,
+        source: Option<LoadedFilename>,
+    ) -> AutoloadActivationAttempt {
+        if let Err(error) = self.check_code_candidate(&candidate) {
+            return AutoloadActivationAttempt::Rejected(error.to_string());
+        }
+        let prepared = PreparedCandidate {
+            module: candidate.module_name().clone(),
+            candidate,
+            info,
+            source: source.unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned())),
+        };
+        match self.activate_code_candidate(&prepared) {
+            ModuleActivationAttempt::Staged(staged) => {
+                AutoloadActivationAttempt::Staged(AutoloadStagedCandidate {
+                    module: staged.module,
+                    token: staged.token,
+                    activated: staged.activated,
+                    has_on_load: staged.on_load.is_some(),
+                })
+            }
+            ModuleActivationAttempt::Retry(retry) => AutoloadActivationAttempt::Retry(retry),
+            ModuleActivationAttempt::Rejected(errors) => AutoloadActivationAttempt::Rejected(
+                errors
+                    .first()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "module activation rejected".to_owned()),
+            ),
+            ModuleActivationAttempt::Failed(outcome) => {
+                AutoloadActivationAttempt::Rejected(match outcome {
+                    Ok(term) => format!("module activation failed: {term:?}"),
+                    Err(error) => format!("module activation failed: {error:?}"),
+                })
+            }
+        }
+    }
+
+    /// Reserve, activate, and stage one complete prepared batch. The incoming
+    /// portable work result remains outside CodeServer and is retained only so
+    /// an activation-reservation collision can retry the same operation.
+    fn activate_code_candidate_batch(
+        &mut self,
+        candidates: &[PreparedCandidate],
+    ) -> ModuleActivationAttempt<Vec<StagedCodeCandidate>> {
+        let metadata = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.module.clone(),
+                    Self::prepare_on_load_hook(candidate),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut staged = Vec::with_capacity(candidates.len());
+        let activation_inputs = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    Arc::clone(&candidate.candidate),
+                    candidate.info.clone(),
+                    Some(candidate.source.clone()),
+                )
+            })
+            .collect();
+        let claim = {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            match server.reserve_module_activation_batch(activation_inputs) {
+                Ok(claim) => claim,
+                Err(rejection) => {
+                    let retry = match rejection.failure() {
+                        ModuleActivationBatchReservationFailure::Rejected(errors) => {
+                            errors.iter().find_map(|error| match error {
+                                StageModuleError::ActivationReserved { module } => {
+                                    server.module_activation_retry(module)
+                                }
+                                _ => None,
+                            })
+                        }
+                        ModuleActivationBatchReservationFailure::CodeServerClosed
+                        | ModuleActivationBatchReservationFailure::ActivationStorage => None,
+                    };
+                    let errors = match rejection.failure() {
+                        ModuleActivationBatchReservationFailure::CodeServerClosed => {
+                            vec![StageModuleError::CodeServerClosed]
+                        }
+                        ModuleActivationBatchReservationFailure::ActivationStorage => {
+                            vec![StageModuleError::ActivationStorage]
+                        }
+                        ModuleActivationBatchReservationFailure::Rejected(errors) => errors.clone(),
+                    };
+                    drop(server);
+                    drop(rejection);
+                    return match retry {
+                        Some(retry) => {
+                            ModuleActivationAttempt::Retry(module_activation_retry_future(retry))
+                        }
+                        None => ModuleActivationAttempt::Rejected(errors),
+                    };
+                }
+            }
+        };
+
+        let activated = match claim.prepare_all(self.kernel.state().term_domain_lease()) {
+            Ok(activated) => activated,
+            Err(rejection) => {
+                let failure = match rejection.failure() {
+                    ModuleActivationBatchPreparationFailure::Activation(error) => match error {
+                        ModuleActivationFailure::Allocation
+                        | ModuleActivationFailure::AtomResolution(_)
+                        | ModuleActivationFailure::Literal(_) => {
+                            Ok(Err(Exception::system_limit_no_interner()))
+                        }
+                        ModuleActivationFailure::TerminalReservation { .. }
+                        | ModuleActivationFailure::ForeignVmLease
+                        | ModuleActivationFailure::AtomIdentity => Err(error.to_string()),
+                    },
+                    ModuleActivationBatchPreparationFailure::IncompleteClaim => {
+                        Err(rejection.failure().to_string())
+                    }
+                };
+                let mut batch = rejection.into_batch();
+                let abort = {
+                    let mut server = code_server_lock!(
+                        self.env.code_server,
+                        self.env.code_service_observation,
+                        self.active_code_service_observation_kind()
+                    );
+                    server.abort_module_activation_batch(&mut batch)
+                };
+                drop(batch);
+                if let Err(abort_error) = abort {
+                    panic!(
+                        "module batch activation failure could not abort exactly: {abort_error}"
+                    );
+                }
+                match failure {
+                    Ok(outcome) => return ModuleActivationAttempt::Failed(outcome),
+                    Err(error) => panic!(
+                        "reserved module batch activation violated its VM invariant: {error}"
+                    ),
+                }
+            }
+        };
+        let prepared = activated.into_prepared();
+        let stage = {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            match server.stage_activated_batch(prepared) {
+                Ok(tokens) => {
+                    debug_assert_eq!(tokens.len(), metadata.len());
+                    for (token, (module, on_load)) in tokens.into_iter().zip(metadata) {
+                        let activated = server
+                            .acquire_pending_for_on_load(&token)
+                            .expect("each exact batch token retains its activated pending owner");
+                        let on_load =
+                            on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                        staged.push(StagedCodeCandidate {
+                            module,
+                            token,
+                            activated,
+                            on_load,
+                        });
+                    }
+                    Ok(())
+                }
+                Err(rejection) => Err(rejection),
+            }
+        };
+        match stage {
+            Ok(()) => ModuleActivationAttempt::Staged(staged),
+            Err(rejection) => {
+                let error = rejection.error().to_string();
+                drop(rejection);
+                panic!("the exact prepared module activation batch must stage: {error}");
+            }
+        }
+    }
+
+    /// Commit exact staged owners into CodeServer and scheduler dispatch as one
+    /// publication seam. ETF declarations and dispatch entries are installed
+    /// together from the activated wrappers; no raw module owner crosses this
+    /// boundary.
+    fn commit_code_service_candidates(
+        &self,
+        candidates: Vec<StagedCodeCandidate>,
+    ) -> Result<(), String> {
+        let mut diagnostics = Vec::with_capacity(candidates.len());
+        let mut validation_error = None;
+        for candidate in &candidates {
+            match self.check_code_candidate(candidate.activated.module()) {
+                Ok(missing) => diagnostics.push((candidate.module.clone(), missing)),
+                Err(error) => {
+                    validation_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(error) = validation_error {
+            let mut rejected_owners = Vec::with_capacity(candidates.len());
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            for candidate in candidates {
+                let _ = server.abort_staged_module(candidate.token);
+                rejected_owners.push(candidate.activated);
+            }
+            drop(server);
+            drop(rejected_owners);
+            return Err(error);
+        }
+
+        let mut tokens = Vec::with_capacity(candidates.len());
+        let mut activated = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            tokens.push(candidate.token);
+            activated.push(candidate.activated);
+        }
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        let (_, generation_receipt) = server
+            .commit_staged_modules_for_publication(tokens)
+            .map_err(|error| error.to_string())?;
+        self.env
+            .modules
+            .register_batch(activated, true)
+            .unwrap_or_else(|error| {
+                panic!("CodeServer activated a foreign dispatch owner: {error}")
+            });
+        for (module, missing) in diagnostics {
+            self.env
+                .native_imports
+                .record_module_reload(module.as_str(), &missing);
+        }
+        server
+            .finish_generation_publication(generation_receipt)
+            .unwrap_or_else(|error| {
+                panic!("committed code-service generation must seal under its lock: {error}")
+            });
+        drop(server);
+        Ok(())
+    }
+
+    pub(super) fn commit_autoload_staged_candidate(
+        &self,
+        candidate: AutoloadStagedCandidate,
+    ) -> Result<(), String> {
+        self.commit_code_service_candidates(vec![StagedCodeCandidate {
+            module: candidate.module,
+            token: candidate.token,
+            activated: candidate.activated,
+            on_load: None,
+        }])
+    }
+
     pub(super) fn drive_code_operations(&mut self) {
         self.cancel_code_operation_if_needed();
         self.drain_code_operation_preparations();
+        self.advance_awaiting_module_activation();
         self.advance_awaiting_load_binary_purge();
+        self.advance_awaiting_on_load_coordinator();
         // Answer read-only queries before the lane gate below, so a load that
         // is running its `on_load` hook cannot starve them. See
         // `claim_concurrent_queries` for why that ordering is a deadlock.
@@ -1338,6 +2011,84 @@ impl Scheduler {
             apply_timer: None,
         });
         self.submit_code_operation(id, queued.operation);
+    }
+
+    fn await_module_activation(
+        &mut self,
+        retry: ModuleActivationRetryFuture,
+        pending: PendingActivation,
+    ) {
+        let active = self
+            .code_operations
+            .active
+            .as_mut()
+            .expect("module activation retry belongs to an active code operation");
+        active.phase = ActivePhase::AwaitingModuleActivation { retry, pending };
+    }
+
+    fn advance_awaiting_module_activation(&mut self) {
+        let ready = {
+            let Some(active) = self.code_operations.active.as_mut() else {
+                return;
+            };
+            let ActivePhase::AwaitingModuleActivation { retry, .. } = &mut active.phase else {
+                return;
+            };
+            let wake = Arc::new(CodeOperationWake(Arc::clone(&self.io.sched_inbox_notify)));
+            let waker = waker_ref(&wake);
+            let mut context = Context::from_waker(&waker);
+            matches!(retry.as_mut().poll(&mut context), Poll::Ready(()))
+        };
+        if !ready {
+            return;
+        }
+
+        let mut active = self
+            .code_operations
+            .active
+            .take()
+            .expect("observed an active module activation retry");
+        let phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
+        let ActivePhase::AwaitingModuleActivation { pending, .. } = phase else {
+            unreachable!("phase was checked before taking the active operation")
+        };
+        self.code_operations.active = Some(active);
+        match pending {
+            PendingActivation::Single {
+                kind,
+                candidate,
+                reductions,
+            } => self.install_single_code_operation(kind, candidate, reductions),
+            PendingActivation::EnsureMany {
+                candidates,
+                errors,
+                reductions,
+            } => self.install_ensure_many(candidates, errors, reductions),
+            PendingActivation::EnsureHooks {
+                remaining,
+                errors,
+                reductions,
+            } => self.continue_ensure_hooks(remaining, errors, reductions),
+            PendingActivation::Atomic {
+                candidates,
+                reductions,
+            } => self.install_atomic(candidates, reductions),
+            PendingActivation::Finish {
+                candidates,
+                claim,
+                reductions,
+            } => self.install_finish_loading(candidates, claim, reductions),
+            PendingActivation::StickDir {
+                modules,
+                stick,
+                reductions,
+            } => self.apply_stick_dir(modules, stick, reductions),
+            PendingActivation::StickModule {
+                module,
+                stick,
+                reductions,
+            } => self.apply_stick_module(module, stick, reductions),
+        }
     }
 
     /// Run every read-only query this scheduler owns on a blocking worker,
@@ -1613,22 +2364,12 @@ impl Scheduler {
                 modules,
                 stick,
                 reductions,
-            } => {
-                let mut server = code_server_lock!(
-                    self.env.code_server,
-                    self.env.code_service_observation,
-                    self.active_code_service_observation_kind()
-                );
-                for module in modules {
-                    if stick {
-                        server.stick_module(module);
-                    } else {
-                        server.unstick_module(&module);
-                    }
-                }
-                drop(server);
-                self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
-            }
+            } => self.apply_stick_dir(modules, stick, reductions),
+            PreparedCodeOperation::StickModule {
+                module,
+                stick,
+                reductions,
+            } => self.apply_stick_module(module, stick, reductions),
             PreparedCodeOperation::AddPath {
                 path,
                 prepend,
@@ -1647,6 +2388,26 @@ impl Scheduler {
                 drop(code_path);
                 self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
             }
+            PreparedCodeOperation::AddPaths {
+                paths,
+                prepend,
+                reductions,
+            } => {
+                let mut code_path = self
+                    .env
+                    .code_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if prepend {
+                    for path in paths {
+                        code_path.add_patha(path);
+                    }
+                } else {
+                    code_path.add_paths(paths);
+                }
+                drop(code_path);
+                self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+            }
             PreparedCodeOperation::ReplacePath {
                 application,
                 path,
@@ -1659,6 +2420,31 @@ impl Scheduler {
                     .replace_path(&application, path);
                 self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
             }
+            PreparedCodeOperation::DelPath { target, reductions } => {
+                let removed = self
+                    .env
+                    .code_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .del_path(&target);
+                self.finish_code_operation(code_reply(
+                    Ok(atom(if removed { "true" } else { "false" })),
+                    reductions,
+                ));
+            }
+            PreparedCodeOperation::SetPath { paths, reductions } => {
+                self.env
+                    .code_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_path(paths);
+                self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
+            }
+            PreparedCodeOperation::Delete {
+                module,
+                raw,
+                reductions,
+            } => self.apply_delete(module, raw, reductions),
             PreparedCodeOperation::Single {
                 kind,
                 candidate,
@@ -1675,9 +2461,164 @@ impl Scheduler {
             } => self.install_atomic(candidates, reductions),
             PreparedCodeOperation::Finish {
                 candidates,
+                claim,
                 reductions,
-            } => self.install_finish_loading(candidates, reductions),
+            } => self.install_finish_loading(candidates, claim, reductions),
+            PreparedCodeOperation::FinishAfterOnLoad { module } => {
+                self.finish_pending_on_load(module)
+            }
         }
+    }
+
+    /// Publish one exact successful `-on_load` candidate through the same
+    /// serialized CodeServer and composite scheduler-registry transaction as
+    /// every other explicit code operation.
+    fn finish_pending_on_load(&mut self, module: Atom) {
+        let outcome = self.publish_pending_on_load(module);
+        self.finish_code_operation(code_reply(outcome, 0));
+    }
+
+    /// Shared receipt-backed publication core used by the public
+    /// `finish_after_on_load/2` operation and the hidden coordinator terminal.
+    pub(super) fn publish_pending_on_load(&mut self, module: Atom) -> Result<Term, Exception> {
+        let missing = {
+            let server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            let lease = match server.acquire_pending_on_load(&module) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return Err(Exception::badarg_no_interner());
+                }
+            };
+            match self.check_code_candidate(lease.module().module()) {
+                Ok(missing) => missing,
+                Err(error) => {
+                    return Ok(self.native_import_error_term(&error));
+                }
+            }
+        };
+
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        let (_, generation_receipt) = match server.commit_pending_on_load_for_publication(&module) {
+            Ok(committed) => committed,
+            Err(_) => {
+                return Err(Exception::badarg_no_interner());
+            }
+        };
+        let activated = server
+            .acquire_current_for_dispatch(&module)
+            .expect("the exact pending on-load commit installs current dispatch authority");
+        self.env
+            .modules
+            .register_batch(vec![activated], true)
+            .unwrap_or_else(|error| {
+                panic!("CodeServer activated a foreign dispatch owner: {error}")
+            });
+        self.env
+            .native_imports
+            .record_module_reload(module.as_str(), &missing);
+        server
+            .finish_generation_publication(generation_receipt)
+            .unwrap_or_else(|error| {
+                panic!("committed on-load generation must seal under its lock: {error}")
+            });
+        drop(server);
+        Ok(atom("true"))
+    }
+
+    fn apply_stick_dir(&mut self, modules: Vec<Atom>, stick: bool, reductions: u32) {
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        if let Some(retry) = modules
+            .iter()
+            .find_map(|module| server.module_activation_retry(module))
+        {
+            drop(server);
+            self.await_module_activation(
+                module_activation_retry_future(retry),
+                PendingActivation::StickDir {
+                    modules,
+                    stick,
+                    reductions,
+                },
+            );
+            return;
+        }
+        for module in modules {
+            let result = if stick {
+                server.stick_module(module)
+            } else {
+                server.unstick_module(&module)
+            };
+            result.expect("stick-dir reservation preflight holds the code-server lock");
+        }
+        drop(server);
+        self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+    }
+
+    fn apply_stick_module(&mut self, module: Atom, stick: bool, reductions: u32) {
+        let mut server = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        );
+        if let Some(retry) = server.module_activation_retry(&module) {
+            drop(server);
+            self.await_module_activation(
+                module_activation_retry_future(retry),
+                PendingActivation::StickModule {
+                    module,
+                    stick,
+                    reductions,
+                },
+            );
+            return;
+        }
+        let result = if stick {
+            server.stick_module(module)
+        } else {
+            server.unstick_module(&module)
+        };
+        result.expect("stick-module reservation preflight holds the code-server lock");
+        drop(server);
+        self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
+    }
+
+    fn apply_delete(&mut self, module: Atom, raw: bool, reductions: u32) {
+        use dreamvm_code_server::DeleteResult;
+
+        let outcome = code_server_lock!(
+            self.env.code_server,
+            self.env.code_service_observation,
+            self.active_code_service_observation_kind()
+        )
+        .delete_current(&module);
+        let result = match outcome {
+            DeleteResult::Deleted => {
+                if let Some(module_index) = self.env.atom_table.existing(module.as_str()) {
+                    self.env.modules.remove(&module_index);
+                }
+                Ok(atom("true"))
+            }
+            DeleteResult::NotLoaded if raw => Ok(atom("undefined")),
+            DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight if raw => {
+                Err(Exception::badarg_no_interner())
+            }
+            DeleteResult::NotLoaded | DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight => {
+                Ok(atom("false"))
+            }
+        };
+        self.finish_code_operation(code_reply(result, reductions));
     }
 
     fn install_single_code_operation(
@@ -1727,6 +2668,18 @@ impl Scheduler {
                 self.active_code_service_observation_kind()
             );
             match server.load_binary_stage_state(&prepared.module) {
+                dreamvm_code_server::LoadBinaryStageState::ActivationReserved(retry) => {
+                    drop(server);
+                    self.await_module_activation(
+                        module_activation_retry_future(retry),
+                        PendingActivation::Single {
+                            kind,
+                            candidate: prepared,
+                            reductions,
+                        },
+                    );
+                    return;
+                }
                 dreamvm_code_server::LoadBinaryStageState::OccupiedOld => {
                     drop(server);
                     self.await_load_binary_purge(prepared, reductions, None);
@@ -1765,29 +2718,24 @@ impl Scheduler {
                 return;
             }
         }
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let staged = server.stage_module(
-            Arc::clone(&prepared.candidate),
-            prepared.info.clone(),
-            Some(prepared.source.clone()),
-        );
-        if staged.is_ok() && prepared.info.on_load.is_some() {
-            // The first staging flip publishes complete ImpT/ExpT before the
-            // callback can run. Keep it in the producer critical section.
-            self.env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .commit_etf_entries_for(&prepared.candidate);
-        }
-        drop(server);
-        let token = match staged {
-            Ok(token) => token,
-            Err(StageModuleError::NotPurged { .. }) if auto_purge => {
+        let staged = match self.activate_code_candidate(&prepared) {
+            ModuleActivationAttempt::Staged(staged) => staged,
+            ModuleActivationAttempt::Retry(retry) => {
+                self.await_module_activation(
+                    retry,
+                    PendingActivation::Single {
+                        kind,
+                        candidate: prepared,
+                        reductions,
+                    },
+                );
+                return;
+            }
+            ModuleActivationAttempt::Rejected(errors)
+                if auto_purge
+                    && errors.len() == 1
+                    && matches!(errors[0], StageModuleError::NotPurged { .. }) =>
+            {
                 let state = code_server_lock!(
                     self.env.code_server,
                     self.env.code_service_observation,
@@ -1795,6 +2743,16 @@ impl Scheduler {
                 )
                 .load_binary_stage_state(&prepared.module);
                 match state {
+                    dreamvm_code_server::LoadBinaryStageState::ActivationReserved(retry) => {
+                        self.await_module_activation(
+                            module_activation_retry_future(retry),
+                            PendingActivation::Single {
+                                kind,
+                                candidate: prepared,
+                                reductions,
+                            },
+                        );
+                    }
                     dreamvm_code_server::LoadBinaryStageState::OccupiedOld => {
                         self.await_load_binary_purge(prepared, reductions, None);
                     }
@@ -1813,24 +2771,39 @@ impl Scheduler {
                 }
                 return;
             }
-            Err(error) => {
-                let reason = stage_module_error_reason(&error);
-                self.finish_code_operation(code_reply(Ok(code_error(reason)), reductions));
+            ModuleActivationAttempt::Rejected(errors) => {
+                let error = errors
+                    .first()
+                    .expect("a rejected single activation retains one error");
+                self.finish_code_operation(code_reply(single_stage_error(error), reductions));
+                return;
+            }
+            ModuleActivationAttempt::Failed(outcome) => {
+                self.finish_code_operation(code_reply(outcome, reductions));
                 return;
             }
         };
         let success = tuple(vec![atom("module"), module_term]);
-        if let Some(on_load) = prepared
-            .info
-            .on_load
-            .as_ref()
-            .map(|mfa| mfa.function.clone())
-        {
-            self.start_code_operation_hook(
-                token,
-                prepared.candidate,
-                on_load,
-                HookContinuation::Single {
+        drop(prepared);
+        if let Some(on_load) = staged.on_load.clone() {
+            debug_assert_eq!(
+                staged
+                    .activated
+                    .module()
+                    .resolve_function(on_load.function.atom(), 0),
+                Some(on_load.entry_ip),
+                "staged on-load entry changed after activation"
+            );
+            let module = staged.module.clone();
+            drop(staged);
+            let active = self
+                .code_operations
+                .active
+                .as_mut()
+                .expect("on-load staging belongs to an active operation");
+            self.start_on_load_coordinator(
+                module,
+                OnLoadContinuation::Single {
                     success,
                     failure: code_error("on_load_failure"),
                 },
@@ -1838,7 +2811,7 @@ impl Scheduler {
             );
             return;
         }
-        let reply = match self.commit_autoload_candidate(token, prepared.candidate) {
+        let reply = match self.commit_code_service_candidates(vec![staged]) {
             Ok(()) => code_reply(Ok(success), reductions),
             Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
         };
@@ -1865,10 +2838,7 @@ impl Scheduler {
             None => control.request_purge(),
         };
         if !requested {
-            self.finish_code_operation(code_reply(
-                Ok(code_error("not_purged")),
-                reductions,
-            ));
+            self.finish_code_operation(code_reply(Ok(code_error("not_purged")), reductions));
             return;
         }
         active.phase = ActivePhase::AwaitingLoadBinaryPurge {
@@ -1876,9 +2846,7 @@ impl Scheduler {
             reductions,
         };
         let marker = code_reply(
-            Ok(atom(
-                dreamvm_interp::LOAD_BINARY_PURGE_REQUIRED_MARKER,
-            )),
+            Ok(atom(dreamvm_interp::LOAD_BINARY_PURGE_REQUIRED_MARKER)),
             0,
         );
         if let Some(reply) = active.reply.take() {
@@ -1924,11 +2892,9 @@ impl Scheduler {
                     candidate,
                     reductions,
                 ),
-            dreamvm_interp::LoadBinaryPurgeDecision::Abort => self
-                .finish_code_operation(code_reply(
-                    Ok(code_error("not_purged")),
-                    reductions,
-                )),
+            dreamvm_interp::LoadBinaryPurgeDecision::Abort => {
+                self.finish_code_operation(code_reply(Ok(code_error("not_purged")), reductions))
+            }
             dreamvm_interp::LoadBinaryPurgeDecision::Waiting => {
                 unreachable!("waiting decision returned above")
             }
@@ -1962,12 +2928,9 @@ impl Scheduler {
             )
             .is_loaded(&candidate.module)
         });
-        let mut normal_diagnostics = HashMap::new();
         for candidate in &normal {
             match self.check_code_candidate(&candidate.candidate) {
-                Ok(missing) => {
-                    normal_diagnostics.insert(candidate.module.clone(), missing);
-                }
+                Ok(_) => {}
                 Err(error) => {
                     self.finish_code_operation(code_reply(
                         Ok(self.native_import_error_term(&error)),
@@ -1978,86 +2941,99 @@ impl Scheduler {
             }
         }
 
-        // OTP uses `finish_loading(Normal, true)`: preflight the full normal
-        // set, then publish it while holding the code-server and dispatch locks
-        // so observers see either the old set or the complete new set.
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        normal.retain(|candidate| !server.is_loaded(&candidate.module));
         let finish_error_start = errors.len();
-        let mut loadable = Vec::new();
-        for candidate in normal {
-            if server.pending_module(&candidate.module).is_some() {
-                errors.push((candidate.module, "pending_on_load"));
-            } else if !server.can_load(&candidate.module) {
-                errors.push((candidate.module, "not_purged"));
-            } else {
-                loadable.push(candidate);
-            }
-        }
-        let mut staged = Vec::new();
-        for candidate in loadable {
-            let module = candidate.module.clone();
-            match server.stage_module(
-                Arc::clone(&candidate.candidate),
-                candidate.info,
-                Some(candidate.source),
-            ) {
-                Ok(token) => staged.push((token, candidate.module, candidate.candidate)),
-                Err(error) => {
-                    errors.push((module, stage_module_error_reason(&error)));
+        let reservation_retry = {
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            normal.retain(|candidate| !server.is_loaded(&candidate.module));
+            let mut retry = None;
+            for candidate in &normal {
+                if let Some(reserved) = server.module_activation_retry(&candidate.module) {
+                    retry = Some(reserved);
+                    break;
+                }
+                if server.pending_module(&candidate.module).is_some() {
+                    errors.push((candidate.module.clone(), "pending_on_load"));
+                } else if server.is_sticky(&candidate.module) {
+                    errors.push((candidate.module.clone(), "sticky_directory"));
+                } else if !server.can_load(&candidate.module) {
+                    errors.push((candidate.module.clone(), "not_purged"));
                 }
             }
+            retry
+        };
+        if let Some(retry) = reservation_retry {
+            errors.truncate(finish_error_start);
+            let mut candidates = normal;
+            candidates.extend(on_load);
+            self.await_module_activation(
+                module_activation_retry_future(retry),
+                PendingActivation::EnsureMany {
+                    candidates,
+                    errors,
+                    reductions,
+                },
+            );
+            return;
         }
         if errors.len() != finish_error_start {
-            for (token, _, _) in staged {
-                let _ = server.abort_staged_module(token);
-            }
-        } else if !staged.is_empty() {
-            // A ghost-only ensure has no normal producer to publish. It must
-            // not inherit explicit `finish_loading([])`'s code-index flip.
-            let mut tokens = Vec::with_capacity(staged.len());
-            let mut committed = Vec::with_capacity(staged.len());
-            for (token, module, candidate) in staged {
-                tokens.push(token);
-                committed.push((module, candidate));
-            }
-            let (_, generation_receipt) = server
-                .commit_staged_modules_for_publication(tokens)
-                .expect("a batch-owned staged candidate remains current");
-            let mut modules = self
-                .env
-                .modules
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            modules.commit_etf_entries_for_modules(
-                committed.iter().map(|(_, candidate)| candidate.as_ref()),
-            );
-            for (module, candidate) in committed {
-                modules.register(candidate);
-                self.env.native_imports.record_module_reload(
-                    module.as_str(),
-                    normal_diagnostics
-                        .get(&module)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                );
-            }
-            self.env
-                .module_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.env.code_load_epoch.bump();
-            if let Err(error) = server.finish_generation_publication(generation_receipt) {
-                tracing::error!(
-                    error = %error,
-                    "ensure-many publication could not retain native generation seals"
-                );
+            self.continue_ensure_hooks(on_load, errors, reductions);
+            return;
+        }
+
+        if !normal.is_empty() {
+            let staged = match self.activate_code_candidate_batch(&normal) {
+                ModuleActivationAttempt::Staged(staged) => staged,
+                ModuleActivationAttempt::Retry(retry) => {
+                    errors.truncate(finish_error_start);
+                    let mut candidates = normal;
+                    candidates.extend(on_load);
+                    self.await_module_activation(
+                        retry,
+                        PendingActivation::EnsureMany {
+                            candidates,
+                            errors,
+                            reductions,
+                        },
+                    );
+                    return;
+                }
+                ModuleActivationAttempt::Rejected(rejected) => {
+                    if rejected.iter().any(stage_module_error_is_system_limit) {
+                        self.finish_code_operation(code_reply(
+                            Err(Exception::system_limit_no_interner()),
+                            reductions,
+                        ));
+                        return;
+                    }
+                    errors.extend(rejected.into_iter().map(|error| {
+                        (
+                            stage_module_error_module(&error)
+                                .expect("a non-resource activation error names its module")
+                                .clone(),
+                            stage_module_error_reason(&error),
+                        )
+                    }));
+                    self.continue_ensure_hooks(on_load, errors, reductions);
+                    return;
+                }
+                ModuleActivationAttempt::Failed(outcome) => {
+                    self.finish_code_operation(code_reply(outcome, reductions));
+                    return;
+                }
+            };
+            drop(normal);
+            if let Err(error) = self.commit_code_service_candidates(staged) {
+                self.finish_code_operation(code_reply(
+                    Err(code_service_exception(&error)),
+                    reductions,
+                ));
+                return;
             }
         }
-        drop(server);
         self.continue_ensure_hooks(on_load, errors, reductions);
     }
 
@@ -2085,35 +3061,25 @@ impl Scheduler {
                 ));
                 return;
             }
-            let mut server = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            );
-            let staged = server.stage_module(
-                Arc::clone(&candidate.candidate),
-                candidate.info.clone(),
-                Some(candidate.source),
-            );
-            if staged.is_ok() {
-                self.env
-                    .modules
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .commit_etf_entries_for(&candidate.candidate);
-            }
-            drop(server);
-            match staged {
-                Ok(token) => {
-                    self.start_code_operation_hook(
-                        token,
-                        candidate.candidate,
-                        candidate
-                            .info
-                            .on_load
-                            .expect("partitioned on_load candidate")
-                            .function,
-                        HookContinuation::EnsureMany {
+            match self.activate_code_candidate(&candidate) {
+                ModuleActivationAttempt::Staged(staged) => {
+                    drop(candidate);
+                    let hook = staged
+                        .on_load
+                        .as_ref()
+                        .expect("partitioned on_load candidate retains its hook");
+                    debug_assert_eq!(
+                        staged
+                            .activated
+                            .module()
+                            .resolve_function(hook.function.atom(), 0),
+                        Some(hook.entry_ip),
+                        "staged ensure-many on-load entry changed after activation"
+                    );
+                    drop(staged);
+                    self.start_on_load_coordinator(
+                        module.clone(),
+                        OnLoadContinuation::EnsureMany {
                             module,
                             remaining,
                             errors,
@@ -2122,9 +3088,38 @@ impl Scheduler {
                     );
                     return;
                 }
-                Err(error) => {
-                    let reason = stage_module_error_reason(&error);
-                    errors.push((module, reason));
+                ModuleActivationAttempt::Retry(retry) => {
+                    remaining.push_front(candidate);
+                    self.await_module_activation(
+                        retry,
+                        PendingActivation::EnsureHooks {
+                            remaining,
+                            errors,
+                            reductions,
+                        },
+                    );
+                    return;
+                }
+                ModuleActivationAttempt::Rejected(rejected) => {
+                    if rejected.iter().any(stage_module_error_is_system_limit) {
+                        self.finish_code_operation(code_reply(
+                            Err(Exception::system_limit_no_interner()),
+                            reductions,
+                        ));
+                        return;
+                    }
+                    errors.extend(rejected.into_iter().map(|error| {
+                        (
+                            stage_module_error_module(&error)
+                                .expect("a non-resource activation error names its module")
+                                .clone(),
+                            stage_module_error_reason(&error),
+                        )
+                    }));
+                }
+                ModuleActivationAttempt::Failed(outcome) => {
+                    self.finish_code_operation(code_reply(outcome, reductions));
+                    return;
                 }
             }
         }
@@ -2139,30 +3134,9 @@ impl Scheduler {
     }
 
     fn install_atomic(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
-        let server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let mut errors = Vec::new();
-        for candidate in &candidates {
-            if server.is_sticky(&candidate.module) {
-                errors.push((candidate.module.clone(), "sticky_directory"));
-            } else if !server.can_load(&candidate.module) {
-                errors.push((candidate.module.clone(), "not_purged"));
-            }
-        }
-        drop(server);
-        if !errors.is_empty() {
-            self.finish_code_operation(code_reply(Ok(error_list(errors)), reductions));
-            return;
-        }
-        let mut diagnostics = HashMap::new();
         for candidate in &candidates {
             match self.check_code_candidate(&candidate.candidate) {
-                Ok(missing) => {
-                    diagnostics.insert(candidate.module.clone(), missing);
-                }
+                Ok(_) => {}
                 Err(error) => {
                     self.finish_code_operation(code_reply(
                         Ok(self.native_import_error_term(&error)),
@@ -2172,91 +3146,124 @@ impl Scheduler {
                 }
             }
         }
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let mut final_errors = Vec::new();
-        for candidate in &candidates {
-            if server.is_sticky(&candidate.module) {
-                final_errors.push((candidate.module.clone(), "sticky_directory"));
-            } else if !server.can_load(&candidate.module) {
-                final_errors.push((candidate.module.clone(), "not_purged"));
+        let staged = match self.activate_code_candidate_batch(&candidates) {
+            ModuleActivationAttempt::Staged(staged) => staged,
+            ModuleActivationAttempt::Retry(retry) => {
+                self.await_module_activation(
+                    retry,
+                    PendingActivation::Atomic {
+                        candidates,
+                        reductions,
+                    },
+                );
+                return;
             }
-        }
-        if !final_errors.is_empty() {
-            drop(server);
-            self.finish_code_operation(code_reply(Ok(error_list(final_errors)), reductions));
-            return;
-        }
-        let staged = match server.stage_modules_atomically(
-            candidates
-                .iter()
-                .map(|candidate| {
-                    (
-                        Arc::clone(&candidate.candidate),
-                        candidate.info.clone(),
-                        Some(candidate.source.clone()),
-                    )
-                })
-                .collect(),
-        ) {
-            Ok(staged) => staged,
-            Err(error) => {
-                drop(server);
-                self.finish_code_operation(code_reply(Ok(atomic_stage_error(&error)), reductions));
+            ModuleActivationAttempt::Rejected(errors) => {
+                self.finish_code_operation(code_reply(atomic_stage_errors(errors), reductions));
+                return;
+            }
+            ModuleActivationAttempt::Failed(outcome) => {
+                self.finish_code_operation(code_reply(outcome, reductions));
                 return;
             }
         };
-        let (_, generation_receipt) = server
-            .commit_staged_modules_for_publication(staged)
-            .expect("an atomic batch's staged candidates remain exact under the code-server lock");
-        let mut modules = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        modules.commit_etf_entries_for_modules(
-            candidates
-                .iter()
-                .map(|candidate| candidate.candidate.as_ref()),
-        );
-        for candidate in candidates {
-            let module = candidate.module.clone();
-            modules.register(candidate.candidate);
-            self.env.native_imports.record_module_reload(
-                module.as_str(),
-                diagnostics.get(&module).map(Vec::as_slice).unwrap_or(&[]),
-            );
-        }
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.env.code_load_epoch.bump();
-        if let Err(error) = server.finish_generation_publication(generation_receipt) {
-            tracing::error!(
-                error = %error,
-                "atomic publication could not retain native generation seals"
-            );
-        }
-        drop(modules);
-        drop(server);
-        self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+        drop(candidates);
+        let reply = match self.commit_code_service_candidates(staged) {
+            Ok(()) => code_reply(Ok(atom("ok")), reductions),
+            Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
+        };
+        self.finish_code_operation(reply);
     }
 
-    fn install_finish_loading(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
-        let server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let not_purged = candidates
-            .iter()
-            .filter(|candidate| !server.can_load(&candidate.module))
-            .map(|candidate| candidate.module.clone())
-            .collect::<Vec<_>>();
-        drop(server);
+    fn install_finish_loading(
+        &mut self,
+        candidates: Vec<PreparedCandidate>,
+        claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
+        reductions: u32,
+    ) {
+        // `code_server:finish_loading/3` rejects a whole batch with pending
+        // on-load first and sticky second. Only then does the ERTS primitive
+        // apply its own full-list order: multi-module on-load, duplicate, and
+        // occupied-old validation. Retain the prepared-code claim through
+        // every rejecting or retrying arm so no handle is partially consumed.
+        let (pending, sticky, reservation_retry, not_purged) = {
+            let server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            let pending = candidates
+                .iter()
+                .filter(|candidate| server.pending_module(&candidate.module).is_some())
+                .map(|candidate| candidate.module.clone())
+                .collect::<Vec<_>>();
+            let sticky = if pending.is_empty() {
+                candidates
+                    .iter()
+                    .filter(|candidate| server.is_sticky(&candidate.module))
+                    .map(|candidate| candidate.module.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let retry = candidates
+                .iter()
+                .find_map(|candidate| server.module_activation_retry(&candidate.module));
+            let not_purged = if pending.is_empty() && sticky.is_empty() && retry.is_none() {
+                candidates
+                    .iter()
+                    .filter(|candidate| !server.can_load(&candidate.module))
+                    .map(|candidate| candidate.module.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (pending, sticky, retry, not_purged)
+        };
+        if !pending.is_empty() {
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("pending_on_load", pending)),
+                reductions,
+            ));
+            return;
+        }
+        if !sticky.is_empty() {
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("sticky_directory", sticky)),
+                reductions,
+            ));
+            return;
+        }
+        if candidates.len() > 1
+            && candidates
+                .iter()
+                .any(|candidate| candidate.info.on_load.is_some())
+        {
+            self.finish_code_operation(code_reply(
+                Err(Exception::system_limit_no_interner()),
+                reductions,
+            ));
+            return;
+        }
+        let duplicates = repeated_modules(candidates.iter().map(|candidate| &candidate.module));
+        if !duplicates.is_empty() {
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("duplicated", duplicates)),
+                reductions,
+            ));
+            return;
+        }
+        if let Some(retry) = reservation_retry {
+            self.await_module_activation(
+                module_activation_retry_future(retry),
+                PendingActivation::Finish {
+                    candidates,
+                    claim,
+                    reductions,
+                },
+            );
+            return;
+        }
         if !not_purged.is_empty() {
             self.finish_code_operation(code_reply(
                 Ok(module_exception("not_purged", not_purged)),
@@ -2265,12 +3272,9 @@ impl Scheduler {
             return;
         }
 
-        let mut diagnostics = HashMap::new();
         for candidate in &candidates {
             match self.check_code_candidate(&candidate.candidate) {
-                Ok(missing) => {
-                    diagnostics.insert(candidate.module.clone(), missing);
-                }
+                Ok(_) => {}
                 Err(error) => {
                     self.finish_code_operation(code_reply(
                         Ok(self.native_import_error_term(&error)),
@@ -2281,81 +3285,59 @@ impl Scheduler {
             }
         }
 
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let not_purged = candidates
-            .iter()
-            .filter(|candidate| !server.can_load(&candidate.module))
-            .map(|candidate| candidate.module.clone())
-            .collect::<Vec<_>>();
-        if !not_purged.is_empty() {
-            drop(server);
-            self.finish_code_operation(code_reply(
-                Ok(module_exception("not_purged", not_purged)),
-                reductions,
-            ));
-            return;
-        }
-
-        let staged = match server.stage_modules_atomically(
-            candidates
-                .iter()
-                .map(|candidate| {
-                    (
-                        Arc::clone(&candidate.candidate),
-                        candidate.info.clone(),
-                        Some(candidate.source.clone()),
-                    )
-                })
-                .collect(),
-        ) {
-            Ok(staged) => staged,
-            Err(error) => {
-                drop(server);
+        let mut staged = match self.activate_code_candidate_batch(&candidates) {
+            ModuleActivationAttempt::Staged(staged) => staged,
+            ModuleActivationAttempt::Retry(retry) => {
+                self.await_module_activation(
+                    retry,
+                    PendingActivation::Finish {
+                        candidates,
+                        claim,
+                        reductions,
+                    },
+                );
+                return;
+            }
+            ModuleActivationAttempt::Rejected(errors) => {
                 self.finish_code_operation(code_reply(
-                    finish_loading_stage_error(&error),
+                    finish_loading_stage_errors(errors),
                     reductions,
                 ));
                 return;
             }
+            ModuleActivationAttempt::Failed(outcome) => {
+                self.finish_code_operation(code_reply(outcome, reductions));
+                return;
+            }
         };
-        let (_, generation_receipt) = server
-            .commit_staged_modules_for_publication(staged)
-            .expect("finish_loading's staged candidates remain exact under the code-server lock");
-        let mut modules = self
-            .env
-            .modules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        modules.commit_etf_entries_for_modules(
-            candidates
-                .iter()
-                .map(|candidate| candidate.candidate.as_ref()),
-        );
-        for candidate in candidates {
-            let module = candidate.module.clone();
-            modules.register(candidate.candidate);
-            self.env.native_imports.record_module_reload(
-                module.as_str(),
-                diagnostics.get(&module).map(Vec::as_slice).unwrap_or(&[]),
-            );
+        drop(candidates);
+        if staged.len() == 1 && staged[0].on_load.is_some() {
+            let staged = staged
+                .pop()
+                .expect("the single on-load finish candidate was observed");
+            let module = staged.module.clone();
+            debug_assert!(staged.on_load.is_some());
+            // The pending CodeServer slot owns the exact activated candidate.
+            // Dropping the scheduler's observation and move-only token neither
+            // commits nor aborts it; the public OTP continuation now owns the
+            // next transition through call_on_load_function/1 and
+            // finish_after_on_load/2.
+            drop(staged);
+            claim.commit();
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("on_load", [module])),
+                reductions,
+            ));
+            return;
         }
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.env.code_load_epoch.bump();
-        if let Err(error) = server.finish_generation_publication(generation_receipt) {
-            tracing::error!(
-                error = %error,
-                "finish_loading publication could not retain native generation seals"
-            );
-        }
-        drop(modules);
-        drop(server);
-        self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+        let reply = match self.commit_code_service_candidates(staged) {
+            Ok(()) => {
+                claim.commit();
+                code_reply(Ok(atom("ok")), reductions)
+            }
+            Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
+        };
+        self.finish_code_operation(reply);
     }
 
     fn native_import_error_term(
@@ -2382,147 +3364,147 @@ impl Scheduler {
         ])
     }
 
-    fn start_code_operation_hook(
+    fn start_on_load_coordinator(
         &mut self,
-        token: StagedModuleToken,
-        candidate: Arc<DreamModule>,
-        function: Atom,
-        continuation: HookContinuation,
+        module: Atom,
+        continuation: OnLoadContinuation,
         reductions: u32,
     ) {
-        let function = match self.env.atom_table.intern(function.as_str()) {
-            Ok(function) => function,
-            Err(_) => {
-                let _ = code_server_lock!(
-                    self.env.code_server,
-                    self.env.code_service_observation,
-                    self.active_code_service_observation_kind()
-                )
-                .abort_staged_module(token);
-                self.fail_code_operation_hook(continuation, reductions);
-                return;
-            }
-        };
-        let runner = self.spawn_module_arc(
-            Arc::clone(&candidate),
-            EntryPoint {
-                function,
-                args: Vec::new(),
-            },
-            SpawnOpts::default(),
-        );
-        runner
-            .local_parts(self.kernel.state().identity_domain())
-            .expect("on-load runner must belong to this VM");
-        if !self.has_task(&runner) {
-            let _ = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            )
-            .abort_staged_module(token);
-            self.fail_code_operation_hook(continuation, reductions);
-            return;
-        }
         let active = self
             .code_operations
             .active
             .as_mut()
-            .expect("hook belongs to active code operation");
-        active.phase = ActivePhase::Hook {
-            runner,
-            token,
-            candidate,
+            .expect("on-load staging belongs to an active operation");
+        active.phase = ActivePhase::AwaitingOnLoadCoordinator {
+            runner: None,
+            module,
             continuation,
             reductions,
         };
+        self.advance_awaiting_on_load_coordinator();
     }
 
-    fn fail_code_operation_hook(&mut self, continuation: HookContinuation, reductions: u32) {
-        match continuation {
-            HookContinuation::Single { failure, .. } => {
-                self.finish_code_operation(code_reply(Ok(failure), reductions));
-            }
-            HookContinuation::EnsureMany {
-                module,
-                remaining,
-                mut errors,
-            } => {
-                errors.push((module, "on_load_failure"));
-                self.continue_ensure_hooks(remaining, errors, reductions);
-            }
-        }
+    fn advance_awaiting_on_load_coordinator(&mut self) {
+        let Some((operation, module)) =
+            self.code_operations
+                .active
+                .as_ref()
+                .and_then(|active| match &active.phase {
+                    ActivePhase::AwaitingOnLoadCoordinator {
+                        runner: None,
+                        module,
+                        ..
+                    } => Some((active.id, module.clone())),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        let Ok(runner) = self.try_spawn_on_load_coordinator(
+            module,
+            crate::task::OnLoadCoordinatorDestination::CodeService { operation },
+        ) else {
+            // Exact admission stays retryable while the staged candidate
+            // remains owned by CodeServer. No compatibility runner may consume
+            // or abort it after a transient `+P` capacity refusal.
+            return;
+        };
+        let active = self
+            .code_operations
+            .active
+            .as_mut()
+            .expect("coordinator admission retains its active operation");
+        let ActivePhase::AwaitingOnLoadCoordinator { runner: slot, .. } = &mut active.phase else {
+            unreachable!("coordinator admission cannot overtake its operation")
+        };
+        *slot = Some(runner);
     }
 
-    pub(super) fn finish_code_operation_hook(&mut self, result: &RunResult) {
-        let runner = match result {
-            RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _) => pid,
-            _ => return,
+    pub(super) fn finish_on_load_coordinator(
+        &mut self,
+        destination: crate::task::OnLoadCoordinatorDestination,
+        terminal_module: Atom,
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+    ) {
+        let operation = match destination {
+            crate::task::OnLoadCoordinatorDestination::CodeService { operation } => operation,
+            crate::task::OnLoadCoordinatorDestination::Autoload { .. } => {
+                unreachable!("autoload coordinator terminal has its own typed destination")
+            }
+        };
+        let publication = match phase {
+            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
+                Some(self.publish_pending_on_load(terminal_module.clone()))
+            }
+            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed
+            | dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal => None,
+            dreamvm_interp::OnLoadCoordinatorPhase::CallingHook => return,
         };
         let Some(active) = self.code_operations.active.as_ref() else {
             return;
         };
-        let ActivePhase::Hook {
-            runner: expected, ..
+        if active.id != operation {
+            return;
+        }
+        let ActivePhase::AwaitingOnLoadCoordinator {
+            runner: Some(_),
+            module,
+            continuation: _,
+            reductions,
         } = &active.phase
         else {
             return;
         };
-        if expected != runner {
+        if *module != terminal_module {
             return;
         }
-        let mut active = self.code_operations.active.take().expect("active hook");
-        let phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
-        let ActivePhase::Hook {
-            token,
-            candidate,
-            continuation,
-            reductions,
-            ..
-        } = phase
-        else {
-            unreachable!()
+        let (module, reductions) = (module.clone(), *reductions);
+        debug_assert_eq!(module, terminal_module);
+        let mut active = self
+            .code_operations
+            .active
+            .take()
+            .expect("validated coordinator operation remains active");
+        let active_phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
+        let ActivePhase::AwaitingOnLoadCoordinator { continuation, .. } = active_phase else {
+            unreachable!("coordinator phase was validated before publication")
         };
-        let hook_ok = matches!(
-            result,
-            RunResult::Exited(_, ExitReason::Normal, value)
-                if matches!(value.view(), ReprView::Atom(value) if value.atom().as_str() == "ok")
-        );
         match continuation {
-            HookContinuation::Single { success, failure } => {
-                let outcome = if hook_ok {
-                    match self.commit_autoload_candidate(token, candidate) {
-                        Ok(()) => Ok(success),
-                        Err(error) => Err(code_service_exception(&error)),
+            OnLoadContinuation::Single { success, failure } => {
+                let outcome = match publication {
+                    Some(Ok(result))
+                        if matches!(
+                            result.view(),
+                            ReprView::Atom(value) if value.atom().as_str() == "true"
+                        ) =>
+                    {
+                        Ok(success)
                     }
-                } else {
-                    let _ = code_server_lock!(
-                        self.env.code_server,
-                        self.env.code_service_observation,
-                        active.observation.kind()
-                    )
-                    .abort_staged_module(token);
-                    Ok(failure)
+                    Some(other) => other,
+                    None => Ok(failure),
                 };
                 self.complete_taken_code_operation(active, code_reply(outcome, reductions));
             }
-            HookContinuation::EnsureMany {
+            OnLoadContinuation::EnsureMany {
                 module,
                 remaining,
                 mut errors,
             } => {
-                if hook_ok {
-                    if self.commit_autoload_candidate(token, candidate).is_err() {
-                        errors.push((module, "badfile"));
+                match publication {
+                    Some(Ok(result))
+                        if matches!(
+                            result.view(),
+                            ReprView::Atom(value) if value.atom().as_str() == "true"
+                        ) => {}
+                    Some(Ok(result)) => {
+                        self.complete_taken_code_operation(
+                            active,
+                            code_reply(Ok(result), reductions),
+                        );
+                        return;
                     }
-                } else {
-                    let _ = code_server_lock!(
-                        self.env.code_server,
-                        self.env.code_service_observation,
-                        active.observation.kind()
-                    )
-                    .abort_staged_module(token);
-                    errors.push((module, "on_load_failure"));
+                    Some(Err(_)) => errors.push((module, "badfile")),
+                    None => errors.push((module, "on_load_failure")),
                 }
                 self.code_operations.active = Some(active);
                 self.continue_ensure_hooks(remaining, errors, reductions);
@@ -2535,8 +3517,7 @@ impl Scheduler {
             return;
         };
         if active.load_binary_purge.as_ref().is_some_and(|control| {
-            control.decision()
-                == dreamvm_interp::LoadBinaryPurgeDecision::Continue
+            control.decision() == dreamvm_interp::LoadBinaryPurgeDecision::Continue
         }) {
             // Hard purge is already terminal. Like OTP's independent
             // code_server, finish publication even if the requester exits.
@@ -2559,6 +3540,18 @@ impl Scheduler {
         if !cancelled {
             return;
         }
+        if matches!(active.phase, ActivePhase::AwaitingOnLoadCoordinator { .. }) {
+            // The caller's reply closes independently. The serialized owner
+            // and hidden ordinary process remain live until the exact pending
+            // candidate reaches publication or failed-purge terminal.
+            self.code_operations
+                .active
+                .as_mut()
+                .expect("checked active on-load operation")
+                .reply
+                .take();
+            return;
+        }
         let active = self
             .code_operations
             .active
@@ -2566,18 +3559,6 @@ impl Scheduler {
             .expect("active operation");
         #[cfg(feature = "test-observability")]
         let (observation, apply_timer) = (active.observation, active.apply_timer);
-        if let ActivePhase::Hook { runner, token, .. } = active.phase {
-            let _ = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                observation.kind()
-            )
-            .abort_staged_module(token);
-            runner
-                .local_parts(self.kernel.state().identity_domain())
-                .expect("on-load runner must belong to this VM");
-            self.terminate_process_immediately(&runner, ExitReason::Abnormal(atom("killed")));
-        }
         self.env
             .code_operations
             .lock()
@@ -2721,9 +3702,8 @@ mod tests {
             dreamvm_code_server::PrepareCallablePurge::AlreadyPending(retry) => retry,
             other => panic!("expected exact pending retry, got {other:?}"),
         };
-        let (pending_client, pending_service) = dreamvm_interp::load_binary_purge_control(
-            pending_name.clone(),
-        );
+        let (pending_client, pending_service) =
+            dreamvm_interp::load_binary_purge_control(pending_name.clone());
         assert!(pending_service.wait_for_existing_purge(pending_retry));
         let pending_barrier = Arc::new(Barrier::new(2));
         let abort_server = Arc::clone(&pending_server);
@@ -2808,17 +3788,64 @@ mod tests {
         };
         assert_eq!(stage_module_error_reason(&error), "system_limit",);
         assert_eq!(
-            atomic_stage_error(&error),
-            error_list(vec![(module, "system_limit")]),
+            atomic_stage_errors(vec![error.clone()]),
+            Err(Exception::system_limit_no_interner()),
         );
         assert_eq!(
-            finish_loading_stage_error(&error),
+            finish_loading_stage_errors(vec![error]),
             Err(Exception::system_limit_no_interner()),
         );
     }
 
     #[test]
-    fn live_batch_routes_use_atomic_code_server_staging() {
+    fn finish_loading_repeated_modules_match_otp_later_occurrences() {
+        let first = Atom::from_utf8(b"first").expect("test atom");
+        let second = Atom::from_utf8(b"second").expect("test atom");
+        assert_eq!(
+            repeated_modules([&first, &second, &first, &first, &second]),
+            vec![first.clone(), first, second],
+        );
+    }
+
+    #[test]
+    fn finish_loading_stage_errors_apply_whole_batch_phase_precedence() {
+        let pending = Atom::from_utf8(b"pending").expect("test atom");
+        let sticky = Atom::from_utf8(b"sticky").expect("test atom");
+        let occupied = Atom::from_utf8(b"occupied").expect("test atom");
+        assert_eq!(
+            finish_loading_stage_errors(vec![
+                StageModuleError::NotPurged { module: occupied },
+                StageModuleError::StickyDirectory { module: sticky },
+                StageModuleError::PendingCandidate {
+                    module: pending.clone(),
+                },
+            ]),
+            Ok(module_exception("pending_on_load", [pending])),
+        );
+    }
+
+    #[test]
+    fn finish_loading_checks_multi_on_load_before_duplicate_modules() {
+        let source = include_str!("code_service.rs");
+        let finish_loading = source
+            .split_once("    fn install_finish_loading(")
+            .expect("finish-loading route remains present")
+            .1
+            .split_once("    fn native_import_error_term(")
+            .expect("native-import mapper follows finish-loading route")
+            .0;
+        assert!(
+            finish_loading
+                .find("candidate.info.on_load.is_some()")
+                .expect("finish-loading checks on-load metadata")
+                < finish_loading
+                    .find("repeated_modules(")
+                    .expect("finish-loading classifies duplicate modules"),
+        );
+    }
+
+    #[test]
+    fn live_batch_routes_use_activation_claim_staging() {
         let source = include_str!("code_service.rs");
         let production = source
             .split_once("\n#[cfg(test)]\nmod tests")
@@ -2839,10 +3866,13 @@ mod tests {
             .expect("native-import mapper follows finish-loading route")
             .0;
 
-        assert_eq!(production.matches(".stage_modules_atomically(").count(), 2);
-        assert_eq!(atomic.matches(".stage_modules_atomically(").count(), 1);
+        assert_eq!(production.matches(".stage_modules_atomically(").count(), 0);
+        assert_eq!(production.matches(".stage_activated_batch(").count(), 1);
+        assert_eq!(atomic.matches(".activate_code_candidate_batch(").count(), 1);
         assert_eq!(
-            finish_loading.matches(".stage_modules_atomically(").count(),
+            finish_loading
+                .matches(".activate_code_candidate_batch(")
+                .count(),
             1,
         );
     }

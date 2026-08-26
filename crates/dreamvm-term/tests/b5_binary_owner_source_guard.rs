@@ -68,8 +68,8 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         lifecycle
             .matches("BinaryOwnerLease::try_from_storage(")
             .count(),
-        1,
-        "the proof-only Fragment source has one consuming capture"
+        2,
+        "the module-literal manifest and proof-only Fragment source have exact consuming captures"
     );
     assert_eq!(
         lifecycle
@@ -87,8 +87,8 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     );
     assert_eq!(
         storage.matches(".owner.clone_exact()").count(),
-        1,
-        "only stopped B5 relocation clones a captured owner"
+        2,
+        "stopped B5 relocation and typed detachment binary-manifest construction clone captured owners"
     );
     assert_eq!(
         planner.matches("owner.clone_exact()").count(),
@@ -107,8 +107,8 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
     );
     assert_eq!(
         storage.matches(".clone_exact()").count(),
-        1,
-        "stopped B5 relocation has one owner clone caller"
+        2,
+        "stopped B5 relocation and typed detachment manifest construction are the owner clone callers"
     );
     let binary_storage_production = binary_storage
         .split("#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]")

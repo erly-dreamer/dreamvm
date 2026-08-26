@@ -21,6 +21,8 @@
 use std::fs::File;
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -35,18 +37,27 @@ pub(crate) fn sync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
-    crate::trap::trap_io_cancellable(move |_token| blocking_fsync(&file))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable(move |_token| sync_result_term(blocking_fsync(&file)))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_resume_with(
+            move |_token| blocking_fsync(&file),
+            |result| Ok(sync_result_term(result)),
+            |result| Box::new(SyncResumeRecipe::io(result)),
+            || Box::new(SyncResumeRecipe::closed()),
+        )
+    }
 }
 
 /// Blocking `fsync(2)` via `rustix::fs::fsync`.
-fn blocking_fsync(file: &File) -> Term {
+fn blocking_fsync(file: &File) -> Result<(), rustix::io::Errno> {
     use rustix::fs::fsync;
     use std::os::unix::io::AsFd;
 
-    match fsync(file.as_fd()) {
-        Ok(()) => atom_ok(),
-        Err(e) => error_term(errno_to_atom(e)),
-    }
+    fsync(file.as_fd())
 }
 
 // ---------------------------------------------------------------------------
@@ -60,18 +71,27 @@ pub(crate) fn datasync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
-    crate::trap::trap_io_cancellable(move |_token| blocking_fdatasync(&file))
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable(move |_token| sync_result_term(blocking_fdatasync(&file)))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_resume_with(
+            move |_token| blocking_fdatasync(&file),
+            |result| Ok(sync_result_term(result)),
+            |result| Box::new(SyncResumeRecipe::io(result)),
+            || Box::new(SyncResumeRecipe::closed()),
+        )
+    }
 }
 
 /// Blocking `fdatasync(2)` via `rustix::fs::fdatasync`.
-fn blocking_fdatasync(file: &File) -> Term {
+fn blocking_fdatasync(file: &File) -> Result<(), rustix::io::Errno> {
     use rustix::fs::fdatasync;
     use std::os::unix::io::AsFd;
 
-    match fdatasync(file.as_fd()) {
-        Ok(()) => atom_ok(),
-        Err(e) => error_term(errno_to_atom(e)),
-    }
+    fdatasync(file.as_fd())
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +126,69 @@ fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
 
 fn atom_ok() -> Term {
     Term::atom(Atom::from_utf8(b"ok").expect("static atom"))
+}
+
+fn sync_result_term(result: Result<(), rustix::io::Errno>) -> Term {
+    match result {
+        Ok(()) => atom_ok(),
+        Err(error) => error_term(errno_to_atom(error)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SyncResumeResult {
+    Io(Result<(), rustix::io::Errno>),
+    Closed,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SyncResumeRecipe {
+    result: SyncResumeResult,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SyncResumeRecipe {
+    fn io(result: Result<(), rustix::io::Errno>) -> Self {
+        Self {
+            result: SyncResumeResult::Io(result),
+        }
+    }
+
+    fn closed() -> Self {
+        Self {
+            result: SyncResumeResult::Closed,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SyncResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            match self.result {
+                SyncResumeResult::Io(Ok(())) => {
+                    let ok = builder.atom(Atom::known("ok"))?;
+                    builder.select_result(ok)
+                }
+                SyncResumeResult::Io(Err(error)) => {
+                    let error_tag = builder.atom(Atom::known("error"))?;
+                    let reason = builder.atom(errno_to_atom(error))?;
+                    let tuple = builder.tuple(&[error_tag, reason])?;
+                    builder.select_result(tuple)
+                }
+                SyncResumeResult::Closed => {
+                    let error_tag = builder.atom(Atom::known("error"))?;
+                    let closed = builder.atom(Atom::known("closed"))?;
+                    let tuple = builder.tuple(&[error_tag, closed])?;
+                    builder.select_result(tuple)
+                }
+            }
+        })
+    }
 }
 
 /// The closed-descriptor error reason (`{error, einval}`); see `extract_file`.

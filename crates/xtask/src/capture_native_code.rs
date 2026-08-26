@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Instruction};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction};
 use dreamvm_jit_cranelift::{
     DispatchTable, ExtView, JitCompiler, NativeDiagnosticBatch,
     emit_static_module_artifact_with_diagnostics, static_artifact_key, static_bif_abi_fingerprint,
@@ -518,7 +518,7 @@ fn lower_module(
             .intern(atom.as_str())
             .map_err(|error| CaptureNativeCodeError::Atom(error.to_string()))?;
     }
-    dreamvm_ir::lower(repr, &TableLowerer(&atoms), bif_table)
+    dreamvm_ir::lower(repr, bif_table)
         .map_err(|error| CaptureNativeCodeError::Lower(error.to_string()))
 }
 
@@ -812,16 +812,6 @@ fn require_match(condition: bool, dimension: &'static str) -> Result<(), Capture
         Ok(())
     } else {
         Err(CaptureNativeCodeError::PairMismatch(dimension))
-    }
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm::AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("parsed BEAM atom was pre-interned before lowering")
     }
 }
 

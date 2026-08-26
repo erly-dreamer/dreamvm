@@ -105,6 +105,26 @@ mod rand;
 mod srp;
 mod streaming;
 mod supports;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod trap_resume;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
+
+#[cfg(test)]
+mod selected_source_guards {
+    #[test]
+    fn selected_crypto_recipes_retain_no_legacy_term_authority() {
+        let rows = [
+            (include_str!("pbkdf2.rs"), 1_usize, 1_usize),
+            (include_str!("generate_key.rs"), 1, 1),
+        ];
+        for (source, resume_calls, legacy_calls) in rows {
+            assert_eq!(
+                source.matches("trap_blocking_resume_with(").count(),
+                resume_calls
+            );
+            assert_eq!(source.matches("trap_blocking_with(").count(), legacy_calls);
+        }
+    }
+}

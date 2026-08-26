@@ -27,26 +27,27 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::binary_storage::BinaryOwnerLease;
+use erly_symbols::Atom;
+
+use crate::binary_storage::{BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage};
 #[cfg(test)]
-use crate::binary_storage::{BinaryOwnerLeaseRejection, BinaryStorage};
+use crate::external_manifest::ManifestBuilder;
 use crate::external_manifest::{
-    ExternalLeaseKind, ExternalManifest, ExternalManifestDomain, ExternalOwnerGeneration,
-    ManifestDomainError, ManifestGeneration, ManifestLeaseId,
-};
-#[cfg(test)]
-use crate::external_manifest::{
-    ManifestAcquireFailure, ManifestBuilder, ManifestLeaseMetadata, ManifestSegment,
+    ExternalLeaseKind, ExternalManifest, ExternalManifestDomain, ExternalManifestVmOwner,
+    ExternalOwnerGeneration, ManifestAcquireFailure, ManifestDomainError, ManifestGeneration,
+    ManifestLeaseId, ManifestLeaseMetadata, ManifestSegment,
 };
 use crate::vm_identity::{
     FragmentGenerationMintError, LocalReferenceProjectionRejection, ValidatedLocalIdentityPayload,
 };
-use crate::{MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDomain};
+use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDomain};
 
-#[cfg(test)]
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
+use super::persistent_map_store::{
+    ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
+};
 use super::structural_fragment::{
     FragmentBinaryProjection, FragmentManifestProjection, FragmentNumericProjection,
     FragmentProjectionRejection, ResolvedFragmentRoot, ValidatedFragmentRootTable,
@@ -55,7 +56,10 @@ use super::term_domain::{
     FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection, FragmentHeapCopyDestination,
     TermDomainClockRejection,
 };
-use super::{FragmentBackingRejection, FragmentBackingV1, ValidatedFragmentStorageProof};
+use super::{
+    ExecutionWord, ExecutionWordError, FragmentBackingRejection, FragmentBackingV1,
+    PortableImmediate, PortableImmediateRejection, ValidatedFragmentStorageProof,
+};
 use super::{ObjectKind, SegmentId, WordOffset};
 
 fn increment(counter: &AtomicU64, name: &str) {
@@ -93,9 +97,40 @@ std::thread_local! {
     static MAGIC_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
     static EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT: Cell<bool> = const { Cell::new(false) };
     static EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT: Cell<bool> = const { Cell::new(false) };
+    static OWNED_TERM_COHORT_STORAGE_FAULT: Cell<Option<OwnedTermCohortStorageFault>> = const {
+        Cell::new(None)
+    };
     static CONTAINED_BINARY_OWNER_DROP_FAULT: std::cell::RefCell<Option<Arc<AtomicU64>>> = const {
         std::cell::RefCell::new(None)
     };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedTermCohortStorageFault {
+    Retained,
+    PreparedRoles,
+    PreparedRoots,
+}
+
+#[cfg(test)]
+fn arm_owned_term_cohort_storage_fault(point: OwnedTermCohortStorageFault) {
+    OWNED_TERM_COHORT_STORAGE_FAULT.with(|armed| armed.set(Some(point)));
+}
+
+fn take_owned_term_cohort_storage_fault(point: OwnedTermCohortStorageFault) -> bool {
+    #[cfg(test)]
+    {
+        return OWNED_TERM_COHORT_STORAGE_FAULT.with(|armed| {
+            (armed.get() == Some(point))
+                .then(|| armed.set(None))
+                .is_some()
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let _ = point;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -278,7 +313,6 @@ const _: () = {
 };
 
 impl ContainedFragmentLeaseOwner {
-    #[cfg(test)]
     fn binary(owner: BinaryOwnerLease) -> Self {
         Self(Some(FragmentLeaseOwner::Binary(owner)))
     }
@@ -295,7 +329,6 @@ impl ContainedFragmentLeaseOwner {
         Self(Some(FragmentLeaseOwner::Magic(owner)))
     }
 
-    #[cfg(test)]
     fn external_identity(owner: Box<[FragmentExternalIdentityOwner]>) -> Self {
         assert_eq!(
             owner.len(),
@@ -387,6 +420,99 @@ impl ContainedFragmentLeaseOwner {
     #[cfg(test)]
     fn clone_binary_exact(&self) -> Option<Self> {
         Some(Self::binary(self.binary_owner()?.clone_exact()))
+    }
+}
+
+/// Move-only owner plan for one canonical binary carrier emitted by the
+/// RegionSet detach transaction.
+pub(super) struct RegionSetDetachBinaryManifestEntry {
+    owner: BinaryOwnerLease,
+    segment: SegmentId,
+    lease_word_offset: WordOffset,
+}
+
+/// Move-only owner plan for one portable module-literal manifest locus.
+enum ModuleLiteralManifestOwner {
+    Binary(BinaryOwnerLease),
+    ExternalIdentity(FragmentExternalIdentityOwner),
+}
+
+/// One exact Binary or external-identity locus prepared by module activation.
+pub(super) struct ModuleLiteralManifestEntry {
+    owner: ModuleLiteralManifestOwner,
+    segment: SegmentId,
+    lease_word_offset: WordOffset,
+}
+
+impl ModuleLiteralManifestEntry {
+    pub(super) fn binary(
+        storage: BinaryStorage,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<Self, (BinaryStorage, BinaryOwnerLeaseRejection)> {
+        let owner = BinaryOwnerLease::try_from_storage(storage)
+            .map_err(|failure| (failure.storage, failure.rejection))?;
+        Ok(Self {
+            owner: ModuleLiteralManifestOwner::Binary(owner),
+            segment,
+            lease_word_offset,
+        })
+    }
+
+    pub(super) const fn external_ref(
+        identity: Ref,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Self {
+        Self {
+            owner: ModuleLiteralManifestOwner::ExternalIdentity(
+                FragmentExternalIdentityOwner::Ref(identity),
+            ),
+            segment,
+            lease_word_offset,
+        }
+    }
+
+    pub(super) const fn external_port(
+        identity: Port,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Self {
+        Self {
+            owner: ModuleLiteralManifestOwner::ExternalIdentity(
+                FragmentExternalIdentityOwner::Port(identity),
+            ),
+            segment,
+            lease_word_offset,
+        }
+    }
+
+    pub(super) const fn external_pid(
+        identity: Pid,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Self {
+        Self {
+            owner: ModuleLiteralManifestOwner::ExternalIdentity(
+                FragmentExternalIdentityOwner::Pid(identity),
+            ),
+            segment,
+            lease_word_offset,
+        }
+    }
+}
+
+impl RegionSetDetachBinaryManifestEntry {
+    pub(super) const fn new(
+        owner: BinaryOwnerLease,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Self {
+        Self {
+            owner,
+            segment,
+            lease_word_offset,
+        }
     }
 }
 
@@ -873,16 +999,16 @@ fn exact_magic_owner_box(
     Ok(owners.into_boxed_slice())
 }
 
-#[cfg(test)]
 fn exact_external_identity_owner_box(
     owner: FragmentExternalIdentityOwner,
 ) -> Result<Box<[FragmentExternalIdentityOwner]>, FragmentExternalIdentityOwner> {
     let mut owners = Vec::new();
-    if EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
-        || owners.try_reserve_exact(1).is_err()
-        || EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false))
-        || owners.capacity() != 1
-    {
+    #[cfg(test)]
+    let injected = EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
+        || EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
+    #[cfg(not(test))]
+    let injected = false;
+    if injected || owners.try_reserve_exact(1).is_err() || owners.capacity() != 1 {
         return Err(owner);
     }
     owners.push(owner);
@@ -909,6 +1035,7 @@ pub(super) enum JoinedFragmentBinaryProjection<'backing> {
         kind: ObjectKind,
         bit_len: u64,
         bit_start: u64,
+        carrier: ResolvedFragmentRoot,
         owner: &'backing BinaryOwnerLease,
     },
 }
@@ -994,7 +1121,6 @@ impl JoinedFragmentResourceIdentity<'_> {
         self.owner.ptr_eq(other.owner)
     }
 
-    #[cfg(test)]
     pub(super) fn ptr_eq_resource(self, other: &ResourceRef) -> bool {
         self.owner.ptr_eq(other)
     }
@@ -1139,6 +1265,57 @@ fn validate_fragment_manifest(
             if rejection.is_some() {
                 return Ok(());
             }
+            if let FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias {
+                kind,
+                bit_len,
+                bit_start,
+                carrier,
+            }) = projection
+            {
+                let alias_result = (|| {
+                    let carrier_root = backing
+                        .resolve_reference(carrier)
+                        .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+                    let FragmentBinaryProjection::Leased {
+                        lease_id,
+                        lease_word_offset,
+                        ..
+                    } = backing
+                        .binary_projection(carrier_root)
+                        .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+                    else {
+                        return Err(FragmentBuildRejection::ManifestLocus);
+                    };
+                    let id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
+                    let entry = manifest
+                        .inner
+                        .lease(id)
+                        .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+                    let carrier_owner = entry.carrier();
+                    let metadata = entry.metadata();
+                    if entry.id().get() != lease_id
+                        || metadata.kind() != ExternalLeaseKind::Binary
+                        || metadata.owner_generation() != carrier_owner.owner_generation
+                        || metadata.segment().get() != carrier_root.segment() - 1
+                    {
+                        return Err(FragmentBuildRejection::ManifestMetadata);
+                    }
+                    if carrier_owner.segment.get() != carrier_root.segment()
+                        || carrier_owner.lease_word_offset.get() != lease_word_offset
+                    {
+                        return Err(FragmentBuildRejection::ManifestLocus);
+                    }
+                    let owner = carrier_owner
+                        .owner
+                        .binary_owner()
+                        .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+                    validate_fragment_binary_window(owner, kind, bit_len, bit_start)
+                })();
+                if let Err(error) = alias_result {
+                    rejection = Some(error);
+                }
+                return Ok(());
+            }
             let (
                 lease_id,
                 lease_word_offset,
@@ -1162,6 +1339,9 @@ fn validate_fragment_manifest(
                     Some((kind, bit_len, bit_start)),
                     None,
                 ),
+                FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias { .. }) => {
+                    unreachable!("binary aliases were validated without marking a manifest entry")
+                }
                 FragmentManifestProjection::Resource(projection) => (
                     projection.lease_id,
                     projection.lease_word_offset.get(),
@@ -1223,28 +1403,10 @@ fn validate_fragment_manifest(
                         rejection = Some(FragmentBuildRejection::ManifestMetadata);
                         return Ok(());
                     };
-                    if owner.validate().is_err() {
-                        rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
-                        return Ok(());
-                    }
-                    let Some(accessible_bits) = owner.accessible_bit_len() else {
-                        rejection = Some(FragmentBuildRejection::BinaryManifestOwner);
-                        return Ok(());
-                    };
-                    let Some(end) = bit_start.checked_add(bit_len) else {
-                        rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
-                        return Ok(());
-                    };
-                    let small_is_exact_forced = bit_len > 512
-                        || (owner.is_forced_retained()
-                            && bit_start == 0
-                            && bit_len == accessible_bits);
-                    if end > accessible_bits
-                        || !small_is_exact_forced
-                        || (kind == ObjectKind::Binary
-                            && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
+                    if let Err(error) =
+                        validate_fragment_binary_window(owner, kind, bit_len, bit_start)
                     {
-                        rejection = Some(FragmentBuildRejection::BinaryManifestWindow);
+                        rejection = Some(error);
                     }
                 }
                 None => {
@@ -1290,6 +1452,33 @@ fn validate_fragment_manifest(
     }
     if seen.iter().any(|seen| !seen) {
         return Err(FragmentBuildRejection::ManifestUnusedLease);
+    }
+    Ok(())
+}
+
+fn validate_fragment_binary_window(
+    owner: &BinaryOwnerLease,
+    kind: ObjectKind,
+    bit_len: u64,
+    bit_start: u64,
+) -> Result<(), FragmentBuildRejection> {
+    owner
+        .validate()
+        .map_err(|_| FragmentBuildRejection::BinaryManifestOwner)?;
+    let accessible_bits = owner
+        .accessible_bit_len()
+        .ok_or(FragmentBuildRejection::BinaryManifestOwner)?;
+    let end = bit_start
+        .checked_add(bit_len)
+        .ok_or(FragmentBuildRejection::BinaryManifestWindow)?;
+    let small_is_exact_forced = bit_len > 512
+        || (owner.is_forced_retained() && bit_start == 0 && bit_len == accessible_bits);
+    if end > accessible_bits
+        || !small_is_exact_forced
+        || (kind == ObjectKind::Binary
+            && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
+    {
+        return Err(FragmentBuildRejection::BinaryManifestWindow);
     }
     Ok(())
 }
@@ -1618,6 +1807,142 @@ impl fmt::Display for SharedRootPublicationRejection {
 
 impl std::error::Error for SharedRootPublicationRejection {}
 
+/// Why one consuming unique-Fragment publication did not produce owned terms.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedTermPublicationRejection {
+    /// The unique backing could not enter shared immutable authority.
+    Share(FragmentShareRejection),
+    /// The complete exported-root capability cohort could not be published.
+    Roots(SharedRootPublicationRejection),
+}
+
+impl fmt::Display for OwnedTermPublicationRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Share(rejection) => write!(formatter, "{rejection}"),
+            Self::Roots(rejection) => write!(formatter, "{rejection}"),
+        }
+    }
+}
+
+impl std::error::Error for OwnedTermPublicationRejection {}
+
+/// Why owned values could not form one atomic resident cohort.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedTermCohortRejection {
+    /// A resident commit must publish at least one value.
+    Empty,
+    /// Compound values did not all originate from one immutable backing.
+    MultipleFragmentBackings,
+    /// Exact retained cohort storage could not be reserved.
+    Storage,
+}
+
+impl fmt::Display for OwnedTermCohortRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "an owned-term cohort cannot be empty",
+            Self::MultipleFragmentBackings => {
+                "an owned-term cohort cannot span immutable Fragment backings"
+            }
+            Self::Storage => "exact owned-term cohort storage is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for OwnedTermCohortRejection {}
+
+/// Preparation failure before an owned term can enter one process heap.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum OwnedTermInstallPreparationRejection<ResolveError> {
+    /// Destination atom resolution or admission failed.
+    AtomResolution(ResolveError),
+    /// The resolver returned an index for a different canonical atom.
+    AtomIdentityMismatch,
+    /// The destination atom index does not fit the execution-word payload.
+    AtomIndex(ExecutionWordError),
+}
+
+/// Preparation failure before one owned-term cohort enters a process heap.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum OwnedTermCohortPreparationRejection<ResolveError> {
+    /// Destination atom resolution or admission failed.
+    AtomResolution(ResolveError),
+    /// The resolver returned an index for a different canonical atom.
+    AtomIdentityMismatch,
+    /// A destination atom index does not fit the execution-word payload.
+    AtomIndex(ExecutionWordError),
+    /// A retained shared root lost its exact backing qualification.
+    InvalidSharedRoot,
+    /// Exact cohort preparation storage could not be reserved.
+    Storage,
+}
+
+/// Preparation failure before independently backed owned values enter one
+/// process heap transaction.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum OwnedTermImportBatchPreparationRejection<ResolveError> {
+    /// A destination import must publish at least one value.
+    Empty,
+    /// Destination atom resolution or admission failed.
+    AtomResolution(ResolveError),
+    /// The resolver returned an index for a different canonical atom.
+    AtomIdentityMismatch,
+    /// A destination atom index does not fit the execution-word payload.
+    AtomIndex(ExecutionWordError),
+    /// A retained shared root lost its exact backing qualification.
+    InvalidSharedRoot,
+    /// Exact role, backing, or root preparation storage could not be reserved.
+    Storage,
+}
+
+/// Destination-owned canonical atom resolution for one owned-term install.
+#[doc(hidden)]
+pub trait OwnedTermAtomResolver {
+    /// Destination resolution or admission failure.
+    type Error;
+
+    /// Join one canonical atom to the exact destination registry.
+    fn resolve(self, atom: Atom) -> Result<AtomIndex, Self::Error>;
+}
+
+impl<Resolve, ResolveError> OwnedTermAtomResolver for Resolve
+where
+    Resolve: FnOnce(Atom) -> Result<AtomIndex, ResolveError>,
+{
+    type Error = ResolveError;
+
+    fn resolve(self, atom: Atom) -> Result<AtomIndex, Self::Error> {
+        self(atom)
+    }
+}
+
+/// Destination-owned canonical atom resolution for one owned-term cohort.
+#[doc(hidden)]
+pub trait OwnedTermCohortAtomResolver {
+    /// Destination resolution or admission failure.
+    type Error;
+
+    /// Join one canonical atom to the exact destination registry.
+    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error>;
+}
+
+impl<Resolve, ResolveError> OwnedTermCohortAtomResolver for Resolve
+where
+    Resolve: FnMut(Atom) -> Result<AtomIndex, ResolveError>,
+{
+    type Error = ResolveError;
+
+    fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error> {
+        self(atom)
+    }
+}
+
 /// Load-tolerant cold-path lifecycle and retained-storage observation.
 ///
 /// Each relaxed counter is exact. A concurrent snapshot may span transitions,
@@ -1756,6 +2081,154 @@ impl FragmentVmDomain {
                 inner: builder.seal(),
             })
             .map_err(FragmentBuildRejection::ManifestDomain)
+    }
+
+    pub(super) fn region_set_detach_manifest(
+        &self,
+        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+    ) -> Result<LocalFragmentManifest, FragmentBuildRejection> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        if !self.0.vm.accepts_fragment_publication() {
+            return Err(FragmentBuildRejection::VmTerminal);
+        }
+        let mut builder = self
+            .0
+            .manifest
+            .begin_manifest::<FragmentLeaseCarrier>()
+            .map_err(FragmentBuildRejection::ManifestDomain)?;
+        for (ordinal, entry) in entries.into_vec().into_iter().enumerate() {
+            let owner_generation = self
+                .0
+                .vm
+                .mint_fragment_generation()
+                .map(ExternalOwnerGeneration::new)
+                .map_err(|error| match error {
+                    FragmentGenerationMintError::Terminal => FragmentBuildRejection::VmTerminal,
+                    FragmentGenerationMintError::Exhausted => {
+                        FragmentBuildRejection::GenerationExhausted
+                    }
+                })?;
+            let carrier = FragmentLeaseCarrier {
+                owner: ContainedFragmentLeaseOwner::binary(entry.owner),
+                owner_generation,
+                segment: entry.segment,
+                lease_word_offset: entry.lease_word_offset,
+            };
+            let metadata = ManifestLeaseMetadata::new(
+                ExternalLeaseKind::Binary,
+                owner_generation,
+                ManifestSegment::new(entry.segment.get() - 1),
+            );
+            let id = builder.acquire(metadata, carrier).map_err(|failure| {
+                let reason = match failure.reason() {
+                    ManifestAcquireFailure::EntryLimit | ManifestAcquireFailure::Storage => {
+                        FragmentBuildRejection::ManifestStorage
+                    }
+                };
+                drop(failure.into_carrier());
+                reason
+            })?;
+            let expected = u32::try_from(ordinal)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_add(1))
+                .and_then(NonZeroU32::new)
+                .ok_or(FragmentBuildRejection::ManifestStorage)?;
+            if id.get() != expected {
+                return Err(FragmentBuildRejection::ManifestStorage);
+            }
+        }
+        Ok(LocalFragmentManifest {
+            inner: builder.seal(),
+        })
+    }
+
+    pub(super) fn module_literal_manifest(
+        &self,
+        entries: Box<[ModuleLiteralManifestEntry]>,
+    ) -> Result<LocalFragmentManifest, FragmentBuildRejection> {
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        if !self.0.vm.accepts_fragment_publication() {
+            return Err(FragmentBuildRejection::VmTerminal);
+        }
+        let mut builder = self
+            .0
+            .manifest
+            .begin_manifest_with_limit::<FragmentLeaseCarrier>(MAX_EXECUTION_EXTERNAL_OWNER_SLOT)
+            .map_err(FragmentBuildRejection::ManifestDomain)?;
+        for (ordinal, entry) in entries.into_vec().into_iter().enumerate() {
+            let owner_generation = self
+                .0
+                .vm
+                .mint_fragment_generation()
+                .map(ExternalOwnerGeneration::new)
+                .map_err(|error| match error {
+                    FragmentGenerationMintError::Terminal => FragmentBuildRejection::VmTerminal,
+                    FragmentGenerationMintError::Exhausted => {
+                        FragmentBuildRejection::GenerationExhausted
+                    }
+                })?;
+            let (owner, kind) = match entry.owner {
+                ModuleLiteralManifestOwner::Binary(owner) => (
+                    ContainedFragmentLeaseOwner::binary(owner),
+                    ExternalLeaseKind::Binary,
+                ),
+                ModuleLiteralManifestOwner::ExternalIdentity(owner) => {
+                    let owner = exact_external_identity_owner_box(owner).map_err(|owner| {
+                        drop(owner);
+                        FragmentBuildRejection::ManifestStorage
+                    })?;
+                    (
+                        ContainedFragmentLeaseOwner::external_identity(owner),
+                        ExternalLeaseKind::ExternalIdentity,
+                    )
+                }
+            };
+            let carrier = FragmentLeaseCarrier {
+                owner,
+                owner_generation,
+                segment: entry.segment,
+                lease_word_offset: entry.lease_word_offset,
+            };
+            let metadata = ManifestLeaseMetadata::new(
+                kind,
+                owner_generation,
+                ManifestSegment::new(entry.segment.get() - 1),
+            );
+            let id = builder.acquire(metadata, carrier).map_err(|failure| {
+                let reason = match failure.reason() {
+                    ManifestAcquireFailure::EntryLimit | ManifestAcquireFailure::Storage => {
+                        FragmentBuildRejection::ManifestStorage
+                    }
+                };
+                drop(failure.into_carrier());
+                reason
+            })?;
+            let expected = u32::try_from(ordinal)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_add(1))
+                .and_then(NonZeroU32::new)
+                .ok_or(FragmentBuildRejection::ManifestStorage)?;
+            if id.get() != expected {
+                return Err(FragmentBuildRejection::ManifestStorage);
+            }
+        }
+        Ok(LocalFragmentManifest {
+            inner: builder.seal(),
+        })
     }
 
     #[cfg(test)]
@@ -2174,6 +2647,7 @@ impl FragmentVmDomain {
                 fragment_storage,
                 root_group,
                 manifest: Some(manifest),
+                module_literal_map_lineage: None,
                 registration,
             },
             _thread_bound: PhantomData,
@@ -2265,6 +2739,63 @@ impl fmt::Debug for FragmentVmDomain {
 pub struct FragmentVmOwner {
     domain: FragmentVmDomain,
     closed: bool,
+}
+
+/// One VM's ordered Fragment and external-manifest shutdown authority.
+///
+/// Construction joins both admission domains to the same VM identity before
+/// either can enter a runtime environment. Shutdown always closes new
+/// Fragment admission first, then external-manifest admission. Existing
+/// Fragment carriers retain their ordinary contained retirement after close.
+#[must_use = "dropping the protocol owner closes Fragment and manifest admission"]
+pub(super) struct FragmentProtocolVmOwner {
+    fragment: Option<FragmentVmOwner>,
+    manifest: Option<ExternalManifestVmOwner>,
+}
+
+impl FragmentProtocolVmOwner {
+    /// Create the joined VM-local Fragment protocol domains.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact manifest or Fragment-domain construction rejection
+    /// before either owner is published into a runtime environment.
+    pub(super) fn new(
+        vm: VmIdentityDomain,
+    ) -> Result<(Self, FragmentVmDomain), FragmentBuildRejection> {
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone())
+            .map_err(FragmentBuildRejection::ManifestDomain)?;
+        let (fragment_owner, fragment_domain) = FragmentVmOwner::new(vm, manifest_domain)?;
+        Ok((
+            Self {
+                fragment: Some(fragment_owner),
+                manifest: Some(manifest_owner),
+            },
+            fragment_domain,
+        ))
+    }
+
+    /// Close new Fragment admission before external-manifest admission.
+    pub(super) fn begin_close(&mut self) {
+        if let Some(owner) = self.fragment.take() {
+            owner.close();
+        }
+        if let Some(owner) = self.manifest.take() {
+            owner.close();
+        }
+    }
+}
+
+impl Drop for FragmentProtocolVmOwner {
+    fn drop(&mut self) {
+        self.begin_close();
+    }
+}
+
+impl fmt::Debug for FragmentProtocolVmOwner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FragmentProtocolVmOwner(..)")
+    }
 }
 
 impl FragmentVmOwner {
@@ -2377,6 +2908,7 @@ pub(super) struct SealedFragmentBacking {
     fragment_storage: FragmentBackingV1,
     root_group: RootGroup,
     manifest: Option<LocalFragmentManifest>,
+    module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,
     registration: FragmentRegistration,
 }
 
@@ -2450,12 +2982,26 @@ impl SealedFragmentBacking {
         self.fragment_storage
             .retained_requested_allocations()
             .checked_add(self.root_group.retained_requested_allocations())
+            .and_then(|total| {
+                total.checked_add(
+                    self.module_literal_map_lineage
+                        .as_ref()
+                        .map(|lineage| lineage[0].retained_requested_allocations())
+                        .unwrap_or(0),
+                )
+            })
             .and_then(|total| total.checked_add(manifest_requested_allocations))
             .expect("registered Fragment total allocation accounting was preflighted")
     }
 
     pub(super) const fn fragment_storage(&self) -> &FragmentBackingV1 {
         &self.fragment_storage
+    }
+
+    pub(super) fn module_literal_map_lineage(&self) -> Option<&ModuleLiteralMapLineage> {
+        self.module_literal_map_lineage
+            .as_ref()
+            .map(|lineage| &lineage[0])
     }
 
     pub(super) fn joined_binary_projection(
@@ -2466,30 +3012,47 @@ impl SealedFragmentBacking {
             .fragment_storage
             .binary_projection(resolved)
             .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
-        let FragmentBinaryProjection::Leased {
-            kind,
-            bit_len,
-            bit_start,
-            lease_id,
-            ..
-        } = projection
-        else {
-            let FragmentBinaryProjection::Inline {
+        let (kind, bit_len, bit_start, carrier_root, lease_id) = match projection {
+            FragmentBinaryProjection::Inline {
                 kind,
                 bit_len,
                 data,
-            } = projection
-            else {
-                unreachable!("binary projection is closed")
-            };
-            return Ok(JoinedFragmentBinaryProjection::Inline {
+            } => {
+                return Ok(JoinedFragmentBinaryProjection::Inline {
+                    kind,
+                    bit_len,
+                    data,
+                });
+            }
+            FragmentBinaryProjection::Leased {
                 kind,
                 bit_len,
-                data,
-            });
+                bit_start,
+                lease_id,
+                ..
+            } => (kind, bit_len, bit_start, resolved, lease_id),
+            FragmentBinaryProjection::Alias {
+                kind,
+                bit_len,
+                bit_start,
+                carrier,
+            } => {
+                let carrier = self
+                    .fragment_storage
+                    .resolve_reference(carrier)
+                    .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+                let FragmentBinaryProjection::Leased { lease_id, .. } = self
+                    .fragment_storage
+                    .binary_projection(carrier)
+                    .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+                else {
+                    return Err(FragmentBuildRejection::ManifestLocus);
+                };
+                (kind, bit_len, bit_start, carrier, lease_id)
+            }
         };
         let id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
-        let carrier = self
+        let lease_carrier = self
             .manifest
             .as_ref()
             .and_then(|manifest| manifest.inner.lease(id))
@@ -2499,7 +3062,8 @@ impl SealedFragmentBacking {
             kind,
             bit_len,
             bit_start,
-            owner: carrier
+            carrier: carrier_root,
+            owner: lease_carrier
                 .owner
                 .binary_owner()
                 .ok_or(FragmentBuildRejection::ManifestMetadata)?,
@@ -2524,6 +3088,7 @@ impl SealedFragmentBacking {
                 kind,
                 bit_len,
                 bit_start,
+                carrier: _,
                 owner,
             } => JoinedFragmentBinarySemanticView {
                 kind,
@@ -2706,6 +3271,14 @@ impl Drop for SealedFragmentBacking {
             .fragment_storage
             .retained_requested_allocations()
             .checked_add(self.root_group.retained_requested_allocations())
+            .and_then(|total| {
+                total.checked_add(
+                    self.module_literal_map_lineage
+                        .as_ref()
+                        .map(|lineage| lineage[0].retained_requested_allocations())
+                        .unwrap_or(0),
+                )
+            })
             .expect("registered Fragment backing allocation accounting remains exact");
         let manifest = self
             .manifest
@@ -2776,6 +3349,83 @@ pub struct LocalFragmentBuilding {
 }
 
 impl LocalFragmentBuilding {
+    pub(super) fn module_literal_identity(&self) -> UniqueFragmentIdentity {
+        self.backing.identity()
+    }
+
+    pub(super) fn module_literal_root_count(&self) -> usize {
+        self.backing.root_group.roots.count().get() as usize
+    }
+
+    pub(super) fn module_literal_resolve_root(
+        &self,
+        index: usize,
+    ) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
+        let root = self
+            .backing
+            .root_id(index)
+            .ok_or(RootResolutionRejection::UnknownRoot)?;
+        self.backing.resolve_root(&root)
+    }
+
+    pub(super) const fn module_literal_storage(&self) -> &FragmentBackingV1 {
+        self.backing.fragment_storage()
+    }
+
+    pub(super) fn module_literal_joined_binary_semantic_view(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        self.backing.joined_binary_semantic_view(resolved)
+    }
+
+    pub(super) fn module_literal_joined_external_identity_semantic(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        self.backing.joined_external_identity_semantic(resolved)
+    }
+
+    pub(super) fn retain_module_literal_map_lineage(
+        mut self,
+        lineage: ModuleLiteralMapLineageOwner,
+    ) -> Result<Self, FragmentBuildRejection> {
+        let declared_root_count = self.module_literal_root_count();
+        if self.backing.module_literal_map_lineage.is_some()
+            || !lineage[0].belongs_to(self.backing.identity(), declared_root_count)
+        {
+            return Err(FragmentBuildRejection::ManifestMetadata);
+        }
+        let requested_bytes = lineage[0].retained_requested_bytes();
+        let requested_allocations = lineage[0].retained_requested_allocations();
+        let Some(total_requested_bytes) = self
+            .backing
+            .registration
+            .backing_requested_bytes
+            .checked_add(requested_bytes)
+        else {
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        };
+        let counters = &self.backing.registration.domain.0.counters;
+        if !try_add(
+            &counters.live_backing_requested_allocations,
+            requested_allocations,
+        ) {
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(&counters.live_backing_requested_bytes, requested_bytes) {
+            subtract(
+                &counters.live_backing_requested_allocations,
+                requested_allocations,
+                "module literal map lineage allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        self.backing.registration.backing_requested_bytes = total_requested_bytes;
+        self.backing.module_literal_map_lineage = Some(lineage);
+        Ok(self)
+    }
+
     /// Consume Building state into immutable unique authority.
     ///
     /// # Errors
@@ -2796,6 +3446,22 @@ impl LocalFragmentBuilding {
         }
         increment(&backing.domain().0.counters.seals, "Fragment seal");
         Ok(SealedUniqueFragment { backing })
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal_region_set_detach_with_fault(
+        self,
+    ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        let Self {
+            backing,
+            _thread_bound: _,
+        } = self;
+        increment(
+            &backing.domain().0.counters.seal_vm_terminal_rejections,
+            "injected terminal Fragment seal rejection",
+        );
+        drop(backing);
+        Err(FragmentBuildRejection::VmTerminal)
     }
 
     /// Explicitly retire an unpublished Building owner.
@@ -2820,7 +3486,1006 @@ pub struct SealedUniqueFragment {
     backing: SealedFragmentBacking,
 }
 
+/// One unique Fragment backing paired with one checked semantic root.
+///
+/// The root coordinate is private and has no independent projection or copy
+/// authority. Consuming heap-copy installation traverses only this root's
+/// reachable graph. Dropping the value retires the complete backing once,
+/// including every owner reachable only from unselected declared roots.
+#[doc(hidden)]
+#[must_use = "a selected unique Fragment root must install or retire"]
+pub struct SelectedUniqueFragmentRoot {
+    fragment: SealedUniqueFragment,
+    root_id: RootId,
+}
+
+pub(super) struct SelectedUniqueFragmentRootBatch {
+    fragment: SealedUniqueFragment,
+    roots: [Option<ResolvedFragmentRoot>; 2],
+    len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum DetachedInlineTerm {
+    Small(i64),
+    Atom(AtomIndex),
+    Nil,
+}
+
+pub(super) enum DetachedTermStorage {
+    Inline(DetachedInlineTerm),
+    UniqueFragmentRoot(SelectedUniqueFragmentRoot),
+}
+
+/// Canonical move-only value crossing one process or scheduler boundary.
+#[doc(hidden)]
+#[must_use = "a detached term must install, transfer, or retire"]
+pub struct DetachedTerm {
+    storage: DetachedTermStorage,
+}
+
+#[derive(Clone)]
+enum OwnedTermStorage {
+    Inline(PortableImmediate),
+    FragmentRoot(SharedFragmentRoot),
+}
+
+/// Process-independent immutable term authority.
+///
+/// Portable immediates retain semantic identity without a source VM's packed
+/// word. Compound terms retain one opaque root capability into an immutable
+/// shared Fragment. Cloning this value clones only the immediate identity or
+/// the shared owner capability; final Fragment retirement occurs after the
+/// final clone is dropped.
+#[doc(hidden)]
+#[derive(Clone)]
+#[must_use = "an owned term retains its portable value or Fragment root"]
+pub struct OwnedTerm {
+    storage: OwnedTermStorage,
+}
+
+/// One ordered, atomic owned-value cohort.
+///
+/// Portable values may be mixed freely. Every compound value is validated to
+/// retain the same immutable Fragment backing, so a later resident install can
+/// preserve aliases with one copy plan and one publication terminal.
+#[doc(hidden)]
+#[must_use = "an owned-term cohort must install or retire"]
+pub struct OwnedTermCohort {
+    terms: Box<[OwnedTerm]>,
+}
+
+/// Allocation-free consuming iteration over one validated owned-term cohort.
+#[doc(hidden)]
+pub struct OwnedTermCohortIter {
+    terms: std::vec::IntoIter<OwnedTerm>,
+}
+
+pub(super) enum PreparedOwnedTermStorage {
+    Inline(DetachedInlineTerm),
+    SharedFragmentRoot(SharedFragmentRoot),
+}
+
+/// Move-only owned value prepared for one same-VM process installation.
+///
+/// Atom resolution has already joined the canonical atom to the destination
+/// table. A shared Fragment root remains opaque and is revalidated against the
+/// exact destination VM during heap-copy admission.
+#[doc(hidden)]
+#[must_use = "a prepared owned term must install or retire"]
+pub struct PreparedOwnedTerm {
+    storage: PreparedOwnedTermStorage,
+}
+
+pub(super) enum PreparedOwnedTermCohortRole {
+    Inline(DetachedInlineTerm),
+    SharedRoot(usize),
+}
+
+pub(super) struct PreparedSharedOwnedTermCohort {
+    fragment: SharedImmutableFragment,
+    roots: Box<[ResolvedFragmentRoot]>,
+}
+
+/// Ordered owned values prepared for one atomic same-VM resident commit.
+#[doc(hidden)]
+#[must_use = "a prepared owned-term cohort must install or retire"]
+pub struct PreparedOwnedTermCohort {
+    roles: Box<[PreparedOwnedTermCohortRole]>,
+    shared: Option<PreparedSharedOwnedTermCohort>,
+}
+
+/// One role in a destination-resolved multi-backing owned import.
+pub(super) enum PreparedOwnedTermImportRole {
+    Inline(DetachedInlineTerm),
+    SharedRoot { source: usize, root: usize },
+}
+
+/// One exact shared backing and all selected roots imported from it.
+pub(super) struct PreparedSharedOwnedTermImport {
+    fragment: SharedImmutableFragment,
+    roots: Box<[ResolvedFragmentRoot]>,
+}
+
+/// Ordered owned values prepared for one atomic same-VM multi-source import.
+///
+/// Roles that share a Fragment backing name one source entry and therefore
+/// preserve cross-role aliases through one copy plan. Distinct backings remain
+/// distinct source owners and are admitted into the same destination
+/// candidate. No source can be installed independently through this type.
+#[doc(hidden)]
+#[must_use = "a prepared owned-term import batch must install or retire"]
+pub struct PreparedOwnedTermImportBatch {
+    roles: Box<[PreparedOwnedTermImportRole]>,
+    shared: Box<[PreparedSharedOwnedTermImport]>,
+}
+
+/// One exact activated-module backing and its selected public roots.
+///
+/// Root resolution and Flat/HAMT lineage qualification complete before this
+/// move-only source can enter destination transit. The selected roots remain
+/// private to the module-literal copy planner.
+pub(super) struct PreparedSharedModuleLiteralImport {
+    fragment: SharedImmutableFragment,
+    roots: Box<[ResolvedFragmentRoot]>,
+    hamt_states: Box<[Option<usize>]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuleLiteralImportPreparationRejection {
+    Storage,
+    InvalidRoot,
+    InvalidLineage,
+    MixedBacking,
+}
+
+/// Complete owned-term publication of one unique Fragment's exported roots.
+///
+/// The group is move-only. It owns the already allocated complete shared-root
+/// batch and introduces no second root publication or partial-root owner.
+#[doc(hidden)]
+#[must_use = "an owned term root group retains every published Fragment root"]
+pub struct OwnedTermRootGroup {
+    roots: SharedFragmentRootGroup,
+}
+
+/// Allocation-free consuming iterator over a complete owned-term root group.
+#[doc(hidden)]
+pub struct OwnedTermIter {
+    roots: std::vec::IntoIter<SharedFragmentRoot>,
+}
+
+impl fmt::Debug for SelectedUniqueFragmentRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SelectedUniqueFragmentRoot")
+            .field("identity", &self.fragment.identity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for DetachedTerm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.storage {
+            DetachedTermStorage::Inline(value) => {
+                formatter.debug_tuple("Inline").field(value).finish()
+            }
+            DetachedTermStorage::UniqueFragmentRoot(root) => formatter
+                .debug_tuple("UniqueFragmentRoot")
+                .field(root)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for OwnedTerm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.storage {
+            OwnedTermStorage::Inline(_) => formatter.write_str("OwnedTerm::Inline(..)"),
+            OwnedTermStorage::FragmentRoot(root) => formatter
+                .debug_tuple("OwnedTerm::FragmentRoot")
+                .field(root)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for OwnedTermCohort {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OwnedTermCohort")
+            .field("len", &self.terms.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnedTermCohort {
+    /// Validate one nonempty cohort and retain it in exact boxed storage.
+    ///
+    /// Validation clones no owner. Exact retained storage is allocated
+    /// fallibly after the one-backing law succeeds; every input owner retires
+    /// normally if that allocation rejects.
+    pub fn new(terms: Vec<OwnedTerm>) -> Result<Self, OwnedTermCohortRejection> {
+        if terms.is_empty() {
+            return Err(OwnedTermCohortRejection::Empty);
+        }
+
+        let mut backing = None;
+        for term in &terms {
+            let OwnedTermStorage::FragmentRoot(root) = &term.storage else {
+                continue;
+            };
+            if let Some(expected) = backing {
+                if !Arc::ptr_eq(expected, &root.fragment.backing) {
+                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                }
+            } else {
+                backing = Some(&root.fragment.backing);
+            }
+        }
+        let len = terms.len();
+        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::Retained) {
+            return Err(OwnedTermCohortRejection::Storage);
+        }
+        let mut exact = Vec::new();
+        exact
+            .try_reserve_exact(len)
+            .map_err(|_| OwnedTermCohortRejection::Storage)?;
+        if exact.capacity() != len {
+            return Err(OwnedTermCohortRejection::Storage);
+        }
+        exact.extend(terms);
+        debug_assert_eq!(exact.len(), len);
+        Ok(Self {
+            terms: exact.into_boxed_slice(),
+        })
+    }
+
+    /// Number of values installed by the atomic cohort.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// The constructor rejects an empty cohort.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Consume the cohort into its exact caller-defined order.
+    ///
+    /// This performs no allocation. Upper layers must preserve any typed role
+    /// schema while consuming the iterator rather than reconstructing ordinals.
+    #[must_use]
+    pub fn into_terms(self) -> OwnedTermCohortIter {
+        OwnedTermCohortIter {
+            terms: self.terms.into_vec().into_iter(),
+        }
+    }
+
+    fn into_boxed_terms(self) -> Box<[OwnedTerm]> {
+        self.terms
+    }
+
+    /// Prepare this ordered cohort for one same-VM resident commit.
+    ///
+    /// Portable atoms are resolved before any heap-copy transit. The cohort's
+    /// constructor already proved that every compound role shares one backing.
+    pub fn prepare_same_vm_process_cohort_install<ResolveError>(
+        self,
+        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+    ) -> Result<PreparedOwnedTermCohort, OwnedTermCohortPreparationRejection<ResolveError>> {
+        let owned = self.into_boxed_terms();
+        let role_count = owned.len();
+        let shared_count = owned
+            .iter()
+            .filter(|term| matches!(term.storage, OwnedTermStorage::FragmentRoot(_)))
+            .count();
+        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoles) {
+            return Err(OwnedTermCohortPreparationRejection::Storage);
+        }
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(role_count)
+            .map_err(|_| OwnedTermCohortPreparationRejection::Storage)?;
+        if roles.capacity() != role_count {
+            return Err(OwnedTermCohortPreparationRejection::Storage);
+        }
+        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoots) {
+            return Err(OwnedTermCohortPreparationRejection::Storage);
+        }
+        let mut shared_roots = Vec::new();
+        shared_roots
+            .try_reserve_exact(shared_count)
+            .map_err(|_| OwnedTermCohortPreparationRejection::Storage)?;
+        if shared_count != 0 && shared_roots.capacity() != shared_count {
+            return Err(OwnedTermCohortPreparationRejection::Storage);
+        }
+        let mut shared_fragment: Option<SharedImmutableFragment> = None;
+
+        for term in owned {
+            match term.storage {
+                OwnedTermStorage::Inline(value) => {
+                    let inline = if let Some(small) = value.as_small() {
+                        DetachedInlineTerm::Small(small)
+                    } else if let Some(atom) = value.as_atom() {
+                        let resolved = resolve_atom
+                            .resolve(atom.clone())
+                            .map_err(OwnedTermCohortPreparationRejection::AtomResolution)?;
+                        if resolved.atom() != atom {
+                            return Err(OwnedTermCohortPreparationRejection::AtomIdentityMismatch);
+                        }
+                        ExecutionWord::atom(resolved.index())
+                            .map_err(OwnedTermCohortPreparationRejection::AtomIndex)?;
+                        DetachedInlineTerm::Atom(resolved)
+                    } else {
+                        debug_assert!(value.is_nil());
+                        DetachedInlineTerm::Nil
+                    };
+                    roles.push(PreparedOwnedTermCohortRole::Inline(inline));
+                }
+                OwnedTermStorage::FragmentRoot(root) => {
+                    let resolved = root
+                        .resolve()
+                        .map_err(|_| OwnedTermCohortPreparationRejection::InvalidSharedRoot)?;
+                    let SharedFragmentRoot { fragment, root: _ } = root;
+                    if let Some(expected) = &shared_fragment {
+                        debug_assert!(Arc::ptr_eq(&expected.backing, &fragment.backing));
+                    } else {
+                        shared_fragment = Some(fragment.clone());
+                    }
+                    drop(fragment);
+                    let selected = shared_roots.len();
+                    shared_roots.push(resolved);
+                    roles.push(PreparedOwnedTermCohortRole::SharedRoot(selected));
+                }
+            }
+        }
+
+        debug_assert_eq!(roles.len(), role_count);
+        debug_assert_eq!(shared_roots.len(), shared_count);
+        let roles = roles.into_boxed_slice();
+        let shared = match shared_fragment {
+            Some(fragment) => Some(PreparedSharedOwnedTermCohort {
+                fragment,
+                roots: shared_roots.into_boxed_slice(),
+            }),
+            None => None,
+        };
+        Ok(PreparedOwnedTermCohort { roles, shared })
+    }
+}
+
+impl Iterator for OwnedTermCohortIter {
+    type Item = OwnedTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.terms.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.terms.size_hint()
+    }
+}
+
+impl ExactSizeIterator for OwnedTermCohortIter {}
+
+impl OwnedTerm {
+    /// Wrap one operation-scoped shared root selected from a persistent map.
+    ///
+    /// This private constructor exists only so the purpose-bound map-pair
+    /// transaction can reuse the exact multi-backing Fragment planner. The
+    /// original Store root remains retained independently.
+    pub(super) fn from_persistent_map_pair_fragment(root: SharedFragmentRoot) -> Self {
+        Self {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        }
+    }
+
+    /// Prepare one ordered, independently backed value batch for a single
+    /// same-VM resident transaction.
+    ///
+    /// Portable atoms are resolved before any Fragment source enters transfer.
+    /// Compound roles are grouped by exact shared backing identity. Repeated
+    /// roles over one backing retain one copy source and preserve aliases;
+    /// roles over different backings remain independent sources for the one
+    /// destination candidate.
+    pub fn prepare_same_vm_process_import_batch<ResolveError>(
+        terms: Vec<Self>,
+        mut resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+    ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
+    {
+        struct SharedBuilder {
+            fragment: SharedImmutableFragment,
+            roots: Vec<ResolvedFragmentRoot>,
+        }
+
+        if terms.is_empty() {
+            return Err(OwnedTermImportBatchPreparationRejection::Empty);
+        }
+        let role_count = terms.len();
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(role_count)
+            .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+        if roles.capacity() != role_count {
+            return Err(OwnedTermImportBatchPreparationRejection::Storage);
+        }
+        let mut shared = Vec::<SharedBuilder>::new();
+        for term in terms {
+            match term.storage {
+                OwnedTermStorage::Inline(value) => {
+                    let inline = if let Some(small) = value.as_small() {
+                        DetachedInlineTerm::Small(small)
+                    } else if let Some(atom) = value.as_atom() {
+                        let resolved = resolve_atom
+                            .resolve(atom.clone())
+                            .map_err(OwnedTermImportBatchPreparationRejection::AtomResolution)?;
+                        if resolved.atom() != atom {
+                            return Err(
+                                OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch,
+                            );
+                        }
+                        ExecutionWord::atom(resolved.index())
+                            .map_err(OwnedTermImportBatchPreparationRejection::AtomIndex)?;
+                        DetachedInlineTerm::Atom(resolved)
+                    } else {
+                        debug_assert!(value.is_nil());
+                        DetachedInlineTerm::Nil
+                    };
+                    roles.push(PreparedOwnedTermImportRole::Inline(inline));
+                }
+                OwnedTermStorage::FragmentRoot(root) => {
+                    let resolved = root
+                        .resolve()
+                        .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
+                    let SharedFragmentRoot { fragment, root: _ } = root;
+                    let source = shared.iter().position(|candidate| {
+                        Arc::ptr_eq(&candidate.fragment.backing, &fragment.backing)
+                    });
+                    let source = match source {
+                        Some(source) => {
+                            drop(fragment);
+                            source
+                        }
+                        None => {
+                            shared
+                                .try_reserve(1)
+                                .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+                            let source = shared.len();
+                            shared.push(SharedBuilder {
+                                fragment,
+                                roots: Vec::new(),
+                            });
+                            source
+                        }
+                    };
+                    let roots = &mut shared[source].roots;
+                    roots
+                        .try_reserve(1)
+                        .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+                    let selected = roots.len();
+                    roots.push(resolved);
+                    roles.push(PreparedOwnedTermImportRole::SharedRoot {
+                        source,
+                        root: selected,
+                    });
+                }
+            }
+        }
+
+        let source_count = shared.len();
+        let mut exact_shared = Vec::new();
+        exact_shared
+            .try_reserve_exact(source_count)
+            .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+        if exact_shared.capacity() != source_count {
+            return Err(OwnedTermImportBatchPreparationRejection::Storage);
+        }
+        for source in shared {
+            let root_count = source.roots.len();
+            let mut exact_roots = Vec::new();
+            exact_roots
+                .try_reserve_exact(root_count)
+                .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+            if exact_roots.capacity() != root_count {
+                return Err(OwnedTermImportBatchPreparationRejection::Storage);
+            }
+            exact_roots.extend(source.roots);
+            exact_shared.push(PreparedSharedOwnedTermImport {
+                fragment: source.fragment,
+                roots: exact_roots.into_boxed_slice(),
+            });
+        }
+        Ok(PreparedOwnedTermImportBatch {
+            roles: roles.into_boxed_slice(),
+            shared: exact_shared.into_boxed_slice(),
+        })
+    }
+
+    /// Retain one canonical portable small integer.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an integer outside the signed i61 immediate range.
+    pub fn portable_small(value: i64) -> Result<Self, PortableImmediateRejection> {
+        Ok(Self {
+            storage: OwnedTermStorage::Inline(PortableImmediate::small(value)?),
+        })
+    }
+
+    /// Retain one canonical atom identity without a source VM's packed index.
+    #[must_use]
+    pub fn portable_atom(atom: Atom) -> Self {
+        Self {
+            storage: OwnedTermStorage::Inline(PortableImmediate::atom(atom)),
+        }
+    }
+
+    /// Retain canonical nil.
+    #[must_use]
+    pub fn portable_nil() -> Self {
+        Self {
+            storage: OwnedTermStorage::Inline(PortableImmediate::nil()),
+        }
+    }
+
+    /// Resolve portable identity before one same-VM process installation.
+    ///
+    /// Compound values do not call `resolve_atom`. Their exact Fragment VM is
+    /// checked later by the destination heap-copy admission. Atom resolution
+    /// happens before root scratch or Fragment consumption and the returned
+    /// canonical identity is checked before it can enter the prepared value.
+    pub fn prepare_same_vm_process_install<ResolveError>(
+        self,
+        resolve_atom: impl OwnedTermAtomResolver<Error = ResolveError>,
+    ) -> Result<PreparedOwnedTerm, OwnedTermInstallPreparationRejection<ResolveError>> {
+        let storage = match self.storage {
+            OwnedTermStorage::Inline(value) => {
+                let inline = if let Some(small) = value.as_small() {
+                    DetachedInlineTerm::Small(small)
+                } else if let Some(atom) = value.as_atom() {
+                    let resolved = resolve_atom
+                        .resolve(atom.clone())
+                        .map_err(OwnedTermInstallPreparationRejection::AtomResolution)?;
+                    if resolved.atom() != atom {
+                        return Err(OwnedTermInstallPreparationRejection::AtomIdentityMismatch);
+                    }
+                    ExecutionWord::atom(resolved.index())
+                        .map_err(OwnedTermInstallPreparationRejection::AtomIndex)?;
+                    DetachedInlineTerm::Atom(resolved)
+                } else {
+                    debug_assert!(value.is_nil());
+                    DetachedInlineTerm::Nil
+                };
+                PreparedOwnedTermStorage::Inline(inline)
+            }
+            OwnedTermStorage::FragmentRoot(root) => {
+                PreparedOwnedTermStorage::SharedFragmentRoot(root)
+            }
+        };
+        Ok(PreparedOwnedTerm { storage })
+    }
+
+    #[cfg(test)]
+    fn shares_fragment_backing_with(&self, other: &Self) -> bool {
+        match (&self.storage, &other.storage) {
+            (OwnedTermStorage::FragmentRoot(left), OwnedTermStorage::FragmentRoot(right)) => {
+                left.shares_backing_with(right)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl PreparedOwnedTerm {
+    pub(super) fn into_storage(self) -> PreparedOwnedTermStorage {
+        self.storage
+    }
+}
+
+impl PreparedOwnedTermCohort {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Box<[PreparedOwnedTermCohortRole]>,
+        Option<PreparedSharedOwnedTermCohort>,
+    ) {
+        (self.roles, self.shared)
+    }
+}
+
+impl PreparedOwnedTermImportBatch {
+    pub(super) fn into_import_parts(
+        self,
+    ) -> (
+        Box<[PreparedOwnedTermImportRole]>,
+        Box<[PreparedSharedOwnedTermImport]>,
+    ) {
+        (self.roles, self.shared)
+    }
+}
+
+impl PreparedSharedOwnedTermImport {
+    pub(super) fn retire_contained(self) -> bool {
+        retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+    }
+
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+            .reject_clock(rejection)
+    }
+
+    pub(super) fn into_import_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> FragmentHeapCopyTransit {
+        FragmentHeapCopyTransit {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            destination,
+            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+        }
+    }
+}
+
+impl PreparedSharedModuleLiteralImport {
+    pub(super) fn prepare(
+        selected: Box<[(SharedFragmentRoot, Option<usize>)]>,
+    ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
+        if selected.is_empty() {
+            return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
+        }
+        let selected_count = selected.len();
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(selected_count)
+            .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+        if roots.capacity() != selected_count {
+            return Err(ModuleLiteralImportPreparationRejection::Storage);
+        }
+        let mut hamt_states = Vec::new();
+        hamt_states
+            .try_reserve_exact(selected_count)
+            .map_err(|_| ModuleLiteralImportPreparationRejection::Storage)?;
+        if hamt_states.capacity() != selected_count {
+            return Err(ModuleLiteralImportPreparationRejection::Storage);
+        }
+
+        let mut retained_fragment: Option<SharedImmutableFragment> = None;
+        for (selected_root, expected_hamt_state) in selected.into_vec() {
+            let resolved = selected_root
+                .resolve()
+                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let SharedFragmentRoot { fragment, root } = selected_root;
+            if let Some(expected_fragment) = &retained_fragment {
+                if !Arc::ptr_eq(&expected_fragment.backing, &fragment.backing) {
+                    return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
+                }
+            }
+
+            let declared_root_count =
+                usize::try_from(fragment.backing.root_group.roots.count().get())
+                    .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            let root_index = usize::try_from(root.ordinal.get() - 1)
+                .map_err(|_| ModuleLiteralImportPreparationRejection::InvalidRoot)?;
+            if root_index >= declared_root_count {
+                return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
+            }
+            match fragment.backing.module_literal_map_lineage() {
+                Some(lineage) => {
+                    if !lineage.belongs_to(fragment.identity(), declared_root_count)
+                        || root_index >= lineage.public_root_count()
+                    {
+                        return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+                    }
+                    match (expected_hamt_state, lineage.representation(resolved)) {
+                        (
+                            Some(expected),
+                            Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }),
+                        ) if expected == state_index => {}
+                        (None, Some(ModuleLiteralMapRepresentation::Flat { .. }) | None) => {}
+                        _ => {
+                            return Err(ModuleLiteralImportPreparationRejection::InvalidLineage);
+                        }
+                    }
+                }
+                None if expected_hamt_state.is_none() => {}
+                None => return Err(ModuleLiteralImportPreparationRejection::InvalidLineage),
+            }
+
+            roots.push(resolved);
+            hamt_states.push(expected_hamt_state);
+            if retained_fragment.is_none() {
+                retained_fragment = Some(fragment);
+            }
+        }
+
+        Ok(Self {
+            fragment: retained_fragment.expect("a nonempty selection retains one backing"),
+            roots: roots.into_boxed_slice(),
+            hamt_states: hamt_states.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn retire_contained(self) -> bool {
+        retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+    }
+
+    pub(super) fn root_count(&self) -> usize {
+        debug_assert_eq!(self.roots.len(), self.hamt_states.len());
+        self.roots.len()
+    }
+
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+            .reject_clock(rejection)
+    }
+
+    pub(super) fn into_import_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> FragmentHeapCopyTransit {
+        FragmentHeapCopyTransit {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            destination,
+            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots: self.roots,
+                hamt_states: self.hamt_states,
+            },
+        }
+    }
+}
+
+impl PreparedSharedOwnedTermCohort {
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+            .reject_clock(rejection)
+    }
+
+    pub(super) fn into_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> FragmentHeapCopyTransit {
+        FragmentHeapCopyTransit {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            destination,
+            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+        }
+    }
+}
+
+impl OwnedTermRootGroup {
+    /// Number of owned roots in the complete cohort.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The structural Fragment contract makes this group nonempty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Consume the complete group without allocating another root container.
+    #[must_use]
+    pub fn into_terms(self) -> OwnedTermIter {
+        OwnedTermIter {
+            roots: self.roots.into_roots().into_iter(),
+        }
+    }
+}
+
+impl Iterator for OwnedTermIter {
+    type Item = OwnedTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.roots.next().map(|root| OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.roots.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for OwnedTermIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.roots.next_back().map(|root| OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        })
+    }
+}
+
+impl ExactSizeIterator for OwnedTermIter {}
+
+impl DetachedTerm {
+    pub(super) fn from_inline(value: DetachedInlineTerm) -> Self {
+        Self {
+            storage: DetachedTermStorage::Inline(value),
+        }
+    }
+
+    pub(super) fn into_storage(self) -> DetachedTermStorage {
+        self.storage
+    }
+
+    /// Promote this move-only value into immutable shared ownership.
+    ///
+    /// A selected unique Fragment publishes its complete exported-root cohort
+    /// through the existing shared authority, retains the exact checked root,
+    /// and drops every sibling capability. No root coordinate is reconstructed
+    /// or exposed.
+    pub fn into_owned(self) -> Result<OwnedTerm, OwnedTermPublicationRejection> {
+        match self.storage {
+            DetachedTermStorage::Inline(DetachedInlineTerm::Small(value)) => {
+                Ok(OwnedTerm::portable_small(value)
+                    .expect("a detached small already satisfies the canonical i61 bound"))
+            }
+            DetachedTermStorage::Inline(DetachedInlineTerm::Atom(atom)) => {
+                Ok(OwnedTerm::portable_atom(atom.atom().clone()))
+            }
+            DetachedTermStorage::Inline(DetachedInlineTerm::Nil) => Ok(OwnedTerm::portable_nil()),
+            DetachedTermStorage::UniqueFragmentRoot(root) => root.into_owned(),
+        }
+    }
+}
+
+impl SelectedUniqueFragmentRoot {
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        self.fragment.reject_heap_copy_destination(rejection)
+    }
+
+    pub(super) fn into_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransferFailure> {
+        let Self { fragment, root_id } = self;
+        let root = fragment
+            .backing
+            .resolve_root(&root_id)
+            .expect("a selected root remains valid in its immutable unique backing");
+        let mut transit = fragment.into_heap_copy_transit(destination)?;
+        transit.roots = FragmentHeapCopyRootSelection::One(root);
+        Ok(transit)
+    }
+
+    fn into_owned(self) -> Result<OwnedTerm, OwnedTermPublicationRejection> {
+        let Self { fragment, root_id } = self;
+        let shared = fragment
+            .into_shared()
+            .map_err(OwnedTermPublicationRejection::Share)?;
+        let roots = shared
+            .publish_roots()
+            .map_err(OwnedTermPublicationRejection::Roots)?;
+        drop(shared);
+        let root =
+            roots
+                .into_matching_root(&root_id)
+                .ok_or(OwnedTermPublicationRejection::Roots(
+                    SharedRootPublicationRejection::InvalidRoot,
+                ))?;
+        Ok(OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        })
+    }
+}
+
+impl SelectedUniqueFragmentRootBatch {
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        self.fragment.reject_heap_copy_destination(rejection)
+    }
+
+    pub(super) fn into_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransferFailure> {
+        let Self {
+            fragment,
+            roots,
+            len,
+        } = self;
+        let mut transit = fragment.into_heap_copy_transit(destination)?;
+        transit.roots = FragmentHeapCopyRootSelection::Batch { roots, len };
+        Ok(transit)
+    }
+}
+
 impl SealedUniqueFragment {
+    pub(super) fn into_detached_root(
+        self,
+        index: usize,
+    ) -> Result<DetachedTerm, RootResolutionRejection> {
+        let root_id = self
+            .backing
+            .root_id(index)
+            .ok_or(RootResolutionRejection::UnknownRoot)?;
+        self.backing.resolve_root(&root_id)?;
+        Ok(DetachedTerm {
+            storage: DetachedTermStorage::UniqueFragmentRoot(SelectedUniqueFragmentRoot {
+                fragment: self,
+                root_id,
+            }),
+        })
+    }
+
+    /// Consume unique authority into one complete owned-root publication.
+    ///
+    /// Sharing and complete root publication are the only two fallible phases.
+    /// Either rejection retires the consumed unique backing. Success reuses the
+    /// published root batch directly, with no second root container allocation.
+    pub fn into_owned_roots(self) -> Result<OwnedTermRootGroup, OwnedTermPublicationRejection> {
+        let shared = self
+            .into_shared()
+            .map_err(OwnedTermPublicationRejection::Share)?;
+        let roots = shared
+            .publish_roots()
+            .map_err(OwnedTermPublicationRejection::Roots)?;
+        drop(shared);
+        Ok(OwnedTermRootGroup { roots })
+    }
+
+    pub(super) fn into_message_root_batch(
+        self,
+        payload: Option<usize>,
+        live_label: Option<usize>,
+    ) -> Result<SelectedUniqueFragmentRootBatch, RootResolutionRejection> {
+        let mut roots = [None; 2];
+        let mut len = 0_usize;
+        for index in [payload, live_label].into_iter().flatten() {
+            let root_id = self
+                .backing
+                .root_id(index)
+                .ok_or(RootResolutionRejection::UnknownRoot)?;
+            roots[len] = Some(self.backing.resolve_root(&root_id)?);
+            len += 1;
+        }
+        if len == 0 {
+            return Err(RootResolutionRejection::UnknownRoot);
+        }
+        Ok(SelectedUniqueFragmentRootBatch {
+            fragment: self,
+            roots,
+            len,
+        })
+    }
+
+    pub(super) fn region_set_detach_retained_manifest_accounting(&self) -> (u64, u64, u64) {
+        let manifest = self
+            .backing
+            .manifest
+            .as_ref()
+            .expect("a sealed RegionSet detach owns its joined manifest");
+        let (requested_bytes, requested_allocations) = manifest
+            .retained_storage_report()
+            .expect("a sealed RegionSet detach manifest remains representable");
+        let retained_binary_bytes = manifest
+            .retained_binary_charge()
+            .expect("a sealed RegionSet detach binary charge remains representable");
+        (
+            requested_bytes,
+            requested_allocations,
+            retained_binary_bytes,
+        )
+    }
+
     pub(super) fn reject_heap_copy_destination(
         self,
         rejection: TermDomainClockRejection,
@@ -2836,12 +4501,14 @@ impl SealedUniqueFragment {
     ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransferFailure> {
         let Self { backing } = self;
         let transit = FragmentHeapCopyTransit {
-            backing: Some(backing),
+            backing: Some(FragmentHeapCopyBacking::Unique(backing)),
             destination,
+            roots: FragmentHeapCopyRootSelection::All,
         };
         let backing = transit
             .backing
             .as_ref()
+            .map(FragmentHeapCopyBacking::backing)
             .expect("a fresh heap-copy transit owns one backing");
         let transfer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
@@ -2956,6 +4623,10 @@ impl SharedImmutableFragment {
 
     /// Publish one exact capability for every exported root.
     ///
+    /// A backing with a module-literal public/private root partition rejects
+    /// this general operation. Its private purpose seam publishes only the
+    /// checked public prefix and leaves internal identities unexposed.
+    ///
     /// Preparation is bounded by the retained root count and completes in a
     /// private vector. A reserve failure, invalid retained root, accounting
     /// exhaustion, or injected test fault drops every partially prepared
@@ -2970,8 +4641,45 @@ impl SharedImmutableFragment {
     /// the complete batch, retained root qualification fails, or a test-only
     /// deterministic fault interrupts private preparation.
     pub fn publish_roots(&self) -> Result<SharedFragmentRootGroup, SharedRootPublicationRejection> {
+        if self.backing.module_literal_map_lineage.is_some() {
+            return Err(SharedRootPublicationRejection::InvalidRoot);
+        }
         let root_count = usize::try_from(self.backing.root_group.roots.count().get())
             .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
+        self.publish_root_prefix(root_count)
+    }
+
+    /// Publish only the public image-root prefix retained by one activated
+    /// module-literal backing.
+    ///
+    /// Internal roots remain unmaterialized opaque identities in the backing.
+    /// They can be minted only by the lineage-qualified heap-copy operation.
+    pub(super) fn publish_module_literal_public_roots(
+        &self,
+    ) -> Result<SharedFragmentRootGroup, SharedRootPublicationRejection> {
+        let lineage = self
+            .backing
+            .module_literal_map_lineage()
+            .ok_or(SharedRootPublicationRejection::InvalidRoot)?;
+        if !lineage.belongs_to(
+            self.backing.identity(),
+            usize::try_from(self.backing.root_group.roots.count().get())
+                .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?,
+        ) {
+            return Err(SharedRootPublicationRejection::InvalidRoot);
+        }
+        self.publish_root_prefix(lineage.public_root_count())
+    }
+
+    fn publish_root_prefix(
+        &self,
+        root_count: usize,
+    ) -> Result<SharedFragmentRootGroup, SharedRootPublicationRejection> {
+        let declared_root_count = usize::try_from(self.backing.root_group.roots.count().get())
+            .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
+        if root_count == 0 || root_count > declared_root_count {
+            return Err(SharedRootPublicationRejection::InvalidRoot);
+        }
         let root_count_u64 = u64::try_from(root_count)
             .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
         let mut roots = Vec::new();
@@ -3028,11 +4736,13 @@ impl fmt::Debug for SharedImmutableFragment {
     }
 }
 
-/// One exact shared Fragment owner paired with one opaque exported root.
+/// One exact shared Fragment owner paired with one opaque declared root.
 ///
 /// The `RootId` alone retains neither domain nor backing. This capability's
 /// shared owner supplies the exact backing and generation needed for private
-/// resolution. Clone and drop perform only ordinary shared-owner retain and
+/// resolution. Public batches contain exported roots. The module-literal copy
+/// planner can also mint a lineage-qualified internal root without exposing
+/// its identity. Clone and drop perform only ordinary shared-owner retain and
 /// release; they never inspect a term word or invoke family dispatch.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -3061,6 +4771,50 @@ impl SharedFragmentRoot {
     )]
     pub(super) fn resolve(&self) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
         self.fragment.backing.resolve_root(&self.root)
+    }
+
+    pub(super) fn reject_heap_copy_destination(
+        self,
+        _rejection: TermDomainClockRejection,
+    ) -> FragmentHeapCopyClockFailure {
+        FragmentHeapCopyClockFailure {
+            retirement_panicked: retire_shared_fragment_root(self),
+            accounting_panicked: false,
+        }
+    }
+
+    pub(super) fn into_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+    ) -> FragmentHeapCopyTransit {
+        let root = self
+            .resolve()
+            .expect("an owned term retains one checked root in immutable backing");
+        let Self { fragment, root: _ } = self;
+        FragmentHeapCopyTransit {
+            backing: Some(FragmentHeapCopyBacking::Shared(fragment)),
+            destination,
+            roots: FragmentHeapCopyRootSelection::One(root),
+        }
+    }
+
+    pub(super) fn into_module_literal_heap_copy_transit(
+        self,
+        destination: FragmentHeapCopyBinding,
+        hamt_state: Option<usize>,
+    ) -> FragmentHeapCopyTransit {
+        let root = self
+            .resolve()
+            .expect("an activated literal retains one checked public root");
+        let Self { fragment, root: _ } = self;
+        FragmentHeapCopyTransit {
+            backing: Some(FragmentHeapCopyBacking::Shared(fragment)),
+            destination,
+            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots: Box::new([root]),
+                hamt_states: Box::new([hamt_state]),
+            },
+        }
     }
 
     #[allow(
@@ -3223,6 +4977,14 @@ impl SharedFragmentRootGroup {
         (index < self.roots.len()).then(|| self.roots.swap_remove(index))
     }
 
+    fn into_matching_root(mut self, root_id: &RootId) -> Option<SharedFragmentRoot> {
+        let index = self
+            .roots
+            .iter()
+            .position(|root| root.root.same_identity(root_id))?;
+        Some(self.roots.swap_remove(index))
+    }
+
     #[cfg(test)]
     pub(super) fn replace_root_for_test(
         &mut self,
@@ -3255,17 +5017,52 @@ impl fmt::Debug for SharedFragmentRootGroup {
     }
 }
 
+enum FragmentHeapCopyRootSelection {
+    All,
+    One(ResolvedFragmentRoot),
+    Batch {
+        roots: [Option<ResolvedFragmentRoot>; 2],
+        len: usize,
+    },
+    OwnedCohort(Box<[ResolvedFragmentRoot]>),
+    ModuleLiteralCohort {
+        roots: Box<[ResolvedFragmentRoot]>,
+        hamt_states: Box<[Option<usize>]>,
+    },
+}
+
 pub(super) struct FragmentHeapCopyTransit {
-    backing: Option<SealedFragmentBacking>,
+    backing: Option<FragmentHeapCopyBacking>,
     destination: FragmentHeapCopyBinding,
+    roots: FragmentHeapCopyRootSelection,
+}
+
+enum FragmentHeapCopyBacking {
+    Unique(SealedFragmentBacking),
+    Shared(SharedImmutableFragment),
+}
+
+impl FragmentHeapCopyBacking {
+    fn backing(&self) -> &SealedFragmentBacking {
+        match self {
+            Self::Unique(backing) => backing,
+            Self::Shared(fragment) => &fragment.backing,
+        }
+    }
 }
 
 struct FragmentHeapCopyTerminal {
-    backing: Option<SealedFragmentBacking>,
+    backing: Option<FragmentHeapCopyBacking>,
 }
 
 impl FragmentHeapCopyTerminal {
     fn new(backing: SealedFragmentBacking) -> Self {
+        Self {
+            backing: Some(FragmentHeapCopyBacking::Unique(backing)),
+        }
+    }
+
+    fn from_owner(backing: FragmentHeapCopyBacking) -> Self {
         Self {
             backing: Some(backing),
         }
@@ -3274,6 +5071,7 @@ impl FragmentHeapCopyTerminal {
     fn backing(&self) -> &SealedFragmentBacking {
         self.backing
             .as_ref()
+            .map(FragmentHeapCopyBacking::backing)
             .expect("a live heap-copy terminal owns one backing")
     }
 
@@ -3307,7 +5105,7 @@ impl FragmentHeapCopyTerminal {
             }
         };
         FragmentHeapCopyClockFailure {
-            retirement_panicked: retire_fragment_heap_copy_backing(
+            retirement_panicked: retire_fragment_heap_copy_owner(
                 self.backing
                     .take()
                     .expect("a rejected heap-copy terminal retires one backing"),
@@ -3320,7 +5118,7 @@ impl FragmentHeapCopyTerminal {
 impl Drop for FragmentHeapCopyTerminal {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
-            let _ = retire_fragment_heap_copy_backing(backing);
+            let _ = retire_fragment_heap_copy_owner(backing);
         }
     }
 }
@@ -3348,7 +5146,8 @@ const _: () = {
 };
 
 pub(super) struct FragmentHeapCopySource {
-    backing: Option<SealedFragmentBacking>,
+    backing: Option<FragmentHeapCopyBacking>,
+    roots: FragmentHeapCopyRootSelection,
 }
 
 pub(super) struct FragmentHeapCopyAdmissionFailure {
@@ -3359,6 +5158,14 @@ pub(super) struct FragmentHeapCopyAdmissionFailure {
 pub(super) struct FragmentHeapCopyClockFailure {
     pub(super) retirement_panicked: bool,
     pub(super) accounting_panicked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuleLiteralInternalRootRejection {
+    SourceNotShared,
+    MissingLineage,
+    UnknownLocus,
+    InvalidRoot,
 }
 
 pub(super) struct FragmentHeapCopyTransferFailure {
@@ -3375,11 +5182,67 @@ impl FragmentHeapCopySource {
     fn backing(&self) -> &SealedFragmentBacking {
         self.backing
             .as_ref()
+            .map(FragmentHeapCopyBacking::backing)
             .expect("a live heap-copy source owns one Fragment backing")
     }
 
     pub(super) fn storage(&self) -> &FragmentBackingV1 {
         self.backing().fragment_storage()
+    }
+
+    pub(super) fn module_literal_map_lineage(&self) -> Option<&ModuleLiteralMapLineage> {
+        self.backing().module_literal_map_lineage()
+    }
+
+    /// Mint one exact shared capability for a compound map child declared by
+    /// this module-literal backing's immutable lineage.
+    ///
+    /// This is a clone-like operation inside one admitted heap-copy source,
+    /// not a complete public root-batch publication. The consuming copy plan
+    /// reports the transient owner clone with its other HAMT preparation work.
+    pub(super) fn mint_module_literal_internal_root(
+        &self,
+        locus: ResolvedFragmentRoot,
+    ) -> Result<SharedFragmentRoot, ModuleLiteralInternalRootRejection> {
+        let owner = match self.backing.as_ref() {
+            Some(FragmentHeapCopyBacking::Shared(owner)) => owner,
+            Some(FragmentHeapCopyBacking::Unique(_)) | None => {
+                return Err(ModuleLiteralInternalRootRejection::SourceNotShared);
+            }
+        };
+        let lineage = owner
+            .backing
+            .module_literal_map_lineage()
+            .ok_or(ModuleLiteralInternalRootRejection::MissingLineage)?;
+        let declared_root_count = usize::try_from(owner.backing.root_group.roots.count().get())
+            .map_err(|_| ModuleLiteralInternalRootRejection::InvalidRoot)?;
+        if !lineage.belongs_to(owner.identity(), declared_root_count) {
+            return Err(ModuleLiteralInternalRootRejection::InvalidRoot);
+        }
+        let ordinal = lineage
+            .internal_root_ordinal(locus)
+            .ok_or(ModuleLiteralInternalRootRejection::UnknownLocus)?;
+        let index = usize::try_from(ordinal.get() - 1)
+            .map_err(|_| ModuleLiteralInternalRootRejection::InvalidRoot)?;
+        if index < lineage.public_root_count() {
+            return Err(ModuleLiteralInternalRootRejection::InvalidRoot);
+        }
+        let root = owner
+            .backing
+            .root_id(index)
+            .ok_or(ModuleLiteralInternalRootRejection::InvalidRoot)?;
+        if owner
+            .backing
+            .resolve_root(&root)
+            .map_err(|_| ModuleLiteralInternalRootRejection::InvalidRoot)?
+            != locus
+        {
+            return Err(ModuleLiteralInternalRootRejection::InvalidRoot);
+        }
+        Ok(SharedFragmentRoot {
+            fragment: owner.clone(),
+            root,
+        })
     }
 
     pub(super) fn fragment_identity(&self) -> UniqueFragmentIdentity {
@@ -3391,11 +5254,34 @@ impl FragmentHeapCopySource {
     }
 
     pub(super) fn root_count(&self) -> usize {
-        self.backing().root_group.roots.count().get() as usize
+        match &self.roots {
+            FragmentHeapCopyRootSelection::All => {
+                self.backing().root_group.roots.count().get() as usize
+            }
+            FragmentHeapCopyRootSelection::One(_) => 1,
+            FragmentHeapCopyRootSelection::Batch { len, .. } => *len,
+            FragmentHeapCopyRootSelection::OwnedCohort(roots) => roots.len(),
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, .. } => roots.len(),
+        }
+    }
+
+    pub(super) fn module_literal_hamt_states(&self) -> Option<&[Option<usize>]> {
+        match &self.roots {
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, hamt_states }
+                if roots.len() == hamt_states.len() =>
+            {
+                Some(hamt_states)
+            }
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort { .. }
+            | FragmentHeapCopyRootSelection::All
+            | FragmentHeapCopyRootSelection::One(_)
+            | FragmentHeapCopyRootSelection::Batch { .. }
+            | FragmentHeapCopyRootSelection::OwnedCohort(_) => None,
+        }
     }
 
     pub(super) fn retire_contained(mut self) -> bool {
-        retire_fragment_heap_copy_backing(
+        retire_fragment_heap_copy_owner(
             self.backing
                 .take()
                 .expect("a consumed heap-copy source retires one backing"),
@@ -3406,6 +5292,29 @@ impl FragmentHeapCopySource {
         &self,
         index: usize,
     ) -> Result<ResolvedFragmentRoot, RootResolutionRejection> {
+        if let FragmentHeapCopyRootSelection::One(root) = &self.roots {
+            return (index == 0)
+                .then_some(*root)
+                .ok_or(RootResolutionRejection::UnknownRoot);
+        }
+        if let FragmentHeapCopyRootSelection::Batch { roots, len } = &self.roots {
+            return (index < *len)
+                .then(|| roots[index])
+                .flatten()
+                .ok_or(RootResolutionRejection::UnknownRoot);
+        }
+        if let FragmentHeapCopyRootSelection::OwnedCohort(roots) = &self.roots {
+            return roots
+                .get(index)
+                .copied()
+                .ok_or(RootResolutionRejection::UnknownRoot);
+        }
+        if let FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, .. } = &self.roots {
+            return roots
+                .get(index)
+                .copied()
+                .ok_or(RootResolutionRejection::UnknownRoot);
+        }
         let root = self
             .backing()
             .root_id(index)
@@ -3487,7 +5396,7 @@ impl FragmentHeapCopySource {
 impl Drop for FragmentHeapCopySource {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
-            let _ = retire_fragment_heap_copy_backing(backing);
+            let _ = retire_fragment_heap_copy_owner(backing);
         }
     }
 }
@@ -3512,8 +5421,10 @@ impl FragmentHeapCopyTransit {
             .backing
             .take()
             .expect("an admitted heap-copy transit owns one backing");
+        let roots = core::mem::replace(&mut self.roots, FragmentHeapCopyRootSelection::All);
         Ok(FragmentHeapCopySource {
             backing: Some(backing),
+            roots,
         })
     }
 
@@ -3530,6 +5441,7 @@ impl FragmentHeapCopyTransit {
         let backing = self
             .backing
             .as_ref()
+            .map(FragmentHeapCopyBacking::backing)
             .expect("a live heap-copy transit owns one backing");
         let counters = &backing.domain().0.counters;
         increment(&counters.admission_attempts, "Fragment heap-copy admission");
@@ -3568,6 +5480,7 @@ impl FragmentHeapCopyTransit {
             record_heap_copy_admission_rejection(
                 self.backing
                     .as_ref()
+                    .map(FragmentHeapCopyBacking::backing)
                     .expect("a rejected heap-copy transit owns one backing"),
                 rejection,
             );
@@ -3580,7 +5493,7 @@ impl FragmentHeapCopyTransit {
         };
         FragmentHeapCopyAdmissionFailure {
             rejection,
-            retirement_panicked: retire_fragment_heap_copy_backing(
+            retirement_panicked: retire_fragment_heap_copy_owner(
                 self.backing
                     .take()
                     .expect("a rejected heap-copy transit retires one backing"),
@@ -3589,7 +5502,7 @@ impl FragmentHeapCopyTransit {
     }
 
     pub(super) fn retire_contained(mut self) -> bool {
-        retire_fragment_heap_copy_backing(
+        retire_fragment_heap_copy_owner(
             self.backing
                 .take()
                 .expect("a consumed heap-copy transit retires one backing"),
@@ -3600,7 +5513,7 @@ impl FragmentHeapCopyTransit {
         mut self,
         rejection: TermDomainClockRejection,
     ) -> FragmentHeapCopyClockFailure {
-        FragmentHeapCopyTerminal::new(
+        FragmentHeapCopyTerminal::from_owner(
             self.backing
                 .take()
                 .expect("a rejected heap-copy transit owns one backing"),
@@ -3694,13 +5607,23 @@ fn record_heap_copy_clock_rejection(
 impl Drop for FragmentHeapCopyTransit {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
-            let _ = retire_fragment_heap_copy_backing(backing);
+            let _ = retire_fragment_heap_copy_owner(backing);
         }
     }
 }
 
-fn retire_fragment_heap_copy_backing(backing: SealedFragmentBacking) -> bool {
+fn retire_fragment_heap_copy_owner(backing: FragmentHeapCopyBacking) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(backing))) {
+        Ok(()) => false,
+        Err(payload) => {
+            core::mem::forget(payload);
+            true
+        }
+    }
+}
+
+fn retire_shared_fragment_root(root: SharedFragmentRoot) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root))) {
         Ok(()) => false,
         Err(payload) => {
             core::mem::forget(payload);
@@ -3723,9 +5646,9 @@ mod tests {
     use super::super::term_domain::{SchedulerTermLease, TermDomainOwner};
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{
-        ErasedResource, FragmentBigIntSign, FragmentObjectShape, FragmentRootLocation,
-        FragmentRootShape, FragmentStorageSealCandidate, ObjectKind, SegmentId,
-        StructuralFragmentSegment, VmIdentityRuntimeOwner, WordCount, WordOffset,
+        DecodedFragmentStorageWord, ErasedResource, FragmentBigIntSign, FragmentObjectShape,
+        FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate, ObjectKind,
+        SegmentId, StructuralFragmentSegment, VmIdentityRuntimeOwner, WordCount, WordOffset,
         execution_word_proof,
     };
 
@@ -4379,6 +6302,66 @@ mod tests {
         let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
         proof
             .fragment_storage_seal_candidate(vec![segment], vec![root, root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn binary_alias_window_structural_proof(
+        alias_kind: ObjectKind,
+        alias_bit_len: u64,
+        alias_bit_start: u64,
+        carrier_kind: ObjectKind,
+        carrier_bit_len: u64,
+        carrier_bit_start: u64,
+    ) -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let alias_shape = match alias_kind {
+            ObjectKind::Binary => FragmentObjectShape::Binary,
+            ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+            _ => panic!("a binary alias fixture requires a binary family"),
+        };
+        let carrier_shape = match carrier_kind {
+            ObjectKind::Binary => FragmentObjectShape::Binary,
+            ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+            _ => panic!("a binary carrier fixture requires a binary family"),
+        };
+        let words = vec![
+            proof.fragment_header(alias_kind, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_ALIAS),
+            proof.fragment_bigint_limb(alias_bit_len),
+            proof.fragment_bigint_limb(alias_bit_start),
+            proof.fragment_local(
+                super::super::FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(5).unwrap(),
+            ),
+            proof.fragment_header(carrier_kind, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_LEASED),
+            proof.fragment_bigint_limb(carrier_bit_len),
+            proof.fragment_bigint_limb(carrier_bit_start),
+            proof.fragment_bigint_limb(1),
+        ];
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(10).unwrap(),
+            words,
+            vec![
+                proof.fragment_object_start(WordOffset::new(0).unwrap(), alias_shape),
+                proof.fragment_object_start(WordOffset::new(5).unwrap(), carrier_shape),
+            ],
+        );
+        let roots = [0, 5].map(|offset| {
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(offset).unwrap(),
+            )
+        });
+        proof
+            .fragment_storage_seal_candidate(vec![structural], roots.into())
             .seal()
             .unwrap()
             .into_parts()
@@ -6430,6 +8413,138 @@ mod tests {
     }
 
     #[test]
+    fn binary_alias_manifest_join_uses_carrier_owner_extent_and_erases_representation() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+
+        let storage =
+            BinaryStorage::ordinary(Arc::from((0_u8..65).collect::<Vec<_>>().into_boxed_slice()));
+        let source = domain
+            .begin_binary_source(storage)
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(9).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let building = domain
+            .begin_local(
+                binary_alias_window_structural_proof(
+                    ObjectKind::BitBinary,
+                    513,
+                    7,
+                    ObjectKind::Binary,
+                    520,
+                    0,
+                ),
+                builder.seal(),
+            )
+            .unwrap();
+        {
+            let alias = building
+                .backing
+                .resolve_root(&building.backing.root_id(0).unwrap())
+                .unwrap();
+            let carrier = building
+                .backing
+                .resolve_root(&building.backing.root_id(1).unwrap())
+                .unwrap();
+            let alias = building.backing.joined_binary_semantic_view(alias).unwrap();
+            let carrier = building
+                .backing
+                .joined_binary_semantic_view(carrier)
+                .unwrap();
+            assert_eq!(alias.kind(), ObjectKind::BitBinary);
+            assert_eq!(alias.bit_len(), 513);
+            assert_eq!(carrier.kind(), ObjectKind::Binary);
+            assert_eq!(carrier.bit_len(), 520);
+            assert_ne!(alias.chunk_bits(0), carrier.chunk_bits(0));
+        }
+        building.retire();
+
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0; 65])))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(9).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        domain
+            .begin_local(
+                binary_alias_window_structural_proof(
+                    ObjectKind::Binary,
+                    520,
+                    0,
+                    ObjectKind::BitBinary,
+                    513,
+                    7,
+                ),
+                builder.seal(),
+            )
+            .unwrap()
+            .retire();
+
+        for (storage, alias_bit_len, alias_bit_start) in [
+            (BinaryStorage::ordinary(Arc::from(vec![0; 65])), 513, 8),
+            (
+                BinaryStorage::writable(3)
+                    .continue_writable(0, &[0; 3], 24, 24)
+                    .unwrap(),
+                16,
+                0,
+            ),
+        ] {
+            let source = domain
+                .begin_binary_source(storage)
+                .unwrap_or_else(|_| panic!("alias owner must capture"));
+            let mut builder = domain.begin_manifest().unwrap();
+            builder
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(9).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            let carrier_bit_len = if alias_bit_len == 16 { 24 } else { 513 };
+            let carrier_bit_start = if alias_bit_len == 16 { 0 } else { 7 };
+            assert_eq!(
+                domain
+                    .begin_local(
+                        binary_alias_window_structural_proof(
+                            if alias_bit_len == 16 {
+                                ObjectKind::Binary
+                            } else {
+                                ObjectKind::BitBinary
+                            },
+                            alias_bit_len,
+                            alias_bit_start,
+                            if alias_bit_len == 16 {
+                                ObjectKind::Binary
+                            } else {
+                                ObjectKind::BitBinary
+                            },
+                            carrier_bit_len,
+                            carrier_bit_start,
+                        ),
+                        builder.seal(),
+                    )
+                    .unwrap_err(),
+                FragmentBuildRejection::BinaryManifestWindow
+            );
+        }
+    }
+
+    #[test]
     fn native_small_and_bitbinary_manifest_windows_follow_exact_owner_extent() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
@@ -6696,6 +8811,47 @@ mod tests {
         let segment = proof.structural_fragment_segment(
             segment_id,
             WordCount::new(3).unwrap(),
+            words,
+            starts,
+        );
+        let roots = vec![
+            proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, tuple_offset),
+            proof.fragment_root_location(FragmentRootShape::Cons, segment_id, cons_offset),
+        ];
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![segment], roots);
+        let drop_probe = Arc::new(());
+        let weak = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (proof, report) = candidate.seal().unwrap().into_parts();
+        (proof, report, weak)
+    }
+
+    fn aliased_multi_root_structural_proof() -> (
+        ValidatedFragmentStorageProof,
+        StructuralFragmentSealReport,
+        Weak<()>,
+    ) {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let tuple_offset = WordOffset::new(0).unwrap();
+        let cons_offset = WordOffset::new(2).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+            proof.fragment_local(
+                super::super::FragmentReferenceKind::Cons,
+                segment_id,
+                cons_offset,
+            ),
+            proof.fragment_small(29).unwrap(),
+            proof.fragment_nil(),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(tuple_offset, FragmentObjectShape::Tuple),
+            proof.fragment_object_start(cons_offset, FragmentObjectShape::Cons),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(4).unwrap(),
             words,
             starts,
         );
@@ -7203,6 +9359,194 @@ mod tests {
     }
 
     #[test]
+    fn owned_term_preserves_portable_atom_identity_and_one_shared_root_cohort() {
+        fn assert_owned<T: Clone + Send + Sync>() {}
+        assert_owned::<OwnedTerm>();
+
+        let canonical = erly_symbols::Atom::from_utf8(b"owned_atom").unwrap();
+        let source = AtomIndex::pack(canonical.clone(), 7, 3);
+        let destination = AtomIndex::pack(canonical.clone(), 91, 8);
+        assert_ne!(source.index(), destination.index());
+        let portable = OwnedTerm::portable_atom(source.atom().clone());
+        let OwnedTermStorage::Inline(stored) = &portable.storage else {
+            panic!("a portable atom is not a Fragment or packed VM index")
+        };
+        assert_eq!(stored.as_atom(), Some(destination.atom()));
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, report, weak) = aliased_multi_root_structural_proof();
+        assert_eq!(report.root_count, 2);
+        let sealed = fragment_domain
+            .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
+        let before = fragment_domain.lifecycle_snapshot();
+        let cohort = sealed.into_owned_roots().unwrap();
+        assert_eq!(cohort.len(), 2);
+        let mut roots = cohort.into_terms();
+        let first = roots.next().unwrap();
+        let second = roots.next().unwrap();
+        assert!(roots.next().is_none());
+        assert!(first.shares_fragment_backing_with(&second));
+        let (OwnedTermStorage::FragmentRoot(tuple_root), OwnedTermStorage::FragmentRoot(cons_root)) =
+            (&first.storage, &second.storage)
+        else {
+            panic!("the complete compound cohort must retain both Fragment roots")
+        };
+        let (backing, tuple) = tuple_root.projection().unwrap();
+        let fields = backing.object_fields(tuple).unwrap();
+        let [field] = fields else {
+            panic!("the owned tuple must retain one field")
+        };
+        let DecodedFragmentStorageWord::Local(reference) = field.decode().unwrap() else {
+            panic!("the owned tuple field must retain its local cons edge")
+        };
+        assert_eq!(
+            backing.resolve_reference(reference).unwrap(),
+            cons_root.resolve().unwrap()
+        );
+        let first_clone = first.clone();
+        drop(first);
+        drop(second);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(
+            fragment_domain.lifecycle_snapshot().retirements,
+            before.retirements
+        );
+        drop(first_clone);
+        assert!(weak.upgrade().is_none());
+        let after = fragment_domain.lifecycle_snapshot();
+        assert_eq!(after.retirements, before.retirements + 1);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn owned_term_cohort_rejects_split_owners_and_retires_all_faults() {
+        use core::convert::Infallible;
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        assert_eq!(
+            OwnedTermCohort::new(Vec::new()).unwrap_err(),
+            OwnedTermCohortRejection::Empty
+        );
+
+        let owned_pair = || {
+            let (proof, _, weak) = aliased_multi_root_structural_proof();
+            let mut terms = fragment_domain
+                .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_owned_roots()
+                .unwrap()
+                .into_terms();
+            let first = terms.next().unwrap();
+            let second = terms.next().unwrap();
+            assert!(terms.next().is_none());
+            (first, second, weak)
+        };
+
+        let before = fragment_domain.lifecycle_snapshot();
+        let (first, first_alias, first_weak) = owned_pair();
+        let (second, second_alias, second_weak) = owned_pair();
+        drop(first_alias);
+        drop(second_alias);
+        assert_eq!(
+            OwnedTermCohort::new(vec![first, second]).unwrap_err(),
+            OwnedTermCohortRejection::MultipleFragmentBackings
+        );
+        assert!(first_weak.upgrade().is_none());
+        assert!(second_weak.upgrade().is_none());
+        assert_eq!(
+            fragment_domain.lifecycle_snapshot().retirements,
+            before.retirements + 2
+        );
+
+        for (point, preparation) in [
+            (OwnedTermCohortStorageFault::Retained, false),
+            (OwnedTermCohortStorageFault::PreparedRoles, true),
+            (OwnedTermCohortStorageFault::PreparedRoots, true),
+        ] {
+            let (first, second, weak) = owned_pair();
+            let before = fragment_domain.lifecycle_snapshot();
+            arm_owned_term_cohort_storage_fault(point);
+            if preparation {
+                let cohort = OwnedTermCohort::new(vec![first, second]).unwrap();
+                assert!(matches!(
+                    cohort.prepare_same_vm_process_cohort_install(
+                        |_| -> Result<AtomIndex, Infallible> {
+                            unreachable!("compound values do not resolve atoms")
+                        }
+                    ),
+                    Err(OwnedTermCohortPreparationRejection::Storage)
+                ));
+            } else {
+                assert_eq!(
+                    OwnedTermCohort::new(vec![first, second]).unwrap_err(),
+                    OwnedTermCohortRejection::Storage
+                );
+            }
+            assert!(weak.upgrade().is_none());
+            assert_eq!(
+                fragment_domain.lifecycle_snapshot().retirements,
+                before.retirements + 1
+            );
+        }
+        assert!(manifest_domain.conservation().is_fully_released());
+    }
+
+    #[test]
+    fn owned_term_selected_promotion_publishes_complete_roots_and_retires_on_failure() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+
+        let (proof, _report, weak) = aliased_multi_root_structural_proof();
+        let detached = fragment_domain
+            .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_detached_root(1)
+            .unwrap();
+        let owned = detached.into_owned().unwrap();
+        let OwnedTermStorage::FragmentRoot(root) = &owned.storage else {
+            panic!("a selected compound root must remain Fragment-owned")
+        };
+        assert_eq!(root.resolve().unwrap().shape(), FragmentObjectShape::Cons);
+        let published = fragment_domain.lifecycle_snapshot();
+        assert_eq!(published.shared_root_publications, 1);
+        assert_eq!(published.shared_root_capabilities, 2);
+        assert_eq!(published.retirements, 0);
+        drop(owned);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+
+        let (proof, _report, weak) = aliased_multi_root_structural_proof();
+        let sealed = fragment_domain
+            .begin_local(proof, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
+        arm_shared_root_publication_fault_after(1);
+        assert!(matches!(
+            sealed.into_owned_roots(),
+            Err(OwnedTermPublicationRejection::Roots(
+                SharedRootPublicationRejection::FaultInjected
+            ))
+        ));
+        assert!(weak.upgrade().is_none());
+        let rejected = fragment_domain.lifecycle_snapshot();
+        assert_eq!(rejected.shared_root_publications, 1);
+        assert_eq!(rejected.shared_root_capabilities, 2);
+        assert_eq!(rejected.retirements, 2);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 2);
+    }
+
+    #[test]
     fn fragment_shared_miri_partial_publication_and_final_drop_are_exact() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
@@ -7377,6 +9721,38 @@ mod tests {
         // observations must not record a second terminal action.
         assert_eq!(fragment_domain.lifecycle_snapshot(), expected_lifecycle);
         assert_eq!(manifest_domain.conservation(), expected_manifest);
+    }
+
+    #[test]
+    fn combined_vm_owner_closes_fragment_before_manifest_and_preserves_retirement() {
+        let vm = VmIdentityDomain::new();
+        let (mut owner, domain) = FragmentProtocolVmOwner::new(vm).unwrap();
+        let manifest_domain = domain.0.manifest.clone();
+        let (proof, _, probe) = structural_proof();
+        let sealed = domain
+            .begin_local(proof, domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap();
+        assert!(probe.upgrade().is_some());
+        drop(manifest_domain.begin_manifest::<()>().unwrap());
+
+        owner.begin_close();
+        assert_eq!(
+            domain.empty_local_manifest().unwrap_err(),
+            FragmentBuildRejection::DomainClosed
+        );
+        assert_eq!(
+            manifest_domain.begin_manifest::<()>().err(),
+            Some(ManifestDomainError::Terminal)
+        );
+        assert_eq!(domain.lifecycle_snapshot().live_registrations, 1);
+
+        drop(sealed);
+        assert!(probe.upgrade().is_none());
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.retirements, 1);
     }
 
     #[test]

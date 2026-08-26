@@ -129,6 +129,7 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
 ///
 /// Use [`as_map`] instead when a caller genuinely needs ascending term order.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn enumeration_pairs(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
     match t.view() {
         ReprView::Map(sm) => Some(Cow::Borrowed(sm.as_slice())),
@@ -574,6 +575,7 @@ pub fn is_function_of_arity(t: &Term, arity: u32) -> bool {
 /// Build a proper list (Cons chain) from a Vec of Terms.
 ///
 /// `[a, b, c]` becomes `Cons(a, Cons(b, Cons(c, Nil)))`.
+#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub fn vec_to_list(items: Vec<Term>) -> Term {
     let mut list = Term::nil();
     for item in items.into_iter().rev() {

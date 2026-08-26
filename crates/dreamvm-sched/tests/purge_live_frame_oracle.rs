@@ -44,17 +44,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Lower the `purge_live_frame` fixture into a fresh `DreamModule`. A fresh
 /// lowering each call yields a distinct `Arc` so the two generations are
@@ -63,7 +56,7 @@ impl AtomLowerer for TableLowerer<'_> {
 fn lower_fixture(atom_table: &AtomTable, bif_table: &BifTable) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
-    lower(&repr, &TableLowerer(atom_table), bif_table).expect("lower module")
+    lower(&repr, bif_table).expect("lower module")
 }
 
 /// Run `run_one` until the registered worker (`purge_live_frame_worker`) exists
@@ -222,7 +215,7 @@ fn stage_two_version_with_parked_old_process(
     let module_v2 = {
         let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2")
+        lower(&repr, &BifTable::new()).expect("lower v2")
     };
     let arc_v2 = Arc::new(module_v2);
     sched
@@ -323,7 +316,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     let module_v2 = {
         let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse v2");
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower v2")
+        lower(&repr, &BifTable::new()).expect("lower v2")
     };
     let arc_v2 = Arc::new(module_v2);
     sched

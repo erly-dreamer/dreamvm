@@ -6,18 +6,9 @@
 
 use std::path::PathBuf;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_ir::lower;
 use dreamvm_test_toolchain::OtpInstallation;
-
-struct SchedAtomLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for SchedAtomLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn module_path(module: &str) -> Option<PathBuf> {
     OtpInstallation::discover()
@@ -48,9 +39,8 @@ fn dump_ip_in_function() {
     });
     let bytes = std::fs::read(&path).expect("read beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse beam");
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let m = lower(&repr, &SchedAtomLowerer(&atom_table), &bif_table).expect("lower");
+    let m = lower(&repr, &bif_table).expect("lower");
 
     // Identify the surrounding function for `target_ip`.
     if let Some(func) = m.function_at_ip(target_ip) {

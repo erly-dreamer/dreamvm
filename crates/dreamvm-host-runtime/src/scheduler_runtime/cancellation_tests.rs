@@ -11,14 +11,12 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "beam")]
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
 #[cfg(feature = "beam")]
 use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
-#[cfg(feature = "beam")]
-use dreamvm_term::AtomIndex;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -32,26 +30,11 @@ fn atom(name: &str) -> Atom {
 }
 
 #[cfg(feature = "beam")]
-struct TableLowerer<'a>(&'a AtomTable);
-
-#[cfg(feature = "beam")]
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table capacity")
-    }
-}
-
-#[cfg(feature = "beam")]
 fn scheduler_with_eval_probe() -> Scheduler {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower probe beam");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe beam");
     scheduler.register_module(Arc::new(module));
     scheduler
 }

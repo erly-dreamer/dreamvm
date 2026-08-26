@@ -7,7 +7,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, lower};
+use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
     NativeBoundaryProbe, NativeBoundarySelector, NativeBoundarySnapshot, NativeFunctionIdentity,
@@ -17,18 +17,10 @@ use dreamvm_term::{AtomIndex, Term};
 
 const ITERATIONS: i64 = 7;
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("intern must succeed")
-    }
-}
-
-fn load_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn load_fixture(_atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
         .expect("parse subsys_counters.beam");
-    lower(&repr, &TableLowerer(atoms), bifs).expect("lower subsys_counters.beam")
+    lower(&repr, bifs).expect("lower subsys_counters.beam")
 }
 
 fn dispatch_return(bifs: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {

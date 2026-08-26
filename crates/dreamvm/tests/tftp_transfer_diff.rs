@@ -76,7 +76,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -153,14 +153,6 @@ const REFERENCE: &str = "{{\"small\",{ok,16},{read_ok,true}},\n \
 // ---------------------------------------------------------------------------
 // Harness helpers (same shape as eldap_ber_encode_probe.rs).
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -307,12 +299,8 @@ fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
     let probe_bytes =
         std::fs::read(dir.join("tftp_xfer_probe.beam")).expect("read tftp driver .beam");
     let repr = dreamvm_loader::parse_beam(&probe_bytes).expect("parse tftp driver .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower tftp driver module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower tftp driver module");
     sched.register_module(std::sync::Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

@@ -26,26 +26,14 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
-    lower,
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
-use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Setup helpers (outside the timed region)
 // ---------------------------------------------------------------------------
-
-struct AtomTableLowerer<'a>(&'a AtomTable);
-
-impl<'a> AtomLowerer for AtomTableLowerer<'a> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded in bench setup")
-    }
-}
 
 struct BenchFixture {
     module: DreamModule,
@@ -59,8 +47,7 @@ impl BenchFixture {
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-        let lowerer = AtomTableLowerer(&atom_table);
-        let module = lower(&module_repr, &lowerer, &bif_table).expect("lower must succeed");
+        let module = lower(&module_repr, &bif_table).expect("lower must succeed");
         let fact_atom = atom_table.intern("fact").expect("intern must succeed");
         Self {
             module,
@@ -85,8 +72,7 @@ impl ModuleFixture {
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-        let lowerer = AtomTableLowerer(&atom_table);
-        let module = lower(&module_repr, &lowerer, &bif_table).expect("lower must succeed");
+        let module = lower(&module_repr, &bif_table).expect("lower must succeed");
         let entry_atom = atom_table.intern(entry).expect("intern entry must succeed");
         Self {
             module,

@@ -29,17 +29,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));
@@ -63,12 +56,7 @@ fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
 
     let bytes = std::fs::read(fixture_dir.join("cs_mgmt_caller.beam")).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     sched.register_module(Arc::new(module.clone()));
 
     let f = sched.atom_table().intern("f").expect("intern f");

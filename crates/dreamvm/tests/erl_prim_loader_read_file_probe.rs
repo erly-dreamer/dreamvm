@@ -46,7 +46,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
@@ -54,14 +54,6 @@ use dreamvm_term::{ReprView, Term};
 // ---------------------------------------------------------------------------
 // Helpers (same shape as get_supervised_procs_probe.rs / file_io_server_probe.rs)
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn otp_root() -> Option<PathBuf> {
     support::otp_root(file!())
@@ -212,12 +204,7 @@ fn erl_prim_loader_read_file_round_trips_real_bytes() {
     let bytes =
         std::fs::read(dir.join("erl_prim_loader_read_file_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower module");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     sched.register_module(Arc::new(module.clone()));
 
     // 1. Happy path: existing file -> {ok, Bin} with the exact bytes.

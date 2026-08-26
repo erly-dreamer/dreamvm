@@ -9,16 +9,25 @@
 //! # Example
 //!
 //! ```
-//! use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
-//! use dreamvm_term::AtomIndex;
+//! use dreamvm_ir::{
+//!     DreamModule, FunctionIr, Instruction, Label, LabelOffsets,
+//!     PortableModuleAtomImage,
+//! };
 //! use erly_symbols::Atom;
 //!
-//! let name = AtomIndex::pack("m".parse::<Atom>().unwrap(), 0, 0);
-//! let func_name = name.clone();
+//! let module_name = "m".parse::<Atom>().unwrap();
+//! let function_name = "run".parse::<Atom>().unwrap();
+//! let atom_image = PortableModuleAtomImage::new(vec![
+//!     module_name.clone(),
+//!     function_name.clone(),
+//! ]).unwrap();
+//! let name = atom_image.locus_of(&module_name).unwrap();
+//! let func_name = atom_image.locus_of(&function_name).unwrap();
 //! let entry = Label(1);
 //! let mut label_offsets = LabelOffsets::new();
 //! label_offsets.insert(entry, 0);
 //! let module = DreamModule::with_defaults(
+//!     atom_image,
 //!     name,
 //!     vec![FunctionIr { name: func_name, arity: 0, entry }],
 //!     vec![Instruction::Label { n: 1 }, Instruction::Return],
@@ -61,8 +70,8 @@
 //! # Runtime stance
 //!
 //! Pure data transformation. Lowering is synchronous, performs no I/O, and
-//! owns no scheduler, process, or socket. Atom interning is delegated to the
-//! [`AtomLowerer`] trait, so the caller chooses the atom table.
+//! owns no scheduler, process, socket, or VM atom table. Lowering retains one
+//! canonical portable atom image for later activation in an exact VM.
 
 mod analysis;
 mod execution;
@@ -80,10 +89,9 @@ pub use execution::{
 pub use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 pub use lower::lower;
 pub use relocatable::{
-    AtomAdmissionPlan, DecodedRelocatableModule, PreparedRelocatableModule,
-    RELOCATABLE_IR_SCHEMA_VERSION, RecordingAtomLowerer, RelocatableCodecError,
-    RelocatableDecodeLimits, decode_relocatable_module, encode_relocatable_module,
-    prepare_relocatable_module,
+    AtomAdmissionPlan, PreparedRelocatableModule, RELOCATABLE_IR_SCHEMA_VERSION,
+    RelocatableCodecError, RelocatableDecodeLimits, decode_relocatable_module,
+    encode_relocatable_module, prepare_relocatable_module,
 };
 pub use semantic::{
     AnalysisError, BsMatchProofGap, BsMatchRemainingProof, CallTarget, ControlFlowEdge,
@@ -101,11 +109,12 @@ pub use type_facts::{
     project_fact,
 };
 
+use std::cell::RefCell;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
+use dreamvm_term::{BifRef, Term};
 use erly_symbols::{Atom, Mfa};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
@@ -301,17 +310,429 @@ impl FromIterator<(Label, usize)> for LabelOffsets {
 // Operand
 // ---------------------------------------------------------------------------
 
-/// An IR source operand: a resolved literal `Term` or a register reference.
+/// Process-local identity of one portable module image.
+///
+/// Numeric atom loci have meaning only inside the image that minted them.
+/// Carrying this private brand in every locus makes a same-ordinal crossover
+/// reject before lookup instead of selecting another module's atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PortableAtomImageId(NonZeroU64);
+
+impl PortableAtomImageId {
+    fn mint() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let value = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .expect("portable module atom image identity exhausted");
+        Self(NonZeroU64::new(value).expect("portable image identities start at one"))
+    }
+}
+
+/// Process-local identity of one portable module term image.
+///
+/// Term loci use the same private-brand rule as atom loci: an ordinal alone
+/// never identifies an entry, because another module image may carry a
+/// different value at that ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PortableTermImageId(NonZeroU32);
+
+impl PortableTermImageId {
+    fn mint() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let value = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .expect("portable module term image identity exhausted");
+        Self(NonZeroU32::new(value).expect("portable image identities start at one"))
+    }
+}
+
+/// Opaque atom locus in one [`PortableModuleAtomImage`].
+///
+/// Executable IR stores this module-relative value instead of a VM-packed
+/// [`dreamvm_term::AtomIndex`]. The canonical atom identity lives once in the
+/// module image and activation resolves it independently in each destination
+/// VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleAtomIndex {
+    image: PortableAtomImageId,
+    ordinal: u32,
+}
+
+impl ModuleAtomIndex {
+    pub(crate) const fn ordinal(self) -> u32 {
+        self.ordinal
+    }
+}
+
+/// Complete immutable canonical atom image for one [`DreamModule`].
+///
+/// Entries are unique canonical identities in first-occurrence order. Equal
+/// names reuse one locus, unlike term-image roots whose distinct source LitT
+/// positions remain distinct even when their values compare equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableModuleAtomImage {
+    id: PortableAtomImageId,
+    atoms: Arc<[Atom]>,
+}
+
+impl PortableModuleAtomImage {
+    /// Retain one exact ordered image, rejecting duplicate identities.
+    pub fn new(atoms: Vec<Atom>) -> Result<Self, IrError> {
+        u32::try_from(atoms.len()).map_err(|_| IrError::ModuleAtomImageIndexOverflow)?;
+        let mut seen = FxHashSet::default();
+        seen.try_reserve(atoms.len())
+            .map_err(|_| IrError::ModuleAtomImageStorage)?;
+        for atom in &atoms {
+            if !seen.insert(atom.clone()) {
+                return Err(IrError::DuplicateModuleAtom(atom.as_str().to_owned()));
+            }
+        }
+        Ok(Self {
+            id: PortableAtomImageId::mint(),
+            atoms: atoms.into(),
+        })
+    }
+
+    /// Build an image while retaining the first occurrence of each identity.
+    pub fn deduplicated(atoms: impl IntoIterator<Item = Atom>) -> Result<Self, IrError> {
+        let builder = PortableAtomImageBuilder::new();
+        for atom in atoms {
+            builder.intern(&atom)?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// Number of canonical atoms retained by this module.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// Whether the module carries no canonical atoms.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+
+    /// Resolve a locus minted by this exact image.
+    #[must_use]
+    pub fn get(&self, index: ModuleAtomIndex) -> Option<&Atom> {
+        if index.image != self.id {
+            return None;
+        }
+        self.atoms.get(index.ordinal as usize)
+    }
+
+    /// Find the locus for one canonical identity in this image.
+    #[must_use]
+    pub fn locus_of(&self, atom: &Atom) -> Option<ModuleAtomIndex> {
+        let ordinal = self.atoms.iter().position(|candidate| candidate == atom)?;
+        Some(ModuleAtomIndex {
+            image: self.id,
+            ordinal: u32::try_from(ordinal).ok()?,
+        })
+    }
+
+    /// Iterate canonical identities in image order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Atom> {
+        self.atoms.iter()
+    }
+
+    pub(crate) fn shared_atoms(&self) -> Arc<[Atom]> {
+        Arc::clone(&self.atoms)
+    }
+
+    /// Iterate every qualified locus in image order.
+    pub fn indices(&self) -> impl ExactSizeIterator<Item = ModuleAtomIndex> + '_ {
+        (0..self.atoms.len()).map(|ordinal| ModuleAtomIndex {
+            image: self.id,
+            ordinal: u32::try_from(ordinal)
+                .expect("a constructed atom image has only representable loci"),
+        })
+    }
+
+    pub(crate) fn locus_at(&self, ordinal: u32) -> Option<ModuleAtomIndex> {
+        ((ordinal as usize) < self.atoms.len()).then_some(ModuleAtomIndex {
+            image: self.id,
+            ordinal,
+        })
+    }
+}
+
+pub(crate) struct PortableAtomImageBuilder {
+    id: PortableAtomImageId,
+    atoms: RefCell<Vec<Atom>>,
+    loci: RefCell<rustc_hash::FxHashMap<Atom, ModuleAtomIndex>>,
+}
+
+impl PortableAtomImageBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            id: PortableAtomImageId::mint(),
+            atoms: RefCell::new(Vec::new()),
+            loci: RefCell::new(rustc_hash::FxHashMap::default()),
+        }
+    }
+
+    pub(crate) fn intern(&self, atom: &Atom) -> Result<ModuleAtomIndex, IrError> {
+        if let Some(index) = self.loci.borrow().get(atom) {
+            return Ok(*index);
+        }
+        let mut atoms = self.atoms.borrow_mut();
+        let mut loci = self.loci.borrow_mut();
+        let ordinal =
+            u32::try_from(atoms.len()).map_err(|_| IrError::ModuleAtomImageIndexOverflow)?;
+        let index = ModuleAtomIndex {
+            image: self.id,
+            ordinal,
+        };
+        atoms
+            .try_reserve(1)
+            .map_err(|_| IrError::ModuleAtomImageStorage)?;
+        loci.try_reserve(1)
+            .map_err(|_| IrError::ModuleAtomImageStorage)?;
+        atoms.push(atom.clone());
+        loci.insert(atom.clone(), index);
+        Ok(index)
+    }
+
+    pub(crate) fn resolve(&self, index: ModuleAtomIndex) -> Atom {
+        assert_eq!(index.image, self.id, "foreign lowering atom locus");
+        self.atoms.borrow()[index.ordinal as usize].clone()
+    }
+
+    pub(crate) fn finish(self) -> PortableModuleAtomImage {
+        PortableModuleAtomImage {
+            id: self.id,
+            atoms: self.atoms.into_inner().into(),
+        }
+    }
+}
+
+/// One portable module value selected by executable IR.
+///
+/// Process-independent scalar values remain inline. Every boxed value names
+/// one entry in [`PortableModuleTermImage`] by the private complete-image
+/// [`ModuleTermIndex`] namespace. The image begins with the source `LitT` table
+/// and appends boxed inline operands and module metadata in deterministic
+/// lowering order, so an instruction never owns a `Term` or detached heap.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ModuleValue {
+    /// A signed immediate that activation proves fits the resident small
+    /// integer representation.
+    Small(i64),
+    /// Canonical atom identity, resolved to one destination index only during
+    /// activation.
+    Atom(erly_symbols::Atom),
+    /// The empty list.
+    Nil,
+    /// Exact entry in this module generation's portable term image.
+    Image(ModuleTermIndex),
+}
+
+/// Opaque locus in one [`PortableModuleTermImage`].
+///
+/// This is deliberately distinct from erly's source [`dreamvm_loader::LiteralIndex`]:
+/// LitT occurrences retain that provenance only while lowering validates the
+/// source image. The complete DREAM image also contains non-LitT roots, so its
+/// runtime-facing loci belong to this private module-relative namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleTermIndex {
+    image: PortableTermImageId,
+    ordinal: u32,
+}
+
+impl ModuleTermIndex {
+    fn from_ordinal(image: PortableTermImageId, ordinal: usize) -> Result<Self, IrError> {
+        u32::try_from(ordinal)
+            .map(|ordinal| Self { image, ordinal })
+            .map_err(|_| IrError::ModuleTermImageIndexOverflow)
+    }
+
+    pub(crate) const fn ordinal(self) -> u32 {
+        self.ordinal
+    }
+}
+
+impl ModuleValue {
+    /// Return the inline small integer, when this value is one.
+    #[must_use]
+    pub const fn as_small(&self) -> Option<i64> {
+        match self {
+            Self::Small(value) => Some(*value),
+            Self::Atom(_) | Self::Nil | Self::Image(_) => None,
+        }
+    }
+}
+
+/// One zero-environment local fun retained before VM activation.
+///
+/// This is the only image family that is not an ETF value. Its canonical
+/// atoms and module-relative declaration scalars are portable; activation
+/// joins them to the exact installed module generation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PortableLocalFun {
+    /// Canonical module identity.
+    pub module: erly_symbols::Atom,
+    /// Canonical function identity selected by the validated FunT projection.
+    pub function: erly_symbols::Atom,
+    /// Callable arity after excluding captured variables.
+    pub arity: u32,
+    /// Validated function entry label.
+    pub fun_label: u32,
+    /// Modern FunT identity index.
+    pub index: u32,
+    /// Signed legacy table index.
+    pub old_index: i32,
+    /// Legacy uniqueness word.
+    pub old_uniq: u32,
+    /// Exact module digest for a raw module generation.
+    pub new_uniq: Option<[u8; 16]>,
+}
+
+/// One appended portable value retained by a module generation before VM
+/// activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortableModuleTerm {
+    /// Canonical ETF graph from LitT, Attr, CInf, a record default, or a boxed
+    /// inline operand.
+    Etf(erly_etf::Term),
+    /// Validated zero-environment local fun literal.
+    LocalFun(PortableLocalFun),
+}
+
+/// Borrowed portable image entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableModuleTermRef<'a> {
+    /// Canonical ETF graph.
+    Etf(&'a erly_etf::Term),
+    /// Validated zero-environment local fun literal.
+    LocalFun(&'a PortableLocalFun),
+}
+
+/// Complete immutable portable term image for one [`DreamModule`].
+///
+/// The first entries preserve source LitT order exactly. Later entries are
+/// boxed non-LitT constants appended by the single lowering pass. Occurrences
+/// retain only [`ModuleTermIndex`], so equal values at distinct source
+/// indices remain distinct roots and no runtime owner exists before
+/// activation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortableModuleTermImage {
+    id: PortableTermImageId,
+    source_literals: dreamvm_loader::PortableModuleLiteralImage,
+    appended: Vec<PortableModuleTerm>,
+}
+
+impl PortableModuleTermImage {
+    fn empty() -> Self {
+        Self::from_parts(
+            dreamvm_loader::PortableModuleLiteralImage::new(Vec::new()),
+            Vec::new(),
+        )
+    }
+
+    fn from_parts(
+        source_literals: dreamvm_loader::PortableModuleLiteralImage,
+        appended: Vec<PortableModuleTerm>,
+    ) -> Self {
+        Self::from_parts_with_id(PortableTermImageId::mint(), source_literals, appended)
+    }
+
+    fn from_parts_with_id(
+        id: PortableTermImageId,
+        source_literals: dreamvm_loader::PortableModuleLiteralImage,
+        appended: Vec<PortableModuleTerm>,
+    ) -> Self {
+        Self {
+            id,
+            source_literals,
+            appended,
+        }
+    }
+
+    /// Number of stable portable entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.source_literals.len() + self.appended.len()
+    }
+
+    /// Whether the image has no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.source_literals.is_empty() && self.appended.is_empty()
+    }
+
+    /// Borrow one exact portable entry.
+    #[must_use]
+    pub fn get(&self, index: ModuleTermIndex) -> Option<PortableModuleTermRef<'_>> {
+        if index.image != self.id {
+            return None;
+        }
+        let ordinal = index.ordinal as usize;
+        if ordinal < self.source_literals.len() {
+            return self
+                .source_literals
+                .get(dreamvm_loader::LiteralIndex::new(index.ordinal))
+                .map(PortableModuleTermRef::Etf);
+        }
+        match self
+            .appended
+            .get(ordinal.checked_sub(self.source_literals.len())?)?
+        {
+            PortableModuleTerm::Etf(value) => Some(PortableModuleTermRef::Etf(value)),
+            PortableModuleTerm::LocalFun(value) => Some(PortableModuleTermRef::LocalFun(value)),
+        }
+    }
+
+    /// Iterate entries in their stable image order.
+    pub fn iter(&self) -> impl Iterator<Item = PortableModuleTermRef<'_>> {
+        self.source_literals
+            .iter()
+            .map(PortableModuleTermRef::Etf)
+            .chain(self.appended.iter().map(|entry| match entry {
+                PortableModuleTerm::Etf(value) => PortableModuleTermRef::Etf(value),
+                PortableModuleTerm::LocalFun(value) => PortableModuleTermRef::LocalFun(value),
+            }))
+    }
+
+    /// Iterate the exact typed loci in stable image order.
+    ///
+    /// The returned values remain qualified only by the image that produced
+    /// them. Runtime activation pairs this iterator with the complete
+    /// VM-qualified literal cohort instead of projecting a raw ordinal.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a constructed image exceeds the locus domain. Image
+    /// construction rejects that state before publication.
+    pub fn indices(&self) -> impl ExactSizeIterator<Item = ModuleTermIndex> + '_ {
+        (0..self.len()).map(|ordinal| {
+            ModuleTermIndex::from_ordinal(self.id, ordinal)
+                .expect("a constructed portable image has only representable loci")
+        })
+    }
+}
+
+/// An IR source operand: a portable module value or a register reference.
 ///
 /// Operands appear as arguments to `Instruction` variants where the source
 /// may come from either a register or an immediate value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
-    /// A literal `Term` value resolved at lowering time.
+    /// A portable value resolved at lowering time.
     ///
     /// Produced from `Atom`, `Integer`, `Literal`, `Nil`, and `Char`
     /// operands in the raw disassembly.
-    Literal(OffHeapTerm),
+    Literal(Box<ModuleValue>),
     /// A register reference (X or Y).
     Register(Register),
 }
@@ -323,14 +744,14 @@ pub enum Operand {
 /// A fully-resolved external call target.
 ///
 /// Produced from `erly_beam_disasm::Operand::ExtFunc` during lowering. The
-/// module and function atoms are interned through the [`AtomLowerer`] at
-/// lowering time.
+/// module and function fields are private loci in the containing module's
+/// canonical portable atom image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtFunc {
     /// Module atom.
-    pub module: AtomIndex,
+    pub module: ModuleAtomIndex,
     /// Function name atom.
-    pub function: AtomIndex,
+    pub function: ModuleAtomIndex,
     /// Function arity.
     pub arity: u32,
     /// Packed BIF resolution. Static and process BIFs are mutually exclusive
@@ -363,7 +784,7 @@ impl ExtFunc {
     /// BIF table, process-BIF table, HO tables, ETS, runtime BIF) on every
     /// call. Use [`Self::with_bif_ref`] or [`Self::with_process_bif`] to
     /// cache a lower-time resolution that skips the per-call table probes.
-    pub fn new(module: AtomIndex, function: AtomIndex, arity: u32) -> Self {
+    pub fn new(module: ModuleAtomIndex, function: ModuleAtomIndex, arity: u32) -> Self {
         Self {
             module,
             function,
@@ -483,19 +904,17 @@ impl fmt::Debug for ExportCallCacheSlot {
 
 /// The boxed payload of [`Instruction::MakeFun3`].
 ///
-/// Closure construction carries the most metadata of any opcode: two
-/// `AtomIndex` (24 bytes each) plus the captured-environment `Vec`. That made
-/// the inline variant 96 bytes and set the width of the entire `Instruction`
-/// enum. It is also a cold opcode (a `fun` expression, not a hot-loop
-/// instruction), so the payload lives behind a `Box`: the variant shrinks to a
-/// pointer and every other instruction gets denser, at the cost of one
-/// indirection on the rare `make_fun3` dispatch.
+/// Closure construction carries the most metadata of any opcode, including
+/// two module-relative atom loci and the captured-environment `Vec`. It is also
+/// a cold opcode (a `fun` expression, not a hot-loop instruction), so the
+/// payload lives behind a `Box`: every other instruction stays denser at the
+/// cost of one indirection on the rare `make_fun3` dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MakeFun3Args {
     /// The defining module atom index.
-    pub module: AtomIndex,
+    pub module: ModuleAtomIndex,
     /// The compiler-generated function name atom index.
-    pub function: AtomIndex,
+    pub function: ModuleAtomIndex,
     /// The fun's arity (arguments visible to the caller, not counting env).
     pub arity: u32,
     /// Entry label in the module's `label_offsets` table.
@@ -547,9 +966,9 @@ pub enum Instruction {
     /// `func_info {module, function, arity}` -- function header marker.
     FuncInfo {
         /// The module atom.
-        module: AtomIndex,
+        module: ModuleAtomIndex,
         /// The function name atom.
-        function: AtomIndex,
+        function: ModuleAtomIndex,
         /// The function arity.
         arity: u32,
     },
@@ -897,7 +1316,7 @@ pub enum Instruction {
 
     /// `select_val {src, fail, cases}` -- multi-way branch on `src`.
     ///
-    /// Each `(Term, Label)` pair in `cases` provides one branch target.
+    /// Each `(ModuleValue, Label)` pair in `cases` provides one branch target.
     /// Falls through to `fail` if no case matches.
     SelectVal {
         /// The value to dispatch on.
@@ -905,7 +1324,7 @@ pub enum Instruction {
         /// Default (no-match) branch target.
         fail: Label,
         /// The case table: (value, label) pairs.
-        cases: Vec<(OffHeapTerm, Label)>,
+        cases: Vec<(ModuleValue, Label)>,
     },
 
     /// `put_list {head, tail, dst}` -- build a cons cell.
@@ -958,7 +1377,7 @@ pub enum Instruction {
         /// Expected tuple arity.
         arity: u32,
         /// Expected first-element atom tag.
-        tag: AtomIndex,
+        tag: ModuleAtomIndex,
     },
 
     /// `is_pid {fail, src}` -- pid type-test guard.
@@ -1091,7 +1510,8 @@ pub enum Instruction {
         /// literal for external records).
         id: Operand,
         /// Source register (the existing record for an update), or
-        /// an `Operand::Literal` containing `Term::nil()` for a fresh creation.
+        /// an `Operand::Literal` containing [`ModuleValue::Nil`] for a fresh
+        /// creation.
         src: Operand,
         /// Destination register to write the resulting record into.
         dst: Register,
@@ -1570,10 +1990,9 @@ pub enum Instruction {
     /// old_uniq, num_free) comes from the `FunT` table resolved at load time.
     ///
     /// BOXED payload ([`MakeFun3Args`]): closure construction is rare, but its
-    /// two `AtomIndex` (24 bytes each) plus the env `Vec` made this the single
-    /// 96-byte variant that set `size_of::<Instruction>()` for the whole enum.
-    /// Boxing the cold giant shrinks every instruction toward the common case
-    /// (denser instruction arrays and better dispatch I-cache).
+    /// atom loci and environment `Vec` make it one of the widest payloads.
+    /// Boxing the cold payload shrinks every instruction toward the common
+    /// case (denser instruction arrays and better dispatch I-cache).
     MakeFun3(Box<MakeFun3Args>),
 
     /// `call_fun {arity}` -- call the fun in `X[arity]` with `X[0..arity-1]` as args.
@@ -3159,18 +3578,15 @@ pub struct ModuleMetadata {
     /// Exported functions (the subset of [`DreamModule::functions`] that
     /// the `.beam` `ExpT` chunk lists). Preserves chunk order, which is
     /// what OTP's `module_info(exports)` returns.
-    pub exports: Vec<(AtomIndex, u32)>,
-    /// Module attributes from the `Attr` chunk -- a list of `{Key,Value}`
-    /// tuples in chunk order. Lowered from `ModuleRepr::attributes`'s
-    /// `erly_etf::Term` to a `dreamvm_term::Term` at load time so the
-    /// runtime can return it verbatim from `module_info(attributes)`.
-    /// `None` when the source `.beam` had no `Attr` chunk.
-    pub attributes: Option<OffHeapTerm>,
+    pub exports: Vec<(ModuleAtomIndex, u32)>,
+    /// Module attributes from the `Attr` chunk, named by their exact portable
+    /// image root. `None` when the source `.beam` had no `Attr` chunk.
+    pub attributes: Option<ModuleTermIndex>,
     /// Compile info from the `CInf` chunk -- the OTP compile-time
-    /// proplist returned by `module_info(compile)`. Same lowering shape
-    /// as `attributes`. `None` when the source `.beam` had no `CInf`
+    /// proplist returned by `module_info(compile)`. It uses the same portable
+    /// image indexing as `attributes`. `None` when the source `.beam` had no `CInf`
     /// chunk (rare; OTP-compiled modules always carry one).
-    pub compile: Option<OffHeapTerm>,
+    pub compile: Option<ModuleTermIndex>,
     /// Module identity digest per `beam_lib:md5/1`.
     ///
     /// These bytes are exact, including an all-zero digest. Use
@@ -3202,9 +3618,9 @@ impl Default for ModuleMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocalFunDeclaration {
     /// Compiler-generated function atom carried by this source row.
-    pub(crate) declared_function: AtomIndex,
+    pub(crate) declared_function: ModuleAtomIndex,
     /// Actual decoded function that owns this row's entry label.
-    pub(crate) function: AtomIndex,
+    pub(crate) function: ModuleAtomIndex,
     /// Total target arity, including captured environment values.
     pub(crate) total_arity: u32,
     /// Callable arity, excluding captured environment values.
@@ -3244,7 +3660,7 @@ pub struct LocalFunDeclarations {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFunResolution {
     /// Function that owns the final installed target label.
-    pub function: AtomIndex,
+    pub function: ModuleAtomIndex,
     /// Final target label installed by source-order duplicate folding.
     pub fun_label: u32,
     /// First declaration's signed legacy table ordinal.
@@ -3317,9 +3733,9 @@ impl LocalFunDeclarations {
 /// Stored function-resolution index.
 ///
 /// `hashbrown` accepts an [`Equivalent`](hashbrown::Equivalent) borrowed query,
-/// allowing the hot resolver to hash `&AtomIndex` and `u32` directly while the
-/// map continues to own its canonical atom keys.
-type FunctionIndex = hashbrown::HashMap<(AtomIndex, u32), usize, FxBuildHasher>;
+/// allowing the hot resolver to hash `&Atom` and `u32` directly while the map
+/// continues to own its canonical atom keys.
+type FunctionIndex = hashbrown::HashMap<(Atom, u32), usize, FxBuildHasher>;
 
 /// Lowering provenance for one atomic BEAM tail-call opcode that DREAM
 /// currently represents as two instructions.
@@ -3371,10 +3787,9 @@ impl LoweringProvenance {
 /// Borrowed `(name, arity)` probe for [`FunctionIndex`].
 ///
 /// Its hash stream deliberately matches Rust's tuple hash stream: canonical
-/// `AtomIndex` identity followed by arity. Equivalence delegates to
-/// `AtomIndex`, so packed fields never become identity.
+/// `Atom` identity followed by arity. Packed VM fields never become identity.
 struct FunctionLookup<'a> {
-    name: &'a AtomIndex,
+    name: &'a Atom,
     arity: u32,
 }
 
@@ -3385,8 +3800,8 @@ impl std::hash::Hash for FunctionLookup<'_> {
     }
 }
 
-impl hashbrown::Equivalent<(AtomIndex, u32)> for FunctionLookup<'_> {
-    fn equivalent(&self, key: &(AtomIndex, u32)) -> bool {
+impl hashbrown::Equivalent<(Atom, u32)> for FunctionLookup<'_> {
+    fn equivalent(&self, key: &(Atom, u32)) -> bool {
         self.arity == key.1 && self.name == &key.0
     }
 }
@@ -3397,21 +3812,31 @@ impl hashbrown::Equivalent<(AtomIndex, u32)> for FunctionLookup<'_> {
 /// the metadata the interpreter needs for label resolution and function
 /// dispatch, and the reflection metadata that `erlang:get_module_info`
 /// surfaces.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DreamModule {
-    /// Module name (interned at lowering time).
-    pub name: AtomIndex,
+    /// Complete portable canonical atom image for this module.
+    pub atom_image: PortableModuleAtomImage,
+    /// Module name locus in [`Self::atom_image`].
+    pub name: ModuleAtomIndex,
     /// Complete declared import table from the `.beam` `ImpT` chunk.
     ///
     /// This cold loader-lifecycle data is separate from reflection metadata.
     /// It includes entries no lowered instruction references because OTP
     /// creates an inactive export entry for every declared import.
-    pub imports: Vec<(AtomIndex, AtomIndex, u32)>,
+    pub imports: Vec<(ModuleAtomIndex, ModuleAtomIndex, u32)>,
     /// Per-function metadata in code order.
     pub functions: Vec<FunctionIr>,
     /// Flat instruction vector: all instructions from all functions,
     /// concatenated in code order.
     pub instructions: Vec<Instruction>,
+    /// Complete cache-free portable value image for this module generation.
+    ///
+    /// Runtime code ownership activates this image once for one exact VM and
+    /// retains the resulting cohort beside the current or old executable
+    /// generation. This image owns no heap or VM-local term index. Other
+    /// existing [`DreamModule`] fields still carry VM-local atom indices until
+    /// the separate executable-atom activation cut replaces them.
+    pub literal_image: PortableModuleTermImage,
     /// Maps `Label` values to offsets in `instructions`.
     ///
     /// Built during lowering. The interpreter uses this table for `jump`,
@@ -3556,7 +3981,7 @@ pub struct DreamModule {
 #[derive(Debug, Clone)]
 pub struct RecordDef {
     /// The record name.
-    pub name: AtomIndex,
+    pub name: ModuleAtomIndex,
     /// Whether the record is exported (`-export_record`) -- accessible from
     /// other modules and via the external `#Module:Name{}` form.
     pub is_exported: bool,
@@ -3570,13 +3995,10 @@ pub struct RecordDef {
 #[derive(Debug, Clone)]
 pub struct RecordFieldDef {
     /// The field name.
-    pub name: AtomIndex,
-    /// The field's default value, or `None` for a mandatory field (creating
-    /// the record without setting it raises `error:{novalue, _}`). The `Term`
-    /// is off-heap-detached at lowering time (module-owned, process-independent
-    /// -- the arc-A discipline), so it is safe to share into a process-heap
-    /// record instance at creation and is never freed by a process GC.
-    pub default: Option<OffHeapTerm>,
+    pub name: ModuleAtomIndex,
+    /// The portable field default, or `None` for a mandatory field (creating
+    /// the record without setting it raises `error:{novalue, _}`).
+    pub default: Option<ModuleValue>,
 }
 
 #[derive(Debug, Clone)]
@@ -3624,11 +4046,11 @@ fn build_select_val_indices(instructions: &[Instruction]) -> (Vec<u32>, Vec<Sele
     (slots, indices)
 }
 
-fn build_dense_int_select_val_index(cases: &[(OffHeapTerm, Label)]) -> Option<SelectValIndex> {
+fn build_dense_int_select_val_index(cases: &[(ModuleValue, Label)]) -> Option<SelectValIndex> {
     let mut min = i64::MAX;
     let mut max = i64::MIN;
     for (case, _) in cases {
-        let n = case.as_int()?;
+        let n = case.as_small()?;
         min = min.min(n);
         max = max.max(n);
     }
@@ -3641,7 +4063,7 @@ fn build_dense_int_select_val_index(cases: &[(OffHeapTerm, Label)]) -> Option<Se
 
     let mut labels = vec![None; span];
     for (case, label) in cases {
-        let n = case.as_int().expect("checked above");
+        let n = case.as_small().expect("checked above");
         let offset = n.checked_sub(min)? as usize;
         let slot = &mut labels[offset];
         if slot.is_none() {
@@ -3655,6 +4077,24 @@ fn build_dense_int_select_val_index(cases: &[(OffHeapTerm, Label)]) -> Option<Se
 impl DreamModule {
     /// Minimum case-table length where `select_val` considers an index.
     pub const SELECT_VAL_INDEX_MIN_CASES: usize = 16;
+
+    /// Resolve one atom locus against this module's exact portable image.
+    #[must_use]
+    pub fn atom(&self, index: ModuleAtomIndex) -> Option<&Atom> {
+        self.atom_image.get(index)
+    }
+
+    pub(crate) fn own_atom(&self, index: ModuleAtomIndex) -> &Atom {
+        self.atom(index)
+            .expect("an executable atom locus belongs to its module image")
+    }
+
+    /// Borrow the canonical module name.
+    #[must_use]
+    pub fn module_name(&self) -> &Atom {
+        self.atom(self.name)
+            .expect("a constructed module name belongs to its atom image")
+    }
 
     /// Project the code-server metadata retained for this lowered generation.
     ///
@@ -3678,10 +4118,18 @@ impl DreamModule {
                 self.instructions[start..end]
                     .iter()
                     .any(|instruction| matches!(instruction, Instruction::OnLoad))
-                    .then(|| Mfa::new(self.name.atom().clone(), function.name.atom().clone(), 0))
+                    .then(|| {
+                        Mfa::new(
+                            self.module_name().clone(),
+                            self.atom(function.name)
+                                .expect("a function name belongs to its module atom image")
+                                .clone(),
+                            0,
+                        )
+                    })
             });
         dreamvm_loader::LoadedModuleInfo {
-            name: self.name.atom().clone(),
+            name: self.module_name().clone(),
             md5: self.metadata.md5,
             on_load,
         }
@@ -3695,17 +4143,46 @@ impl DreamModule {
     /// [`lower`], which populates [`ModuleMetadata`] from
     /// `dreamvm_loader::ModuleRepr`.
     pub fn with_defaults(
-        name: AtomIndex,
+        atom_image: PortableModuleAtomImage,
+        name: ModuleAtomIndex,
         functions: Vec<FunctionIr>,
         instructions: Vec<Instruction>,
         label_offsets: LabelOffsets,
     ) -> Self {
+        assert!(
+            atom_image.get(name).is_some(),
+            "module name locus must come from the module's own atom image"
+        );
+        assert!(
+            functions
+                .iter()
+                .all(|function| atom_image.get(function.name).is_some()),
+            "function name loci must come from the module's own atom image"
+        );
+        assert!(
+            instructions.iter().all(|instruction| match instruction {
+                Instruction::FuncInfo {
+                    module, function, ..
+                } => atom_image.get(*module).is_some() && atom_image.get(*function).is_some(),
+                Instruction::IsTaggedTuple { tag, .. } => atom_image.get(*tag).is_some(),
+                Instruction::MakeFun3(args) => {
+                    atom_image.get(args.module).is_some() && atom_image.get(args.function).is_some()
+                }
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+                    atom_image.get(dest.module).is_some() && atom_image.get(dest.function).is_some()
+                }
+                _ => true,
+            }),
+            "instruction atom loci must come from the module's own atom image"
+        );
         let (select_val_index_slots, select_val_indices) = build_select_val_indices(&instructions);
         DreamModule {
+            atom_image,
             name,
             imports: Vec::new(),
             functions,
             instructions,
+            literal_image: PortableModuleTermImage::empty(),
             select_val_index_slots,
             select_val_indices,
             label_offsets,
@@ -3723,49 +4200,109 @@ impl DreamModule {
         }
     }
 
-    /// Build the one-frame bytecode entry that enters a natively-implemented
-    /// `Module:Function/Arity` from a call site that has no bytecode to jump to.
+    /// Build one hidden portable entry module for a canonical native MFA set.
     ///
     /// Process entry points normally resolve to an exported label in a loaded
     /// module. A native target has no such label: its loaded BEAM file usually
-    /// carries only a `nif_error` stub, and jumping into that stub answers
-    /// `{undefined, [{erlang, nif_error, ...}]}` instead of running the BIF.
-    /// This tiny unregistered module executes an ordinary non-tail `CallExt`
-    /// followed by `Return`, so the target gets the same dispatch, trap,
-    /// exception, and higher-order continuation path as a call from real BEAM
-    /// code. Naming its sole function after the requested MFA also keeps
-    /// process introspection on the user-visible entry rather than exposing a
-    /// DREAM helper name.
+    /// carries only a `nif_error` stub. Each entry here executes an ordinary
+    /// non-tail `CallExt` followed by `Return`, preserving native dispatch,
+    /// traps, exceptions, higher-order continuations, and user-visible MFA
+    /// introspection without creating a public helper module.
     ///
-    /// Callers place the arguments in `X[0..arity]` and start at instruction
-    /// offset 0, which is the module's only label.
-    #[must_use]
-    pub fn native_entry_trampoline(module: &AtomIndex, function: &AtomIndex, arity: u32) -> Self {
-        let entry = Label(1);
+    /// Input order does not affect the image. Exact duplicate MFAs collapse to
+    /// one entry after canonical function-and-arity ordering. Every member must
+    /// name `module`; mixing modules is rejected instead of silently assigning
+    /// an executable body to the wrong identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::EmptyNativeEntryModule`] for an empty set,
+    /// [`IrError::NativeEntryModuleMismatch`] for a foreign module member, or a
+    /// portable-image/index error when the complete grouped module cannot be
+    /// represented.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if [`PortableModuleAtomImage::deduplicated`] returns an image
+    /// that does not contain an atom from its own input. That is a framework
+    /// invariant rather than malformed module input.
+    pub fn native_entry_module(module: &Atom, mut entries: Vec<Mfa>) -> Result<Self, IrError> {
+        if entries.is_empty() {
+            return Err(IrError::EmptyNativeEntryModule {
+                module: module.clone(),
+            });
+        }
+        if let Some(entry) = entries.iter().find(|entry| &entry.module != module) {
+            return Err(IrError::NativeEntryModuleMismatch {
+                expected: module.clone(),
+                actual: entry.module.clone(),
+            });
+        }
+        entries.sort_unstable_by(|left, right| {
+            left.function
+                .cmp(&right.function)
+                .then_with(|| left.arity.cmp(&right.arity))
+        });
+        entries.dedup();
+
+        let atom_image = PortableModuleAtomImage::deduplicated(
+            std::iter::once(module.clone())
+                .chain(entries.iter().map(|entry| entry.function.clone())),
+        )?;
+        let module_locus = atom_image
+            .locus_of(module)
+            .expect("the native module atom is retained");
+        let instruction_capacity = entries
+            .len()
+            .checked_mul(3)
+            .ok_or(IrError::NativeEntryModuleIndexOverflow)?;
+        let mut functions = Vec::new();
+        functions
+            .try_reserve_exact(entries.len())
+            .map_err(|_| IrError::NativeEntryModuleStorage)?;
+        let mut instructions = Vec::new();
+        instructions
+            .try_reserve_exact(instruction_capacity)
+            .map_err(|_| IrError::NativeEntryModuleStorage)?;
         let mut label_offsets = LabelOffsets::new();
-        label_offsets.insert(entry, 0);
-        Self::with_defaults(
-            module.clone(),
-            vec![FunctionIr {
-                name: function.clone(),
-                arity,
+
+        for (index, mfa) in entries.into_iter().enumerate() {
+            let label_number = u32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or(IrError::NativeEntryModuleIndexOverflow)?;
+            let entry = Label(label_number);
+            let function_locus = atom_image
+                .locus_of(&mfa.function)
+                .expect("every native function atom is retained");
+            label_offsets.insert(entry, instructions.len());
+            functions.push(FunctionIr {
+                name: function_locus,
+                arity: mfa.arity,
                 entry,
-            }],
-            vec![
-                Instruction::Label { n: 1 },
+            });
+            instructions.extend([
+                Instruction::Label { n: label_number },
                 Instruction::CallExt {
-                    arity,
+                    arity: mfa.arity,
                     dest: ExtFunc {
-                        module: module.clone(),
-                        function: function.clone(),
-                        arity,
+                        module: module_locus,
+                        function: function_locus,
+                        arity: mfa.arity,
                         bif_slot: None,
                     },
                 },
                 Instruction::Return,
-            ],
+            ]);
+        }
+
+        Ok(Self::with_defaults(
+            atom_image,
+            module_locus,
+            functions,
+            instructions,
             label_offsets,
-        )
+        ))
     }
 
     /// Lookup a large `select_val` case table through the lazy per-module index.
@@ -3938,7 +4475,7 @@ impl DreamModule {
     /// `apply`, `apply_last`, and the by-name lookup helpers). When more
     /// than one function shares a `(name, arity)`, the first in code order
     /// wins, matching `Iterator::find`.
-    pub fn resolve_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
+    pub fn resolve_function(&self, name: &Atom, arity: u32) -> Option<usize> {
         let index = self.function_index.get_or_init(|| {
             let mut map =
                 FunctionIndex::with_capacity_and_hasher(self.functions.len(), FxBuildHasher);
@@ -3948,8 +4485,10 @@ impl DreamModule {
                     // given (name, arity), matching `Iterator::find`'s
                     // first-wins semantics that the prior scan-based callers
                     // relied on.
-                    map.entry((func.name.clone(), func.arity))
-                        .or_insert(entry_ip);
+                    let name = self
+                        .atom(func.name)
+                        .expect("a function name belongs to its module atom image");
+                    map.entry((name.clone(), func.arity)).or_insert(entry_ip);
                 }
             }
             map
@@ -3981,23 +4520,27 @@ impl DreamModule {
     /// `module_info/0,1`); only hand-synthesised test modules
     /// ([`DreamModule::with_defaults`]) have empty exports, and those rely on
     /// the unguarded resolution to dispatch across synthesised modules.
-    pub fn resolve_exported_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
+    pub fn resolve_exported_function(&self, name: &Atom, arity: u32) -> Option<usize> {
         // Export metadata absent (hand-synthesised module): no gate.
         if self.metadata.exports.is_empty() {
             return self.resolve_function(name, arity);
         }
         let index = self.exported_function_index.get_or_init(|| {
-            let exported: FxHashSet<(AtomIndex, u32)> =
-                self.metadata.exports.iter().cloned().collect();
+            let exported: FxHashSet<(ModuleAtomIndex, u32)> =
+                self.metadata.exports.iter().copied().collect();
             let mut map =
                 FunctionIndex::with_capacity_and_hasher(self.metadata.exports.len(), FxBuildHasher);
             for func in &self.functions {
-                let key = (func.name.clone(), func.arity);
-                if exported.contains(&key)
+                let locus_key = (func.name, func.arity);
+                if exported.contains(&locus_key)
                     && let Some(&entry_ip) = self.label_offsets.get(&func.entry)
                 {
+                    let function_name = self
+                        .atom(func.name)
+                        .expect("a function name belongs to its module atom image");
                     // First-wins, matching `resolve_function`.
-                    map.entry(key).or_insert(entry_ip);
+                    map.entry((function_name.clone(), func.arity))
+                        .or_insert(entry_ip);
                 }
             }
             map
@@ -4144,7 +4687,7 @@ impl DreamModule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionIr {
     /// Function name atom.
-    pub name: AtomIndex,
+    pub name: ModuleAtomIndex,
     /// Function arity.
     pub arity: u32,
     /// The label that marks this function's entry point.
@@ -4315,77 +4858,6 @@ impl BreakpointLineTable {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AtomLowerer
-// ---------------------------------------------------------------------------
-
-/// Trait for interning atoms encountered during IR lowering.
-///
-/// Implementors convert an `erly_symbols::Atom` reference into a DREAM
-/// `AtomIndex`. The canonical implementor is `dreamvm_atom_table::AtomTable`
-/// via a wrapper.
-///
-/// The lowering pass calls this for every atom operand it encounters.
-/// Implementations must be pure and deterministic: the same `Atom` always
-/// produces the same `AtomIndex` within a single VM instance.
-///
-/// # Fallible vs infallible interning
-///
-/// Two interning entry points exist, drawing the resilience boundary
-/// between the loader / user-bytecode path and the by-construction runtime
-/// path:
-///
-/// - [`AtomLowerer::lower_atom`] is infallible. It is the right entry for
-///   callers whose `Atom`s come from already-validated in-VM construction,
-///   where an interning failure is a framework invariant violation.
-/// - [`AtomLowerer::try_lower_atom`] is fallible. The IR-lowering pass
-///   ([`crate::lower`]) uses only this method, because it builds a
-///   [`DreamModule`] from a `.beam` that passed the loader's structural
-///   validation but could still carry a pathological atom table (for example
-///   an atom count that overflows the table cap, or a name exceeding OTP's
-///   255-codepoint limit). On that format boundary a crashing VM is worse
-///   than a typed error, so the failure surfaces as
-///   [`IrError::AtomLowering`] rather than a panic.
-///
-/// The default `try_lower_atom` delegates to `lower_atom` (so existing
-/// infallible implementors keep working, treating any failure as a
-/// by-construction invariant). Implementors that wrap a real atom table on
-/// the loader path override `try_lower_atom` to surface the table's
-/// interning error instead of panicking.
-pub trait AtomLowerer {
-    /// Intern `atom` and return its in-VM `AtomIndex`, panicking on failure.
-    ///
-    /// This is the by-construction / runtime entry: callers using it assert
-    /// that the atom is well-formed and the table has headroom. For the
-    /// loader / user-bytecode path use [`AtomLowerer::try_lower_atom`].
-    ///
-    /// # Panics
-    ///
-    /// Implementations panic when interning fails, which for a cap-bounded
-    /// atom table means the table is full. Call this only where the atom is
-    /// known good by construction.
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex;
-
-    /// Intern `atom` and return its in-VM `AtomIndex`, or an
-    /// [`IrError::AtomLowering`] if interning fails.
-    ///
-    /// This is the entry the IR-lowering pass uses for atoms sourced from
-    /// loaded bytecode. The default implementation delegates to the
-    /// infallible [`AtomLowerer::lower_atom`]; implementors that wrap a
-    /// real, cap-bounded atom table on the loader path override this to
-    /// return the typed error instead of panicking.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IrError::AtomLowering`] when the live atom owner refuses the
-    /// atom. The default implementation cannot return it: it delegates to the
-    /// panicking [`AtomLowerer::lower_atom`], so an implementor that fronts a
-    /// cap-bounded table has to override this method to get the typed error.
-    fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, IrError> {
-        Ok(self.lower_atom(atom))
-    }
-}
-
 // Re-export BifResolver from dreamvm-term so callers only need to import
 // from dreamvm-ir.
 pub use dreamvm_term::BifResolver;
@@ -4413,6 +4885,22 @@ pub enum IrError {
     /// Exact-capacity storage for the validated declaration projection failed.
     #[error("could not allocate local-fun declaration storage")]
     LocalFunDeclarationStorage,
+
+    /// Storage for the portable module term image could not be allocated.
+    #[error("could not allocate portable module term image storage")]
+    ModuleTermImageStorage,
+
+    /// The complete portable module term image cannot be named by
+    /// [`ModuleTermIndex`].
+    #[error("portable module term image exceeds the literal-index domain")]
+    ModuleTermImageIndexOverflow,
+
+    /// A resolved literal occurrence does not match its exact LitT source.
+    #[error("literal occurrence at index {index} disagrees with the module LitT image")]
+    LiteralProvenanceMismatch {
+        /// Exact decoded LitT index.
+        index: u32,
+    },
 
     /// The decoded module defines one label in more than one function range.
     #[error("decoded label {label} has more than one function owner")]
@@ -4445,10 +4933,10 @@ pub enum IrError {
     /// recognise. The BIF is not in the registered set.
     #[error("unknown BIF {module:?}:{function:?}/{arity}")]
     UnknownBif {
-        /// Interned module atom index.
-        module: AtomIndex,
-        /// Interned function atom index.
-        function: AtomIndex,
+        /// Canonical module identity.
+        module: Atom,
+        /// Canonical function identity.
+        function: Atom,
         /// Function arity.
         arity: u32,
     },
@@ -4461,22 +4949,41 @@ pub enum IrError {
         label: u32,
     },
 
-    /// An atom from loaded bytecode could not be interned into the in-VM
-    /// atom table.
-    ///
-    /// Raised on the loader / user-bytecode path when a `.beam` that passed
-    /// the loader's structural validation still carries an un-internable
-    /// atom: the atom table overflows the table cap, or a name exceeds OTP's
-    /// 255-codepoint limit. Malformed user bytecode degrades to a typed
-    /// error at this format boundary rather than panicking the VM.
-    #[error("could not lower atom {atom:?}: {reason}")]
-    AtomLowering {
-        /// The atom name that could not be interned.
-        atom: String,
-        /// Human-readable description of why interning failed (the atom
-        /// table's error rendering).
-        reason: String,
+    /// Storage for the complete portable atom image was unavailable.
+    #[error("could not reserve portable module atom image storage")]
+    ModuleAtomImageStorage,
+
+    /// The complete portable atom image cannot be indexed by `u32` loci.
+    #[error("portable module atom image has too many entries")]
+    ModuleAtomImageIndexOverflow,
+
+    /// A serialized exact atom image repeats one canonical identity.
+    #[error("portable module atom image repeats atom {0:?}")]
+    DuplicateModuleAtom(String),
+
+    /// A grouped native-entry image must contain at least one callable entry.
+    #[error("native entry module {module:?} has no functions")]
+    EmptyNativeEntryModule {
+        /// Canonical module identity requested by the caller.
+        module: Atom,
     },
+
+    /// One member of a grouped native-entry image names another module.
+    #[error("native entry module expected {expected:?}, found {actual:?}")]
+    NativeEntryModuleMismatch {
+        /// Canonical module identity assigned to the grouped image.
+        expected: Atom,
+        /// Canonical module identity carried by the conflicting member.
+        actual: Atom,
+    },
+
+    /// A grouped native-entry image exceeds its label or instruction domain.
+    #[error("native entry module exceeds its executable index domain")]
+    NativeEntryModuleIndexOverflow,
+
+    /// Storage for a grouped native-entry module was unavailable.
+    #[error("could not reserve native entry module storage")]
+    NativeEntryModuleStorage,
 
     /// Failure decoding a whole-chunk ETF blob (Attr or CInf). Distinct
     /// from [`IrError::OperandMismatch`] because chunk data has no
@@ -4675,15 +5182,6 @@ pub fn opcode_name(opcode: u32) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Term construction helpers (used by lower.rs)
-// ---------------------------------------------------------------------------
-
-/// Build a `Term::Nil` value.
-pub(crate) fn term_nil() -> Term {
-    Term::nil()
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -4761,11 +5259,8 @@ mod tests {
 
         use rustc_hash::FxHasher;
 
-        let owned = (
-            AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 2, 0),
-            3,
-        );
-        let lookup_name = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 99, 7);
+        let owned = ("f".parse::<Atom>().expect("valid atom"), 3);
+        let lookup_name = "f".parse::<Atom>().expect("valid atom");
         let lookup = FunctionLookup {
             name: &lookup_name,
             arity: 3,
@@ -4786,27 +5281,104 @@ mod tests {
     }
 
     #[test]
-    fn function_resolution_is_canonical_not_packed_or_arc_identity() {
+    fn portable_term_image_rejects_a_same_ordinal_foreign_locus() {
+        let term = erly_etf::Term::SmallInteger(7);
+        let left = PortableModuleTermImage::from_parts(
+            dreamvm_loader::PortableModuleLiteralImage::new(vec![term.clone()]),
+            Vec::new(),
+        );
+        let right = PortableModuleTermImage::from_parts(
+            dreamvm_loader::PortableModuleLiteralImage::new(vec![term]),
+            Vec::new(),
+        );
+        let left_locus = left.indices().next().expect("left image has one locus");
+        let right_locus = right.indices().next().expect("right image has one locus");
+
+        assert_eq!(left_locus.ordinal(), right_locus.ordinal());
+        assert!(left.get(left_locus).is_some());
+        assert!(right.get(right_locus).is_some());
+        assert!(left.get(right_locus).is_none());
+        assert!(right.get(left_locus).is_none());
+    }
+
+    #[test]
+    fn grouped_native_entry_module_is_canonical_complete_and_hidden() {
+        let module = "native_group".parse::<Atom>().expect("valid module atom");
+        let first = "first".parse::<Atom>().expect("valid function atom");
+        let second = "second".parse::<Atom>().expect("valid function atom");
+        let grouped = DreamModule::native_entry_module(
+            &module,
+            vec![
+                Mfa::new(module.clone(), second.clone(), 0),
+                Mfa::new(module.clone(), first.clone(), 2),
+                Mfa::new(module.clone(), first.clone(), 1),
+                Mfa::new(module.clone(), first.clone(), 2),
+            ],
+        )
+        .expect("one canonical module accepts its native MFA set");
+
+        assert_eq!(grouped.module_name(), &module);
+        assert!(grouped.metadata.exports.is_empty());
+        assert_eq!(grouped.functions.len(), 3, "the exact duplicate collapses");
+        assert_eq!(grouped.instructions.len(), 9);
+        let expected = [(&first, 1, 0), (&first, 2, 3), (&second, 0, 6)];
+        for (index, (function, arity, offset)) in expected.into_iter().enumerate() {
+            let declared = &grouped.functions[index];
+            assert_eq!(grouped.atom(declared.name), Some(function));
+            assert_eq!(declared.arity, arity);
+            assert_eq!(grouped.label_offsets.get(&declared.entry), Some(&offset));
+            assert_eq!(grouped.resolve_function(function, arity), Some(offset));
+            assert!(matches!(
+                &grouped.instructions[offset..offset + 3],
+                [
+                    Instruction::Label { .. },
+                    Instruction::CallExt {
+                        arity: call_arity,
+                        dest: ExtFunc {
+                            module: call_module,
+                            function: call_function,
+                            arity: target_arity,
+                            bif_slot: None,
+                        },
+                    },
+                    Instruction::Return,
+                ] if *call_arity == arity
+                    && *target_arity == arity
+                    && grouped.atom(*call_module) == Some(&module)
+                    && grouped.atom(*call_function) == Some(function)
+            ));
+        }
+
+        let foreign = "another_module".parse::<Atom>().expect("valid module atom");
+        assert!(matches!(
+            DreamModule::native_entry_module(
+                &module,
+                vec![Mfa::new(foreign.clone(), first, 0)],
+            ),
+            Err(IrError::NativeEntryModuleMismatch { expected, actual })
+                if expected == module && actual == foreign
+        ));
+    }
+
+    #[test]
+    fn function_resolution_is_canonical_not_arc_identity() {
         let module_atom: Atom = "m".parse().expect("valid atom");
-        let module = AtomIndex::pack(module_atom, 1, 0);
+        let function_in_image = "f".parse::<Atom>().expect("valid atom");
+        let atom_image =
+            PortableModuleAtomImage::new(vec![module_atom.clone(), function_in_image.clone()])
+                .unwrap();
+        let module = atom_image.locus_of(&module_atom).unwrap();
+        let function_in_code = atom_image.locus_of(&function_in_image).unwrap();
         // Parse the name independently for every identity. Each Atom therefore
         // owns a distinct Arc allocation; resolution must use canonical
-        // content, not Arc or packed identity.
-        let function_in_code = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 2, 0);
-        let function_in_exports = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 99, 7);
-        let function_at_lookup = AtomIndex::pack("f".parse::<Atom>().expect("valid atom"), 123, 9);
-
-        assert_eq!(function_in_code, function_in_exports);
-        assert_eq!(function_in_code, function_at_lookup);
-        assert_ne!(
-            function_in_code.as_packed(),
-            function_in_exports.as_packed()
-        );
-        assert_ne!(function_in_code.as_packed(), function_at_lookup.as_packed());
+        // content, not Arc identity.
+        let function_at_lookup = "f".parse::<Atom>().expect("valid atom");
+        assert_eq!(function_in_image, function_at_lookup);
 
         let mut label_offsets = LabelOffsets::new();
         label_offsets.insert(Label(1), 3);
         let mut module = DreamModule::with_defaults(
+            atom_image,
             module,
             vec![FunctionIr {
                 name: function_in_code,
@@ -4816,7 +5388,7 @@ mod tests {
             vec![],
             label_offsets,
         );
-        module.metadata.exports = vec![(function_in_exports, 2)];
+        module.metadata.exports = vec![(function_in_code, 2)];
 
         assert_eq!(module.resolve_function(&function_at_lookup, 2), Some(3));
         assert_eq!(
@@ -4831,9 +5403,13 @@ mod tests {
     }
 
     fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {
+        let _ = index;
         let atom: Atom = name.parse().expect("valid atom");
+        let atom_image = PortableModuleAtomImage::new(vec![atom.clone()]).unwrap();
+        let name = atom_image.locus_of(&atom).unwrap();
         Arc::new(DreamModule::with_defaults(
-            AtomIndex::pack(atom, index, 0),
+            atom_image,
+            name,
             vec![],
             vec![Instruction::Label { n: 1 }],
             LabelOffsets::new(),
@@ -4946,9 +5522,8 @@ mod instruction_size {
     /// Every loaded module is a `Vec<Instruction>`, walked on the hot dispatch
     /// path, so `size_of::<Instruction>()` is the per-opcode cache footprint:
     /// the enum is the max over 592 variants, so one fat COLD variant taxes the
-    /// density of the whole stream. `MakeFun3` (a `fun` expression: two
-    /// `AtomIndex` at 24B each + an env `Vec`) was that variant at 96B; boxing
-    /// its payload dropped the enum to 72B. The next tier is the hot
+    /// density of the whole stream. Boxing the cold `MakeFun3` payload keeps
+    /// its atom loci and environment vector from setting that width. The next tier is the hot
     /// `ExtFunc`-bearing `CallExt`/`CallExtOnly` (an external call target;
     /// boxing those would add an indirection on the HOT call path -- left
     /// inline). This guard fails if a new or grown variant re-inflates the
@@ -4957,7 +5532,7 @@ mod instruction_size {
     fn instruction_stays_dense() {
         assert_eq!(
             std::mem::size_of::<MakeFun3Args>(),
-            104,
+            88,
             "MakeFun3 must retain old_index without widening the instruction"
         );
         let size = std::mem::size_of::<Instruction>();
@@ -4972,7 +5547,7 @@ mod instruction_size {
     #[test]
     fn local_fun_declarations_add_only_the_bounded_cold_header_delta() {
         type RemovedLambdaIndex =
-            std::sync::OnceLock<rustc_hash::FxHashMap<(u32, u32), (AtomIndex, u32)>>;
+            std::sync::OnceLock<rustc_hash::FxHashMap<(u32, u32), (ModuleAtomIndex, u32)>>;
         assert_eq!(
             std::mem::size_of::<RemovedLambdaIndex>(),
             40,
@@ -4985,14 +5560,13 @@ mod instruction_size {
         );
         assert_eq!(
             std::mem::size_of::<ModuleMetadata>(),
-            168,
-            "capture-shape validation storage must not remain installed"
+            152,
+            "portable metadata indices replace detached term owners without retaining validation storage"
         );
         assert_eq!(
             std::mem::size_of::<DreamModule>(),
-            648,
-            "the 640-byte base module pays 8 bytes to replace a 40-byte lazy resolver with a \
-             48-byte table, without retaining capture-shape storage"
+            696,
+            "the module retains one branded source image and one appended portable-root vector"
         );
     }
 }

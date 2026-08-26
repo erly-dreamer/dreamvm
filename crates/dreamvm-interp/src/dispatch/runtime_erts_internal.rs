@@ -7,7 +7,7 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{Pid, ReprView, Term};
 
-use crate::ProcessBifCtx;
+use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 use dreamvm_code_server::{CallablePurgeToken, PrepareCallablePurge};
 
 /// Dispatch `erts_internal:*` BIFs that require scheduler state.
@@ -21,7 +21,7 @@ pub(crate) fn dispatch_erts_internal_bif(
     ctx: &mut ProcessBifCtx<'_>,
     caller_pid: &Pid,
     callable_purge_token: Option<&mut Option<CallablePurgeToken>>,
-) -> Option<Result<Term, Exception>> {
+) -> Option<RuntimeBifResult> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
@@ -48,7 +48,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                 table.erase_all();
             }
             let _ = caller_pid;
-            Some(Ok(atom("ok")))
+            Some(RuntimeBifResult::complete(Ok(atom("ok"))))
         }
 
         // erts_internal:scheduler_wall_time/1 -- Enable::boolean()
@@ -78,9 +78,17 @@ pub(crate) fn dispatch_erts_internal_bif(
                 ReprView::Atom(a) => match a.atom().as_str() {
                     "true" => true,
                     "false" => false,
-                    _ => return Some(Err(Exception::badarg_no_interner())),
+                    _ => {
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
+                    }
                 },
-                _ => return Some(Err(Exception::badarg_no_interner())),
+                _ => {
+                    return Some(RuntimeBifResult::complete(Err(
+                        Exception::badarg_no_interner(),
+                    )));
+                }
             };
             // swap_if_ne: use a compare-and-swap loop so the reset is only
             // done once even if two threads race here (single scheduler: safe
@@ -92,11 +100,11 @@ pub(crate) fn dispatch_erts_internal_bif(
                 vm.total_us.store(0, Ordering::Relaxed);
             }
             vm.wall_time_enabled.store(new_enabled, Ordering::Relaxed);
-            Some(Ok(if was_enabled {
+            Some(RuntimeBifResult::complete(Ok(if was_enabled {
                 atom("true")
             } else {
                 atom("false")
-            }))
+            })))
         }
 
         // erts_internal:purge_module/2 (Mod::atom(), Op::atom())
@@ -128,34 +136,50 @@ pub(crate) fn dispatch_erts_internal_bif(
             // Validate: Mod must be an atom, Op must be an atom.
             let module_name = match args[0].view() {
                 ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
+                _ => {
+                    return Some(RuntimeBifResult::complete(Err(
+                        Exception::badarg_no_interner(),
+                    )));
+                }
             };
             let op = match args[1].view() {
                 ReprView::Atom(a) => match parse_purge_op(a.atom().as_str()) {
                     Some(op) => op,
                     // Unknown Op: badarg per OTP (the purger only uses the four
                     // above; anything else is a programming error).
-                    None => return Some(Err(Exception::badarg_no_interner())),
+                    None => {
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
+                    }
                 },
-                _ => return Some(Err(Exception::badarg_no_interner())),
+                _ => {
+                    return Some(RuntimeBifResult::complete(Err(
+                        Exception::badarg_no_interner(),
+                    )));
+                }
             };
 
             // Without a code server wired (no scheduler context), there is no
             // old-generation tracking reachable: report "nothing to purge".
             let Some(server_arc) = ctx.code_server.as_deref() else {
-                return Some(match op {
-                    PurgeOp::Prepare => Ok(atom("false")),
+                return Some(RuntimeBifResult::complete(match op {
+                    PurgeOp::Prepare | PurgeOp::PrepareOnLoad => Ok(atom("false")),
                     PurgeOp::Complete | PurgeOp::Abort => Err(Exception::badarg_no_interner()),
-                });
+                }));
             };
 
             let Some(token_slot) = callable_purge_token else {
-                return Some(Err(Exception::badarg_no_interner()));
+                return Some(RuntimeBifResult::complete(Err(
+                    Exception::badarg_no_interner(),
+                )));
             };
             let mut server = server_arc.lock().expect("code server lock poisoned");
             let result = match op {
-                PurgeOp::Prepare if token_slot.is_some() => {
-                    return Some(Err(Exception::badarg_no_interner()));
+                PurgeOp::Prepare | PurgeOp::PrepareOnLoad if token_slot.is_some() => {
+                    return Some(RuntimeBifResult::complete(Err(
+                        Exception::badarg_no_interner(),
+                    )));
                 }
                 PurgeOp::Prepare => match server.prepare_old_callable_purge(&module_name) {
                     PrepareCallablePurge::Prepared(token) => {
@@ -164,19 +188,59 @@ pub(crate) fn dispatch_erts_internal_bif(
                     }
                     PrepareCallablePurge::NoOldGeneration
                     | PrepareCallablePurge::AttemptIdentityExhausted => false,
+                    PrepareCallablePurge::ActivationReserved(retry) => {
+                        return Some(RuntimeBifResult::ActivationReserved {
+                            retry,
+                            operation: ModuleActivationRetryOperation::ErtsInternalPrepare {
+                                failed_on_load: false,
+                            },
+                            module: module_name,
+                        });
+                    }
                     PrepareCallablePurge::AlreadyPending(_)
                     | PrepareCallablePurge::AlreadyKilling(_) => {
-                        return Some(Err(Exception::badarg_no_interner()));
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
+                    }
+                },
+                PurgeOp::PrepareOnLoad => match server.prepare_failed_on_load_purge(&module_name) {
+                    Ok(token) => {
+                        *token_slot = Some(token);
+                        true
+                    }
+                    Err(
+                        dreamvm_code_server::PrepareFailedOnLoadPurgeError::ActivationReserved {
+                            retry,
+                            ..
+                        },
+                    ) => {
+                        return Some(RuntimeBifResult::ActivationReserved {
+                            retry,
+                            operation: ModuleActivationRetryOperation::ErtsInternalPrepare {
+                                failed_on_load: true,
+                            },
+                            module: module_name,
+                        });
+                    }
+                    Err(_) => {
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
                     }
                 },
                 PurgeOp::Complete => {
                     let Some(token) = token_slot.as_ref() else {
-                        return Some(Err(Exception::badarg_no_interner()));
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
                     };
                     if !token.matches_module(&module_name)
                         || server.validate_pending_callable_purge(token).is_err()
                     {
-                        return Some(Err(Exception::badarg_no_interner()));
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
                     }
                     let token = token_slot
                         .take()
@@ -185,12 +249,16 @@ pub(crate) fn dispatch_erts_internal_bif(
                 }
                 PurgeOp::Abort => {
                     let Some(token) = token_slot.as_ref() else {
-                        return Some(Err(Exception::badarg_no_interner()));
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
                     };
                     if !token.matches_module(&module_name)
                         || server.validate_pending_callable_purge(token).is_err()
                     {
-                        return Some(Err(Exception::badarg_no_interner()));
+                        return Some(RuntimeBifResult::complete(Err(
+                            Exception::badarg_no_interner(),
+                        )));
                     }
                     let token = token_slot
                         .take()
@@ -199,7 +267,11 @@ pub(crate) fn dispatch_erts_internal_bif(
                     false
                 }
             };
-            Some(Ok(atom(if result { "true" } else { "false" })))
+            Some(RuntimeBifResult::complete(Ok(atom(if result {
+                "true"
+            } else {
+                "false"
+            }))))
         }
 
         // erts_internal:ets_raw_first(Tab) -> Key | '$end_of_table'
@@ -223,7 +295,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                 .expect("ets registry lock poisoned")
                 .first(&args[0], caller_pid)
                 .map_err(|e| e.into_exception());
-            Some(result)
+            Some(RuntimeBifResult::complete(result))
         }
 
         // erts_internal:ets_raw_next(Tab, Key) -> Key | '$end_of_table'
@@ -242,7 +314,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                 .expect("ets registry lock poisoned")
                 .next(&args[0], caller_pid, args[1].clone())
                 .map_err(|e| e.into_exception());
-            Some(result)
+            Some(RuntimeBifResult::complete(result))
         }
 
         // erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) ->
@@ -278,7 +350,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                         .is_some_and(|caller| caller == &debugger_pid) =>
                 {
                     // The debugger hit its own breakpoint: abort, do not suspend.
-                    Some(Ok(atom("abort")))
+                    Some(RuntimeBifResult::complete(Ok(atom("abort"))))
                 }
                 Some((debugger_pid, session)) if caller_identity.is_some() => {
                     let event = Term::tuple(vec![
@@ -294,18 +366,18 @@ pub(crate) fn dispatch_erts_internal_bif(
                         event,
                     ]);
                     let Some(_) = debugger_pid.local_parts(ctx.services.identity_domain()) else {
-                        return Some(Ok(atom("noproc")));
+                        return Some(RuntimeBifResult::complete(Ok(atom("noproc"))));
                     };
                     if ctx.resident_ops.send(&debugger_pid, envelope) {
                         ctx.wakeups.push(crate::Wake::plain(debugger_pid));
-                        Some(Ok(atom("ok")))
+                        Some(RuntimeBifResult::complete(Ok(atom("ok"))))
                     } else {
                         // Debugger vanished between lookup and delivery.
-                        Some(Ok(atom("noproc")))
+                        Some(RuntimeBifResult::complete(Ok(atom("noproc"))))
                     }
                 }
-                Some(_) => Some(Ok(atom("noproc"))),
-                None => Some(Ok(atom("noproc"))),
+                Some(_) => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
+                None => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
             }
         }
 
@@ -315,19 +387,15 @@ pub(crate) fn dispatch_erts_internal_bif(
 
 /// The four `erts_internal:purge_module/2` operations.
 ///
-/// `prepare` and `prepare_on_load` are folded into a single [`PurgeOp::Prepare`]
-/// because DREAM keys both off the same code-server old-generation state: the C
-/// BIF's `prepare_on_load` extra step (swapping `modp->on_load` into
-/// `modp->old`) is handled inside DREAM's on_load-finish path
-/// (`PurgerState::finish_after_on_load`), so by the time `purge_module/2` is
-/// called the old generation already reflects what is to be purged.
-///
 /// OTP source: `erts/preloaded/src/erts_internal.erl::purge_module/2` spec
 /// (`Op :: 'prepare' | 'prepare_on_load' | 'abort' | 'complete'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PurgeOp {
-    /// `prepare` / `prepare_on_load`: probe for an old generation to purge.
+    /// `prepare`: probe for an ordinary old generation to purge.
     Prepare,
+    /// `prepare_on_load`: move the exact rejected pending candidate into the
+    /// saved-old purge lane and claim its hard-purge token.
+    PrepareOnLoad,
     /// `complete`: free the old generation.
     Complete,
     /// `abort`: cancel a soft-purge; leave the old generation in place.
@@ -339,7 +407,8 @@ enum PurgeOp {
 /// Returns `None` for any atom outside the OTP-defined set (`badarg`).
 fn parse_purge_op(op: &str) -> Option<PurgeOp> {
     match op {
-        "prepare" | "prepare_on_load" => Some(PurgeOp::Prepare),
+        "prepare" => Some(PurgeOp::Prepare),
+        "prepare_on_load" => Some(PurgeOp::PrepareOnLoad),
         "complete" => Some(PurgeOp::Complete),
         "abort" => Some(PurgeOp::Abort),
         _ => None,
@@ -357,7 +426,10 @@ mod tests {
     #[test]
     fn parse_purge_op_maps_the_four_otp_ops() {
         assert_eq!(parse_purge_op("prepare"), Some(PurgeOp::Prepare));
-        assert_eq!(parse_purge_op("prepare_on_load"), Some(PurgeOp::Prepare));
+        assert_eq!(
+            parse_purge_op("prepare_on_load"),
+            Some(PurgeOp::PrepareOnLoad)
+        );
         assert_eq!(parse_purge_op("complete"), Some(PurgeOp::Complete));
         assert_eq!(parse_purge_op("abort"), Some(PurgeOp::Abort));
     }

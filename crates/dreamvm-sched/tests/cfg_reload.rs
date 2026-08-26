@@ -38,7 +38,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
@@ -47,13 +47,6 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -157,18 +150,14 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     // and returns `pass` / `{fail, Step, Got}`.
     let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb");
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb.beam must parse");
-    let cb_module: DreamModule = lower(
-        &cb_repr,
-        &TableLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("cfg_reload_cb.beam must lower");
+    let cb_module: DreamModule =
+        lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb.beam must lower");
     sched.register_module(Arc::new(cb_module));
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver");
     let repr = parse_beam(bytes).expect("cfg_reload_driver.beam must parse");
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("cfg_reload_driver.beam must lower");
+    let module: DreamModule =
+        lower(&repr, &BifTable::new()).expect("cfg_reload_driver.beam must lower");
     sched.register_module(Arc::new(module.clone()));
 
     // --- Phase 3: run the driver and capture its return value. ---
@@ -288,18 +277,14 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     // Register cfg_reload_cb_v2 (the callback module WITH config_change/3).
     let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb_v2");
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb_v2.beam must parse");
-    let cb_module: DreamModule = lower(
-        &cb_repr,
-        &TableLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("cfg_reload_cb_v2.beam must lower");
+    let cb_module: DreamModule =
+        lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb_v2.beam must lower");
     sched.register_module(Arc::new(cb_module));
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver_v2");
     let repr = parse_beam(bytes).expect("cfg_reload_driver_v2.beam must parse");
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("cfg_reload_driver_v2.beam must lower");
+    let module: DreamModule =
+        lower(&repr, &BifTable::new()).expect("cfg_reload_driver_v2.beam must lower");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

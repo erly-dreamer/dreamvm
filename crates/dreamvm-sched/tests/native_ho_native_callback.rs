@@ -19,7 +19,7 @@ use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::{
     BifCostMetadata, BifRegistration, BifSchedule, NativeOutcome, ReductionChargeOwner,
 };
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::Term;
@@ -27,14 +27,6 @@ use dreamvm_term::Term;
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static DIRTY_CALLS: AtomicUsize = AtomicUsize::new(0);
 static NORMAL_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn dirty_callback(args: &[Term]) -> NativeOutcome {
     DIRTY_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -85,7 +77,7 @@ fn bif_table() -> BifTable {
 fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .expect("committed fixture parses");
-    lower(&repr, &TableLowerer(atoms), bifs).expect("committed fixture lowers")
+    lower(&repr, bifs).expect("committed fixture lowers")
 }
 
 fn scheduler_and_driver() -> (Scheduler, DreamModule) {

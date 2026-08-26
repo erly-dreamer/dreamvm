@@ -5,17 +5,23 @@
 //! returned canonical order without retaining a Store, Fragment owner, or map
 //! schedule in B5.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection,
     JoinedFragmentResourceProjection,
 };
+use crate::execution_word::persistent_map::{PersistentRoot, PortableImmediate};
 #[cfg(test)]
-use crate::execution_word::persistent_map_store::CanonicalFragmentMapScheduleReport;
 use crate::execution_word::persistent_map_store::{
-    PersistentMapRejection, prepare_fragment_copy_map_schedule,
+    CanonicalFragmentMapScheduleReport, ModuleLiteralHamtStoreCensusReport,
+    observe_module_literal_hamt_stores,
+};
+use crate::execution_word::persistent_map_store::{
+    ModuleLiteralMapLineage, ModuleLiteralMapRepresentation, PersistentMapRejection,
+    PersistentMapStore, build_module_literal_hamt_store, module_literal_fragment_persistent_root,
+    module_literal_nested_persistent_root, prepare_fragment_copy_map_schedule,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -53,6 +59,362 @@ struct VisitFrame {
     exit: bool,
 }
 
+#[derive(Clone, Copy)]
+enum FragmentCopyMapMode {
+    Canonical,
+    ModuleLiteral,
+}
+
+fn push_module_literal_local_children(
+    source: &FragmentHeapCopySource,
+    root: ResolvedFragmentRoot,
+    stack: &mut Vec<ResolvedFragmentRoot>,
+) -> Result<(), FragmentHeapCopyRejection> {
+    let fields = if root.shape() == FragmentObjectShape::NativeRecord {
+        source
+            .storage()
+            .native_record_projection(root)
+            .map_err(FragmentHeapCopyRejection::Projection)?
+            .values
+    } else if matches!(
+        root.shape(),
+        FragmentObjectShape::Tuple
+            | FragmentObjectShape::Cons
+            | FragmentObjectShape::Fun
+            | FragmentObjectShape::FlatMap
+            | FragmentObjectShape::HamtMap
+    ) {
+        source
+            .storage()
+            .object_fields(root)
+            .map_err(FragmentHeapCopyRejection::Projection)?
+    } else {
+        return Ok(());
+    };
+    stack
+        .try_reserve(fields.len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    for field in fields.iter().rev() {
+        match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
+            DecodedFragmentStorageWord::Local(reference) => stack.push(
+                source
+                    .storage()
+                    .resolve_reference(reference)
+                    .map_err(FragmentHeapCopyRejection::Projection)?,
+            ),
+            DecodedFragmentStorageWord::Small(_)
+            | DecodedFragmentStorageWord::Atom(_)
+            | DecodedFragmentStorageWord::Nil => {}
+            DecodedFragmentStorageWord::Header(_) => {
+                return Err(FragmentHeapCopyRejection::NonTermField);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn module_literal_persistent_root(
+    source: &FragmentHeapCopySource,
+    lineage: &ModuleLiteralMapLineage,
+    stores: &HashMap<usize, Arc<PersistentMapStore>>,
+    word: FragmentStorageWord,
+    internal_root_clone_operations: &mut usize,
+    nested_store_clone_operations: &mut usize,
+) -> Result<PersistentRoot, FragmentHeapCopyRejection> {
+    match word.decode().map_err(FragmentHeapCopyRejection::Word)? {
+        DecodedFragmentStorageWord::Small(value) => Ok(PersistentRoot::inline(
+            PortableImmediate::small(value)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
+        )),
+        DecodedFragmentStorageWord::Atom(index) => {
+            let atom = crate::atom_registry::resolve(index).ok_or(
+                FragmentHeapCopyRejection::MapSemantics(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                ),
+            )?;
+            Ok(PersistentRoot::inline(PortableImmediate::atom(
+                atom.atom_index().atom().clone(),
+            )))
+        }
+        DecodedFragmentStorageWord::Nil => Ok(PersistentRoot::inline(PortableImmediate::nil())),
+        DecodedFragmentStorageWord::Local(reference) => {
+            let child = source
+                .storage()
+                .resolve_reference(reference)
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+            match lineage.representation(child) {
+                Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }) => {
+                    let store = stores.get(&state_index).cloned().ok_or(
+                        FragmentHeapCopyRejection::MapSemantics(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        ),
+                    )?;
+                    *nested_store_clone_operations = nested_store_clone_operations
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    module_literal_nested_persistent_root(source, store)
+                        .map_err(FragmentHeapCopyRejection::MapSemantics)
+                }
+                Some(ModuleLiteralMapRepresentation::Flat { .. }) | None => {
+                    let root =
+                        module_literal_fragment_persistent_root(source, child).map_err(|_| {
+                            FragmentHeapCopyRejection::MapSemantics(
+                                PersistentMapRejection::InvalidFragmentProjection,
+                            )
+                        })?;
+                    *internal_root_clone_operations = internal_root_clone_operations
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    Ok(root)
+                }
+            }
+        }
+        DecodedFragmentStorageWord::Header(_) => Err(FragmentHeapCopyRejection::NonTermField),
+    }
+}
+
+struct PreparedModuleLiteralHamtStores {
+    stores: HashMap<usize, Arc<PersistentMapStore>>,
+    #[cfg(test)]
+    report: ModuleLiteralHamtPlanningReport,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ModuleLiteralHamtPlanningReport {
+    pub(super) reachable_capacity: usize,
+    pub(super) reachable_hamt_capacity: usize,
+    pub(super) traversal_stack_capacity: usize,
+    pub(super) store_index_capacity: usize,
+    pub(super) largest_pair_capacity: usize,
+    pub(super) internal_root_clone_operations: usize,
+    pub(super) peak_temporary_internal_root_clones: usize,
+    pub(super) nested_store_clone_operations: usize,
+    pub(super) scratch_known_payload_bytes: u64,
+    pub(super) scratch_known_allocations: u64,
+    pub(super) scratch_control_inline_bytes: usize,
+    pub(super) store_census: ModuleLiteralHamtStoreCensusReport,
+    pub(super) retained_known_payload_bytes: u64,
+    pub(super) retained_known_allocations: u64,
+    pub(super) simultaneous_known_payload_bytes: u64,
+    pub(super) simultaneous_known_allocations: u64,
+    pub(super) hash_table_bucket_bytes: Option<u64>,
+    pub(super) allocator_header_bytes: Option<u64>,
+    pub(super) rss_bytes: Option<u64>,
+}
+
+fn prepare_module_literal_hamt_stores(
+    source: &FragmentHeapCopySource,
+    roots: &[ResolvedFragmentRoot],
+    lineage: &ModuleLiteralMapLineage,
+) -> Result<PreparedModuleLiteralHamtStores, FragmentHeapCopyRejection> {
+    let mut reachable = HashMap::<FragmentLocus, ()>::new();
+    reachable
+        .try_reserve(roots.len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    let mut reachable_hamts = HashMap::<usize, ()>::new();
+    reachable_hamts
+        .try_reserve(roots.len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(roots.len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    stack.extend(roots.iter().rev().copied());
+    while let Some(root) = stack.pop() {
+        let locus = FragmentLocus::from(root);
+        if reachable.contains_key(&locus) {
+            continue;
+        }
+        reachable
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        reachable.insert(locus, ());
+        if let Some(ModuleLiteralMapRepresentation::Hamt { state_index, .. }) =
+            lineage.representation(root)
+        {
+            reachable_hamts
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            reachable_hamts.insert(state_index, ());
+        }
+        push_module_literal_local_children(source, root, &mut stack)?;
+    }
+
+    let mut stores = HashMap::new();
+    stores
+        .try_reserve(reachable_hamts.len())
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+    let mut internal_root_clone_operations = 0_usize;
+    let mut nested_store_clone_operations = 0_usize;
+    let mut peak_temporary_internal_root_clones = 0_usize;
+    let mut largest_pair_capacity = 0_usize;
+    for state_index in lineage.large_postorder().iter().copied() {
+        if !reachable_hamts.contains_key(&state_index) {
+            continue;
+        }
+        let (root, pair_count) =
+            lineage
+                .large_map(state_index)
+                .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                ))?;
+        let projection = source
+            .storage()
+            .structural_map_projection(root)
+            .map_err(FragmentHeapCopyRejection::Projection)?;
+        if projection.pair_count() != pair_count {
+            return Err(FragmentHeapCopyRejection::MapSemantics(
+                PersistentMapRejection::InvalidFragmentProjection,
+            ));
+        }
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(pair_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&pairs, pair_count) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        largest_pair_capacity = largest_pair_capacity.max(pairs.capacity());
+        let internal_root_clones_before = internal_root_clone_operations;
+        for pair in 0..pair_count {
+            let (key, value) =
+                projection
+                    .pair(pair)
+                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                        PersistentMapRejection::InvalidFragmentProjection,
+                    ))?;
+            pairs.push((
+                module_literal_persistent_root(
+                    source,
+                    lineage,
+                    &stores,
+                    key,
+                    &mut internal_root_clone_operations,
+                    &mut nested_store_clone_operations,
+                )?,
+                module_literal_persistent_root(
+                    source,
+                    lineage,
+                    &stores,
+                    value,
+                    &mut internal_root_clone_operations,
+                    &mut nested_store_clone_operations,
+                )?,
+            ));
+        }
+        peak_temporary_internal_root_clones = peak_temporary_internal_root_clones.max(
+            internal_root_clone_operations
+                .checked_sub(internal_root_clones_before)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+        );
+        let store = build_module_literal_hamt_store(source, pairs)
+            .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+        if stores.insert(state_index, store).is_some() {
+            return Err(FragmentHeapCopyRejection::MapSemantics(
+                PersistentMapRejection::InvalidFragmentProjection,
+            ));
+        }
+    }
+    if stores.len() != reachable_hamts.len() {
+        return Err(FragmentHeapCopyRejection::MapSemantics(
+            PersistentMapRejection::InvalidFragmentProjection,
+        ));
+    }
+    #[cfg(test)]
+    let report = {
+        let store_census = observe_module_literal_hamt_stores(stores.values())
+            .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+        let scratch_known_payload_bytes =
+            planning_payload_bytes(reachable.capacity(), size_of::<(FragmentLocus, ())>())?
+                .checked_add(planning_payload_bytes(
+                    reachable_hamts.capacity(),
+                    size_of::<(usize, ())>(),
+                )?)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(stack.capacity(), size_of::<ResolvedFragmentRoot>())
+                            .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            stores.capacity(),
+                            size_of::<(usize, Arc<PersistentMapStore>)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            largest_pair_capacity,
+                            size_of::<(PersistentRoot, PersistentRoot)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let scratch_known_allocations = planning_allocation(reachable.capacity())
+            .checked_add(planning_allocation(reachable_hamts.capacity()))
+            .and_then(|count| count.checked_add(planning_allocation(stack.capacity())))
+            .and_then(|count| count.checked_add(planning_allocation(stores.capacity())))
+            .and_then(|count| count.checked_add(planning_allocation(largest_pair_capacity)))
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let retained_store_index_bytes = planning_payload_bytes(
+            stores.capacity(),
+            size_of::<(usize, Arc<PersistentMapStore>)>(),
+        )?;
+        let retained_known_payload_bytes = retained_store_index_bytes
+            .checked_add(store_census.retained_requested_payload_bytes)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let retained_known_allocations = planning_allocation(stores.capacity())
+            .checked_add(store_census.retained_requested_allocations)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        ModuleLiteralHamtPlanningReport {
+            reachable_capacity: reachable.capacity(),
+            reachable_hamt_capacity: reachable_hamts.capacity(),
+            traversal_stack_capacity: stack.capacity(),
+            store_index_capacity: stores.capacity(),
+            largest_pair_capacity,
+            internal_root_clone_operations,
+            peak_temporary_internal_root_clones,
+            nested_store_clone_operations,
+            scratch_known_payload_bytes,
+            scratch_known_allocations,
+            scratch_control_inline_bytes: size_of::<HashMap<FragmentLocus, ()>>()
+                + size_of::<HashMap<usize, ()>>()
+                + size_of::<Vec<ResolvedFragmentRoot>>()
+                + size_of::<HashMap<usize, Arc<PersistentMapStore>>>()
+                + size_of::<Vec<(PersistentRoot, PersistentRoot)>>(),
+            store_census,
+            retained_known_payload_bytes,
+            retained_known_allocations,
+            simultaneous_known_payload_bytes: scratch_known_payload_bytes
+                .checked_add(store_census.retained_requested_payload_bytes)
+                .and_then(|bytes| {
+                    bytes.checked_add(store_census.transient_census_known_payload_bytes)
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            simultaneous_known_allocations: scratch_known_allocations
+                .checked_add(store_census.retained_requested_allocations)
+                .and_then(|count| {
+                    count.checked_add(store_census.transient_census_known_allocations)
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            hash_table_bucket_bytes: None,
+            allocator_header_bytes: None,
+            rss_bytes: None,
+        }
+    };
+    Ok(PreparedModuleLiteralHamtStores {
+        stores,
+        #[cfg(test)]
+        report,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentCopyPlacement {
     Direct { index: usize, kind: DirectKind },
@@ -64,6 +426,7 @@ pub(super) struct PlannedFragmentObject {
     pub(super) root: ResolvedFragmentRoot,
     pub(super) placement: FragmentCopyPlacement,
     pub(super) binary_lease_slot: Option<usize>,
+    pub(super) initializes_binary_lease: bool,
 }
 
 pub(super) enum PreparedFragmentBinary {
@@ -89,7 +452,7 @@ enum UnplacedFragmentBinary {
         kind: ObjectKind,
         bit_len: u64,
         bit_start: u64,
-        descriptor: ResidentBinaryLeaseDescriptor,
+        carrier: FragmentLocus,
     },
 }
 
@@ -125,6 +488,7 @@ pub(super) struct PreparedFragmentFun {
 
 pub(super) enum PreparedFragmentDescriptor {
     Resident(ResidentDescriptorInput),
+    Hamt(HamtDescriptor),
     NativeRecord(PreparedFragmentNativeRecord),
     FlatMap(PreparedFragmentFlatMap),
     Fun(PreparedFragmentFun),
@@ -134,6 +498,7 @@ impl PreparedFragmentDescriptor {
     pub(super) const fn kind(&self) -> DescriptorRecordKind {
         match self {
             Self::Resident(input) => input.kind(),
+            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
@@ -157,6 +522,7 @@ pub(super) struct FragmentCopyPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FragmentCopyPlanningReport {
     pub(super) map_schedule: CanonicalFragmentMapScheduleReport,
+    pub(super) module_literal_hamt: ModuleLiteralHamtPlanningReport,
     pub(super) root_capacity: usize,
     pub(super) discovered_capacity: usize,
     pub(super) flat_map_source_child_capacity: usize,
@@ -198,6 +564,37 @@ impl FragmentCopyPlan {
         first_descriptor_slot: usize,
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<Self, FragmentHeapCopyRejection> {
+        Self::prepare_with_map_mode(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            FragmentCopyMapMode::Canonical,
+        )
+    }
+
+    pub(super) fn prepare_module_literal(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
+        Self::prepare_with_map_mode(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            FragmentCopyMapMode::ModuleLiteral,
+        )
+    }
+
+    fn prepare_with_map_mode(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        map_mode: FragmentCopyMapMode,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
         roots
@@ -210,10 +607,67 @@ impl FragmentCopyPlan {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?,
             );
         }
-        let map_schedule = prepare_fragment_copy_map_schedule(source, &roots)
-            .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+        let module_literal_lineage = match map_mode {
+            FragmentCopyMapMode::Canonical => None,
+            FragmentCopyMapMode::ModuleLiteral => {
+                let selected_hamt_states = source
+                    .module_literal_hamt_states()
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                if selected_hamt_states.len() != root_count {
+                    return Err(FragmentHeapCopyRejection::InvalidRoot);
+                }
+                match source.module_literal_map_lineage() {
+                    Some(lineage) => {
+                        for (selected, expected_hamt_state) in roots
+                            .iter()
+                            .copied()
+                            .zip(selected_hamt_states.iter().copied())
+                        {
+                            match (expected_hamt_state, lineage.representation(selected)) {
+                                (
+                                    Some(expected),
+                                    Some(ModuleLiteralMapRepresentation::Hamt {
+                                        state_index, ..
+                                    }),
+                                ) if expected == state_index => {}
+                                (
+                                    None,
+                                    Some(ModuleLiteralMapRepresentation::Flat { .. }) | None,
+                                ) => {}
+                                _ => return Err(FragmentHeapCopyRejection::InvalidRoot),
+                            }
+                        }
+                        Some(lineage)
+                    }
+                    None if selected_hamt_states.iter().all(Option::is_none) => None,
+                    None => return Err(FragmentHeapCopyRejection::InvalidRoot),
+                }
+            }
+        };
+        let map_schedule = match module_literal_lineage {
+            Some(_) => None,
+            None => Some(
+                prepare_fragment_copy_map_schedule(source, &roots)
+                    .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+            ),
+        };
         #[cfg(test)]
-        let map_schedule_report = map_schedule.report();
+        let map_schedule_report = map_schedule
+            .as_ref()
+            .map_or_else(CanonicalFragmentMapScheduleReport::default, |schedule| {
+                schedule.report()
+            });
+        let module_literal_hamt_preparation = match module_literal_lineage {
+            Some(lineage) => prepare_module_literal_hamt_stores(source, &roots, lineage)?,
+            None => PreparedModuleLiteralHamtStores {
+                stores: HashMap::new(),
+                #[cfg(test)]
+                report: ModuleLiteralHamtPlanningReport::default(),
+            },
+        };
+        #[cfg(test)]
+        let module_literal_hamt_report = module_literal_hamt_preparation.report;
+        let module_literal_hamt_stores = module_literal_hamt_preparation.stores;
 
         let mut states = HashMap::new();
         states
@@ -232,6 +686,10 @@ impl FragmentCopyPlan {
         }
         let mut binary_by_locus = HashMap::new();
         binary_by_locus
+            .try_reserve(root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut binary_lease_by_carrier = HashMap::new();
+        binary_lease_by_carrier
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut resource_by_locus = HashMap::new();
@@ -269,6 +727,11 @@ impl FragmentCopyPlan {
                 root: frame.root,
                 exit: true,
             });
+            let module_literal_hamt = module_literal_lineage
+                .and_then(|lineage| lineage.representation(frame.root))
+                .is_some_and(|representation| {
+                    matches!(representation, ModuleLiteralMapRepresentation::Hamt { .. })
+                });
             if matches!(
                 frame.root.shape(),
                 FragmentObjectShape::Tuple
@@ -276,7 +739,8 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Fun
                     | FragmentObjectShape::FlatMap
                     | FragmentObjectShape::HamtMap
-            ) {
+            ) && !module_literal_hamt
+            {
                 let fields = source
                     .storage()
                     .object_fields(frame.root)
@@ -304,6 +768,10 @@ impl FragmentCopyPlan {
                         }
                     }
                 }
+            } else if module_literal_hamt {
+                // The descriptor owns a process-local Store built from the
+                // frozen lineage. Its fields remain reachable through that
+                // Store and must not also become ordinary B5 children.
             } else if matches!(
                 frame.root.shape(),
                 FragmentObjectShape::Float | FragmentObjectShape::BigInt
@@ -375,20 +843,33 @@ impl FragmentCopyPlan {
                         kind,
                         bit_len,
                         bit_start,
+                        carrier,
                         owner,
                     } => {
-                        owner
-                            .validate()
-                            .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?;
-                        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
-                            BinaryLeaseGeneration::Young,
-                            owner.clone_exact(),
-                        );
+                        let carrier = FragmentLocus::from(carrier);
+                        if !binary_lease_by_carrier.contains_key(&carrier) {
+                            owner
+                                .validate()
+                                .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?;
+                            binary_lease_by_carrier
+                                .try_reserve(1)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                                BinaryLeaseGeneration::Young,
+                                owner.clone_exact(),
+                            );
+                            if binary_lease_by_carrier
+                                .insert(carrier, descriptor)
+                                .is_some()
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidBinary);
+                            }
+                        }
                         UnplacedFragmentBinary::Leased {
                             kind,
                             bit_len,
                             bit_start,
-                            descriptor,
+                            carrier,
                         }
                     }
                 };
@@ -471,12 +952,7 @@ impl FragmentCopyPlan {
                 )
             })
             .count()
-            .checked_add(
-                binary_by_locus
-                    .values()
-                    .filter(|binary| matches!(binary, UnplacedFragmentBinary::Leased { .. }))
-                    .count(),
-            )
+            .checked_add(binary_lease_by_carrier.len())
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
         let mut descriptor_inputs = Vec::new();
         descriptor_inputs
@@ -493,9 +969,14 @@ impl FragmentCopyPlan {
         if !has_exact_capacity(&binary_inputs, object_count) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
+        let mut binary_slot_by_carrier = HashMap::new();
+        binary_slot_by_carrier
+            .try_reserve(binary_lease_by_carrier.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for root in discovered {
             let mut binary_input = None;
             let mut binary_lease_slot = None;
+            let mut initializes_binary_lease = false;
             let placement = match root.shape() {
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                     let fields = source
@@ -786,41 +1267,80 @@ impl FragmentCopyPlan {
                                 .structural_map_projection(root)
                                 .map_err(FragmentHeapCopyRejection::Projection)?;
                             let pair_count = projection.pair_count();
-                            let field_count = pair_count
-                                .checked_mul(2)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            let mut source_children = Vec::new();
-                            source_children
-                                .try_reserve_exact(field_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            if !has_exact_capacity(&source_children, field_count) {
-                                return Err(FragmentHeapCopyRejection::Allocation);
-                            }
-                            for index in 0..pair_count {
-                                let (key, value) = map_schedule
-                                    .ordered_copy_pair(source, root, index)
-                                    .map_err(FragmentHeapCopyRejection::MapSemantics)?;
-                                source_children.push(key);
-                                source_children.push(value);
-                            }
-                            let mut destination_children = Vec::new();
-                            destination_children
-                                .try_reserve_exact(field_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            if !has_exact_capacity(&destination_children, field_count) {
-                                return Err(FragmentHeapCopyRejection::Allocation);
-                            }
-                            PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
-                                pair_count,
-                                source_children: {
-                                    copy_faults.check_allocation(
+                            if let Some(ModuleLiteralMapRepresentation::Hamt {
+                                state_index,
+                                pair_count: frozen_pair_count,
+                            }) = module_literal_lineage
+                                .and_then(|lineage| lineage.representation(root))
+                            {
+                                if pair_count != frozen_pair_count {
+                                    return Err(FragmentHeapCopyRejection::MapSemantics(
+                                        PersistentMapRejection::InvalidFragmentProjection,
+                                    ));
+                                }
+                                let store = module_literal_hamt_stores
+                                    .get(&state_index)
+                                    .cloned()
+                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                    PersistentMapRejection::InvalidFragmentProjection,
+                                ))?;
+                                PreparedFragmentDescriptor::Hamt(HamtDescriptor::fresh(store))
+                            } else {
+                                let field_count = pair_count
+                                    .checked_mul(2)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                let mut source_children = Vec::new();
+                                source_children
+                                    .try_reserve_exact(field_count)
+                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                if !has_exact_capacity(&source_children, field_count) {
+                                    return Err(FragmentHeapCopyRejection::Allocation);
+                                }
+                                for index in 0..pair_count {
+                                    let (key, value) = match module_literal_lineage {
+                                        Some(lineage) => {
+                                            let selected = *lineage
+                                            .flat_order(root)
+                                            .and_then(|order| order.get(index))
+                                            .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                                PersistentMapRejection::InvalidFragmentProjection,
+                                            ))?;
+                                            projection
+                                                .pair(selected)
+                                                .ok_or(FragmentHeapCopyRejection::MapSemantics(
+                                                PersistentMapRejection::InvalidFragmentProjection,
+                                            ))?
+                                        }
+                                        None => map_schedule
+                                            .as_ref()
+                                            .expect(
+                                                "generic Fragment copying retains one map schedule",
+                                            )
+                                            .ordered_copy_pair(source, root, index)
+                                            .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+                                    };
+                                    source_children.push(key);
+                                    source_children.push(value);
+                                }
+                                let mut destination_children = Vec::new();
+                                destination_children
+                                    .try_reserve_exact(field_count)
+                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                if !has_exact_capacity(&destination_children, field_count) {
+                                    return Err(FragmentHeapCopyRejection::Allocation);
+                                }
+                                PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
+                                    pair_count,
+                                    source_children: {
+                                        copy_faults.check_allocation(
                                         FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
                                     )?;
-                                    finish_exact_box(source_children, field_count)
-                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?
-                                },
-                                destination_children,
-                            })
+                                        finish_exact_box(source_children, field_count)
+                                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?
+                                    },
+                                    destination_children,
+                                })
+                            }
                         }
                         FragmentObjectShape::Resource => {
                             PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Resource(
@@ -875,14 +1395,32 @@ impl FragmentCopyPlan {
                             kind,
                             bit_len,
                             bit_start,
-                            descriptor,
+                            carrier,
                         } => {
-                            let zero_based_slot = first_descriptor_slot
-                                .checked_add(descriptor_inputs.len())
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            descriptor_inputs.push(Some(PreparedFragmentDescriptor::Resident(
-                                ResidentDescriptorInput::BinaryLease(descriptor),
-                            )));
+                            let zero_based_slot = match binary_slot_by_carrier.get(&carrier) {
+                                Some(slot) => *slot,
+                                None => {
+                                    let zero_based_slot = first_descriptor_slot
+                                        .checked_add(descriptor_inputs.len())
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                    let descriptor = binary_lease_by_carrier
+                                        .remove(&carrier)
+                                        .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                                    descriptor_inputs.push(Some(
+                                        PreparedFragmentDescriptor::Resident(
+                                            ResidentDescriptorInput::BinaryLease(descriptor),
+                                        ),
+                                    ));
+                                    if binary_slot_by_carrier
+                                        .insert(carrier, zero_based_slot)
+                                        .is_some()
+                                    {
+                                        return Err(FragmentHeapCopyRejection::InvalidBinary);
+                                    }
+                                    initializes_binary_lease = true;
+                                    zero_based_slot
+                                }
+                            };
                             binary_lease_slot = Some(zero_based_slot);
                             direct_words = direct_words
                                 .checked_add(6)
@@ -909,10 +1447,14 @@ impl FragmentCopyPlan {
                 root,
                 placement,
                 binary_lease_slot,
+                initializes_binary_lease,
             });
             binary_inputs.push(binary_input);
         }
         if !binary_by_locus.is_empty() {
+            return Err(FragmentHeapCopyRejection::InvalidBinary);
+        }
+        if !binary_lease_by_carrier.is_empty() {
             return Err(FragmentHeapCopyRejection::InvalidBinary);
         }
         if !resource_by_locus.is_empty() {
@@ -1006,6 +1548,7 @@ impl FragmentCopyPlan {
                             .checked_add(allocations)
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     }
+                    PreparedFragmentDescriptor::Hamt(_) => {}
                     PreparedFragmentDescriptor::NativeRecord(record) => {
                         for (count, element) in [
                             (record.field_names.len(), size_of::<AtomIndex>()),
@@ -1129,6 +1672,24 @@ impl FragmentCopyPlan {
                 .and_then(|bytes| {
                     bytes.checked_add(
                         planning_payload_bytes(
+                            binary_lease_by_carrier.capacity(),
+                            size_of::<(FragmentLocus, ResidentBinaryLeaseDescriptor)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
+                            binary_slot_by_carrier.capacity(),
+                            size_of::<(FragmentLocus, usize)>(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        planning_payload_bytes(
                             resource_by_locus.capacity(),
                             size_of::<(FragmentLocus, ContainedResourceDescriptor)>(),
                         )
@@ -1201,17 +1762,24 @@ impl FragmentCopyPlan {
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
             let post_schedule_generic_peak = object_phase_bytes.max(final_phase_bytes);
             let schedule_build_phase_known_payload_bytes = roots_bytes
-                .checked_add(map_schedule_report.simultaneous_peak_known_payload_bytes())
+                .checked_add(
+                    map_schedule_report
+                        .simultaneous_peak_known_payload_bytes()
+                        .max(module_literal_hamt_report.simultaneous_known_payload_bytes),
+                )
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
             let post_schedule_peak_known_payload_bytes = map_schedule_report
                 .retained_known_payload_bytes()
-                .checked_add(post_schedule_generic_peak)
+                .checked_add(module_literal_hamt_report.retained_known_payload_bytes)
+                .and_then(|bytes| bytes.checked_add(post_schedule_generic_peak))
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
 
             let common_allocations = planning_allocation(roots_capacity)
                 + planning_allocation(states.capacity())
                 + planning_allocation(stack.capacity())
                 + planning_allocation(binary_by_locus.capacity())
+                + planning_allocation(binary_lease_by_carrier.capacity())
+                + planning_allocation(binary_slot_by_carrier.capacity())
                 + planning_allocation(resource_by_locus.capacity())
                 + planning_allocation(magic_by_locus.capacity())
                 + planning_allocation(by_locus.capacity())
@@ -1226,7 +1794,10 @@ impl FragmentCopyPlan {
                 + planning_allocation(exported.capacity());
             let post_schedule_known_allocation_peak = map_schedule_report
                 .retained_known_allocations()
-                .checked_add(object_phase_allocations.max(final_phase_allocations))
+                .checked_add(module_literal_hamt_report.retained_known_allocations)
+                .and_then(|count| {
+                    count.checked_add(object_phase_allocations.max(final_phase_allocations))
+                })
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
 
             let common_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
@@ -1234,6 +1805,8 @@ impl FragmentCopyPlan {
                 + size_of::<HashMap<FragmentLocus, VisitState>>()
                 + size_of::<Vec<VisitFrame>>()
                 + size_of::<HashMap<FragmentLocus, UnplacedFragmentBinary>>()
+                + size_of::<HashMap<FragmentLocus, ResidentBinaryLeaseDescriptor>>()
+                + size_of::<HashMap<FragmentLocus, usize>>()
                 + size_of::<HashMap<FragmentLocus, ContainedResourceDescriptor>>()
                 + size_of::<HashMap<FragmentLocus, ContainedMagicRefDescriptor>>()
                 + size_of::<HashMap<FragmentLocus, usize>>()
@@ -1246,12 +1819,35 @@ impl FragmentCopyPlan {
                 + size_of::<Vec<DirectStartShape>>()
                 + size_of::<Vec<usize>>();
             let schedule_build_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
-                + map_schedule_report.builder_control_inline_bytes();
-            let post_schedule_control_inline_bytes =
-                object_control_inline_bytes.max(final_control_inline_bytes);
+                + map_schedule_report.builder_control_inline_bytes().max(
+                    module_literal_hamt_report
+                        .scratch_control_inline_bytes
+                        .checked_add(
+                            module_literal_hamt_report
+                                .store_census
+                                .physical_event_walker_inline_bytes,
+                        )
+                        .and_then(|bytes| {
+                            bytes.checked_add(
+                                module_literal_hamt_report
+                                    .store_census
+                                    .census_control_inline_bytes,
+                            )
+                        })
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                );
+            let post_schedule_control_inline_bytes = object_control_inline_bytes
+                .max(final_control_inline_bytes)
+                .checked_add(
+                    (module_literal_hamt_report.store_index_capacity != 0)
+                        .then_some(size_of::<HashMap<usize, Arc<PersistentMapStore>>>())
+                        .unwrap_or(0),
+                )
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
 
             FragmentCopyPlanningReport {
                 map_schedule: map_schedule_report,
+                module_literal_hamt: module_literal_hamt_report,
                 root_capacity: roots_capacity,
                 discovered_capacity,
                 flat_map_source_child_capacity,
@@ -1345,11 +1941,25 @@ impl FragmentCopyPlan {
             PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BinaryLease(record)) => {
                 Ok(ResidentDescriptorInput::BinaryLease(record))
             }
-            other => {
-                drop(other);
+            PreparedFragmentDescriptor::Hamt(_)
+            | PreparedFragmentDescriptor::NativeRecord(_)
+            | PreparedFragmentDescriptor::FlatMap(_)
+            | PreparedFragmentDescriptor::Fun(_)
+            | PreparedFragmentDescriptor::Resident(_) => {
                 Err(FragmentHeapCopyRejection::InvalidBinary)
             }
         }
+    }
+
+    pub(super) fn binary_descriptor_was_consumed(
+        &self,
+        zero_based_slot: usize,
+        first_descriptor_slot: usize,
+    ) -> bool {
+        zero_based_slot
+            .checked_sub(first_descriptor_slot)
+            .and_then(|index| self.descriptor_inputs.get(index))
+            .is_some_and(Option::is_none)
     }
 }
 
@@ -1360,6 +1970,10 @@ pub(super) enum FragmentHeapCopyRejection {
     TermDomain(TermDomainClockRejection),
     Destination,
     InvalidRoot,
+    ExportedRootCountMismatch {
+        expected: usize,
+        observed: usize,
+    },
     InvalidReference,
     InvalidNumeric,
     InvalidNativeRecord,
@@ -1373,6 +1987,7 @@ pub(super) enum FragmentHeapCopyRejection {
     Projection(FragmentProjectionRejection),
     MapSemantics(PersistentMapRejection),
     Capacity,
+    YoungBinaryVHeapAccountingOverflow,
     Allocation,
     PreparationPanicked,
     #[cfg(test)]

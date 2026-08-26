@@ -698,6 +698,62 @@ pub fn vsn_from_attributes(attributes: Option<&dreamvm_term::Term>) -> Option<St
     }
 }
 
+/// Extract a comparable version before the module's portable image is
+/// activated into a VM term domain.
+pub(crate) fn vsn_from_portable_attributes(attributes: Option<&erly_etf::Term>) -> Option<String> {
+    let erly_etf::Term::List { elements, tail } = attributes? else {
+        return None;
+    };
+    if !matches!(tail.as_ref(), erly_etf::Term::Nil) {
+        return None;
+    }
+    let value = elements.iter().find_map(|entry| {
+        let erly_etf::Term::Tuple(pair) = entry else {
+            return None;
+        };
+        if pair.len() != 2
+            || !matches!(&pair[0], erly_etf::Term::Atom(atom) if atom.as_str() == "vsn")
+        {
+            return None;
+        }
+        Some(&pair[1])
+    })?;
+    portable_vsn_value_to_string(value)
+}
+
+fn portable_vsn_value_to_string(value: &erly_etf::Term) -> Option<String> {
+    if let Some(version) = portable_version_text(value) {
+        return Some(version);
+    }
+    let erly_etf::Term::List { elements, tail } = value else {
+        return None;
+    };
+    if elements.len() == 1 && matches!(tail.as_ref(), erly_etf::Term::Nil) {
+        portable_version_text(&elements[0])
+    } else {
+        None
+    }
+}
+
+fn portable_version_text(term: &erly_etf::Term) -> Option<String> {
+    match term {
+        erly_etf::Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        erly_etf::Term::List { elements, tail } if matches!(tail.as_ref(), erly_etf::Term::Nil) => {
+            elements
+                .iter()
+                .map(|element| match element {
+                    erly_etf::Term::SmallInteger(value) => char::from_u32(u32::from(*value)),
+                    erly_etf::Term::Integer(value) => {
+                        u32::try_from(*value).ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
 /// Render a `vsn` attribute value as a version string.
 ///
 /// The compiler stores a `-vsn(...)` value verbatim when it is already a list

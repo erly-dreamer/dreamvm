@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodePath, CodePathSources, CodeServer, EnsureLoaded};
-use dreamvm_ir::AtomLowerer;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -32,15 +31,6 @@ fn otp_lib_dir() -> Option<PathBuf> {
         .root()
         .join("lib");
     lib.is_dir().then_some(lib)
-}
-
-/// An `AtomLowerer` over a real `AtomTable` (the production lowering path).
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
 }
 
 /// A stdlib module that lowers cleanly under the current opcode set and is
@@ -95,7 +85,7 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
             "resolved .beam must live under the OTP install, not in-repo: {beam:?}"
         );
 
-        match cs.ensure_loaded(&atom, &path, &TableLowerer(&atom_table), &bif_table) {
+        match cs.ensure_loaded(&atom, &path, &bif_table) {
             Ok(EnsureLoaded::Loaded) => {
                 loaded = Some(*name);
                 // The module is now registered in the two-version model.
@@ -105,7 +95,7 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
                 );
                 // Second ensure_loaded must short-circuit (already loaded).
                 let again = cs
-                    .ensure_loaded(&atom, &path, &TableLowerer(&atom_table), &bif_table)
+                    .ensure_loaded(&atom, &path, &bif_table)
                     .expect("second ensure_loaded");
                 assert_eq!(
                     again,
@@ -145,9 +135,7 @@ fn ensure_loaded_reports_nofile_for_unresolvable_module() {
     let mut cs = CodeServer::new();
     let ghost = Atom::from_utf8(b"definitely_not_a_module_xyz").unwrap();
 
-    let err = cs
-        .ensure_loaded(&ghost, &path, &TableLowerer(&atom_table), &bif_table)
-        .unwrap_err();
+    let err = cs.ensure_loaded(&ghost, &path, &bif_table).unwrap_err();
     assert!(
         matches!(err, dreamvm_code_server::CodeServerError::NoFile(_)),
         "unresolvable module must surface as NoFile, got: {err:?}"
@@ -200,7 +188,7 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
     let bif_table = BifTable::new();
     let mut cs = CodeServer::new();
     let outcome = cs
-        .ensure_loaded(&factorial, &path, &TableLowerer(&atom_table), &bif_table)
+        .ensure_loaded(&factorial, &path, &bif_table)
         .expect("factorial from -pa dir must load");
     assert_eq!(outcome, EnsureLoaded::Loaded);
     assert!(cs.is_loaded(&factorial));
@@ -432,7 +420,7 @@ mod ez_archive_loading {
 
         let factorial = Atom::from_utf8(b"factorial").unwrap();
         let outcome = cs
-            .ensure_loaded(&factorial, &path, &TableLowerer(&atom_table), &bif_table)
+            .ensure_loaded(&factorial, &path, &bif_table)
             .expect("ensure_loaded must succeed for .ez-backed factorial module");
 
         assert_eq!(

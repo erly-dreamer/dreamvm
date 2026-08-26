@@ -522,8 +522,8 @@ pub enum CodeServiceOperation {
     },
     /// Canonical `code:load_binary/3` path, including metadata, `on_load`, and
     /// the interpreter's validated old-generation auto-purge continuation.
-    /// Constructed contexts without a code service retain the synchronous
-    /// serverless and native-query-host compatibility implementation.
+    /// Valid calls require the scheduler-owned code service; contexts without
+    /// it retain only invalid-argument shaping and read-only queries.
     LoadBinary {
         /// Module name the binary is expected to declare.
         module: Atom,
@@ -535,7 +535,20 @@ pub enum CodeServiceOperation {
     /// `code:atomic_load/1`: prepare and commit a set of modules as one unit.
     AtomicLoad(Vec<AtomicLoadInput>),
     /// `code:finish_loading/1`: commit modules already prepared.
-    FinishLoading(Vec<AtomicLoadInput>),
+    FinishLoading {
+        /// Detached images in the caller's exact list order.
+        inputs: Vec<AtomicLoadInput>,
+        /// Exclusive handle owner, restored on every non-installing terminal.
+        claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
+    },
+    /// Complete one successful pending `-on_load` generation through the
+    /// scheduler's serialized publication lane.
+    ///
+    /// The interpreter supplies only the canonical module identity. The
+    /// service derives and consumes the exact pending candidate inside the
+    /// same transaction that publishes scheduler dispatch and seals the
+    /// generation receipt.
+    FinishAfterOnLoad(Atom),
     /// `code:all_available/0`.
     AllAvailable,
     /// `code:module_status/0,1`.
@@ -549,11 +562,25 @@ pub enum CodeServiceOperation {
         /// `true` for `stick_dir/1`, `false` for `unstick_dir/1`.
         stick: bool,
     },
+    /// `code:stick_mod/1` (`stick` true) and `code:unstick_mod/1` (false).
+    StickModule {
+        /// Module whose sticky flag changes.
+        module: Atom,
+        /// `true` for `stick_mod/1`, `false` for `unstick_mod/1`.
+        stick: bool,
+    },
     /// `code:add_path/1` family.
     AddPath {
         /// Directory to insert into the code path.
         path: PathBuf,
         /// `true` for `code:add_patha/1,2`, which inserts at the head.
+        prepend: bool,
+    },
+    /// `code:add_paths/1` family after argument normalization.
+    AddPaths {
+        /// Valid and invalid candidate directories in caller order.
+        paths: Vec<PathBuf>,
+        /// `true` for `code:add_pathsa/1,2`, which folds head insertion.
         prepend: bool,
     },
     /// `code:replace_path/2`.
@@ -562,6 +589,17 @@ pub enum CodeServiceOperation {
         application: String,
         /// Replacement directory.
         path: PathBuf,
+    },
+    /// `code:del_path/1`.
+    DelPath(String),
+    /// `code:set_path/1,2` after element normalization.
+    SetPath(Vec<PathBuf>),
+    /// `code:delete/1` and its raw `erlang:delete_module/1` primitive.
+    Delete {
+        /// Module whose current generation moves to the old slot.
+        module: Atom,
+        /// Preserve the raw primitive's `undefined` and `badarg` terminals.
+        raw: bool,
     },
     /// `code:which/1`.
     Which(Atom),

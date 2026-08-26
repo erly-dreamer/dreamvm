@@ -243,6 +243,18 @@ enum PersistentRootRepr {
     NestedMap(PersistentNestedStoreEdge),
 }
 
+/// One purpose-qualified root clone for a resident map-pair build.
+///
+/// This enum never leaves the execution-word kernel. It prevents the
+/// destination transaction from gaining a general [`PersistentRoot`]
+/// projection while still carrying the exact owner edge needed to prepare one
+/// key or value.
+pub(super) enum PersistentMapPairRoot {
+    Inline(PortableImmediate),
+    Fragment(SharedFragmentRoot),
+    NestedMap(PersistentNestedStoreEdge),
+}
+
 /// One move-only, operation-scoped Fragment semantic edge.
 ///
 /// Only [`PersistentRoot::clone_fragment_for_semantic_operation`] can mint
@@ -353,6 +365,18 @@ impl PersistentRoot {
     pub const fn inline(immediate: PortableImmediate) -> Self {
         Self {
             repr: PersistentRootRepr::Inline(immediate),
+        }
+    }
+
+    /// Consume one lineage-qualified module-literal Fragment root.
+    ///
+    /// The module-literal importer is the sole producer of this private
+    /// single-root capability. It has already checked the exact backing and
+    /// declared internal locus, so this constructor does not weaken the
+    /// complete public root-group publication law below.
+    pub(super) fn from_module_literal_fragment(root: SharedFragmentRoot) -> Self {
+        Self {
+            repr: PersistentRootRepr::Fragment(root),
         }
     }
 
@@ -512,6 +536,18 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::NestedMap(edge) => Some(edge),
             PersistentRootRepr::Inline(_) | PersistentRootRepr::Fragment(_) => None,
+        }
+    }
+
+    pub(super) fn clone_for_map_pair_import(&self) -> PersistentMapPairRoot {
+        match &self.repr {
+            PersistentRootRepr::Inline(immediate) => {
+                PersistentMapPairRoot::Inline(immediate.clone())
+            }
+            PersistentRootRepr::Fragment(root) => PersistentMapPairRoot::Fragment(root.clone()),
+            PersistentRootRepr::NestedMap(edge) => {
+                PersistentMapPairRoot::NestedMap(edge.clone_for_root())
+            }
         }
     }
 

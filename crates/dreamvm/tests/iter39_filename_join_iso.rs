@@ -20,17 +20,9 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::Term;
-
-struct SchedAtomLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for SchedAtomLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 fn otp_root() -> Option<PathBuf> {
     support::otp_root(file!())
@@ -141,12 +133,7 @@ fn filename_join_isolated_does_not_crash() {
     // Read + lower iter39_caller.beam against the scheduler's atom table.
     let caller_bytes = std::fs::read(dir.join("iter39_caller.beam")).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
-    let caller_module: DreamModule = lower(
-        &caller_repr,
-        &SchedAtomLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower caller");
+    let caller_module: DreamModule = lower(&caller_repr, &BifTable::new()).expect("lower caller");
     sched.register_module(std::sync::Arc::new(caller_module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

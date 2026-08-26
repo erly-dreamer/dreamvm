@@ -27,9 +27,7 @@ use dreamvm_code_server::{
     BootImageAdmission, CodePath, EMBEDDED_OTP_ROOT, EmbeddedArchive, prepare_resolved_module,
 };
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{
-    AtomLowerer, DreamModule, RecordingAtomLowerer, encode_relocatable_module, lower,
-};
+use dreamvm_ir::{AtomAdmissionPlan, DreamModule, encode_relocatable_module, lower};
 use dreamvm_loader::RawBeamSha256;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
@@ -41,13 +39,6 @@ dreamvm_nif::inventory::submit! {
         function: "required_by_native_import",
         arity: 0,
         inline: false,
-    }
-}
-
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
     }
 }
 
@@ -83,11 +74,10 @@ fn drive_to_exit(sched: &mut Scheduler, entry_pid: &dreamvm_term::Pid) -> Term {
     panic!("entry pid did not exit within 10_000 slots")
 }
 
-fn fixture_module(sched: &Scheduler, name: &str) -> DreamModule {
+fn fixture_module(_sched: &Scheduler, name: &str) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .expect("parse committed driver fixture");
-    lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("lower committed driver fixture")
+    lower(&repr, &BifTable::new()).expect("lower committed driver fixture")
 }
 
 fn erlc_path() -> Option<PathBuf> {
@@ -139,12 +129,9 @@ fn accepted_on_load_image_path(bifs: &BifTable) -> CodePath {
         ArchiveSha256::digest(&zip_bytes),
     );
     let repr = dreamvm_loader::parse_beam(raw).unwrap();
-    let producer_atoms = AtomTable::default();
-    let producer_lowerer = TableLowerer(&producer_atoms);
-    let recorder = RecordingAtomLowerer::new(&producer_lowerer);
-    let module = lower(&repr, &recorder, bifs).unwrap();
-    let plan = recorder.plan();
-    let payload = encode_relocatable_module(&module, &plan, bifs).unwrap();
+    let module = lower(&repr, bifs).unwrap();
+    let plan = AtomAdmissionPlan::for_image(&module.atom_image);
+    let payload = encode_relocatable_module(&module, bifs).unwrap();
     let image = BootImage::build(
         BootImageHeader {
             schemas: SchemaVersions::CURRENT,
@@ -175,60 +162,28 @@ fn accepted_on_load_image_path(bifs: &BifTable) -> CodePath {
 }
 
 #[test]
-fn on_load_ok_hook_runs_and_module_is_visible() {
-    let dir = unique_tmpdir("on_load_ok");
-    let bytes = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
-    std::fs::write(dir.join("on_load_ok.beam"), bytes).expect("write on_load_ok.beam");
-
-    let mut sched = sched_with_code_path(&dir);
-    let module_idx = sched.atom_table().intern("on_load_ok").expect("intern");
-
-    assert!(
-        !sched.module_table().contains_key(&module_idx),
-        "module must not be in dispatch table before ensure_module_loaded"
-    );
-
-    let result = sched.ensure_module_loaded(&module_idx);
-    assert!(
-        result.is_ok(),
-        "ensure_module_loaded must succeed: {result:?}"
-    );
-    assert!(result.unwrap(), "must report loaded=true");
-
-    assert!(
-        sched.module_table().contains_key(&module_idx),
-        "module must be in dispatch table after successful on_load"
-    );
-
-    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
-    let stored = dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table());
-    assert!(
-        stored.is_some(),
-        "persistent_term must contain on_load_ok_key after on_load ran"
-    );
-    let expected = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ran").expect("atom"));
-    assert_eq!(
-        stored.unwrap(),
-        expected,
-        "persistent_term value must be on_load_ran"
-    );
-}
-
-#[test]
 fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
     let bifs = bif_table_with_persistent_term();
     let path = accepted_on_load_image_path(&bifs);
     let name = erly_symbols::Atom::from_utf8(b"on_load_ok").unwrap();
     let resolved = path.resolve_module(&name).unwrap().unwrap();
-    let admission_atoms = AtomTable::default();
-    let prepared =
-        prepare_resolved_module(&name, &resolved, &TableLowerer(&admission_atoms), &bifs).unwrap();
+    let prepared = prepare_resolved_module(&name, &resolved, &bifs).unwrap();
     assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
 
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
     *sched.code_path_mut() = path;
+    let driver = fixture_module(&sched, "on_load_driver");
+    sched.register_module(Arc::new(driver.clone()));
+    let entry_pid = sched.spawn(
+        driver,
+        EntryPoint {
+            function: sched.atom_table().intern("run").unwrap(),
+            args: vec![Term::atom(name.clone())],
+        },
+        SpawnOpts::default(),
+    );
+    assert_eq!(drive_to_exit(&mut sched, &entry_pid), Term::int(42));
     let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
-    assert!(sched.ensure_module_loaded(&module_idx).unwrap());
     assert!(sched.module_table().contains_key(&module_idx));
 
     let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").unwrap());
@@ -236,33 +191,6 @@ fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
     assert_eq!(
         dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table()),
         Some(expected)
-    );
-}
-
-#[test]
-fn on_load_fail_rolls_back_module() {
-    let dir = unique_tmpdir("on_load_fail");
-    let bytes = dreamvm_test_fixtures::fixture_bytes("on_load_fail");
-    std::fs::write(dir.join("on_load_fail.beam"), bytes).expect("write on_load_fail.beam");
-
-    let mut sched = sched_with_code_path(&dir);
-    let module_idx = sched.atom_table().intern("on_load_fail").expect("intern");
-    let module_name_atom = erly_symbols::Atom::from_utf8(b"on_load_fail").expect("atom");
-
-    let result = sched.ensure_module_loaded(&module_idx);
-    assert!(
-        result.is_err(),
-        "ensure_module_loaded must fail when on_load returns non-ok"
-    );
-
-    assert!(
-        !sched.module_table().contains_key(&module_idx),
-        "module must not be in dispatch table after failed on_load"
-    );
-
-    assert!(
-        !sched.code_server().is_loaded(&module_name_atom),
-        "module must not be loaded in code server after failed on_load rollback"
     );
 }
 
@@ -603,12 +531,7 @@ fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
     let mut sched = sched_with_code_path(&dir);
     let driver_bytes = std::fs::read(dir.join("intercept_driver.beam")).expect("read driver");
     let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
-    let driver_module: DreamModule = lower(
-        &driver_repr,
-        &TableLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower driver");
+    let driver_module: DreamModule = lower(&driver_repr, &BifTable::new()).expect("lower driver");
     sched.register_module(Arc::new(driver_module.clone()));
 
     let run = sched.atom_table().intern("run").expect("intern run");
@@ -677,8 +600,7 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
 
     let driver_bytes = dreamvm_test_fixtures::fixture_bytes("native_wrapper_call");
     let driver_repr = dreamvm_loader::parse_beam(driver_bytes).expect("parse driver");
-    let driver_module: DreamModule =
-        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    let driver_module: DreamModule = lower(&driver_repr, &bif_table).expect("lower driver");
     assert!(
         driver_module.instructions.iter().any(|instruction| {
             matches!(
@@ -751,8 +673,7 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
     let driver_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
             .expect("parse driver");
-    let driver_module: DreamModule =
-        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    let driver_module: DreamModule = lower(&driver_repr, &bif_table).expect("lower driver");
     sched.register_module(Arc::new(driver_module.clone()));
 
     let entry_pid = sched.spawn(
@@ -824,8 +745,7 @@ fn native_only_call_does_not_probe_the_code_path() {
     let driver_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
             .expect("parse driver");
-    let driver_module: DreamModule =
-        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    let driver_module: DreamModule = lower(&driver_repr, &bif_table).expect("lower driver");
     sched.register_module(Arc::new(driver_module.clone()));
 
     let environment = sched.arc_environment();
@@ -863,120 +783,5 @@ fn native_only_call_does_not_probe_the_code_path() {
     assert_eq!(
         parts[3].as_atom().map(|atom| atom.atom().as_str()),
         Some("missing")
-    );
-}
-
-// ---------------------------------------------------------------------------
-// B1: prim_file + prim_buffer on_load short-circuit
-//
-// DREAM's BIF table natively provides the entire prim_file:* and prim_buffer:*
-// surface. These modules' on_load bodies (when present) call erlang:load_nif/2
-// to install C NIFs -- a call DREAM does not support. Without the short-circuit,
-// the on_load process would crash on the `ok = load_nif(...)` badmatch, rolling
-// back the module and making it undef.
-//
-// The tests below compile synthetic prim_file / prim_buffer modules whose
-// on_load returns `not_ok` (simulating the load_nif failure). Without the
-// short-circuit the module would be rolled back; with it, the module is
-// committed regardless of what the on_load body returns.
-//
-// Note: OTP 29's real prim_file.beam and prim_buffer.beam do NOT declare
-// `-on_load`, so their loaded metadata carries no callback MFA and
-// run_on_load_for_module is never called. The guard is exercised here via
-// synthetic modules named `prim_file` / `prim_buffer` to cover older OTP
-// versions and any downstream BEAM compilers that may add `-on_load`.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_on_load_short_circuit_even_when_body_returns_non_ok() {
-    // Compile a synthetic prim_file.beam whose on_load body returns `not_ok`.
-    // Without the B1 guard this would roll back the module (on_load returned
-    // non-ok); with the guard the module must be committed and visible.
-    let erlc = match erlc_path() {
-        Some(p) => p,
-        None => {
-            eprintln!("skipped: mise erlc 29.0.5 not found");
-            return;
-        }
-    };
-
-    let dir = unique_tmpdir("b1_prim_file");
-
-    let src = r#"-module(prim_file).
--export([on_load/0]).
--on_load(on_load/0).
-on_load() -> not_ok.
-"#;
-    let erl = dir.join("prim_file.erl");
-    std::fs::write(&erl, src).expect("write prim_file.erl");
-    let status = std::process::Command::new(&erlc)
-        .arg("-o")
-        .arg(&dir)
-        .arg(&erl)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for synthetic prim_file");
-
-    let mut sched = sched_with_code_path(&dir);
-    let module_idx = sched.atom_table().intern("prim_file").expect("intern");
-
-    let result = sched.ensure_module_loaded(&module_idx);
-
-    // The short-circuit fires: on_load body is skipped entirely, module is
-    // committed regardless of what the body would have returned.
-    assert!(
-        result.is_ok(),
-        "ensure_module_loaded(prim_file) must succeed with B1 short-circuit: {result:?}"
-    );
-    assert!(result.unwrap(), "must report loaded=true");
-    assert!(
-        sched.module_table().contains_key(&module_idx),
-        "prim_file must be visible after load -- B1 short-circuit must have fired"
-    );
-}
-
-#[test]
-fn prim_buffer_on_load_short_circuit_even_when_body_returns_non_ok() {
-    // Compile a synthetic prim_buffer.beam whose on_load body returns `not_ok`.
-    // Without the B1 guard this would roll back the module; with it, the module
-    // must be committed and visible.
-    let erlc = match erlc_path() {
-        Some(p) => p,
-        None => {
-            eprintln!("skipped: mise erlc 29.0.5 not found");
-            return;
-        }
-    };
-
-    let dir = unique_tmpdir("b1_prim_buffer");
-
-    let src = r#"-module(prim_buffer).
--export([on_load/0]).
--on_load(on_load/0).
-on_load() -> not_ok.
-"#;
-    let erl = dir.join("prim_buffer.erl");
-    std::fs::write(&erl, src).expect("write prim_buffer.erl");
-    let status = std::process::Command::new(&erlc)
-        .arg("-o")
-        .arg(&dir)
-        .arg(&erl)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for synthetic prim_buffer");
-
-    let mut sched = sched_with_code_path(&dir);
-    let module_idx = sched.atom_table().intern("prim_buffer").expect("intern");
-
-    let result = sched.ensure_module_loaded(&module_idx);
-
-    assert!(
-        result.is_ok(),
-        "ensure_module_loaded(prim_buffer) must succeed with B1 short-circuit: {result:?}"
-    );
-    assert!(result.unwrap(), "must report loaded=true");
-    assert!(
-        sched.module_table().contains_key(&module_idx),
-        "prim_buffer must be visible after load -- B1 short-circuit must have fired"
     );
 }

@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
@@ -63,14 +63,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// Atom-lowering adapter for the scheduler's own atom table.
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
@@ -244,12 +236,7 @@ fn application_get_env_via_real_ac() {
     let beam_bytes =
         std::fs::read(dir.join("application_get_env_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse probe .beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower probe .beam");
+    let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower probe .beam");
     sched.register_module(Arc::new(module.clone()));
 
     // Step 4: spawn probe:run/0 and drive the scheduler to completion.

@@ -13,7 +13,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_nif::{ImportError, beam_module};
 use dreamvm_sched::Scheduler;
 
@@ -41,19 +41,11 @@ mod probe {
     pub(super) fn slow() -> i64;
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 fn boot() -> SchedulerRuntime {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_import_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
-    let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")

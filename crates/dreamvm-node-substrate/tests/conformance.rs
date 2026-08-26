@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_ir::lower;
 use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, down_message_with_object};
@@ -1093,26 +1093,13 @@ fn wake_test_scheduler() -> Scheduler {
     named_scheduler()
 }
 
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
-
 /// Spawn a genuine BEAM resident and drive it to the receive wait used by the
 /// wake tests. Queue membership is defined only for BEAM executions, so a
 /// taskless lifecycle resident cannot stand in for this assertion.
 fn spawn_waiting_beam(scheduler: &mut Scheduler) -> DreamPid {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
         .expect("parse pinned-OTP waiting_suspend fixture");
-    let module = lower(
-        &repr,
-        &TableLowerer(scheduler.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower pinned-OTP waiting_suspend fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower pinned-OTP waiting_suspend fixture");
     let function_name = scheduler
         .atom_table()
         .intern("watched")

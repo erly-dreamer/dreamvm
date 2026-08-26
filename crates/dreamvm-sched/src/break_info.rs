@@ -27,7 +27,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
@@ -75,17 +74,11 @@ impl Scheduler {
             .collect();
 
         let covered: HashSet<String> = modules.iter().map(|(n, _, _)| n.clone()).collect();
-        let dispatch = Arc::clone(
-            self.env
-                .modules
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dispatch_table(),
-        );
-        for (_, dm) in dispatch.iter() {
-            let name = dm.name.atom().as_str().to_owned();
+        let observations = self.env.modules.metadata_observations();
+        for observation in observations {
+            let name = observation.name.as_str().to_owned();
             if !covered.contains(&name) {
-                let size = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
+                let size = (observation.instruction_count * std::mem::size_of::<usize>()) as u64;
                 modules.push((name, size, None));
             }
         }

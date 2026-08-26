@@ -415,6 +415,10 @@ fn wire_scheduler_refs(
     scheds[0].install_crashdump_targets(crashdump_targets);
     let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
 
+    for scheduler in scheds.iter_mut() {
+        scheduler.install_process_capacity_notifies(notifies.clone());
+    }
+
     // Every scheduler shares one PID directory. Process delivery resolves one
     // exact cell observation without mutably borrowing the owner, stages through
     // its stable producer, and posts the paired wake on the typed lane.

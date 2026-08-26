@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -104,14 +104,6 @@ fn atom(s: &str) -> Atom {
 // ---------------------------------------------------------------------------
 // Module lowering helper (shared pattern from code_root_dir_probe.rs)
 // ---------------------------------------------------------------------------
-
-struct TableLowerer<'a>(&'a AtomTable);
-
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, a: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(a.as_str()).expect("atom table cap")
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Scheduler drive helper
@@ -290,12 +282,8 @@ fn compile_forms_produces_loadable_beam_binary() {
     let beam_bytes = std::fs::read(tmpdir.join("compile_forms_runner.beam"))
         .expect("read compile_forms_runner.beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse compile_forms_runner.beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower compile_forms_runner module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower compile_forms_runner module");
     sched.register_module(Arc::new(module.clone()));
 
     // Spawn the probe entry function: compile_forms_runner:run/0.
@@ -481,12 +469,8 @@ fn compile_file_produces_beam_file() {
     let beam_bytes = std::fs::read(tmpdir.join("compile_file_runner.beam"))
         .expect("read compile_file_runner.beam");
     let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse compile_file_runner.beam");
-    let module: DreamModule = lower(
-        &repr,
-        &TableLowerer(sched.atom_table()),
-        &dreamvm::build_bif_table(),
-    )
-    .expect("lower compile_file_runner module");
+    let module: DreamModule =
+        lower(&repr, &dreamvm::build_bif_table()).expect("lower compile_file_runner module");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

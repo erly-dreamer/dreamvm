@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
@@ -129,12 +129,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 /// Atom-lowering adapter for the scheduler's own atom table.
-struct TableLowerer<'a>(&'a AtomTable);
-impl AtomLowerer for TableLowerer<'_> {
-    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
-        self.0.intern(atom.as_str()).expect("atom table cap")
-    }
-}
 
 /// Outcome of driving the entry process to a terminal state.
 #[derive(Debug)]
@@ -164,7 +158,7 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
         if beam.is_file()
             && let Ok(bytes) = std::fs::read(&beam)
             && let Ok(repr) = dreamvm_loader::parse_beam(&bytes)
-            && let Ok(module) = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+            && let Ok(module) = lower(&repr, &BifTable::new())
         {
             sched.register_module(Arc::new(module));
         }
@@ -180,8 +174,7 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     // Lower and register the smoke module.
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read smoke .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse smoke .beam");
-    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
-        .expect("lower smoke .beam");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke .beam");
     sched.register_module(Arc::new(module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");

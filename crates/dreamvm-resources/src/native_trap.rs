@@ -35,6 +35,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeRecipe, TrapCompletion};
 use dreamvm_term::Term;
 
 use crate::async_bif;
@@ -134,6 +136,7 @@ pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bo
 /// The marker is ignored off-slot, where there is no process ownership transfer
 /// and the trap adapter returns synchronously. Production callers are restricted
 /// to the process-local builder constructor below.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn certify_result_built_in_resuming_young() {
     TRAP_RESUME_EFFECTS.with(|slot| {
         if let Some(effects) = slot.borrow_mut().as_mut() {
@@ -147,6 +150,7 @@ fn certify_result_built_in_resuming_young() {
 pub type TrapResult = Result<Term, Exception>;
 
 /// A boxed, pinned trap future the interpreter installs on `pending_trap`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 type TrapFuture = Pin<Box<dyn Future<Output = TrapResult> + Send + 'static>>;
 
 /// Store `data` in `slot`, then fire the completion wake. The store
@@ -334,6 +338,7 @@ where
 /// `build` runs from this future's poll with the resuming process's region
 /// installed, so it can safely construct the final term. Dropping the future
 /// also drops `guard`, cancelling work after the caller exits.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn finish_slot_trap<T, B>(
     slot: Arc<Mutex<Option<T>>>,
     producer: TrapProducer,
@@ -379,6 +384,42 @@ where
     NativeOutcome::Trap(trap)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn finish_slot_resume_trap<T, B, D>(
+    slot: Arc<Mutex<Option<T>>>,
+    producer: TrapProducer,
+    guard: Option<CancelOnDrop>,
+    build: B,
+    dead: D,
+) -> NativeOutcome
+where
+    T: Send + 'static,
+    B: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    D: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    let mut build = Some(build);
+    let mut dead = Some(dead);
+    let trap: dreamvm_error::TrapFuture = Box::pin(std::future::poll_fn(move |_cx| {
+        let _keep_guard = &guard;
+        match poll_slot(&slot, || producer.is_finished()) {
+            SlotPoll::Ready(data) => {
+                let build = build.take().expect("trap resume builder consumed twice");
+                Poll::Ready(TrapCompletion::Resume(build(data)))
+            }
+            SlotPoll::Dead => {
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    "trap task ended without publishing a result; using the caller's dead-task recipe"
+                );
+                let dead = dead.take().expect("trap dead recipe consumed twice");
+                Poll::Ready(TrapCompletion::Resume(dead()))
+            }
+            SlotPoll::Pending => Poll::Pending,
+        }
+    }));
+    NativeOutcome::Trap(trap)
+}
+
 /// Drive an async future as a trap, keeping host work separate from term
 /// construction.
 ///
@@ -391,6 +432,7 @@ where
 /// Off-slot it returns synchronously after a short-lived external thread drives
 /// `Handle::block_on`; final term construction still runs on the caller.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_future_with<F, T, B>(
     io: F,
     build: B,
@@ -418,6 +460,7 @@ where
 /// another process arena. Immutable off-heap values may still be shared through
 /// their ordinary term representation.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_future_with_process_local_build<F, T, B>(
     io: F,
     build: B,
@@ -431,6 +474,7 @@ where
     trap_future_with_residency(io, build, dead, TrapResultResidency::BuiltInResumingYoung)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trap_future_with_residency<F, T, B>(
     io: F,
     build: B,
@@ -521,6 +565,7 @@ where
 /// installed. `dead` owns the caller's failure shape for a worker that ends
 /// without publishing a result.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trap_blocking_with<T, OP, B>(
     op: OP,
     build: B,
@@ -562,6 +607,62 @@ where
     ))
 }
 
+/// Drive one selected blocking operation into a destination-scoped recipe.
+///
+/// The off-slot builder is invoked only on the synchronous path and is never
+/// captured by attributed future state. A parked future owns plain worker data,
+/// cancellation, and the recipe constructor only. Worker death selects a
+/// caller-supplied recipe instead of fabricating a process-local term.
+///
+/// # Errors
+///
+/// Returns the synchronous off-slot exception or a typed blocking-pool
+/// admission exception before a future is published.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn trap_blocking_resume_with<T, OP, OffSlot, Build, Dead>(
+    op: OP,
+    off_slot: OffSlot,
+    build: Build,
+    dead: Dead,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    OffSlot: FnOnce(T) -> TrapResult,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    if async_bif::owning_pid_attribution().is_none() {
+        assert_off_scheduler_slot();
+        return match off_slot(op(CancelToken::never())) {
+            Ok(term) => Ok(NativeOutcome::Return(term)),
+            Err(error) => Err(error),
+        };
+    }
+
+    let cancel = CancelToken::new();
+    let guard = CancelOnDrop::new(cancel.clone());
+    let blocking_pool = crate::blocking_pool::current();
+    let task = submit_blocking_with(blocking_pool, cancel, op).map_err(|error| {
+        tracing::warn!(
+            target: "dreamvm_resources::trap",
+            ?error,
+            "could not admit destination-scoped blocking trap to the worker pool"
+        );
+        Exception::system_limit()
+    })?;
+    let (slot, producer) = task.into_parts();
+    tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_resume_armed");
+    Ok(finish_slot_resume_trap(
+        slot,
+        producer,
+        Some(guard),
+        build,
+        dead,
+    ))
+}
+
 /// Assert that a synchronous fallback cannot be running inside DREAM's scheduler.
 ///
 /// The scheduler installs its VM state for the outer run loop, then publishes a
@@ -575,7 +676,7 @@ fn assert_off_scheduler_slot() {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::OffHeapTerm;
@@ -1055,5 +1156,63 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(9);
         assert!(matches!(poll_slot(&slot, || true), SlotPoll::Ready(9)));
         assert!(matches!(poll_slot(&slot, || true), SlotPoll::Dead));
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod resume_tests {
+    use super::*;
+    use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure};
+    use std::time::{Duration, Instant};
+
+    struct ReturnOk;
+
+    impl ResumeRecipe for ReturnOk {
+        fn resume(
+            self: Box<Self>,
+            context: &mut ResumeContext<'_>,
+        ) -> Result<ResumeDisposition, ResumeFailure> {
+            context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            })
+        }
+    }
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    #[tokio::test]
+    async fn selected_blocking_trap_carries_only_a_resume_recipe() {
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_resume_with(
+            |_cancel| 42_u32,
+            |_value| unreachable!("an attributed trap never uses the off-slot builder"),
+            |_value| Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+            || Box::new(ReturnOk) as Box<dyn ResumeRecipe + Send>,
+        )
+        .unwrap();
+        async_bif::clear_current_pid();
+        let NativeOutcome::Trap(mut completion) = outcome else {
+            panic!("an attributed blocking call must park")
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waker = std::task::Waker::noop();
+            let mut context = Context::from_waker(waker);
+            match completion.as_mut().poll(&mut context) {
+                Poll::Ready(result) => {
+                    assert!(matches!(result, TrapCompletion::Resume(_)));
+                    break;
+                }
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Poll::Pending => panic!("destination-scoped blocking trap did not complete"),
+            }
+        }
     }
 }
