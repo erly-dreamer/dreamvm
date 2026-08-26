@@ -279,6 +279,8 @@ pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, 
                 Ok(res) => encode_getaddrinfo(res),
                 Err(_) => err_atom("einval"),
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            |join_res, builder| build_getaddrinfo(join_res, builder),
         ),
     }
 }
@@ -451,6 +453,137 @@ fn encode_getaddrinfo(res: Result<Vec<AddrInfoOwned>, i32>) -> Term {
             ok_tuple(list_from(entries))
         }
         Err(code) => err_atom(eai_reason(code)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_getaddrinfo(
+    result: Result<Result<Vec<AddrInfoOwned>, i32>, tokio::task::JoinError>,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> crate::selected_build::BuildResult {
+    use crate::selected_build::{error, list, ok_value};
+
+    let result = match result {
+        Ok(Ok(infos)) => {
+            let mut entries = Vec::with_capacity(infos.len());
+            for info in infos {
+                entries.push(build_addr_info(builder, info)?);
+            }
+            let entries = list(builder, &entries)?;
+            ok_value(builder, entries)?
+        }
+        Ok(Err(code)) => error(builder, Atom::known(eai_reason(code)))?,
+        Err(_) => error(builder, Atom::known("einval"))?,
+    };
+    builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_addr_info<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    info: AddrInfoOwned,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let addr = build_sockaddr(builder, info.addr)?;
+    let family = build_family(builder, info.family)?;
+    let protocol = build_protocol(builder, info.protocol)?;
+    let socktype = build_socktype(builder, info.socktype)?;
+    builder.ordered_atom_map(&[
+        (Atom::known("addr"), addr),
+        (Atom::known("family"), family),
+        (Atom::known("protocol"), protocol),
+        (Atom::known("socktype"), socktype),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_family<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    family: i32,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    match family {
+        libc::AF_INET => builder.atom(Atom::known("inet")),
+        libc::AF_INET6 => builder.atom(Atom::known("inet6")),
+        libc::AF_UNSPEC => builder.atom(Atom::known("unspec")),
+        _ => builder.signed_integer(i64::from(family)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_socktype<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    socktype: i32,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    match socktype {
+        0 => builder.atom(Atom::known("any")),
+        libc::SOCK_STREAM => builder.atom(Atom::known("stream")),
+        libc::SOCK_DGRAM => builder.atom(Atom::known("dgram")),
+        libc::SOCK_RAW => builder.atom(Atom::known("raw")),
+        libc::SOCK_SEQPACKET => builder.atom(Atom::known("seqpacket")),
+        libc::SOCK_RDM => builder.atom(Atom::known("rdm")),
+        _ => builder.signed_integer(i64::from(socktype)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_protocol<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    protocol: i32,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    match protocol {
+        0 => builder.atom(Atom::known("ip")),
+        6 => builder.atom(Atom::known("tcp")),
+        17 => builder.atom(Atom::known("udp")),
+        132 => builder.atom(Atom::known("sctp")),
+        _ => builder.signed_integer(i64::from(protocol)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_sockaddr<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    address: SockAddrOwned,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    use crate::selected_build::tuple;
+
+    match address {
+        SockAddrOwned::V4 { port, octets } => {
+            let mut octet_terms = Vec::with_capacity(octets.len());
+            for octet in octets {
+                octet_terms.push(builder.small(i64::from(octet))?);
+            }
+            let addr = tuple(builder, &octet_terms)?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let port = builder.small(i64::from(port))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("port"), port),
+            ])
+        }
+        SockAddrOwned::V6 {
+            port,
+            segs,
+            flowinfo,
+            scope_id,
+        } => {
+            let mut segment_terms = Vec::with_capacity(segs.len());
+            for segment in segs {
+                segment_terms.push(builder.small(i64::from(segment))?);
+            }
+            let addr = tuple(builder, &segment_terms)?;
+            let family = builder.atom(Atom::known("inet6"))?;
+            let flowinfo = builder.unsigned_integer(u64::from(flowinfo))?;
+            let port = builder.small(i64::from(port))?;
+            let scope_id = builder.unsigned_integer(u64::from(scope_id))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("flowinfo"), flowinfo),
+                (Atom::known("port"), port),
+                (Atom::known("scope_id"), scope_id),
+            ])
+        }
+        SockAddrOwned::Other => builder.atom(Atom::known("undefined")),
     }
 }
 
@@ -1180,6 +1313,7 @@ mod tests {
         let entries = list_terms(&list);
         assert_eq!(entries.len(), 1);
         let e = &entries[0];
+        assert_eq!(map_keys(e), ["addr", "family", "protocol", "socktype"]);
         assert_eq!(
             atom_str(&map_get(e, "family").unwrap()).as_deref(),
             Some("inet")
@@ -1193,6 +1327,7 @@ mod tests {
             Some("tcp")
         );
         let addr = map_get(e, "addr").unwrap();
+        assert_eq!(map_keys(&addr), ["addr", "family", "port"]);
         assert_eq!(
             atom_str(&map_get(&addr, "family").unwrap()).as_deref(),
             Some("inet")
@@ -1201,6 +1336,58 @@ mod tests {
             map_get(&addr, "port").unwrap().view(),
             ReprView::Int(80)
         ));
+    }
+
+    /// OTP 29's `prim_net_nif.c::make_address_info` and
+    /// `socket_util.c::make_sockaddr_in6` require these exact nested map
+    /// fields. The synthetic value keeps the evidence independent of host DNS
+    /// and IPv6 routing while covering the pinned outer and sockaddr shapes.
+    #[test]
+    fn encode_getaddrinfo_inet6_udp_shape_matches_pinned_otp() {
+        let res = Ok(vec![AddrInfoOwned {
+            family: libc::AF_INET6,
+            socktype: libc::SOCK_DGRAM,
+            protocol: 17,
+            addr: SockAddrOwned::V6 {
+                port: 53,
+                segs: [0, 0, 0, 0, 0, 0, 0, 1],
+                flowinfo: 7,
+                scope_id: 11,
+            },
+        }]);
+        let term = encode_getaddrinfo(res);
+        let entries = list_terms(&ok_inner(&term).expect("{ok, List}"));
+        assert_eq!(entries.len(), 1);
+        let info = &entries[0];
+        assert_eq!(map_keys(info), ["addr", "family", "protocol", "socktype"]);
+        assert_eq!(
+            atom_str(&map_get(info, "family").unwrap()).as_deref(),
+            Some("inet6")
+        );
+        assert_eq!(
+            atom_str(&map_get(info, "protocol").unwrap()).as_deref(),
+            Some("udp")
+        );
+        let sockaddr = map_get(info, "addr").unwrap();
+        assert_eq!(
+            map_keys(&sockaddr),
+            ["addr", "family", "flowinfo", "port", "scope_id"]
+        );
+        assert!(matches!(
+            map_get(&sockaddr, "flowinfo").unwrap().view(),
+            ReprView::Int(7)
+        ));
+        assert!(matches!(
+            map_get(&sockaddr, "scope_id").unwrap().view(),
+            ReprView::Int(11)
+        ));
+        match map_get(&sockaddr, "addr").unwrap().view() {
+            ReprView::Tuple(segments) => {
+                assert_eq!(segments.len(), 8);
+                assert!(matches!(segments[7].view(), ReprView::Int(1)));
+            }
+            other => panic!("expected 8-tuple IPv6 address, got {other:?}"),
+        }
     }
 
     /// `getaddrinfo` EAI error codes map to the OTP atoms.
@@ -1256,6 +1443,14 @@ mod tests {
                 .iter()
                 .find_map(|(k, v)| (atom_str(k).as_deref() == Some(key)).then(|| v.clone())),
             _ => None,
+        }
+    }
+
+    fn map_keys(m: &Term) -> Vec<String> {
+        match m.view() {
+            ReprView::Map(map) => map.iter().filter_map(|(key, _)| atom_str(key)).collect(),
+            ReprView::HamtMap(map) => map.iter().filter_map(|(key, _)| atom_str(key)).collect(),
+            other => panic!("expected map, got {other:?}"),
         }
     }
 

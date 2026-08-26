@@ -62,6 +62,33 @@ fn selected_waiting_routes_cross_with_host_dtos() {
 }
 
 #[test]
+fn selected_getaddrinfo_builds_ordered_maps_only_at_destination() {
+    let source = include_str!("../src/net_nif.rs");
+    let selected = source
+        .split_once("fn build_getaddrinfo(")
+        .expect("selected getaddrinfo destination builder")
+        .1
+        .split_once("fn eai_reason(")
+        .expect("selected builder precedes shared EAI mapping")
+        .0;
+
+    assert!(source.contains("|join_res, builder| build_getaddrinfo(join_res, builder)"));
+    assert!(selected.contains("builder.ordered_atom_map(&["));
+    let positions = [
+        "(Atom::known(\"addr\"), addr)",
+        "(Atom::known(\"family\"), family)",
+        "(Atom::known(\"protocol\"), protocol)",
+        "(Atom::known(\"socktype\"), socktype)",
+    ]
+    .map(|entry| selected.find(entry).expect("ordered address-info key"));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(selected.contains("(Atom::known(\"flowinfo\"), flowinfo)"));
+    assert!(selected.contains("(Atom::known(\"scope_id\"), scope_id)"));
+    assert!(!selected.contains("OffHeapTerm"));
+    assert!(!selected.contains("Term::"));
+}
+
+#[test]
 fn selected_monitor_queue_owns_identity_and_reason() {
     let source = include_str!("../src/monitor.rs");
     let envelope = source

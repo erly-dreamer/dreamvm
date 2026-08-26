@@ -251,6 +251,15 @@ The direct plan builder also admits canonical `Ref`, `Port`, `Pid`, and
 identities are qualified against the destination VM before allocation;
 external identities retain their node-incarnation leases. Integers stay inline
 when they fit i61 and otherwise become normalized resident big integers.
+It also admits the current native-result flat-map family through
+`ordered_atom_map`. That constructor accepts only canonical atom keys in
+strict BEAM term order, so duplicate or descending keys reject during semantic
+planning. Direct and fused installs share the existing
+`ResidentFlatMapDescriptor` path, publish alternating key and value children
+with the `CanonicalAtBuild` marker, and preserve the enclosing transaction's
+root rewrite, alias, rollback, and fault laws. General mixed-family map keys
+remain owned by the persistent-map semantic scheduler rather than entering
+this bounded builder.
 
 Three purpose-bound extensions preserve the same single-transaction law.
 `RegionSetPinnedTerm` captures one opaque lexical resident value for an

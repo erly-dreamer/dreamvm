@@ -1549,9 +1549,9 @@ enum TermBuildNode {
         field_names: Box<[usize]>,
         fields: Box<[usize]>,
     },
-    SingletonMap {
-        key: usize,
-        value: usize,
+    FlatMap {
+        pair_count: usize,
+        children: Box<[usize]>,
     },
     BigInt {
         sign: ResidentBigIntSign,
@@ -1947,6 +1947,8 @@ pub enum RegionSetTermBuildRejection {
     PidIdentity,
     /// A built handle did not belong to the current lexical builder.
     InvalidBuiltTerm,
+    /// Atom keys for one flat map were not in strict canonical order.
+    FlatMapKeyOrder,
     /// No result root was selected, or a result was selected more than once.
     ResultSelection,
     /// At least one constructed node was not reachable from the selected root.
@@ -3519,11 +3521,71 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let key = self.validate_value(key)?;
         let value = self.validate_value(value)?;
+        let children = Box::new([key, value]);
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
-        self.nodes.push(TermBuildNode::SingletonMap { key, value });
+        self.nodes.push(TermBuildNode::FlatMap {
+            pair_count: 1,
+            children,
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage one canonical flat map with strictly ordered canonical atom keys.
+    ///
+    /// This bounded constructor admits the atom-keyed map family needed by
+    /// resident native results. Keys must be unique and already follow the
+    /// BEAM total-term order. Validating their canonical identities before
+    /// destination resolution keeps the descriptor's
+    /// [`FlatMapPhysicalOrder::CanonicalAtBuild`] claim exact without exposing
+    /// execution words or a generic detached-term bridge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegionSetTermBuildRejection::FlatMapKeyOrder`] when adjacent
+    /// keys are equal or descending. Returns another build rejection when a
+    /// value belongs to another builder, geometry overflows, or exact plan
+    /// storage cannot be allocated.
+    pub fn ordered_atom_map(
+        &mut self,
+        pairs: &[(Atom, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if pairs.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(RegionSetTermBuildRejection::FlatMapKeyOrder);
+        }
+        let child_count = pairs
+            .len()
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(child_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&children, child_count) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for (key, value) in pairs {
+            let value = self.validate_value(*value)?;
+            self.values
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let key_index = self.values.len();
+            self.values.push(TermBuildValue::Atom(key.clone()));
+            children.push(key_index);
+            children.push(value);
+        }
+        let children = finish_exact_box(children, child_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::FlatMap {
+            pair_count: pairs.len(),
+            children,
+        });
         self.push_value(TermBuildValue::Node(node))
     }
 
@@ -3608,9 +3670,10 @@ impl<'build> TermBuilder<'build> {
                         visit(value)?;
                     }
                 }
-                TermBuildNode::SingletonMap { key, value } => {
-                    visit(*key)?;
-                    visit(*value)?;
+                TermBuildNode::FlatMap { children, .. } => {
+                    for child in children.iter().copied() {
+                        visit(child)?;
+                    }
                 }
                 TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
@@ -3678,7 +3741,7 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::SingletonMap { .. } => {
+                TermBuildNode::FlatMap { .. } => {
                     placements.push(TermBuildNodePlacement::Cold {
                         ordinal: cold_descriptors,
                     });
@@ -3751,7 +3814,7 @@ impl<'build> TermBuilder<'build> {
                 | TermBuildNode::Resource { .. }
                 | TermBuildNode::Pid { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
-                TermBuildNode::SingletonMap { .. } => continue,
+                TermBuildNode::FlatMap { .. } => continue,
                 TermBuildNode::NativeRecord { .. } => continue,
                 TermBuildNode::Binary { payload, .. } => {
                     let payload = payload
@@ -11218,7 +11281,7 @@ impl RegionSetOwner {
                 TermBuildNode::BigInt { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentBigInt);
                 }
-                TermBuildNode::SingletonMap { .. } => {
+                TermBuildNode::FlatMap { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                 }
                 TermBuildNode::NativeRecord { .. } => {
@@ -11303,7 +11366,7 @@ impl RegionSetOwner {
                 ),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
-                | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::Ref { .. }
                 | TermBuildNode::Port { .. }
@@ -11331,7 +11394,7 @@ impl RegionSetOwner {
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
-                | TermBuildNode::SingletonMap { .. }
+                | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::BigInt { .. }
                 | TermBuildNode::Binary { .. } => None,
@@ -11586,19 +11649,22 @@ impl RegionSetOwner {
                     )
                     .map_err(map_term_build_relocation_rejection)?;
                 }
-                TermBuildNode::SingletonMap { key, value } => {
+                TermBuildNode::FlatMap {
+                    pair_count,
+                    children,
+                } => {
                     let TermBuildNodePlacement::Cold { ordinal } = placement else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                     };
-                    initialize_term_build_singleton_map(
+                    initialize_term_build_flat_map(
                         &mut draft,
                         &source,
                         &destination,
                         &plan,
                         existing_roots,
                         &[],
-                        *key,
-                        *value,
+                        *pair_count,
+                        children,
                         source.descriptor.young_len,
                         source.descriptor.cold_len,
                         ordinal,
@@ -12262,7 +12328,7 @@ impl RegionSetOwner {
                         TermBuildNode::BigInt { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentBigInt);
                         }
-                        TermBuildNode::SingletonMap { .. } => {
+                        TermBuildNode::FlatMap { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
                         }
                         TermBuildNode::NativeRecord { .. } => {
@@ -15858,7 +15924,7 @@ fn validate_term_build_identities(
             TermBuildNode::Resource { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
-            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Binary { .. } => continue,
@@ -15914,6 +15980,7 @@ fn map_term_build_fragment_rejection(
         RegionSetTermBuildRejection::Capacity => FragmentHeapCopyRejection::Capacity,
         RegionSetTermBuildRejection::Allocation => FragmentHeapCopyRejection::Allocation,
         RegionSetTermBuildRejection::InvalidBuiltTerm
+        | RegionSetTermBuildRejection::FlatMapKeyOrder
         | RegionSetTermBuildRejection::ResultSelection
         | RegionSetTermBuildRejection::UnreachableNode
         | RegionSetTermBuildRejection::ExistingValue(_)
@@ -16159,23 +16226,29 @@ fn initialize_term_build_native_record(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "one singleton descriptor keeps its destination and relocation evidence explicit"
+    reason = "one flat-map descriptor keeps its destination and relocation evidence explicit"
 )]
-fn initialize_term_build_singleton_map(
+fn initialize_term_build_flat_map(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
     destination: &DirectLayout,
     plan: &PreparedTermBuild,
     existing_roots: &[ExecutionWord],
     imported_module_literals: &[ExecutionWord],
-    key: usize,
-    value: usize,
+    pair_count: usize,
+    staged_children: &[usize],
     first_direct_index: usize,
     first_descriptor_index: usize,
     descriptor_ordinal: usize,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
+    let child_count = pair_count
+        .checked_mul(2)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    if staged_children.len() != child_count {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
     let destination_index = first_descriptor_index
         .checked_add(descriptor_ordinal)
         .ok_or(RegionSetTermBuildRejection::Capacity)?;
@@ -16186,12 +16259,12 @@ fn initialize_term_build_singleton_map(
         .ok_or(RegionSetTermBuildRejection::Capacity)?;
     let mut children = Vec::new();
     children
-        .try_reserve_exact(2)
+        .try_reserve_exact(child_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    if !has_exact_capacity(&children, 2) {
+    if !has_exact_capacity(&children, child_count) {
         return Err(RegionSetTermBuildRejection::Allocation);
     }
-    for (index, child) in [key, value].into_iter().enumerate() {
+    for (index, child) in staged_children.iter().copied().enumerate() {
         children.push(resolve_term_build_value(
             plan,
             existing_roots,
@@ -16209,11 +16282,15 @@ fn initialize_term_build_singleton_map(
             work,
         )?);
     }
-    let children =
-        finish_exact_box(children, 2).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let children = finish_exact_box(children, child_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     let record = ResidentDescriptorInput::FlatMap(
-        ResidentFlatMapDescriptor::new(1, FlatMapPhysicalOrder::CanonicalAtBuild, children)
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        ResidentFlatMapDescriptor::new(
+            pair_count,
+            FlatMapPhysicalOrder::CanonicalAtBuild,
+            children,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
     );
     let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
         .map_err(map_term_build_build_rejection)?;
@@ -16260,7 +16337,7 @@ fn initialize_term_build_nodes(
             ),
             TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
-            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::Ref { .. }
             | TermBuildNode::Port { .. }
@@ -16288,7 +16365,7 @@ fn initialize_term_build_nodes(
             | TermBuildNode::Pid { .. }
             | TermBuildNode::Cons { .. }
             | TermBuildNode::Tuple { .. }
-            | TermBuildNode::SingletonMap { .. }
+            | TermBuildNode::FlatMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::BigInt { .. }
             | TermBuildNode::Binary { .. } => None,
@@ -16529,19 +16606,22 @@ fn initialize_term_build_nodes(
                 )
                 .map_err(map_term_build_relocation_rejection)?;
             }
-            TermBuildNode::SingletonMap { key, value } => {
+            TermBuildNode::FlatMap {
+                pair_count,
+                children,
+            } => {
                 let TermBuildNodePlacement::Cold { ordinal } = placement else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                 };
-                initialize_term_build_singleton_map(
+                initialize_term_build_flat_map(
                     draft,
                     source,
                     destination,
                     plan,
                     existing_roots,
                     imported_module_literals,
-                    *key,
-                    *value,
+                    *pair_count,
+                    children,
                     first_direct_index,
                     first_descriptor_index,
                     ordinal,
@@ -26374,6 +26454,72 @@ mod tests {
     }
 
     #[test]
+    fn fused_ordered_atom_map_retains_imported_value_and_canonical_key_order() {
+        let domain = Domain::new();
+        let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(&[ModuleLiteralInput::etf(&literal)], |atom| {
+                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let imported = cohort.into_values().next().unwrap();
+        let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let addr = builder.existing(roots.get(0).unwrap())?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let map = builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+            ])?;
+            builder.select_result(map)
+        })
+        .unwrap()
+        .prepare_same_vm_module_literal_term_build(vec![imported], &domain.lease, |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap()
+        else {
+            panic!("the fused map build publishes one flat-map descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::FlatMap(map) = owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("the fused map build uses the resident flat-map authority");
+        };
+        assert_eq!(map.pair_count, 2);
+        assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+        for (index, name) in ["addr", "family"].into_iter().enumerate() {
+            assert_eq!(
+                map.children.slots[index * 2].decode().unwrap(),
+                DecodedExecutionWord::Atom(atom_registry::intern_atom(&Atom::known(name)).index())
+            );
+        }
+        owner
+            .with_owner_term_ref(map.children.slots[1], |addr| {
+                assert_eq!(addr.tuple_arity().unwrap(), Some(1));
+                addr.with_tuple_element(0, |value| {
+                    assert_eq!(value.as_small(), Some(29));
+                })
+                .unwrap()
+                .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
     fn fused_module_literal_build_preserves_alias_and_distinct_image_loci() {
         let domain = Domain::new();
         let equal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)]);
@@ -35785,17 +35931,22 @@ mod tests {
     }
 
     #[test]
-    fn direct_singleton_map_links_rewritten_aliases_and_rejects_faults_atomically() {
+    fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let existing = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-            let module = builder.atom(Atom::known("module"))?;
+            let addr = builder.small(17)?;
             let existing = builder.existing(roots.get(0).unwrap())?;
-            let error_info = builder.singleton_map(module, existing)?;
-            let aliases = builder.tuple(&[error_info, error_info])?;
+            let protocol = builder.atom(Atom::known("tcp"))?;
+            let address_info = builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), existing),
+                (Atom::known("protocol"), protocol),
+            ])?;
+            let aliases = builder.tuple(&[address_info, address_info])?;
             builder.select_result(aliases)
         })
         .unwrap()
@@ -35833,7 +35984,7 @@ mod tests {
                     .with_tuple_element(0, |map| {
                         let DecodedExecutionWord::External(reference) = map.word.decode().unwrap()
                         else {
-                            panic!("a singleton map is one resident descriptor");
+                            panic!("an ordered atom map is one resident descriptor");
                         };
                         let descriptor = owner
                             .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
@@ -35841,20 +35992,26 @@ mod tests {
                         let ResidentDescriptorView::FlatMap(map) =
                             owner.project_descriptor(descriptor).unwrap()
                         else {
-                            panic!("the singleton map uses the flat-map authority");
+                            panic!("the ordered atom map uses the flat-map authority");
                         };
-                        assert_eq!(map.pair_count, 1);
+                        assert_eq!(map.pair_count, 3);
                         assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
-                        assert_eq!(map.children.slots.len(), 2);
-                        let key = map.children.slots[0];
+                        assert_eq!(map.children.slots.len(), 6);
+                        for (index, name) in ["addr", "family", "protocol"].into_iter().enumerate()
+                        {
+                            assert_eq!(
+                                map.children.slots[index * 2].decode().unwrap(),
+                                DecodedExecutionWord::Atom(
+                                    atom_registry::intern_atom(&Atom::known(name)).index()
+                                )
+                            );
+                        }
                         assert_eq!(
-                            key.decode().unwrap(),
-                            DecodedExecutionWord::Atom(
-                                atom_registry::intern_atom(&Atom::known("module")).index()
-                            )
+                            map.children.slots[1].decode().unwrap(),
+                            DecodedExecutionWord::Small(17)
                         );
                         assert_eq!(
-                            map.children.slots[1],
+                            map.children.slots[3],
                             commit.rewritten_existing_roots.as_ref().unwrap()[0]
                         );
                     })
@@ -35864,12 +36021,33 @@ mod tests {
             .unwrap();
 
         let before = owner_projection_state(&owner);
+        for keys in [["family", "family"], ["protocol", "addr"]] {
+            let rejection = match PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let left = builder.small(1)?;
+                let right = builder.small(2)?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known(keys[0]), left),
+                    (Atom::known(keys[1]), right),
+                ])?;
+                builder.select_result(map)
+            }) {
+                Ok(_) => panic!("noncanonical atom keys must reject"),
+                Err(rejection) => rejection,
+            };
+            assert_eq!(rejection, RegionSetTermBuildRejection::FlatMapKeyOrder);
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+
         arm_exact_box_overcapacity_fault();
         let rejection = match PreparedTermBuildPlan::build(0, |builder, roots| {
             assert!(roots.is_empty());
-            let key = builder.atom(Atom::known("module"))?;
-            let value = builder.atom(Atom::known("erl_erts_errors"))?;
-            let map = builder.singleton_map(key, value)?;
+            let addr = builder.small(1)?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let map = builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+            ])?;
             builder.select_result(map)
         }) {
             Ok(_) => panic!("the injected exact-plan allocation must reject"),

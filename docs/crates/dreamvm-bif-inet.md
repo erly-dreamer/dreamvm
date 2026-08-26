@@ -171,10 +171,15 @@ destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
 registry-order waits now cross that boundary as typed host DTOs and build their
 exact result under the resumed destination. The remaining native-inbox
 notification producers need owned message envelopes. `prim_net:getaddrinfo/2`
-also remains outside the selected route because its exact result contains
-multi-pair maps and the destination builder currently exposes only the
-singleton-map constructor. Those two boundaries stay compiler-visible instead
-of reintroducing a legacy detached-term bridge or changing an OTP result shape.
+now keeps only copied `addrinfo` host data in its blocking future and builds the
+complete result under the resumed destination. Its address-info maps use the
+exact `addr`, `family`, `protocol`, and `socktype` fields from pinned OTP 29
+`prim_net_nif.c::make_address_info`. Nested IPv4 maps use `addr`, `family`, and
+`port`; IPv6 adds `flowinfo` and `scope_id`, following
+`socket_util.c::make_sockaddr_in6`. Every set is supplied to the term kernel in
+strict canonical atom order. The notification boundary stays
+compiler-visible instead of reintroducing a legacy detached-term bridge or
+changing an OTP result shape.
 
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.
