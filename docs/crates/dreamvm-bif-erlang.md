@@ -413,6 +413,11 @@ registries. The net-ticktime registry holds a live query snapshot and a
 request queue shared with the distribution owner; the internal query BIF is
 immediate, while mutation traps until that owner returns OTP's `unchanged`,
 `change_initiated`, or `ongoing_change_to` result.
+Under the selected heap, the mutation future carries only `NetTicktimeReply`
+and the outbound-connect future carries only a boolean. Destination recipes
+construct the exact atoms or tuple after the caller is resident again. A
+closed ticktime producer raises `system_limit`; a closed connect producer
+returns `false`.
 
 The distribution request state distinguishes restartable on-demand ownership
 from node naming. `net_kernel:stop/0` therefore reports `not_allowed` for a
@@ -553,6 +558,11 @@ Killing a caller parked in `os:cmd` closes its reader promptly. It does not
 kill the command, matching OTP port ownership: the child continues until its
 own exit and moves to a shared reaper without retaining the cancelled trap's
 blocking worker. Argument and option failures never enter that worker.
+The selected blocking future carries only `CmdRun` host buffers and flags.
+Its destination recipe constructs the Unicode charlist and arbitrary-precision
+`command_failed` reason after the caller is resident again. Cancellation still
+retires the parked future without publication, while worker death raises
+`badarg` rather than fabricating an empty result.
 
 ## Stateful zlib streams
 

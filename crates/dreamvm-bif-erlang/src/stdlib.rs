@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::EnvOps;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
     extra_reductions::charge_extra_reductions,
@@ -7420,6 +7422,80 @@ fn cmd_worker_died() -> Result<Term, Exception> {
     Err(Exception::badarg_no_interner())
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CmdResumeRecipe {
+    run: CmdRun,
+    exception_on_failure: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_cmd_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    bytes: &[u8],
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut result = builder.nil()?;
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        for character in text.chars().rev() {
+            let character = builder.small(i64::from(u32::from(character)))?;
+            result = builder.cons(character, result)?;
+        }
+    } else {
+        for byte in bytes.iter().rev() {
+            let byte = builder.small(i64::from(*byte))?;
+            result = builder.cons(byte, result)?;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn raise_cmd_badarg(context: &mut ResumeContext<'_>) -> Result<ResumeDisposition, ResumeFailure> {
+    context.raise_term(Class::Error, |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let badarg = builder.atom(erly_symbols::Atom::known("badarg"))?;
+        builder.select_result(badarg)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for CmdResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let CmdRun::Ran { bytes, exit_status } = self.run else {
+            return raise_cmd_badarg(context);
+        };
+        let exit_status = if self.exception_on_failure {
+            let Some(status) = parse_cmd_exit_status(&exit_status) else {
+                return raise_cmd_badarg(context);
+            };
+            Some(status)
+        } else {
+            None
+        };
+
+        if let Some(exit_status) = exit_status
+            && exit_status != num_bigint::BigInt::from(0_u8)
+        {
+            return context.raise_term(Class::Error, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let tag = builder.atom(erly_symbols::Atom::known("command_failed"))?;
+                let output = build_cmd_charlist(builder, &bytes)?;
+                let status = builder.bigint(exit_status)?;
+                let reason = builder.tuple(&[tag, output, status])?;
+                builder.select_result(reason)
+            });
+        }
+
+        context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let output = build_cmd_charlist(builder, &bytes)?;
+            builder.select_result(output)
+        })
+    }
+}
+
 /// Run the shell command without blocking its BEAM scheduler.
 ///
 /// OTP source: `lib/kernel/src/os.erl` `do_cmd/2` + `mk_cmd/3`. On Unix,
@@ -7434,19 +7510,49 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<NativeOutcome, Exception> {
     let environment = current_environment().snapshot();
     let max_size = opts.max_size;
     let exception_on_failure = opts.exception_on_failure;
-    dreamvm_resources::native_trap::trap_blocking_with(
-        move |cancel| {
-            run_cmd_blocking(
-                &script,
-                &environment,
-                max_size,
-                exception_on_failure,
-                &cancel,
-            )
-        },
-        move |run| build_cmd_result(run, exception_on_failure),
-        cmd_worker_died,
-    )
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        dreamvm_resources::native_trap::trap_blocking_with(
+            move |cancel| {
+                run_cmd_blocking(
+                    &script,
+                    &environment,
+                    max_size,
+                    exception_on_failure,
+                    &cancel,
+                )
+            },
+            move |run| build_cmd_result(run, exception_on_failure),
+            cmd_worker_died,
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_resources::native_trap::trap_blocking_resume_with(
+            move |cancel| {
+                run_cmd_blocking(
+                    &script,
+                    &environment,
+                    max_size,
+                    exception_on_failure,
+                    &cancel,
+                )
+            },
+            move |run| build_cmd_result(run, exception_on_failure),
+            move |run| {
+                Box::new(CmdResumeRecipe {
+                    run,
+                    exception_on_failure,
+                })
+            },
+            move || {
+                Box::new(CmdResumeRecipe {
+                    run: CmdRun::Badarg,
+                    exception_on_failure,
+                })
+            },
+        )
+    }
 }
 
 /// `os:cmd/1` -- execute `Cmd` in a shell, return output as a charlist.

@@ -89,6 +89,8 @@
 use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{Exception, NativeOutcome};
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
@@ -1345,22 +1347,90 @@ pub fn bif_dreamvm_internal_set_net_ticktime(
     let receiver = current_or_fallback()
         .net_ticktime_state
         .request(milliseconds, transition_period_ms);
-    Ok(NativeOutcome::Trap(Box::pin(async move {
-        let reply = tokio::task::unconstrained(receiver)
-            .await
-            .unwrap_or(NetTicktimeReply::SystemLimit);
-        Ok(match reply {
-            NetTicktimeReply::Unchanged => atom(b"unchanged"),
-            NetTicktimeReply::ChangeInitiated => atom(b"change_initiated"),
-            NetTicktimeReply::OngoingChangeTo(milliseconds) => Term::tuple(vec![
-                atom(b"ongoing_change_to"),
-                net_ticktime_integer(milliseconds),
-            ]),
-            NetTicktimeReply::SystemLimit => {
-                return Err(Exception::system_limit_no_interner());
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        Ok(NativeOutcome::Trap(Box::pin(async move {
+            let reply = tokio::task::unconstrained(receiver)
+                .await
+                .unwrap_or(NetTicktimeReply::SystemLimit);
+            net_ticktime_reply_term(reply)
+        })))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_resources::native_trap::trap_future_resume_with(
+            async move {
+                tokio::task::unconstrained(receiver)
+                    .await
+                    .unwrap_or(NetTicktimeReply::SystemLimit)
+            },
+            net_ticktime_reply_term,
+            net_ticktime_worker_died,
+            |reply| Box::new(NetTicktimeResumeRecipe { reply }),
+            || {
+                Box::new(NetTicktimeResumeRecipe {
+                    reply: NetTicktimeReply::SystemLimit,
+                })
+            },
+        )
+    }
+}
+
+fn net_ticktime_reply_term(reply: NetTicktimeReply) -> Result<Term, Exception> {
+    Ok(match reply {
+        NetTicktimeReply::Unchanged => atom(b"unchanged"),
+        NetTicktimeReply::ChangeInitiated => atom(b"change_initiated"),
+        NetTicktimeReply::OngoingChangeTo(milliseconds) => Term::tuple(vec![
+            atom(b"ongoing_change_to"),
+            net_ticktime_integer(milliseconds),
+        ]),
+        NetTicktimeReply::SystemLimit => return Err(Exception::system_limit_no_interner()),
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn net_ticktime_worker_died() -> Result<Term, Exception> {
+    Err(Exception::system_limit_no_interner())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct NetTicktimeResumeRecipe {
+    reply: NetTicktimeReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for NetTicktimeResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.reply {
+            NetTicktimeReply::Unchanged => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let unchanged = builder.atom(erly_symbols::Atom::known("unchanged"))?;
+                builder.select_result(unchanged)
+            }),
+            NetTicktimeReply::ChangeInitiated => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let initiated = builder.atom(erly_symbols::Atom::known("change_initiated"))?;
+                builder.select_result(initiated)
+            }),
+            NetTicktimeReply::OngoingChangeTo(milliseconds) => {
+                context.return_term(move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let tag = builder.atom(erly_symbols::Atom::known("ongoing_change_to"))?;
+                    let milliseconds = builder.unsigned_integer(milliseconds)?;
+                    let tuple = builder.tuple(&[tag, milliseconds])?;
+                    builder.select_result(tuple)
+                })
             }
-        })
-    })))
+            NetTicktimeReply::SystemLimit => context.raise_term(Class::Error, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                builder.select_result(reason)
+            }),
+        }
+    }
 }
 
 /// `dreamvm_internal:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound
@@ -1407,20 +1477,61 @@ pub fn bif_dreamvm_internal_connect_node(node: Term) -> Result<NativeOutcome, Ex
         return Ok(NativeOutcome::Return(atom(b"false")));
     };
 
-    // Trap until the daemon serve loop drives the dial and answers the one-shot.
-    let fut: std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(async move {
-        // Preserve normal wake behavior while exempting this manually polled
-        // VM trap from Tokio's cooperative task budget.
-        let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
-        Ok(if connected {
-            atom_true()
-        } else {
-            atom(b"false")
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        // Trap until the daemon serve loop drives the dial and answers the
+        // one-shot.
+        let fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = Box::pin(async move {
+            // Preserve normal wake behavior while exempting this manually
+            // polled VM trap from Tokio's cooperative task budget.
+            let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
+            Ok(connect_node_term(connected))
+        });
+        Ok(NativeOutcome::Trap(fut))
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_resources::native_trap::trap_future_resume_with(
+            async move { tokio::task::unconstrained(rx).await.unwrap_or(false) },
+            |connected| Ok(connect_node_term(connected)),
+            || Ok(connect_node_term(false)),
+            |connected| Box::new(ConnectNodeResumeRecipe { connected }),
+            || Box::new(ConnectNodeResumeRecipe { connected: false }),
+        )
+    }
+}
+
+fn connect_node_term(connected: bool) -> Term {
+    if connected {
+        atom_true()
+    } else {
+        atom(b"false")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ConnectNodeResumeRecipe {
+    connected: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for ConnectNodeResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reply = builder.atom(erly_symbols::Atom::known(if self.connected {
+                "true"
+            } else {
+                "false"
+            }))?;
+            builder.select_result(reply)
         })
-    });
-    Ok(NativeOutcome::Trap(fut))
+    }
 }
 
 // ---------------------------------------------------------------------------
