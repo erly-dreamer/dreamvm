@@ -725,10 +725,18 @@ names separate startup-close, Rust-host callback, and Rust-host attachment
 reason owners. Arbitrary reasons allocate those roles before the source close;
 scalar reasons mint the same typed portable owners. Their exact order precedes
 sorted links and inbound monitors, while only link and distribution cohorts
-may add the sequence label. Scheduler parking and callback consumption of
-those roles, plus the remaining queued system task suffix, still need their
-complete selected cutover. Native rooted destination inventory and the
-remaining selected send producers remain outside this cut.
+may add the sequence label. Once a live Rust-host callback defers, its startup,
+callback, and attachment roles have left the prepared process transaction.
+The remaining external, established relationship, distribution, and off-VM
+reason owners can adopt a terminal-producer panic through a new one-role
+fanout. An untraced signal keeps the ordinary one-backing cohort. A traced link
+retains its already-clocked label beside the replacement reason in a private
+mixed-root recipe, and destination installation consumes that pair through the
+guarded multi-backing import. Fixed queued `noproc` replies never participate,
+and replacement does not advance the sequence clock. Scheduler callback
+wiring for that replacement and the remaining queued system task suffix still
+need their complete selected cutover. Native rooted destination inventory and
+the remaining selected send producers remain outside this cut.
 
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw

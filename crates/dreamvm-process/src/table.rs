@@ -2998,7 +2998,8 @@ enum SelectedOwnerExitDestination {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitPublication {
-    Recipe(Pid, crate::ResidentSignalPublicationRecipe),
+    FixedRecipe(Pid, crate::ResidentSignalPublicationRecipe),
+    OwnerReasonRecipe(Pid, crate::ResidentSignalPublicationRecipe),
     Identity(Pid, Signal),
 }
 
@@ -3081,8 +3082,124 @@ pub struct PreparedSelectedOwnerExit {
     suspended_by: Vec<Pid>,
 }
 
+/// Recoverable failure before a deferred terminal adopts a new reason.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedOwnerExitReasonReplacementFailure {
+    /// Exact one-role destination census storage was unavailable.
+    Storage { replacement: OwnedTerm },
+    /// The lower sealed-owner fanout rejected without consuming the reason.
+    Fanout(dreamvm_gc::ReplacementOwnerExitFanoutFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedOwnerExitReasonReplacementFailure {
+    /// Recover the intact replacement reason for a later bounded retry.
+    #[doc(hidden)]
+    pub fn into_replacement(self) -> OwnedTerm {
+        match self {
+            Self::Storage { replacement } => replacement,
+            Self::Fanout(failure) => failure.into_parts().0,
+        }
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedOwnerExit {
+    /// Replace every still-parked deferred reason owner exactly once.
+    ///
+    /// Startup and live-host supplemental roles have already been consumed by
+    /// terminal selection before a callback may defer. This census therefore
+    /// covers only the prepared transaction's remaining destinations: external
+    /// cleanup, established local link/monitor recipes, distribution, and
+    /// off-VM callers. Fixed queued `noproc` replies and identity signals are
+    /// deliberately excluded.
+    #[doc(hidden)]
+    pub fn replace_deferred_reason(
+        &mut self,
+        replacement: OwnedTerm,
+    ) -> Result<(), SelectedOwnerExitReasonReplacementFailure> {
+        assert!(
+            self.startup_close_reason.is_none()
+                && self.rust_host_callback_reason.is_none()
+                && self.rust_host_attachment_reason.is_none(),
+            "deferred replacement begins after supplemental roles are consumed"
+        );
+        let recipe_count = self
+            .publications
+            .iter()
+            .filter(|publication| {
+                matches!(
+                    publication,
+                    SelectedOwnerExitPublication::OwnerReasonRecipe(_, _)
+                )
+            })
+            .count();
+        let destination_count = 1usize
+            .checked_add(recipe_count)
+            .and_then(|count| count.checked_add(usize::from(self.dist_link_exit.is_some())))
+            .and_then(|count| count.checked_add(self.off_vm_reasons.len()))
+            .expect("one resident exit destination census fits usize");
+        let mut arities = Vec::new();
+        if arities.try_reserve_exact(destination_count).is_err()
+            || arities.capacity() != destination_count
+        {
+            return Err(SelectedOwnerExitReasonReplacementFailure::Storage { replacement });
+        }
+        arities.resize(
+            destination_count,
+            NonZeroUsize::new(1).expect("replacement destinations retain one reason"),
+        );
+        let fanout = dreamvm_gc::fanout_replacement_owner_exit_reason(replacement, &arities)
+            .map_err(SelectedOwnerExitReasonReplacementFailure::Fanout)?;
+        let mut replacements = fanout.into_cohorts();
+
+        let external = one_owned_role(
+            replacements
+                .next()
+                .expect("the replacement census starts with external cleanup"),
+        );
+        drop(
+            self.external_reason
+                .replace(external)
+                .expect("a prepared owner exit retains external cleanup"),
+        );
+        for publication in &mut self.publications {
+            if let SelectedOwnerExitPublication::OwnerReasonRecipe(_, recipe) = publication {
+                assert!(
+                    recipe.owns_selected_owner_exit_reason(),
+                    "the replacement census contains only established owner reasons"
+                );
+                recipe.replace_selected_owner_exit_reason(
+                    replacements
+                        .next()
+                        .expect("each owner-reason recipe has one replacement"),
+                );
+            }
+        }
+        if let Some(dist) = &mut self.dist_link_exit {
+            let replacement = one_owned_role(
+                replacements
+                    .next()
+                    .expect("the distribution destination has one replacement"),
+            );
+            drop(core::mem::replace(&mut dist.reason, replacement));
+        }
+        for reason in &mut self.off_vm_reasons {
+            let replacement = one_owned_role(
+                replacements
+                    .next()
+                    .expect("each off-VM caller has one replacement"),
+            );
+            drop(core::mem::replace(reason, replacement));
+        }
+        assert!(
+            replacements.next().is_none(),
+            "the replacement fanout has no surplus destination"
+        );
+        Ok(())
+    }
+
     /// Take the exact startup close reason, when that role was requested.
     #[doc(hidden)]
     pub fn take_startup_close_reason(&mut self) -> Option<SelectedStartupCloseReason> {
@@ -3409,7 +3526,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 match queued {
                     crate::inbox::SelectedQueuedExitRelationship::Link { from } => {
                         if from.local_parts(&identity_domain).is_some() {
-                            publications.push(SelectedOwnerExitPublication::Recipe(
+                            publications.push(SelectedOwnerExitPublication::FixedRecipe(
                                 from.clone(),
                                 crate::ResidentSignalPublicationRecipe::abnormal_exit(
                                     exact_pid.clone(),
@@ -3456,7 +3573,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             },
                         );
                         if by.local_parts(&identity_domain).is_some() {
-                            publications.push(SelectedOwnerExitPublication::Recipe(
+                            publications.push(SelectedOwnerExitPublication::FixedRecipe(
                                 by.clone(),
                                 crate::ResidentSignalPublicationRecipe::down(
                                     ref_id.clone(),
@@ -3661,7 +3778,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             Some(cohort),
                             trace_metadata.clone(),
                         );
-                        publications.push(SelectedOwnerExitPublication::Recipe(target, recipe));
+                        publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
+                            target, recipe,
+                        ));
                     }
                     SelectedOwnerExitDestination::Monitor {
                         observer,
@@ -3671,7 +3790,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         let recipe =
                             crate::ResidentSignalPublicationRecipe::down(reference, object, cohort)
                                 .expect("a monitor destination retains one reason role");
-                        publications.push(SelectedOwnerExitPublication::Recipe(observer, recipe));
+                        publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
+                            observer, recipe,
+                        ));
                     }
                     SelectedOwnerExitDestination::Distribution => {
                         let mut terms = cohort.into_terms();
@@ -3707,7 +3828,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
 
             if kind != SelectedOwnerExitReasonKind::Abnormal && trace_parts.is_none() {
                 for target in &snapshot.links {
-                    publications.push(SelectedOwnerExitPublication::Recipe(
+                    publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
                         target.clone(),
                         selected_link_exit_recipe(kind, exact_pid.clone(), None, None),
                     ));
@@ -3722,7 +3843,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                             .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                     )
                     .expect("a scalar monitor reason has one exact root");
-                    publications.push(SelectedOwnerExitPublication::Recipe(
+                    publications.push(SelectedOwnerExitPublication::OwnerReasonRecipe(
                         observer.clone(),
                         recipe,
                     ));
@@ -3880,7 +4001,8 @@ pub fn commit_selected_owner_exit(
 
     for publication in publications {
         match publication {
-            SelectedOwnerExitPublication::Recipe(target, recipe) => {
+            SelectedOwnerExitPublication::FixedRecipe(target, recipe)
+            | SelectedOwnerExitPublication::OwnerReasonRecipe(target, recipe) => {
                 let _ = owner.stage_resident_signal_recipe(&target, recipe);
             }
             SelectedOwnerExitPublication::Identity(target, signal) => {

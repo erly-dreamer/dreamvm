@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{
     ProcessDetachedMessageRootBatch, ProcessRegionFragmentInstallPreparationFailure,
-    ProcessRegionOwnedTermCohortInstallPreparationFailure, ProcessRegionRootAdmission,
+    ProcessRegionOwnedTermCohortInstallPreparationFailure,
+    ProcessRegionOwnedTermImportBatchInstallPreparationFailure, ProcessRegionRootAdmission,
     ProcessTermScope, Rootset,
 };
 use dreamvm_term::Ref;
@@ -540,8 +541,22 @@ impl ResidentStagedMessage {
 #[doc(hidden)]
 #[must_use = "a resident signal recipe must prepare, stage, or retire"]
 pub struct ResidentSignalPublicationRecipe {
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     kind: ResidentSignalRecipeKind,
+}
+
+/// Owned roles retained by one staged resident signal.
+///
+/// Ordinary producers keep the one-backing cohort law. A deferred owner-exit
+/// replacement is the sole exception: it combines a newly detached reason
+/// with the already frozen sequential-trace label without cloning or viewing
+/// either graph. Destination installation consumes that pair through the
+/// guarded multi-backing import transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum ResidentSignalOwnedRoots {
+    Cohort(OwnedTermCohort),
+    ExitReasonAndTrace { reason: OwnedTerm, label: OwnedTerm },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -971,6 +986,7 @@ impl ResidentSignalPublicationRecipe {
         kind: ResidentSignalRecipeKind,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         let observed = roots.as_ref().map_or(0, OwnedTermCohort::len);
+        let roots = roots.map(ResidentSignalOwnedRoots::Cohort);
         if observed != expected {
             return Err(ResidentSignalRecipeRejection::RootArity {
                 expected,
@@ -1169,7 +1185,102 @@ impl ResidentSignalPublicationRecipe {
     }
 
     fn root_count(&self) -> usize {
-        self.roots.as_ref().map_or(0, OwnedTermCohort::len)
+        self.roots.as_ref().map_or(0, |roots| match roots {
+            ResidentSignalOwnedRoots::Cohort(cohort) => cohort.len(),
+            ResidentSignalOwnedRoots::ExitReasonAndTrace { .. } => 2,
+        })
+    }
+
+    /// Validate that this recipe owns one destination reason selected by the
+    /// enclosing owner-exit transaction.
+    #[doc(hidden)]
+    pub(crate) fn owns_selected_owner_exit_reason(&self) -> bool {
+        matches!(
+            self.kind,
+            ResidentSignalRecipeKind::Exit {
+                link_exit: true,
+                ..
+            } | ResidentSignalRecipeKind::Down { .. }
+        )
+    }
+
+    /// Replace the owner-exit reason while retaining exact trace metadata.
+    ///
+    /// The replacement arrives as one preallocated one-role cohort. An
+    /// untraced signal keeps that cohort intact. A traced link retires its old
+    /// reason, preserves its already-clocked label, and stores the two opaque
+    /// owners separately for the guarded multi-backing destination import.
+    #[doc(hidden)]
+    pub(crate) fn replace_selected_owner_exit_reason(&mut self, replacement: OwnedTermCohort) {
+        assert_eq!(
+            replacement.len(),
+            1,
+            "one owner-exit replacement destination retains one new reason"
+        );
+        assert!(
+            self.owns_selected_owner_exit_reason(),
+            "only established owner-exit recipes replace their reason"
+        );
+        match &mut self.kind {
+            ResidentSignalRecipeKind::Exit { reason, trace, .. } => {
+                if trace.is_none() {
+                    drop(
+                        self.roots
+                            .replace(ResidentSignalOwnedRoots::Cohort(replacement)),
+                    );
+                    *reason = ResidentSignalExitKind::Abnormal;
+                    return;
+                }
+
+                let mut replacement_terms = replacement.into_terms();
+                let replacement = replacement_terms
+                    .next()
+                    .expect("one replacement cohort retains one reason");
+                debug_assert!(replacement_terms.next().is_none());
+                let old = self
+                    .roots
+                    .take()
+                    .expect("a traced owner-exit recipe retains its label");
+                let label = match old {
+                    ResidentSignalOwnedRoots::Cohort(cohort) => {
+                        let mut terms = cohort.into_terms();
+                        if matches!(reason, ResidentSignalExitKind::Abnormal) {
+                            drop(
+                                terms
+                                    .next()
+                                    .expect("an abnormal traced exit retains its old reason"),
+                            );
+                        }
+                        let label = terms.next().expect("a traced owner exit retains its label");
+                        debug_assert!(terms.next().is_none());
+                        label
+                    }
+                    ResidentSignalOwnedRoots::ExitReasonAndTrace {
+                        reason: old_reason,
+                        label,
+                    } => {
+                        drop(old_reason);
+                        label
+                    }
+                };
+                self.roots = Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
+                    reason: replacement,
+                    label,
+                });
+                *reason = ResidentSignalExitKind::Abnormal;
+            }
+            ResidentSignalRecipeKind::Down { .. } => {
+                drop(
+                    self.roots
+                        .replace(ResidentSignalOwnedRoots::Cohort(replacement)),
+                );
+            }
+            ResidentSignalRecipeKind::PortExit { .. }
+            | ResidentSignalRecipeKind::SystemTask { .. }
+            | ResidentSignalRecipeKind::AliasMessage { .. } => {
+                unreachable!("the owner-exit replacement census excludes this recipe")
+            }
+        }
     }
 
     fn is_high_priority(&self) -> bool {
@@ -1183,7 +1294,7 @@ impl ResidentSignalPublicationRecipe {
         )
     }
 
-    fn into_prepared_signal(self) -> (Option<OwnedTermCohort>, PreparedSignalTarget) {
+    fn into_prepared_signal(self) -> (Option<ResidentSignalOwnedRoots>, PreparedSignalTarget) {
         let Self { roots, kind } = self;
         let storage = PreparedSignalTarget::storage();
         let target = match kind {
@@ -1399,7 +1510,7 @@ impl ResidentSignalPublicationRecipe {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResidentSignalPublicationDraft {
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     kind: ResidentSignalRecipeKind,
 }
 
@@ -1696,7 +1807,7 @@ impl Drop for InboxPublicationReservation {
 #[must_use = "a prepared resident signal must install or retire"]
 pub struct PreparedResidentSignalPublication {
     credit: ResidentSignalPublicationCredit,
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -1707,7 +1818,7 @@ pub struct PreparedResidentSignalPublication {
 #[must_use = "a prevalidated resident signal must install in its exact scheduler terminal"]
 pub struct PrevalidatedResidentSignalPublication {
     credit: ResidentSignalPublicationCredit,
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -1993,7 +2104,7 @@ fn restore_prevalidated_message(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn restore_prevalidated_signal(
     credit: ResidentSignalPublicationCredit,
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
 ) -> ResidentSignalPublicationRecipe {
     drop(credit);
@@ -2034,7 +2145,7 @@ fn restore_prepared_signal(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn restore_identity_signal(
     credit: ResidentSignalPublicationCredit,
-    roots: Option<OwnedTermCohort>,
+    roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
 ) -> Signal {
     drop(credit);
@@ -2242,47 +2353,140 @@ impl PrevalidatedResidentSignalPublication {
         let owner_nil = heap.nil();
         let mut outputs = [owner_nil; 2];
         if let Some(owned) = owned {
-            let mut owned = Some(owned);
-            let installer = match heap.prepare_guarded_owned_term_cohort_install(
-                lease,
-                &mut owned,
-                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                &mut outputs[..root_count],
-                admit,
-            ) {
-                Ok(installer) => installer,
-                Err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(failure)) => {
-                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                        failure: ResidentInboxPublicationRetry::Inventory(failure),
-                        recipe: restore_prevalidated_signal(
-                            credit,
-                            owned.take(),
-                            target,
-                        ),
-                    });
+            match owned {
+                ResidentSignalOwnedRoots::Cohort(owned) => {
+                    let mut owned = Some(owned);
+                    let installer = match heap.prepare_guarded_owned_term_cohort_install(
+                        lease,
+                        &mut owned,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        &mut outputs[..root_count],
+                        admit,
+                    ) {
+                        Ok(installer) => installer,
+                        Err(
+                            ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(
+                                failure,
+                            ),
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::Inventory(failure),
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    owned.take().map(ResidentSignalOwnedRoots::Cohort),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    owned.take().map(ResidentSignalOwnedRoots::Cohort),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_)
+                            | ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
+                            | ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity {
+                                ..
+                            },
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
+                        }
+                    };
+                    let commit = installer
+                        .install()
+                        .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                    retirement_incident = commit.retirement_incident;
                 }
-                Err(
-                    ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
-                ) => {
-                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
-                        recipe: restore_prevalidated_signal(
-                            credit,
-                            owned.take(),
-                            target,
-                        ),
-                    });
+                ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label } => {
+                    let mut roles = Vec::new();
+                    if roles.try_reserve_exact(2).is_err() || roles.capacity() != 2 {
+                        return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                            recipe: restore_prevalidated_signal(
+                                credit,
+                                Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
+                                    reason,
+                                    label,
+                                }),
+                                target,
+                            ),
+                        });
+                    }
+                    roles.push(reason);
+                    roles.push(label);
+                    let mut roles = Some(roles);
+                    let installer = match heap.prepare_guarded_owned_term_import_batch_install(
+                        lease,
+                        &mut roles,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        &mut outputs[..root_count],
+                        admit,
+                    ) {
+                        Ok(installer) => installer,
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory(
+                                failure,
+                            ),
+                        ) => {
+                            let mut roles = roles
+                                .take()
+                                .expect("inventory rejection preserves replacement roles")
+                                .into_iter();
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::Inventory(failure),
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
+                                        reason: roles.next().expect("reason role is retained"),
+                                        label: roles.next().expect("label role is retained"),
+                                    }),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
+                        ) => {
+                            let mut roles = roles
+                                .take()
+                                .expect("scratch rejection preserves replacement roles")
+                                .into_iter();
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
+                                        reason: roles.next().expect("reason role is retained"),
+                                        label: roles.next().expect("label role is retained"),
+                                    }),
+                                    target,
+                                ),
+                            });
+                        }
+                        Err(
+                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain(_)
+                            | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm(_)
+                            | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OutputArity {
+                                ..
+                            },
+                        ) => {
+                            return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
+                        }
+                    };
+                    let commit = installer
+                        .install_import_batch()
+                        .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                    retirement_incident = commit.retirement_incident;
                 }
-                Err(
-                    ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_)
-                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
-                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity { .. },
-                ) => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
-            };
-            let commit = installer
-                .install()
-                .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-            retirement_incident = commit.retirement_incident;
+            }
         } else {
             match heap.admit_guarded_resident_inbox_roots(lease, admit) {
                 Ok(roots) => drop(roots),
@@ -8012,6 +8216,27 @@ impl Inbox {
 mod migration_tests {
     use super::*;
 
+    fn owned_cohort(terms: Vec<OwnedTerm>) -> OwnedTermCohort {
+        let mut storage =
+            OwnedTermCohort::reserve_exact_storage(terms.len()).expect("fixture cohort storage");
+        storage.extend(terms);
+        OwnedTermCohort::from_preallocated(storage).expect("fixture roles share portable backing")
+    }
+
+    fn trace_metadata() -> ResidentSeqTraceMetadata {
+        ResidentSeqTraceMetadata {
+            serial_prev: 17,
+            serial_curr: 18,
+            sender: None,
+            send: true,
+            recv: false,
+            print: false,
+            timestamp: false,
+            monotonic_timestamp: false,
+            strict_monotonic_timestamp: false,
+        }
+    }
+
     fn link_signal(from: dreamvm_term::Pid) -> Signal {
         Signal::Link { from }
     }
@@ -8033,6 +8258,75 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
+    }
+
+    #[test]
+    fn deferred_exit_replacement_preserves_the_frozen_trace_label() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let source = domain.mint_pid(41, 0).expect("source fixture pid");
+        let old_reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("old_reason"));
+        let label = OwnedTerm::portable_atom(erly_symbols::Atom::known("trace_label"));
+        let mut recipe = ResidentSignalPublicationRecipe::abnormal_exit(
+            source,
+            owned_cohort(vec![old_reason, label]),
+            Some(trace_metadata()),
+            true,
+            false,
+            false,
+        )
+        .expect("a traced abnormal exit retains reason then label");
+
+        recipe.replace_selected_owner_exit_reason(owned_cohort(vec![OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("replacement"),
+        )]));
+        let (roots, target) = recipe.into_prepared_signal();
+        assert_eq!(target.root_count(), 2);
+        let Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label }) = roots else {
+            panic!("a replaced traced exit uses the mixed-backing purpose")
+        };
+        assert_eq!(
+            reason.as_portable_atom().map(|atom| atom.as_str()),
+            Some("replacement")
+        );
+        assert_eq!(
+            label.as_portable_atom().map(|atom| atom.as_str()),
+            Some("trace_label")
+        );
+    }
+
+    #[test]
+    fn scalar_traced_exit_becomes_abnormal_without_advancing_trace_state() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let source = domain.mint_pid(42, 0).expect("source fixture pid");
+        let metadata = trace_metadata();
+        let mut recipe = ResidentSignalPublicationRecipe::normal_exit(
+            source,
+            Some(owned_cohort(vec![OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("trace_label"),
+            )])),
+            Some(metadata.clone()),
+            true,
+            false,
+            false,
+        )
+        .expect("a scalar traced exit retains one label");
+
+        recipe.replace_selected_owner_exit_reason(owned_cohort(vec![OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("replacement"),
+        )]));
+        let (_, target) = recipe.into_prepared_signal();
+        let PreparedSignalTarget::Two {
+            purpose:
+                PreparedTwoRootSignal::ExitReasonAndTrace {
+                    metadata: observed, ..
+                },
+            ..
+        } = target
+        else {
+            panic!("a scalar traced replacement becomes an abnormal two-role exit")
+        };
+        assert_eq!(observed.serial_prev, metadata.serial_prev);
+        assert_eq!(observed.serial_curr, metadata.serial_curr);
     }
 
     #[test]
