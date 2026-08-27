@@ -535,6 +535,38 @@ impl ResidentExecution {
         }
     }
 
+    /// Retire one selected terminal's execution holder into the taskless
+    /// projection after its separately prepared attachment is consumed.
+    ///
+    /// Terminal selection has already made the process non-runnable and has
+    /// moved a Rust host into a terminal phase. The caller first removes that
+    /// exact host or fiber from its registry, then this infallible transition
+    /// removes the execution union which otherwise prevents a complete
+    /// taskless root inventory from preparing the owner-exit fanout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_selected_terminal_holder(
+        &self,
+        expected: ResidentTerminalAttachment,
+    ) -> Result<(), ResidentSeatError> {
+        if self.terminal_attachment() != expected {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        if matches!(self, Self::Active(ActiveExecution::Beam(_))) {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        Ok(())
+    }
+
+    fn commit_selected_terminal_holder_reprojection(
+        &mut self,
+        expected: ResidentTerminalAttachment,
+    ) -> Option<ResidentExecution> {
+        self.prevalidate_selected_terminal_holder(expected)
+            .expect("a prepared holder remains exact until infallible reprojection");
+        (!matches!(self, Self::Active(ActiveExecution::Taskless)))
+            .then(|| std::mem::replace(self, Self::Active(ActiveExecution::Taskless)))
+    }
+
     fn priority(&self, process: &Process) -> QueuePriority {
         Self::priority_value(process.flags.priority)
     }
@@ -2923,28 +2955,6 @@ impl ResidentStore {
             .min()
     }
 
-    /// Make one holder-blocked owner exit timer-visible after exact activation.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn rearm_holder_blocked_owner_exit(&mut self, pid: &Pid, now_ms: u64) -> bool {
-        let Some(address) = self
-            .pending_owner_exit
-            .order
-            .iter()
-            .copied()
-            .find(|address| self.resident_body(*address).process.pid == *pid)
-        else {
-            return false;
-        };
-        let pending = self
-            .resident_body_mut(address)
-            .pending_owner_exit
-            .as_mut()
-            .expect("an indexed owner-exit retry retains its attachment");
-        let blocked = pending.retry_not_before_ms() == u64::MAX;
-        pending.rearm_after_holder_transition(now_ms);
-        blocked
-    }
-
     /// Rotate one not-yet-due owner-exit retry behind its FIFO peers.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn rotate_pending_owner_exit_front(&mut self) {
@@ -3683,6 +3693,30 @@ impl<'store> RunLease<'store> {
         self.body
             .as_deref_mut()
             .expect("an armed lease owns its body")
+    }
+
+    /// Move one already-selected non-BEAM execution holder out of the
+    /// resident union while leaving its prepared external attachment exact.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prevalidate_selected_terminal_holder(
+        &self,
+        expected: ResidentTerminalAttachment,
+    ) -> Result<(), ResidentSeatError> {
+        self.body()
+            .execution
+            .prevalidate_selected_terminal_holder(expected)
+    }
+
+    /// Commit a prevalidated holder reprojection after its external payload
+    /// has been detached. No fallible work remains in this tail.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_terminal_holder_reprojection(
+        &mut self,
+        expected: ResidentTerminalAttachment,
+    ) -> Option<ResidentExecution> {
+        self.body_mut()
+            .execution
+            .commit_selected_terminal_holder_reprojection(expected)
     }
 
     /// Replace the execution variant in an invariant-fault unit fixture.

@@ -1806,9 +1806,15 @@ failed rooted detach. Before the relationship snapshot, BEAM and taskless
 preparation seal the stable producer and fold its admitted prefix under the
 destination holder's complete inventory. Fiber, Rust-host, and pending-spawn
 terminals retain their exact reason and retry attachment without spinning at
-the incomplete holder boundary. The unavailable sentinel is excluded from
-timer minima and is rearmed only by a concrete BEAM, BEAM-fiber, native-fiber,
-or Rust-host activation. After the sealed prefix fold, queued Link, Monitor,
+the incomplete holder boundary. A ready native or Rust-host terminal first
+removes its exact external holder and then infallibly reprojects the withdrawn
+resident to `Taskless`; deferred hosts keep their holder until the real
+completion event. Holder and pending-plan destructors are contained, and the
+first panic is replayed only after physical resident close. The unavailable
+sentinel is excluded from timer minima and becomes runnable through that
+holder-settlement transition, not through a fabricated startup activation.
+Active BEAM and native-fiber poll terminals still require cutover to this
+selected authority. After the sealed prefix fold, queued Link, Monitor,
 and Unlink cleanup preflights its responses in FIFO order. Queued Unlink is
 logically projected out of the effective established-link census while the
 process stays unchanged. Physical relationship removal follows successful

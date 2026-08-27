@@ -198,7 +198,7 @@ fn selected_owner_exit_keeps_scalar_relationship_order_and_bounded_escalation() 
 }
 
 #[test]
-fn guarded_front_and_activation_are_event_driven() {
+fn guarded_front_and_terminal_holder_settlement_are_event_driven() {
     let process = include_str!("../../dreamvm-process/src/inbox.rs");
     assert!(process.contains("pub struct GuardedResidentStagedFront"));
     assert!(process.contains("seal_admission_and_retire_current_and_suffix"));
@@ -212,16 +212,20 @@ fn guarded_front_and_activation_are_event_driven() {
     assert!(!drain.contains("ResidentStagedDrainOutcome::Retry"));
 
     let fiber = include_str!("../src/fiber.rs");
-    assert!(fiber.contains("rearm_holder_blocked_owner_exit(pid)"));
+    assert!(!fiber.contains("rearm_holder_blocked_owner_exit(pid)"));
     assert!(fiber.contains("if self.kernel.resident_has_staged_ingress(pid)"));
     let kernel = include_str!("../src/process_kernel.rs");
     assert!(
         kernel
-            .matches("self.rearm_holder_blocked_owner_exit(pid)")
+            .matches("prepared.reproject_selected_holder(")
             .count()
             >= 3,
-        "BEAM, native-fiber, and Rust-host activation must rearm a blocked owner exit"
+        "ordinary, completion, and supervised terminals settle their exact holder"
     );
+    assert!(kernel.contains("hosts.take_prepared_terminal(host)"));
+    assert!(kernel.contains(".take_exact(&self.pid, self.directory, *key)"));
+    assert!(kernel.contains("holder_drop_panic"));
+    assert!(!kernel.contains("rearm_holder_blocked_owner_exit"));
     assert_eq!(
         kernel
             .matches("if self.resident_has_staged_ingress(pid)")
@@ -231,7 +235,9 @@ fn guarded_front_and_activation_are_event_driven() {
 
     let store = include_str!("../src/resident_store.rs");
     assert!(store.contains("(deadline != u64::MAX).then_some(deadline)"));
-    assert!(store.contains("rearm_holder_blocked_owner_exit"));
+    assert!(store.contains("prevalidate_selected_terminal_holder"));
+    assert!(store.contains("commit_selected_terminal_holder_reprojection"));
+    assert!(!store.contains("rearm_holder_blocked_owner_exit"));
     let claim = kernel
         .split_once("pub(crate) fn claim_due_pending_owner_exit(")
         .expect("the bounded owner-exit retry driver remains present")

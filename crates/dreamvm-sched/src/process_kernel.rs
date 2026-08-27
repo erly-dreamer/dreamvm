@@ -4080,6 +4080,8 @@ struct PreparedResidentTerminal {
     directory: dreamvm_process::DirectoryGeneration,
     attachment: PreparedTerminalAttachment,
     startup_selected: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    holder_drop_panic: Option<crate::host_attachment::HostPanic>,
 }
 
 enum ResidentExitMode<'ticket> {
@@ -4476,12 +4478,6 @@ impl PendingSelectedResidentTerminal {
     pub(crate) const fn retry_not_before_ms(&self) -> u64 {
         self.retry_not_before_ms
     }
-
-    pub(crate) fn rearm_after_holder_transition(&mut self, now_ms: u64) {
-        if self.retry_not_before_ms == u64::MAX {
-            self.retry_not_before_ms = now_ms;
-        }
-    }
 }
 
 /// Armed lexical claim on one parked selected owner-exit retry.
@@ -4748,6 +4744,8 @@ fn prepare_resident_terminal(
         directory,
         attachment,
         startup_selected: false,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        holder_drop_panic: None,
     })
 }
 
@@ -4801,10 +4799,72 @@ fn prepare_active_resident_terminal(
         directory,
         attachment,
         startup_selected: false,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        holder_drop_panic: None,
     })
 }
 
 impl PreparedResidentTerminal {
+    /// End the selected terminal's opaque execution-holder lifetime before
+    /// owner-exit preparation asks for a complete taskless root inventory.
+    ///
+    /// The separately prepared host or fiber attachment is removed from its
+    /// exact registry before the execution union is rewritten. A pending BEAM
+    /// or fiber plan lives in the execution union itself, so every destructor
+    /// is caught here and resumed only after physical resident close.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reproject_selected_holder(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        hosts: &mut HostAttachmentStore,
+        fibers: &mut NativeFiberRegistry,
+    ) -> Result<(), ResidentTerminalPrepareError> {
+        let expected = match &self.attachment {
+            PreparedTerminalAttachment::None => ResidentTerminalAttachment::None,
+            PreparedTerminalAttachment::RustHost(_) => lease.terminal_attachment(),
+            PreparedTerminalAttachment::Fiber(key) => ResidentTerminalAttachment::Fiber(*key),
+        };
+        lease
+            .prevalidate_selected_terminal_holder(expected)
+            .map_err(ResidentTerminalPrepareError::Resident)?;
+        let attachment_drop = match &self.attachment {
+            PreparedTerminalAttachment::None => None,
+            PreparedTerminalAttachment::RustHost(host) => {
+                if !host.is_terminal_pending() && !host.is_deferred() {
+                    return Err(ResidentTerminalPrepareError::HostTerminalChanged);
+                }
+                None
+            }
+            PreparedTerminalAttachment::Fiber(key) => Some(
+                fibers
+                    .take_exact(&self.pid, self.directory, *key)
+                    .ok_or(ResidentTerminalPrepareError::MissingFiberAttachment)?,
+            ),
+        };
+        let attachment = std::mem::replace(&mut self.attachment, PreparedTerminalAttachment::None);
+        let host = match attachment {
+            PreparedTerminalAttachment::RustHost(host) => Some(hosts.take_prepared_terminal(host)),
+            PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => None,
+        };
+        let prior = lease.commit_selected_terminal_holder_reprojection(expected);
+        let attachment_drop = match (host, attachment_drop) {
+            (Some(host), None) => host.drop_contained(),
+            (None, Some(fiber)) => drop_native_fiber_result(fiber),
+            (None, None) => Ok(()),
+            (Some(_), Some(_)) => unreachable!("one resident has one execution holder"),
+        };
+        if self.holder_drop_panic.is_none() {
+            self.holder_drop_panic = attachment_drop.err();
+        }
+        if let Some(prior) = prior {
+            let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prior)));
+            if self.holder_drop_panic.is_none() {
+                self.holder_drop_panic = dropped.err();
+            }
+        }
+        Ok(())
+    }
+
     /// Select one ordinary exit before the common relationship walk claims the
     /// directory close. The host callback observes `Exiting`; a deferred host
     /// leaves the lease armed for an ordinary parked disposition.
@@ -5066,12 +5126,17 @@ fn finish_prepared_resident_terminal_with_claim(
     fibers: &mut NativeFiberRegistry,
     claim: ResidentCloseClaim,
 ) -> std::thread::Result<()> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut prepared = prepared;
     assert!(
         prepared.startup_selected,
         "startup cleanup is selected before the common walk claims close"
     );
     let mut close = lease.begin_close_with_claim(claim);
     let mut startup_cleanup = close.take_startup_cleanup();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut first = prepared.holder_drop_panic.take();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let mut first = None;
 
     let detached =
@@ -9029,6 +9094,14 @@ impl ProcessKernel {
                 return Err(error);
             }
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selection != ResidentTerminalSelection::Deferred
+            && let Err(error) =
+                prepared.reproject_selected_holder(&mut lease, host_attachments, fibers)
+        {
+            lease.finish_parked();
+            return Err(error);
+        }
         lease.finish_parked();
         if selection == ResidentTerminalSelection::Deferred {
             debug_assert!(matches!(mode, ResidentExitMode::Ordinary));
@@ -9128,6 +9201,15 @@ impl ProcessKernel {
                 return Err(error);
             }
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Err(error) = prepared.reproject_selected_holder(
+            &mut lease,
+            &mut self.host_attachments,
+            &mut self.fibers,
+        ) {
+            lease.finish_parked();
+            return Err(error);
+        }
         lease.finish_parked();
         Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
             prepared,
@@ -9188,6 +9270,17 @@ impl ProcessKernel {
                 return Err(error);
             }
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selection != ResidentTerminalSelection::Deferred
+            && let Err(error) = prepared.reproject_selected_holder(
+                &mut lease,
+                &mut self.host_attachments,
+                &mut self.fibers,
+            )
+        {
+            lease.finish_parked();
+            return Err(error);
+        }
         lease.finish_parked();
         if selection == ResidentTerminalSelection::Deferred {
             return Ok(ResidentTerminalStart::Deferred);
@@ -9508,14 +9601,6 @@ impl ProcessKernel {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
         self.residents.pending_owner_exit_earliest_deadline()
-    }
-
-    /// Rearm one holder-blocked exit after a concrete execution transition.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn rearm_holder_blocked_owner_exit(&mut self, pid: &DreamPid) {
-        if self.residents.rearm_holder_blocked_owner_exit(pid, 0) {
-            self.residents.queue_wakeup(pid.clone());
-        }
     }
 
     /// Nearest scheduler-owned deadline across process timers and owner-exit
@@ -10408,7 +10493,6 @@ impl ProcessKernel {
         lease.finish_parked();
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            self.rearm_holder_blocked_owner_exit(pid);
             if self.resident_has_staged_ingress(pid) {
                 self.queue_wakeup(pid.clone());
             }
@@ -10509,7 +10593,6 @@ impl ProcessKernel {
         self.host_attachments.mark_active_gated(pid, key, gate);
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            self.rearm_holder_blocked_owner_exit(pid);
             if self.resident_has_staged_ingress(pid) {
                 self.queue_wakeup(pid.clone());
             }
@@ -12685,10 +12768,6 @@ impl ProcessKernel {
             .residents
             .activate_pending_beam(pid, task, publish_external)
             .unwrap_or(false);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        if activated {
-            self.rearm_holder_blocked_owner_exit(pid);
-        }
         activated
     }
 
