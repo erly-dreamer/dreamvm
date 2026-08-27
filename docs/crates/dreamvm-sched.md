@@ -1819,8 +1819,14 @@ through the outer withdrawn lease, and performs owner fanout before releasing
 that lease. A recoverable fanout rejection parks the same terminal and arms one
 bounded retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals still need named supplemental owned fanout roles.
-Native-fiber polling still needs the scheduler cleanup handoff. After the
-sealed prefix fold, queued Link, Monitor,
+The selected feature always includes the BEAM owner. Its fibers therefore
+complete through the interpreter trap poller and carry the prepared terminal
+through `DrivenBeam` into scheduler cleanup. The direct `ProcessKernel`
+native-fiber registry poller belongs only to the native-only topology and is
+not compiled with `beam`; a future unconditional selected composition must
+design that native owner boundary explicitly instead of treating the direct
+poller as a second selected exit authority. After the sealed prefix fold,
+queued Link, Monitor,
 and Unlink cleanup preflights its responses in FIFO order. Queued Unlink is
 logically projected out of the effective established-link census while the
 process stays unchanged. Physical relationship removal follows successful

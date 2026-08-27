@@ -2,10 +2,13 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+#[cfg(not(feature = "beam"))]
 use std::future::Future;
+#[cfg(not(feature = "beam"))]
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(feature = "beam"))]
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -61,6 +64,7 @@ use dreamvm_term::{ExecutionWord, OwnedTerm, SchedulerTermLease};
 use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
+#[cfg(not(feature = "beam"))]
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
@@ -5383,6 +5387,7 @@ enum NativeFiberPark {
     },
 }
 
+#[cfg(not(feature = "beam"))]
 enum NativeFiberPoll {
     Deferred,
     Pending(Desire),
@@ -11112,7 +11117,10 @@ impl ProcessKernel {
         progressed |= self.enforce_pending_limits();
         progressed |= self.drain_native_signals();
         progressed |= self.drive_hosts();
-        progressed |= self.drive_fibers();
+        #[cfg(not(feature = "beam"))]
+        {
+            progressed |= self.drive_fibers();
+        }
         self.finish_quiescence_fences();
         if progressed {
             RunResult::Progress
@@ -14152,6 +14160,7 @@ impl ProcessKernel {
         progressed
     }
 
+    #[cfg(not(feature = "beam"))]
     fn drive_fibers(&mut self) -> bool {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
@@ -14420,6 +14429,7 @@ impl ProcessKernel {
     /// retains the same lease through the common relationship walk and the
     /// composite close, which is the only operation allowed to detach the
     /// registry payload.
+    #[cfg(not(feature = "beam"))]
     fn poll_fiber_under_exact_lease(
         &mut self,
         pid: &DreamPid,

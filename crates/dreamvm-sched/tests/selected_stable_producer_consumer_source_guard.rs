@@ -291,6 +291,51 @@ fn active_beam_exit_prepares_under_the_outer_withdrawn_lease() {
 }
 
 #[test]
+fn selected_fiber_exit_uses_the_beam_trap_terminal_only() {
+    let manifest = include_str!("../Cargo.toml");
+    let selected = manifest
+        .split_once("term-heap-kernel-migration = [")
+        .expect("the selected scheduler feature remains declared")
+        .1
+        .split_once(']')
+        .expect("the selected scheduler feature remains bounded")
+        .0;
+    assert!(
+        selected.contains("\"beam\","),
+        "the selected scheduler topology must include the BEAM owner"
+    );
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    assert!(
+        kernel.contains("#[cfg(not(feature = \"beam\"))]\n    fn drive_fibers(&mut self) -> bool")
+    );
+    assert!(
+        kernel.contains("#[cfg(not(feature = \"beam\"))]\n    fn poll_fiber_under_exact_lease(")
+    );
+    let run_one = kernel
+        .split_once("pub fn run_one(&mut self) -> RunResult")
+        .expect("the native process driver remains present")
+        .1
+        .split_once("pub fn set_max_message_queue_len")
+        .expect("the native process driver remains bounded")
+        .0;
+    assert!(run_one.contains(
+        "#[cfg(not(feature = \"beam\"))]\n        {\n            progressed |= self.drive_fibers();"
+    ));
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let fiber = drain
+        .split_once("fn poll_fiber_trap(&mut self, pid: &DreamPid)")
+        .expect("the BEAM fiber trap poller remains present")
+        .1
+        .split_once("fn resolve_ready_trap(")
+        .expect("the BEAM fiber poller precedes trap settlement")
+        .0;
+    assert!(fiber.contains("self.resolve_ready_trap("));
+    assert!(kernel.contains("prepared_terminal: Option<PreparedSelectedResidentTerminal>"));
+}
+
+#[test]
 fn selected_process_root_schema_maps_every_exact_role() {
     let roots = include_str!("../src/root_inventory.rs");
     for role in [
