@@ -4816,42 +4816,6 @@ impl ProcessState {
         release_completed_dist_spawn_quarantines(&mut registry);
     }
 
-    /// Claim the detached-state half of one exact scheduler resident close.
-    ///
-    /// Callers must prevalidate the complete resident and attachment
-    /// transaction first. Acquiring the directory claim is the last fallible
-    /// operation. Once it succeeds, alias and name cleanup are infallible and
-    /// the returned token must be completed by the scheduler's armed guard.
-    #[doc(hidden)]
-    pub fn claim_resident_close(
-        &mut self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        vm_halt: bool,
-    ) -> Option<ResidentStateClose> {
-        let mut aliases = self
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let claim = if vm_halt {
-            self.pid_directory
-                .claim_resident_close_for_vm_halt(pid, generation)?
-        } else {
-            self.pid_directory.claim_resident_close(pid, generation)?
-        };
-        let off_vm_callers = aliases.take_channel_monitors(pid);
-        aliases.remove_owned_by(pid);
-        drop(aliases);
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Pid(pid.clone()));
-        Some(ResidentStateClose {
-            directory: Some(claim),
-            off_vm_callers,
-        })
-    }
-
     /// Preflight selected reason ownership before claiming resident close.
     ///
     /// The alias write lock freezes the exact off-VM caller census while the

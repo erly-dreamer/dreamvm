@@ -175,10 +175,12 @@ visible half starts:
   already installed its producer retries only with that exact producer;
   a different one answers `StaleProducer`.
 - `ResidentCloseClaim` is the exact PID-directory terminal authority for one
-  pid and generation. `ProcessState::claim_resident_close` acquires it under
-  the alias lock, then performs the infallible alias and registered-name
-  cleanup, and returns `ResidentStateClose` carrying the claim plus the
-  detached off-VM callers to notify after resident effects are folded.
+  pid and generation. `PidDirectory` owns the base claim operations. In the
+  selected composition, `ProcessState::prepare_selected_resident_close`
+  preflights reason fanout under the alias lock, then claims the directory,
+  performs alias and registered-name cleanup, and returns `ResidentStateClose`
+  carrying the claim plus the detached off-VM callers to notify after resident
+  effects are folded.
 - `ResidentRetirement` joins the exact PID selected by a common exit or halt
   walk to its `ResidentCloseClaim`. It grants no resident lookup or removal.
   The physical owner must consume it through the table row or exact

@@ -331,10 +331,7 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
     assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
     assert!(!heap_detach.contains("MsgToken"));
-    for (method, expected_consumers) in [
-        ("stage_resident_message_batch", 0),
-        ("stage_resident_signal_recipe", 4),
-    ] {
+    for (method, expected_consumers) in [("stage_resident_signal_recipe", 3)] {
         assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
         assert!(!inbox.contains(&format!("pub fn {method}(")));
         assert_eq!(

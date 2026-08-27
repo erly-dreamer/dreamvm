@@ -4256,28 +4256,6 @@ impl InboxProducer {
         true
     }
 
-    /// Stage one migration mailbox cohort while owner admission remains open.
-    ///
-    /// The payload and optional live label share one move-only source owner.
-    /// Rejection drops that owner as the ordinary dead-target terminal; no
-    /// resident word or Fragment coordinate enters the producer.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    #[allow(dead_code)]
-    pub(crate) fn stage_resident_message_batch(&self, message: ResidentStagedMessage) -> bool {
-        let mut guard = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
-            return false;
-        }
-        guard.push(StagedEntry::ResidentMessage(message));
-        self.staged_messages.fetch_add(1, Ordering::Release);
-        self.staged_len.fetch_add(1, Ordering::Release);
-        true
-    }
-
     /// Stage one complete resident signal purpose while owner admission is open.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
