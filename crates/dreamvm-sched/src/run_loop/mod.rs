@@ -399,7 +399,7 @@ struct BeamSlotDriver<'slot> {
 /// beside the exception preserves the dying process identity, group leader,
 /// and exact raw `system_logger` destination without retaining Process or Store
 /// authority beyond the lease.
-struct PendingEmulatorErrorReport {
+pub(crate) struct PendingEmulatorErrorReport {
     source: DreamPid,
     group_leader: DreamPid,
     system_logger: Term,
@@ -421,7 +421,7 @@ impl PendingEmulatorErrorReport {
     }
 }
 
-enum PostBeamSlotEffect {
+pub(crate) enum PostBeamSlotEffect {
     None,
     ApplyResult {
         pid: DreamPid,
@@ -456,7 +456,85 @@ enum PostBeamSlotEffect {
     },
 }
 
+/// Heap-independent active-BEAM result retained until owner-exit commits.
+///
+/// The interpreter result and its scheduler post-effect cannot surface while
+/// owner-exit fanout remains retryable. The selected terminal owns this DTO
+/// beside its resident-close authority and releases it only after scheduler
+/// cleanup and physical close have completed.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingActiveBeamCompletion {
+    pid: DreamPid,
+    result: OwnedTerm,
+    post_effect: PostBeamSlotEffect,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingActiveBeamCompletion {
+    fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
+        Self {
+            pid,
+            result,
+            post_effect,
+        }
+    }
+
+    pub(crate) fn preserves_transient_route(&self) -> bool {
+        matches!(
+            self.post_effect,
+            PostBeamSlotEffect::ApplyResult { .. } | PostBeamSlotEffect::ApplyException { .. }
+        )
+    }
+
+    fn into_parts(self) -> (DreamPid, OwnedTerm, PostBeamSlotEffect) {
+        (self.pid, self.result, self.post_effect)
+    }
+}
+
 impl BeamSlotDriver<'_> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_active_beam_completion(
+        &mut self,
+        completion: (Option<RunResult>, PostBeamSlotEffect),
+    ) -> RunResult {
+        let (result, post_effect) = completion;
+        match post_effect {
+            PostBeamSlotEffect::None => {}
+            PostBeamSlotEffect::ApplyResult { pid, result } => {
+                self.route_transient_apply_result(&pid, result);
+            }
+            PostBeamSlotEffect::ApplyException {
+                pid,
+                class,
+                reason,
+                stacktrace,
+                caught_reason,
+                exception_from,
+                log_if_undelivered,
+                emulator_report,
+            } => {
+                let delivered = self.route_transient_apply_exception(
+                    &pid,
+                    class,
+                    reason,
+                    stacktrace,
+                    caught_reason.clone(),
+                    exception_from,
+                );
+                if !delivered && log_if_undelivered {
+                    drop((emulator_report, caught_reason));
+                }
+            }
+            PostBeamSlotEffect::Autoload { .. } => {
+                unreachable!("an owner-exit completion cannot retain an autoload request")
+            }
+        }
+        if let Some(reason) = self.io.pending_node_termination.take() {
+            return RunResult::NodeTerminated(reason);
+        }
+        result.expect("a non-node active completion retains its scheduler result")
+    }
+
     /// Apply one completed autoload to the exact Task and Process leased for
     /// this slot before interpreter dispatch resumes.
     fn apply_autoload_completion(
@@ -1873,7 +1951,9 @@ impl Scheduler {
                 self.drain_fiber_apply_cancels();
                 self.drain_native_resource_finalizers();
                 #[cfg(feature = "term-heap-kernel-migration")]
-                self.drain_pending_selected_owner_exits();
+                if let Some(completion) = self.drain_pending_selected_owner_exits() {
+                    return self.settle_active_beam_completion(completion);
+                }
 
                 // Poll the VM-wide halt cell. If another worker published a halt
                 // and this scheduler has no local halt activity, wind down too.
@@ -2128,17 +2208,9 @@ impl Scheduler {
                         return ($result, post_effect);
                     }};
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 macro_rules! select_active_exit {
-                    ($reason:expr) => {{
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            active_kernel.exit(task, &mut heap_scope, $reason)
-                        }
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            active_kernel.exit($reason)
-                        }
-                    }};
+                    ($reason:expr) => {{ active_kernel.exit($reason) }};
                 }
                 // The process selected for this slot is held by this scheduler's
                 // exact Store lease. Derive its packed local identity once and
@@ -2252,34 +2324,59 @@ impl Scheduler {
                     i64::from(sig_limit.expect("positive cap has a checked limit")),
                 );
                 if let Some(reason) = reason {
-                    slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
-                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_resources(&erl_pid);
-                    let node_down = slot.apply_application_controller_exit_policy(
-                        &active_kernel,
-                        &erl_pid,
-                        &reason,
-                    );
-                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let result = OwnedTerm::portable_small(0)
+                            .expect("zero belongs to the portable small domain");
+                        let completion = PendingActiveBeamCompletion::new(
+                            erl_pid.clone(),
+                            result,
+                            PostBeamSlotEffect::None,
+                        );
+                        active_kernel
+                            .exit(
+                                task,
+                                &mut heap_scope,
+                                crate::process_kernel::ActiveSelectedExitReason::from_owned(reason),
+                                completion,
+                            )
+                            .expect(
+                                "active BEAM terminal prevalidation must match its exact lease",
+                            );
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                    let node_down = {
+                        slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
+                        slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_resources(&erl_pid);
+                        let node_down = slot.apply_application_controller_exit_policy(
+                            &active_kernel,
+                            &erl_pid,
+                            &reason,
+                        );
+                        slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
+                        node_down
+                    };
                     if select_active_exit!(ExitReason::Abnormal(reason.clone()))
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if let Some(node_reason) = node_down {
                         finish_slot!(RunResult::NodeTerminated(node_reason));
                     }
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let result = Term::from(0i64);
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let result = OwnedTerm::portable_small(0)
-                        .expect("zero belongs to the portable small domain");
                     finish_slot!(RunResult::Exited(
                         erl_pid,
-                        ExitReason::Abnormal(reason),
+                        crate::SchedulerExitReason::Abnormal(reason),
                         result,
                     ));
+                    }
                 }
             }
 
@@ -3375,35 +3472,59 @@ impl Scheduler {
                     i64::from(limit.expect("positive cap has a checked limit")),
                 );
                 if let Some(reason) = reason {
-                    slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
-                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_resources(&erl_pid);
-                    let node_down = slot.apply_application_controller_exit_policy(
-                        &active_kernel,
-                        &erl_pid,
-                        &reason,
-                    );
-                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
-                    if active_kernel
-                        .exit(ExitReason::Abnormal(reason.clone()))
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let result = OwnedTerm::portable_small(0)
+                            .expect("zero belongs to the portable small domain");
+                        let completion = PendingActiveBeamCompletion::new(
+                            erl_pid.clone(),
+                            result,
+                            PostBeamSlotEffect::None,
+                        );
+                        active_kernel
+                            .exit(
+                                task,
+                                &mut heap_scope,
+                                crate::process_kernel::ActiveSelectedExitReason::from_owned(reason),
+                                completion,
+                            )
+                            .expect(
+                                "active BEAM terminal prevalidation must match its exact lease",
+                            );
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                    let node_down = {
+                        slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &reason);
+                        slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_resources(&erl_pid);
+                        let node_down = slot.apply_application_controller_exit_policy(
+                            &active_kernel,
+                            &erl_pid,
+                            &reason,
+                        );
+                        slot.emit_exit_trace(&mut active_kernel, &erl_pid, reason.clone());
+                        node_down
+                    };
+                    if select_active_exit!(ExitReason::Abnormal(reason.clone()))
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if let Some(node_reason) = node_down {
                         finish_slot!(RunResult::NodeTerminated(node_reason));
                     }
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let result = Term::from(0i64);
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let result = OwnedTerm::portable_small(0)
-                        .expect("zero belongs to the portable small domain");
                     finish_slot!(RunResult::Exited(
                         erl_pid,
-                        ExitReason::Abnormal(reason),
+                        crate::SchedulerExitReason::Abnormal(reason),
                         result,
                     ));
+                    }
                 }
             }
 
@@ -4403,31 +4524,57 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let killed_atom =
                     OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"));
-                slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &killed_atom);
-                slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                slot.cleanup_owned_resources(&erl_pid);
-                let node_down =
-                    slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &killed_atom);
-                slot.emit_exit_trace(&mut active_kernel, &erl_pid, killed_atom.clone());
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let result = OwnedTerm::portable_small(0)
+                        .expect("zero belongs to the portable small domain");
+                    let completion = PendingActiveBeamCompletion::new(
+                        erl_pid.clone(),
+                        result,
+                        PostBeamSlotEffect::None,
+                    );
+                    active_kernel
+                        .exit(
+                            task,
+                            &mut heap_scope,
+                            crate::process_kernel::ActiveSelectedExitReason::from_owned(killed_atom),
+                            completion,
+                        )
+                        .expect("active BEAM terminal prevalidation must match its exact lease");
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                let node_down = {
+                    slot.close_owned_ports_with_reason(&mut active_kernel, &erl_pid, &killed_atom);
+                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                    slot.cleanup_owned_resources(&erl_pid);
+                    let node_down = slot.apply_application_controller_exit_policy(
+                        &active_kernel,
+                        &erl_pid,
+                        &killed_atom,
+                    );
+                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, killed_atom.clone());
+                    node_down
+                };
                 if select_active_exit!(ExitReason::Abnormal(killed_atom.clone()))
                     .expect("active BEAM terminal prevalidation must match its exact lease")
                     == crate::process_kernel::ResidentTerminalSelection::Deferred
                 {
                     finish_slot!(RunResult::Waiting(erl_pid));
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if let Some(reason) = node_down {
                     finish_slot!(RunResult::NodeTerminated(reason));
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let result = Term::from(0i64);
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let result = OwnedTerm::portable_small(0)
-                    .expect("zero belongs to the portable small domain");
                 finish_slot!(RunResult::Exited(
                     erl_pid,
-                    ExitReason::Abnormal(killed_atom),
+                    crate::SchedulerExitReason::Abnormal(killed_atom),
                     result,
                 ));
+                }
             }
 
             let slot_result = match result {
@@ -4454,13 +4601,35 @@ impl Scheduler {
                         pid: erl_pid.clone(),
                         result: return_value.clone(),
                     };
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let completion = PendingActiveBeamCompletion::new(
+                            erl_pid.clone(),
+                            return_value,
+                            std::mem::replace(&mut post_effect, PostBeamSlotEffect::None),
+                        );
+                        active_kernel
+                            .exit(
+                                task,
+                                &mut heap_scope,
+                                crate::process_kernel::ActiveSelectedExitReason::Normal,
+                                completion,
+                            )
+                            .expect(
+                                "active BEAM terminal prevalidation must match its exact lease",
+                            );
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
                     // Post-mortem #4: close ports owned by this process.
                     // OTP: `erts_do_exit_process` -> `erts_port_release` for each
                     // owned port. We close before `exit_process` so the port resources
                     // are freed before monitors/links see the death signal.
-                    slot.close_owned_ports(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_resources(&erl_pid);
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        slot.close_owned_ports(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_resources(&erl_pid);
+                    }
                     // A master exiting `normal` only takes the node down for a
                     // `permanent` app; check before exit_process consumes the pid.
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -4470,21 +4639,33 @@ impl Scheduler {
                             .intern("normal")
                             .expect("atom table cap"),
                     );
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let normal_atom = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-                    let node_down =
-                        slot.apply_application_controller_exit_policy(&active_kernel, &erl_pid, &normal_atom);
-                    slot.emit_exit_trace(&mut active_kernel, &erl_pid, normal_atom.clone());
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                    let node_down = {
+                        let node_down = slot.apply_application_controller_exit_policy(
+                            &active_kernel,
+                            &erl_pid,
+                            &normal_atom,
+                        );
+                        slot.emit_exit_trace(&mut active_kernel, &erl_pid, normal_atom.clone());
+                        node_down
+                    };
                     if select_active_exit!(ExitReason::Normal)
                         .expect("active BEAM terminal prevalidation must match its exact lease")
                         == crate::process_kernel::ResidentTerminalSelection::Deferred
                     {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if let Some(reason) = node_down {
                         finish_slot!(RunResult::NodeTerminated(reason));
                     }
-                    RunResult::Exited(erl_pid, ExitReason::Normal, return_value)
+                    RunResult::Exited(
+                        erl_pid,
+                        crate::SchedulerExitReason::Normal,
+                        return_value,
+                    )
+                    }
                 }
                 Err(InterpError::WaitingForMessage { resume_ip }) => {
                     // Process blocked on receive. Park it in the Store without
@@ -4671,7 +4852,6 @@ impl Scheduler {
                         caught_reason,
                         exception_from,
                     ) = terminal.into_parts();
-                    let exit_reason = ExitReason::from_owned_exit_term(caught_reason.clone());
                     let log_if_undelivered = matches!(
                         class,
                         ExceptionClass::Error | ExceptionClass::Throw
@@ -4690,33 +4870,21 @@ impl Scheduler {
                         log_if_undelivered,
                         emulator_report,
                     };
-                    slot.close_owned_ports_with_reason(
-                        &mut active_kernel,
-                        &erl_pid,
-                        &caught_reason,
+                    let completion = PendingActiveBeamCompletion::new(
+                        erl_pid.clone(),
+                        value,
+                        std::mem::replace(&mut post_effect, PostBeamSlotEffect::None),
                     );
-                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_resources(&erl_pid);
-                    let node_down = slot.apply_application_controller_exit_policy(
-                        &active_kernel,
-                        &erl_pid,
-                        &caught_reason,
-                    );
-                    slot.emit_exit_trace(
-                        &mut active_kernel,
-                        &erl_pid,
-                        caught_reason.clone(),
-                    );
-                    if select_active_exit!(exit_reason.clone())
+                    active_kernel
+                        .exit(
+                            task,
+                            &mut heap_scope,
+                            crate::process_kernel::ActiveSelectedExitReason::from_owned(caught_reason),
+                            completion,
+                        )
                         .expect("active BEAM terminal prevalidation must match its exact lease")
-                        == crate::process_kernel::ResidentTerminalSelection::Deferred
-                    {
-                        finish_slot!(RunResult::Waiting(erl_pid));
-                    }
-                    if let Some(reason) = node_down {
-                        finish_slot!(RunResult::NodeTerminated(reason));
-                    }
-                    RunResult::Exited(erl_pid, exit_reason, value)
+                        ;
+                    RunResult::Waiting(erl_pid)
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Err(InterpError::Exception(exc)) => {
@@ -5041,7 +5209,11 @@ impl Scheduler {
                     let result = Term::nil();
                     #[cfg(feature = "term-heap-kernel-migration")]
                     let result = OwnedTerm::portable_nil();
-                    RunResult::Exited(erl_pid, ExitReason::Normal, result)
+                    RunResult::Exited(
+                        erl_pid,
+                        crate::SchedulerExitReason::Normal,
+                        result,
+                    )
                 }
                 Err(other_err) => {
                     // Interpreter fault (framework invariant violation).
@@ -5086,10 +5258,15 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            if let Some(prepared) = driven.prepared_terminal {
-                self.finish_prepared_selected_process_immediately(prepared, false);
-            }
+            let active_completion = driven.prepared_terminal.and_then(|prepared| {
+                self.finish_prepared_selected_process_immediately(prepared)
+            });
             let (mut slot_result, post_effect) = driven.value;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Some(completion) = active_completion {
+                debug_assert!(matches!(&post_effect, PostBeamSlotEffect::None));
+                slot_result = self.settle_active_beam_completion(completion);
+            }
             match post_effect {
                 PostBeamSlotEffect::None => {}
                 PostBeamSlotEffect::ApplyResult { pid, result } => {
@@ -5633,7 +5810,9 @@ impl Scheduler {
                         name: "scheduler_drain_without_entry_exit",
                     });
                 }
-                RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry_pid => {
+                RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                    if &pid == entry_pid =>
+                {
                     // The entry process produced the call's result and nothing
                     // that runs afterwards can change it, so return it here
                     // rather than waiting for the rest of the node to quiesce.

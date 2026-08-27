@@ -9,6 +9,8 @@ use dreamvm_term::Pid as DreamPid;
 use dreamvm_term::{ReprView, Term};
 
 use crate::{CrossSchedSignal, Scheduler};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::RunResult;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 type SchedulerExitValue = Term;
@@ -244,11 +246,7 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
             #[cfg(feature = "term-heap-kernel-migration")]
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
-                let was_application_controller = prepared.was_application_controller();
-                self.finish_prepared_selected_process_immediately(
-                    prepared,
-                    was_application_controller,
-                );
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
                 return;
             }
         };
@@ -278,11 +276,7 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
             #[cfg(feature = "term-heap-kernel-migration")]
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
-                let was_application_controller = prepared.was_application_controller();
-                self.finish_prepared_selected_process_immediately(
-                    prepared,
-                    was_application_controller,
-                );
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
                 return;
             }
         };
@@ -309,8 +303,7 @@ impl Scheduler {
             }
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => prepared,
         };
-        let was_application_controller = prepared.was_application_controller();
-        self.finish_prepared_selected_process_immediately(prepared, was_application_controller);
+        let _ = self.finish_prepared_selected_process_immediately(prepared);
     }
 
     /// Finish a supervised host task which stopped without its ordinary FIFO
@@ -336,11 +329,7 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
             #[cfg(feature = "term-heap-kernel-migration")]
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
-                let was_application_controller = prepared.was_application_controller();
-                self.finish_prepared_selected_process_immediately(
-                    prepared,
-                    was_application_controller,
-                );
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
                 return;
             }
         };
@@ -417,12 +406,6 @@ impl Scheduler {
         attempt: u8,
         arm_retry_wake: bool,
     ) {
-        let pid = selected.pid().clone();
-        let was_application_controller = self
-            .kernel
-            .state()
-            .registered_name(&pid)
-            .is_some_and(|name| name.as_str() == "application_controller");
         let prepared = loop {
             match self.kernel.prepare_selected_resident_terminal(selected) {
                 Ok(Some(prepared)) => break prepared,
@@ -477,7 +460,7 @@ impl Scheduler {
             }
         };
 
-        self.finish_prepared_selected_process_immediately(prepared, was_application_controller);
+        let _ = self.finish_prepared_selected_process_immediately(prepared);
     }
 
     /// Apply scheduler-owned cleanup and close one already prepared selected
@@ -487,23 +470,24 @@ impl Scheduler {
     pub(super) fn finish_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
-        was_application_controller: bool,
-    ) {
+    ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
         if prepared.requires_containment() {
-            self.finish_contained_prepared_selected_process_immediately(prepared);
-            return;
+            return self.finish_contained_prepared_selected_process_immediately(prepared);
         }
         let pid = prepared.pid().clone();
-        let node_down = was_application_controller
+        let preserve_transient_route = prepared.active_completion_preserves_transient_route();
+        let node_down = prepared.was_application_controller()
             && !prepared
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(key) = self.apply_result_route_key(&pid) {
-                self.io.apply_result_routes.remove(&key);
+            if !preserve_transient_route {
+                if let Some(key) = self.apply_result_route_key(&pid) {
+                    self.io.apply_result_routes.remove(&key);
+                }
+                self.io.eval_runners.retain(|_, runner| runner != &pid);
             }
-            self.io.eval_runners.retain(|_, runner| runner != &pid);
             for (reference, target) in prepared.port_monitors_out() {
                 let _ = self
                     .io
@@ -515,7 +499,31 @@ impl Scheduler {
             self.cleanup_owned_resources(&pid);
         }));
         prepared.retain_preclose_panic(cleanup);
-        let node_reason = node_down.then(|| prepared.take_reason());
+        let completion = prepared.take_active_completion();
+        let mut external_reason =
+            (node_down || completion.is_some()).then(|| prepared.take_reason());
+        let node_reason = node_down.then(|| {
+            external_reason
+                .take()
+                .expect("node termination retains the exact external reason")
+        });
+        let active_completion = completion.map(|completion| {
+            let (pid, result, post_effect) = completion.into_parts();
+            let result = if node_down {
+                None
+            } else {
+                Some(RunResult::Exited(
+                    pid,
+                    crate::SchedulerExitReason::from_owned(
+                        external_reason
+                            .take()
+                            .expect("active completion retains its exact exit reason"),
+                    ),
+                    result,
+                ))
+            };
+            (result, post_effect)
+        });
         let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
                 .finish_prepared_selected_resident_terminal(prepared);
@@ -526,6 +534,7 @@ impl Scheduler {
         if let Err(payload) = close {
             std::panic::resume_unwind(payload);
         }
+        active_completion
     }
 
     /// Finish scheduler-owned cleanup for a structurally contained exit.
@@ -539,18 +548,21 @@ impl Scheduler {
     fn finish_contained_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
-    ) {
+    ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
         let pid = prepared.pid().clone();
+        let preserve_transient_route = prepared.active_completion_preserves_transient_route();
         let node_down = prepared.was_application_controller()
             && !prepared
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(key) = self.apply_result_route_key(&pid) {
-                self.io.apply_result_routes.remove(&key);
+            if !preserve_transient_route {
+                if let Some(key) = self.apply_result_route_key(&pid) {
+                    self.io.apply_result_routes.remove(&key);
+                }
+                self.io.eval_runners.retain(|_, runner| runner != &pid);
             }
-            self.io.eval_runners.retain(|_, runner| runner != &pid);
             for (reference, target) in prepared.port_monitors_out() {
                 let _ = self
                     .io
@@ -562,7 +574,31 @@ impl Scheduler {
             self.cleanup_owned_resources(&pid);
         }));
         prepared.retain_preclose_panic(cleanup);
-        let node_reason = node_down.then(|| prepared.take_reason());
+        let completion = prepared.take_active_completion();
+        let mut external_reason =
+            (node_down || completion.is_some()).then(|| prepared.take_reason());
+        let node_reason = node_down.then(|| {
+            external_reason
+                .take()
+                .expect("node termination retains the exact external reason")
+        });
+        let active_completion = completion.map(|completion| {
+            let (pid, result, post_effect) = completion.into_parts();
+            let result = if node_down {
+                None
+            } else {
+                Some(RunResult::Exited(
+                    pid,
+                    crate::SchedulerExitReason::from_owned(
+                        external_reason
+                            .take()
+                            .expect("active completion retains its exact exit reason"),
+                    ),
+                    result,
+                ))
+            };
+            (result, post_effect)
+        });
         let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
                 .finish_contained_prepared_selected_resident_terminal(prepared);
@@ -573,37 +609,43 @@ impl Scheduler {
         if let Err(payload) = close {
             std::panic::resume_unwind(payload);
         }
+        active_completion
     }
 
     /// Drive one bounded FIFO pass over due selected owner-exit retries.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(super) fn drain_pending_selected_owner_exits(&mut self) {
+    pub(super) fn drain_pending_selected_owner_exits(
+        &mut self,
+    ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
         let now = dreamvm_timer::now_ms();
         let candidates = self.kernel.pending_owner_exit_retry_len();
+        let mut active_completion = None;
         for _ in 0..candidates {
             let Some(work) = self.kernel.drive_due_pending_owner_exit(now) else {
                 break;
             };
             match work {
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(prepared) => {
-                    let was_application_controller = prepared.was_application_controller();
-                    self.finish_prepared_selected_process_immediately(
-                        prepared,
-                        was_application_controller,
-                    );
+                    active_completion =
+                        self.finish_prepared_selected_process_immediately(prepared);
                 }
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Contained(prepared) => {
-                    self.finish_contained_prepared_selected_process_immediately(prepared);
+                    active_completion =
+                        self.finish_contained_prepared_selected_process_immediately(prepared);
                 }
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred => {}
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked {
                     retry_not_before_ms: _,
                 } => {}
             }
+            if active_completion.is_some() {
+                break;
+            }
         }
         if let Some(deadline) = self.kernel.pending_owner_exit_retry_deadline() {
             self.schedule_timer_wake(deadline.saturating_sub(dreamvm_timer::now_ms()));
         }
+        active_completion
     }
 
     /// Surface an abnormal exit from OTP's application controller as node

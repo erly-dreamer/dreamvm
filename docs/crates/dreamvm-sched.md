@@ -1820,6 +1820,19 @@ pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits
 use the same path. The due claim is the sole authority that may construct the
 directory close: the process hands its complete close carrier into the armed
 claim before queued relationships, sequence trace, or lifecycle status mutate.
+A selected active terminal also retains its heap-independent result and
+scheduler post-effect in that close carrier. Neither an immediate fanout nor a
+retry may surface `RunResult::Exited` while the resident is still present.
+Scheduler cleanup preserves a transient apply or eval route when the retained
+post-effect owns its terminal, physical close completes first, and only then
+does the scheduler apply the effect and expose the exit. A selected public
+exit reason is `normal` or an immutable `OwnedTerm`; it never exports the
+process-internal resident reason root. Application-controller node termination
+uses the frozen close census and final selected reason, and overrides the
+active exit only after the retained post-effect settles. Selected exit tracing
+still requires a complete owned adapter for process, IP-port, and module tracer
+targets; the scheduler does not project its final reason through the legacy
+`Term` trace surface.
 A recoverable fanout rejection keeps that same claim and arms one bounded
 retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals now have named startup, callback, and attachment

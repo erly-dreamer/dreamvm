@@ -567,6 +567,49 @@ impl std::error::Error for DirectSpawnError {}
 // RunResult
 // ---------------------------------------------------------------------------
 
+/// Heap-independent value surfaced by a completed scheduler drive.
+#[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type SchedulerRunValue = Term;
+/// Heap-independent value surfaced by a completed scheduler drive.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub type SchedulerRunValue = dreamvm_term::OwnedTerm;
+
+/// Heap-independent reason surfaced after one scheduler-owned process close.
+///
+/// Process-internal [`ExitReason`] uses a resident root for arbitrary selected
+/// reasons because it also drives live signal delivery. A completed scheduler
+/// result outlives that resident, so the selected boundary carries the exact
+/// immutable owner instead. `normal` remains the semantic sentinel; every
+/// other reason is reported as an abnormal owned value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+pub enum SchedulerExitReason {
+    /// The process completed with the canonical `normal` reason.
+    Normal,
+    /// The process completed with any non-`normal` reason.
+    Abnormal(dreamvm_term::OwnedTerm),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SchedulerExitReason {
+    pub(crate) fn from_owned(reason: dreamvm_term::OwnedTerm) -> Self {
+        if reason
+            .as_portable_atom()
+            .is_some_and(|atom| atom.as_str() == "normal")
+        {
+            Self::Normal
+        } else {
+            Self::Abnormal(reason)
+        }
+    }
+}
+
+/// Default scheduler results retain the legacy process exit-reason shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type SchedulerExitReason = ExitReason;
+
 /// The outcome of a `Scheduler::run_one()` or `Scheduler::run()` call.
 #[derive(Debug)]
 pub enum RunResult {
@@ -608,7 +651,12 @@ pub enum RunResult {
     /// of normal return). For the entry process this is the call result;
     /// for worker processes spawned by `spawn/3` it is typically `ok` or
     /// a sentinel, but callers should not rely on that.
-    Exited(dreamvm_term::Pid, ExitReason, Term),
+    Exited(
+        dreamvm_term::Pid,
+        SchedulerExitReason,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm,
+    ),
     /// The given process raised an uncaught exception.
     Exception(dreamvm_term::Pid, InterpError),
     /// The given process blocked on a `receive` with no matching message.
@@ -626,7 +674,10 @@ pub enum RunResult {
     /// `permanent` app (or `transient` with a non-`normal` reason), which
     /// terminates the `application_controller` `gen_server` and thus the node
     /// (`application_controller.erl:1251`).
-    NodeTerminated(Term),
+    NodeTerminated(
+        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
+        #[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm,
+    ),
     /// A BEAM process called `init:stop(N)`, `init:stop()`, or `init:reboot()`.
     ///
     /// The integer payload is the requested OS exit code:
