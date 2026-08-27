@@ -35,6 +35,25 @@ threads do not exchange ownership of one route-hot cache line. Quiescence code
 captures the complete generation vector; any changed source makes the fence run
 another settling round.
 
+`PreparedOwnedBatch<T>` and `OwnedBatchQueue<T>` provide the purpose-neutral
+allocation boundary for work that may remain deferred before publication. A
+prepared batch owns its entries and one fallibly allocated seal node without
+registering destination state. Committing it under a caller-owned queue lock
+moves only vectors and links, while an oldest-first owned drain preserves the
+queue mutation order across ordinary entries and multiple prepared commits.
+Rejection and cancellation therefore drop private storage without acquiring
+the eventual destination lock. Queue wrappers remain responsible for admission,
+locking, wakeups, and dropping rejected payloads after releasing their locks.
+An owned drain can restore one claimed front entry and its untouched suffix
+into the same exclusively held, still-empty queue without allocation. A
+refilled destination rejects restoration and returns the drain unchanged.
+
+`cross_sched::Channel` uses this segmented queue behind its poison-recovering
+mutex. Ordinary sends and allocation-complete batch commits share one FIFO;
+batch commit returns the untouched batch when the single receiver has closed.
+Receiver close drains under the lock and destroys the owned drain after
+releasing it, so payload destructors cannot reenter a held channel mutex.
+
 The source index is a scheduler-set construction invariant. A tracker has one
 cell per scheduler, and a resident owner records only into the cell matching
 its installed home. The multi-scheduler runtime creates the shared tracker. A

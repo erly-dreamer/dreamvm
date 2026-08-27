@@ -34,7 +34,7 @@ use erly_symbols::Atom;
 #[cfg(not(loom))]
 use std::sync::{
     Arc, Mutex, RwLock, RwLockWriteGuard,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 // Under `cfg(loom)` the `Mutex`/`Arc`/`RwLock`/atomics are loom's model-checked
@@ -44,7 +44,7 @@ use std::sync::{
 #[cfg(loom)]
 use loom::sync::{
     Arc, Mutex, RwLock, RwLockWriteGuard,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// The seq_trace message-token a cross-scheduler [`CrossSchedSignal::Send`]
@@ -1968,11 +1968,769 @@ impl CrossSchedulerActivity {
     }
 }
 
+// Prepared owned batches shared by queue wrappers.
+
+/// An allocation-complete batch which can join an [`OwnedBatchQueue`] without
+/// allocating or dropping an element.
+///
+/// Preparation owns both the entries and one private seal node. The seal node
+/// is a one-element `Vec` because stable safe Rust exposes fallible `Vec`
+/// reservation while a fallible `Box` allocation is not available. The queue
+/// uses that node to retain its current ordinary-entry segment when the batch
+/// commits.
+///
+/// This value registers no reservation with a destination. It can therefore
+/// remain deferred indefinitely or be dropped without locking or mutating the
+/// eventual queue.
+#[doc(hidden)]
+#[must_use = "a prepared owned batch must be committed or explicitly dropped"]
+pub struct PreparedOwnedBatch<T> {
+    entries: Vec<T>,
+    seal: OwnedBatchSealLink<T>,
+    limit: usize,
+}
+
+/// One allocation-complete segment retained behind the queue's current `Vec`.
+struct OwnedBatchSeal<T> {
+    entries: Vec<T>,
+    next: Option<OwnedBatchSealLink<T>>,
+}
+
+/// Exactly one seal node stored in one fallibly allocated safe-Rust extent.
+type OwnedBatchSealLink<T> = Vec<OwnedBatchSeal<T>>;
+
+impl<T> PreparedOwnedBatch<T> {
+    /// Prepare an already-filled entry vector and one private seal node.
+    ///
+    /// On seal-allocation failure, the exact supplied vector is returned
+    /// unchanged beside the allocation error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the allocation error and the unchanged input when the private
+    /// seal node cannot be allocated.
+    pub fn try_from_vec(
+        entries: Vec<T>,
+    ) -> Result<Self, (std::collections::TryReserveError, Vec<T>)> {
+        let limit = entries.len();
+        let seal = match try_owned_batch_seal() {
+            Ok(seal) => seal,
+            Err(error) => return Err((error, entries)),
+        };
+        Ok(Self {
+            entries,
+            seal,
+            limit,
+        })
+    }
+
+    /// Reserve an exact bounded entry census and one private seal node.
+    ///
+    /// [`Self::push_prepared`] can then fill at most `capacity` entries without
+    /// another allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the allocation error when either the entry storage or the
+    /// private seal node cannot be allocated.
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(capacity)?;
+        let seal = try_owned_batch_seal()?;
+        Ok(Self {
+            entries,
+            seal,
+            limit: capacity,
+        })
+    }
+
+    /// Add one entry within the census reserved by
+    /// [`Self::try_with_capacity`].
+    ///
+    /// This operation performs no allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the prepared census is already full. A batch created by
+    /// [`Self::try_from_vec`] begins full and therefore cannot accept another
+    /// entry.
+    pub fn push_prepared(&mut self, entry: T) {
+        assert!(
+            self.entries.len() < self.limit,
+            "a prepared owned batch cannot exceed its reserved census"
+        );
+        debug_assert!(self.entries.len() < self.entries.capacity());
+        self.entries.push(entry);
+    }
+
+    /// Number of entries currently retained by this batch.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether this batch currently retains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn try_owned_batch_seal<T>() -> Result<OwnedBatchSealLink<T>, std::collections::TryReserveError> {
+    #[cfg(test)]
+    if fail_next_owned_batch_seal() {
+        return Err(Vec::<u8>::new()
+            .try_reserve(usize::MAX)
+            .expect_err("the injected capacity overflow must fail"));
+    }
+
+    let mut seal = Vec::new();
+    seal.try_reserve_exact(1)?;
+    seal.push(OwnedBatchSeal {
+        entries: Vec::new(),
+        next: None,
+    });
+    Ok(seal)
+}
+
+/// A purpose-neutral FIFO which accepts allocation-complete owned batches.
+///
+/// Ordinary [`Self::push`] calls append to the current `Vec`. A prepared batch
+/// commit moves that current vector into the batch's preallocated seal node,
+/// installs the batch vector as the new current segment, and links the seal at
+/// the head of a newest-first segment chain. [`Self::drain`] reverses that
+/// chain by pointer moves, so entries emerge in queue-mutation order across
+/// ordinary pushes and any number of prepared commits.
+///
+/// This type owns no synchronization. A shared wrapper must serialize `push`,
+/// `commit_prepared`, and `drain` under the same lock. The commit operation
+/// performs no allocation and drops no `T`; a wrapper can check admission and
+/// return a rejected [`PreparedOwnedBatch`] for destruction after releasing
+/// its lock.
+#[doc(hidden)]
+pub struct OwnedBatchQueue<T> {
+    restored_front: Option<T>,
+    sealed_newest: Option<OwnedBatchSealLink<T>>,
+    current: Vec<T>,
+}
+
+impl<T> OwnedBatchQueue<T> {
+    /// Construct an empty queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            restored_front: None,
+            sealed_newest: None,
+            current: Vec::new(),
+        }
+    }
+
+    /// Append one ordinary entry to the current segment.
+    ///
+    /// Like `Vec::push`, this operation may allocate. Publication paths which
+    /// require an allocation-free commit use [`Self::commit_prepared`].
+    pub fn push(&mut self, entry: T) {
+        self.current.push(entry);
+    }
+
+    /// Join one allocation-complete batch in O(1) without allocation or
+    /// element destruction.
+    pub fn commit_prepared(&mut self, batch: PreparedOwnedBatch<T>) {
+        let PreparedOwnedBatch {
+            mut entries,
+            mut seal,
+            limit: _,
+        } = batch;
+        std::mem::swap(&mut self.current, &mut entries);
+        let mut previous = self.sealed_newest.take();
+        for node in &mut seal {
+            node.entries = std::mem::take(&mut entries);
+            node.next = previous.take();
+        }
+        self.sealed_newest = Some(seal);
+    }
+
+    /// Visit queued entries in FIFO order without changing the queue.
+    ///
+    /// This iterator allocates no traversal storage. Segment lookup is linear
+    /// in the number of newer prepared commits, which keeps inspection outside
+    /// the allocation-free publication contract.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        OwnedBatchIter {
+            restored_front: self.restored_front.as_ref(),
+            sealed_newest: self.sealed_newest.as_ref(),
+            sealed_remaining: owned_batch_seal_count(self.sealed_newest.as_ref()),
+            active: [].iter(),
+            current: self.current.iter(),
+        }
+    }
+
+    /// Retain only entries accepted by `keep`, preserving their FIFO order.
+    ///
+    /// The predicate visits entries in FIFO order. It may drop rejected
+    /// entries and is therefore intended for callers which do not hold an
+    /// externally reentrant queue lock.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        if self
+            .restored_front
+            .as_ref()
+            .is_some_and(|entry| !keep(entry))
+        {
+            self.restored_front = None;
+        }
+
+        let seal_count = owned_batch_seal_count(self.sealed_newest.as_ref());
+        for newest_depth in (0..seal_count).rev() {
+            let mut cursor = self.sealed_newest.as_mut();
+            for _ in 0..newest_depth {
+                cursor = cursor
+                    .and_then(|link| link.first_mut())
+                    .and_then(|node| node.next.as_mut());
+            }
+            if let Some(node) = cursor.and_then(|link| link.first_mut()) {
+                node.entries.retain(&mut keep);
+            }
+        }
+        self.current.retain(keep);
+    }
+
+    /// Number of queued entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.restored_front
+            .iter()
+            .count()
+            .saturating_add(owned_batch_sealed_len(self.sealed_newest.as_ref()))
+            .saturating_add(self.current.len())
+    }
+
+    /// Whether this queue retains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.restored_front.is_none()
+            && self.current.is_empty()
+            && owned_batch_sealed_len(self.sealed_newest.as_ref()) == 0
+    }
+
+    /// Remove and destroy every entry through the iterative owned drain.
+    ///
+    /// This method drops payloads. A synchronized wrapper must call it only
+    /// after releasing any lock which payload destruction may reenter.
+    pub fn clear(&mut self) {
+        drop(self.drain());
+    }
+
+    /// Take every queued entry as one allocation-free, oldest-first iterator.
+    ///
+    /// The queue is empty when this method returns. The iterator owns each
+    /// segment, so a mutex wrapper can release its lock before iteration or
+    /// payload destruction.
+    pub fn drain(&mut self) -> OwnedBatchDrain<T> {
+        let len = self.len();
+        let mut newest = self.sealed_newest.take();
+        let mut oldest = None;
+        while let Some(mut link) = newest {
+            let mut next = None;
+            for node in &mut link {
+                next = node.next.take();
+                node.next = oldest.take();
+            }
+            oldest = Some(link);
+            newest = next;
+        }
+        OwnedBatchDrain {
+            restored_front: self.restored_front.take(),
+            sealed_oldest: oldest,
+            current: Some(std::mem::take(&mut self.current)),
+            active: None,
+            len,
+        }
+    }
+
+    /// Restore an owned drain into an otherwise untouched empty queue.
+    ///
+    /// The operation relinks existing segment storage in O(number of prepared
+    /// segments), without allocation, payload destruction, or panics. A queue
+    /// wrapper can use it while retaining the same exclusive lock from drain
+    /// through guarded-prefix processing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the drain unchanged when the destination has received an entry
+    /// or segment since it was drained.
+    pub fn restore_front(
+        &mut self,
+        mut drain: OwnedBatchDrain<T>,
+    ) -> Result<(), OwnedBatchDrain<T>> {
+        if self.restored_front.is_some() || self.sealed_newest.is_some() || !self.current.is_empty()
+        {
+            return Err(drain);
+        }
+
+        let mut oldest = drain.sealed_oldest.take();
+        if let Some(active) = drain.active.take() {
+            match active {
+                OwnedBatchActive::Sealed(mut link) => {
+                    for node in &mut link {
+                        node.entries.reverse();
+                        node.next = oldest.take();
+                    }
+                    oldest = Some(link);
+                }
+                OwnedBatchActive::Current(mut entries) => {
+                    entries.reverse();
+                    drain.current = Some(entries);
+                }
+            }
+        }
+
+        let mut newest = None;
+        while let Some(mut link) = oldest {
+            let mut next = None;
+            for node in &mut link {
+                next = node.next.take();
+                node.next = newest.take();
+            }
+            newest = Some(link);
+            oldest = next;
+        }
+
+        self.restored_front = drain.restored_front.take();
+        self.sealed_newest = newest;
+        self.current = drain.current.take().unwrap_or_default();
+        drain.len = 0;
+        Ok(())
+    }
+}
+
+fn owned_batch_seal_count<T>(mut newest: Option<&OwnedBatchSealLink<T>>) -> usize {
+    let mut count = 0usize;
+    while let Some(link) = newest {
+        count = count.saturating_add(1);
+        newest = link.first().and_then(|node| node.next.as_ref());
+    }
+    count
+}
+
+fn owned_batch_sealed_len<T>(mut newest: Option<&OwnedBatchSealLink<T>>) -> usize {
+    let mut len = 0usize;
+    while let Some(link) = newest {
+        let Some(node) = link.first() else {
+            break;
+        };
+        len = len.saturating_add(node.entries.len());
+        newest = node.next.as_ref();
+    }
+    len
+}
+
+struct OwnedBatchIter<'a, T> {
+    restored_front: Option<&'a T>,
+    sealed_newest: Option<&'a OwnedBatchSealLink<T>>,
+    sealed_remaining: usize,
+    active: std::slice::Iter<'a, T>,
+    current: std::slice::Iter<'a, T>,
+}
+
+impl<'a, T> Iterator for OwnedBatchIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.restored_front.take() {
+            return Some(entry);
+        }
+        loop {
+            if let Some(entry) = self.active.next() {
+                return Some(entry);
+            }
+            if self.sealed_remaining == 0 {
+                return self.current.next();
+            }
+
+            let mut cursor = self.sealed_newest;
+            for _ in 1..self.sealed_remaining {
+                cursor = cursor
+                    .and_then(|link| link.first())
+                    .and_then(|node| node.next.as_ref());
+            }
+            self.sealed_remaining -= 1;
+            let Some(node) = cursor.and_then(|link| link.first()) else {
+                continue;
+            };
+            self.active = node.entries.iter();
+        }
+    }
+}
+
+impl<T> std::iter::FusedIterator for OwnedBatchIter<'_, T> {}
+
+impl<T> Default for OwnedBatchQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Drop for OwnedBatchQueue<T> {
+    fn drop(&mut self) {
+        drop(self.drain());
+    }
+}
+
+/// Consuming oldest-first traversal of one [`OwnedBatchQueue`] drain.
+#[doc(hidden)]
+#[must_use = "a drained owned batch queue must be consumed or explicitly dropped"]
+pub struct OwnedBatchDrain<T> {
+    restored_front: Option<T>,
+    sealed_oldest: Option<OwnedBatchSealLink<T>>,
+    current: Option<Vec<T>>,
+    active: Option<OwnedBatchActive<T>>,
+    len: usize,
+}
+
+enum OwnedBatchActive<T> {
+    Sealed(OwnedBatchSealLink<T>),
+    Current(Vec<T>),
+}
+
+impl<T> OwnedBatchDrain<T> {
+    fn empty() -> Self {
+        Self {
+            restored_front: None,
+            sealed_oldest: None,
+            current: None,
+            active: None,
+            len: 0,
+        }
+    }
+
+    /// Restore one claimed entry ahead of the untouched drain suffix.
+    ///
+    /// This operation allocates and drops nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `entry` unchanged if a previously restored entry still occupies
+    /// the front slot.
+    pub fn restore_front(&mut self, entry: T) -> Result<(), T> {
+        if self.restored_front.is_some() {
+            return Err(entry);
+        }
+        self.restored_front = Some(entry);
+        self.len = self.len.saturating_add(1);
+        Ok(())
+    }
+
+    /// Number of entries not yet consumed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this drain has no unconsumed entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<T> Iterator for OwnedBatchDrain<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.restored_front.take() {
+            self.len = self.len.saturating_sub(1);
+            return Some(entry);
+        }
+        loop {
+            if let Some(active) = self.active.as_mut() {
+                let entry = match active {
+                    OwnedBatchActive::Sealed(link) => {
+                        link.first_mut().and_then(|node| node.entries.pop())
+                    }
+                    OwnedBatchActive::Current(entries) => entries.pop(),
+                };
+                if let Some(entry) = entry {
+                    self.len = self.len.saturating_sub(1);
+                    return Some(entry);
+                }
+                self.active = None;
+            }
+            if let Some(mut link) = self.sealed_oldest.take() {
+                let mut next = None;
+                for node in &mut link {
+                    next = node.next.take();
+                    node.entries.reverse();
+                }
+                self.sealed_oldest = next;
+                self.active = Some(OwnedBatchActive::Sealed(link));
+                continue;
+            }
+            let mut current = self.current.take()?;
+            current.reverse();
+            self.active = Some(OwnedBatchActive::Current(current));
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+
+impl<T> std::iter::FusedIterator for OwnedBatchDrain<T> {}
+impl<T> ExactSizeIterator for OwnedBatchDrain<T> {}
+
+impl<T> Drop for OwnedBatchDrain<T> {
+    fn drop(&mut self) {
+        for entry in self.by_ref() {
+            drop(entry);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_OWNED_BATCH_SEAL: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[cfg(test)]
+fn fail_next_owned_batch_seal() -> bool {
+    FAIL_NEXT_OWNED_BATCH_SEAL.with(|armed| armed.replace(false))
+}
+
+#[cfg(test)]
+fn arm_owned_batch_seal_fault() {
+    FAIL_NEXT_OWNED_BATCH_SEAL.with(|armed| armed.set(true));
+}
+
+#[cfg(all(test, not(loom)))]
+mod owned_batch_tests {
+    use super::*;
+    use std::sync::Weak;
+
+    fn prepared(values: Vec<u8>) -> PreparedOwnedBatch<u8> {
+        PreparedOwnedBatch::try_from_vec(values)
+            .unwrap_or_else(|_| panic!("the focused fixture allocates one seal node"))
+    }
+
+    #[test]
+    fn prepared_commits_preserve_fifo_with_ordinary_entries() {
+        let mut queue = OwnedBatchQueue::new();
+        queue.push(1);
+        queue.push(2);
+        queue.commit_prepared(prepared(vec![3, 4]));
+        queue.push(5);
+        queue.commit_prepared(prepared(vec![6, 7]));
+        queue.push(8);
+
+        assert_eq!(
+            queue.drain().collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<_>>()
+        );
+        assert!(queue.drain().next().is_none());
+    }
+
+    #[test]
+    fn delayed_commit_survives_intervening_drains() {
+        let delayed = prepared(vec![4, 5]);
+        let mut queue = OwnedBatchQueue::new();
+        queue.push(1);
+        queue.push(2);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![1, 2]);
+        queue.push(3);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![3]);
+
+        queue.commit_prepared(delayed);
+        queue.push(6);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn partially_consumed_drain_restores_claim_and_suffix_before_later_pushes() {
+        let mut queue = OwnedBatchQueue::new();
+        queue.push(1);
+        queue.commit_prepared(prepared(vec![2, 3]));
+        queue.push(4);
+
+        let mut drain = queue.drain();
+        assert_eq!(drain.next(), Some(1));
+        let claimed = drain.next().expect("the prepared segment has a front");
+        drain
+            .restore_front(claimed)
+            .unwrap_or_else(|_| panic!("the claimed front slot is empty"));
+        queue
+            .restore_front(drain)
+            .unwrap_or_else(|_| panic!("the exclusively drained queue is empty"));
+
+        queue.push(5);
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn restore_rejects_a_refilled_queue_without_consuming_either_side() {
+        let mut queue = OwnedBatchQueue::new();
+        queue.commit_prepared(prepared(vec![1, 2]));
+        let drain = queue.drain();
+        queue.push(3);
+
+        let returned = queue
+            .restore_front(drain)
+            .expect_err("a refilled destination rejects restoration");
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(returned.collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn inspection_retain_and_clear_preserve_segment_chronology() {
+        let mut queue = OwnedBatchQueue::new();
+        queue.push(1);
+        queue.commit_prepared(prepared(vec![2, 3]));
+        queue.push(4);
+        queue.commit_prepared(prepared(vec![5]));
+        queue.push(6);
+
+        assert_eq!(
+            queue.iter().copied().collect::<Vec<_>>(),
+            (1..=6).collect::<Vec<_>>()
+        );
+        queue.retain(|entry| entry % 2 == 1);
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![1, 3, 5]);
+        assert_eq!(queue.len(), 3);
+
+        queue.clear();
+        assert!(queue.is_empty());
+        assert!(queue.iter().next().is_none());
+    }
+
+    #[test]
+    fn prepared_commit_drops_no_entries() {
+        struct DropProbe(Arc<AtomicUsize>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut queue = OwnedBatchQueue::new();
+        queue.push(DropProbe(Arc::clone(&drops)));
+        let batch = PreparedOwnedBatch::try_from_vec(vec![
+            DropProbe(Arc::clone(&drops)),
+            DropProbe(Arc::clone(&drops)),
+        ])
+        .unwrap_or_else(|_| panic!("the focused fixture allocates one seal node"));
+        queue.commit_prepared(batch);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(queue.drain());
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    struct RejectOwner {
+        closed: bool,
+        queue: OwnedBatchQueue<ReentrantDrop>,
+    }
+
+    struct ReentrantDrop {
+        owner: Weak<Mutex<RejectOwner>>,
+        observed_unlocked: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            let unlocked = self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.try_lock().is_ok());
+            self.observed_unlocked.store(unlocked, Ordering::Relaxed);
+        }
+    }
+
+    fn commit_if_open(
+        owner: &Arc<Mutex<RejectOwner>>,
+        batch: PreparedOwnedBatch<ReentrantDrop>,
+    ) -> Result<(), PreparedOwnedBatch<ReentrantDrop>> {
+        let mut guard = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return Err(batch);
+        }
+        guard.queue.commit_prepared(batch);
+        Ok(())
+    }
+
+    #[test]
+    fn closed_wrapper_returns_batch_for_reentrant_drop_after_unlock() {
+        let observed_unlocked = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new(Mutex::new(RejectOwner {
+            closed: true,
+            queue: OwnedBatchQueue::new(),
+        }));
+        let entry = ReentrantDrop {
+            owner: Arc::downgrade(&owner),
+            observed_unlocked: Arc::clone(&observed_unlocked),
+        };
+        let batch = PreparedOwnedBatch::try_from_vec(vec![entry])
+            .unwrap_or_else(|_| panic!("the focused fixture allocates one seal node"));
+
+        let rejected = commit_if_open(&owner, batch).expect_err("the wrapper is closed");
+        assert!(
+            owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue
+                .drain()
+                .next()
+                .is_none(),
+            "a rejected batch never touches the queue"
+        );
+        drop(rejected);
+        assert!(observed_unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn preparation_reports_entry_and_seal_allocation_failures() {
+        assert!(PreparedOwnedBatch::<u8>::try_with_capacity(usize::MAX).is_err());
+
+        arm_owned_batch_seal_fault();
+        let entries = vec![1, 2, 3];
+        let returned = match PreparedOwnedBatch::try_from_vec(entries) {
+            Ok(_) => panic!("the armed seal allocation must fail"),
+            Err((_error, entries)) => entries,
+        };
+        assert_eq!(returned, vec![1, 2, 3]);
+
+        arm_owned_batch_seal_fault();
+        assert!(PreparedOwnedBatch::<u8>::try_with_capacity(4).is_err());
+    }
+
+    #[test]
+    fn prepared_builder_fills_its_reserved_census_without_allocation() {
+        let mut batch = PreparedOwnedBatch::try_with_capacity(3)
+            .expect("the focused fixture reserves its exact census");
+        assert!(batch.is_empty());
+        batch.push_prepared(1);
+        batch.push_prepared(2);
+        batch.push_prepared(3);
+        assert_eq!(batch.len(), 3);
+
+        let mut queue = OwnedBatchQueue::new();
+        queue.commit_prepared(batch);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+}
+
 // Channel<T> - the MPSC transport for each scheduler inbox.
 
 struct ChannelInner<T> {
-    queue: Mutex<Vec<T>>,
+    queue: Mutex<OwnedBatchQueue<T>>,
     queued: AtomicUsize,
+    receiver_open: AtomicBool,
 }
 
 type Inner<T> = Arc<ChannelInner<T>>;
@@ -1980,12 +2738,12 @@ type Inner<T> = Arc<ChannelInner<T>>;
 /// A minimal multi-producer / single-consumer FIFO channel.
 ///
 /// This is the transport for each cross-scheduler inbox. It follows the
-/// [`crate::dist_inbox::DistInbox`] pattern: an
-/// `Arc<Mutex<Vec<T>>>` plus a pending count, split into a cloneable [`Sender`]
-/// (producers push) and a single [`Receiver`] (the owning scheduler drains the
-/// whole buffer at a slot boundary). The whole-buffer drain keeps the lock
-/// all-but-uncontended (one `Vec::push` per producer, one `mem::take` per
-/// consumer), and the pending count lets empty scheduler slots skip the lock.
+/// [`crate::dist_inbox::DistInbox`] pattern: an `Arc`-shared queue plus a
+/// pending count, split into a cloneable [`Sender`] (producers push) and a
+/// single [`Receiver`] (the owning scheduler drains the whole buffer at a slot
+/// boundary). The segmented queue also accepts a [`PreparedOwnedBatch`]
+/// allocation-free under the same poison-recovering mutex. The pending count
+/// lets empty scheduler slots skip the lock.
 ///
 /// Generic over the payload so the inbox can carry `CrossSchedSignal` and the
 /// loom harness can also exercise it with a cheap stand-in payload. `Channel` is
@@ -2015,8 +2773,9 @@ impl<T> Channel<T> {
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (Sender<T>, Receiver<T>) {
         let inner: Inner<T> = Arc::new(ChannelInner {
-            queue: Mutex::new(Vec::new()),
+            queue: Mutex::new(OwnedBatchQueue::new()),
             queued: AtomicUsize::new(0),
+            receiver_open: AtomicBool::new(true),
         });
         (Sender(Arc::clone(&inner)), Receiver(inner))
     }
@@ -2031,23 +2790,61 @@ impl<T> Sender<T> {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.0.receiver_open.load(Ordering::Acquire) {
+            drop(guard);
+            drop(value);
+            return;
+        }
         guard.push(value);
         self.0.queued.fetch_add(1, Ordering::Release);
+    }
+
+    /// Commit one allocation-complete batch under the channel lock.
+    ///
+    /// Successful commit is O(1), allocation-free, and drops no payload. A
+    /// closed receiver returns the untouched batch after releasing the queue
+    /// lock so the caller controls where its payloads are destroyed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `batch` unchanged when the receiver has closed.
+    pub fn commit_prepared(
+        &self,
+        batch: PreparedOwnedBatch<T>,
+    ) -> Result<(), PreparedOwnedBatch<T>> {
+        let mut guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.0.receiver_open.load(Ordering::Acquire) {
+            drop(guard);
+            return Err(batch);
+        }
+        let len = batch.len();
+        guard.commit_prepared(batch);
+        self.0.queued.fetch_add(len, Ordering::Release);
+        Ok(())
     }
 }
 
 impl<T> Receiver<T> {
     /// Drain the whole buffer, returning queued values in FIFO order.
     pub fn drain(&self) -> Vec<T> {
+        self.drain_owned().collect()
+    }
+
+    /// Drain the whole buffer as an allocation-free owned FIFO iterator.
+    pub fn drain_owned(&self) -> OwnedBatchDrain<T> {
         if self.0.queued.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+            return OwnedBatchDrain::empty();
         }
         let mut guard = self
             .0
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained = std::mem::take(&mut *guard);
+        let drained = guard.drain();
         self.0.queued.store(0, Ordering::Release);
         drained
     }
@@ -2055,6 +2852,22 @@ impl<T> Receiver<T> {
     /// `true` if no value is currently queued.
     pub fn is_empty(&self) -> bool {
         self.0.queued.load(Ordering::Acquire) == 0
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let drained = {
+            let mut guard = self
+                .0
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0.receiver_open.store(false, Ordering::Release);
+            self.0.queued.store(0, Ordering::Release);
+            guard.drain()
+        };
+        drop(drained);
     }
 }
 
@@ -2179,6 +2992,56 @@ mod tests {
         tx.send(10);
         tx2.send(20);
         assert_eq!(rx.drain(), vec![10, 20]);
+    }
+
+    #[test]
+    fn channel_prepared_commits_share_fifo_with_ordinary_sends() {
+        let (tx, rx) = Channel::<u32>::new();
+        tx.send(1);
+        tx.commit_prepared(
+            PreparedOwnedBatch::try_from_vec(vec![2, 3])
+                .unwrap_or_else(|_| panic!("the focused batch allocates its seal")),
+        )
+        .unwrap_or_else(|_| panic!("the receiver remains open"));
+        tx.send(4);
+        tx.commit_prepared(
+            PreparedOwnedBatch::try_from_vec(vec![5, 6])
+                .unwrap_or_else(|_| panic!("the focused batch allocates its seal")),
+        )
+        .unwrap_or_else(|_| panic!("the receiver remains open"));
+
+        let drained = rx.drain_owned();
+        assert_eq!(drained.len(), 6);
+        assert_eq!(drained.collect::<Vec<_>>(), (1..=6).collect::<Vec<_>>());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn closed_channel_returns_prepared_batch_unchanged() {
+        struct DropProbe(Arc<AtomicUsize>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = Channel::<DropProbe>::new();
+        drop(rx);
+        let batch = PreparedOwnedBatch::try_from_vec(vec![
+            DropProbe(Arc::clone(&drops)),
+            DropProbe(Arc::clone(&drops)),
+        ])
+        .unwrap_or_else(|_| panic!("the focused batch allocates its seal"));
+
+        let returned = tx
+            .commit_prepared(batch)
+            .expect_err("the receiver is closed");
+        assert_eq!(returned.len(), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(returned);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -2448,7 +3311,12 @@ mod poisoning_tests {
         );
 
         tx.send(2);
-        assert_eq!(rx.drain(), vec![1, 2]);
+        tx.commit_prepared(
+            PreparedOwnedBatch::try_from_vec(vec![3, 4])
+                .unwrap_or_else(|_| panic!("the focused batch allocates its seal")),
+        )
+        .unwrap_or_else(|_| panic!("the receiver remains open"));
+        assert_eq!(rx.drain(), vec![1, 2, 3, 4]);
     }
 
     #[test]

@@ -166,6 +166,8 @@ pub use cross_sched::{
     InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
     OwnedSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
 };
+#[doc(hidden)]
+pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
