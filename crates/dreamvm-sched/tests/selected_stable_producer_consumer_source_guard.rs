@@ -62,6 +62,36 @@ fn selected_owner_exit_is_prepared_before_external_cleanup_and_close() {
     assert!(finish.contains("commit_selected_owner_exit("));
     assert!(finish.contains("finish_prepared_resident_terminal("));
     assert!(!finish.contains("dreamvm_process::exit_process("));
+
+    let policy = include_str!("../src/run_loop/exit_policy.rs");
+    let selected = policy
+        .split_once("Prepare, clean, publish, and close one selected owner-exit terminal")
+        .expect("selected scheduler exit policy remains present")
+        .1
+        .split_once("Surface an abnormal exit from OTP's application controller")
+        .expect("selected exit policy precedes the legacy application policy")
+        .0;
+    let prepare_at = selected
+        .find("prepare_selected_resident_terminal(selected)")
+        .expect("selected exit policy prepares the terminal");
+    let cleanup_at = selected
+        .find("close_owned_ports_with_reason")
+        .expect("selected exit policy performs external cleanup");
+    let finish_at = selected
+        .find("finish_prepared_selected_resident_terminal")
+        .expect("selected exit policy commits the prepared terminal");
+    assert!(prepare_at < cleanup_at && cleanup_at < finish_at);
+    assert!(selected.contains("park_selected_owner_exit_retry"));
+    assert!(selected.contains("claim_due_pending_owner_exit"));
+    assert!(selected.contains("schedule_timer_wake"));
+    assert!(!selected.contains("owned_signal_reason"));
+
+    let beam = include_str!("../src/beam.rs");
+    let run_loop = include_str!("../src/run_loop/mod.rs");
+    assert!(beam.contains("self.kernel.next_scheduler_deadline()?"));
+    assert!(beam.contains("self.kernel.next_scheduler_deadline()"));
+    assert!(run_loop.contains("self.kernel.next_scheduler_deadline()"));
+    assert!(run_loop.contains("self.drain_pending_selected_owner_exits()"));
 }
 
 #[test]
@@ -90,8 +120,30 @@ fn selected_preparation_validates_every_staged_variant_before_install() {
     assert!(prepared.contains("Message("));
     assert!(prepared.contains("Signal("));
     assert!(prepared.contains("Identity("));
-    assert!(!source.contains("fn stage_resident_message_batch("));
-    assert!(!source.contains("fn stage_resident_signal_recipe("));
+    assert!(source.contains("pub(crate) fn stage_resident_message_batch("));
+    assert!(source.contains("pub(crate) fn stage_resident_signal_recipe("));
+    assert!(!source.contains("pub fn stage_resident_message_batch("));
+    assert!(!source.contains("pub fn stage_resident_signal_recipe("));
+}
+
+#[test]
+fn selected_owner_exit_keeps_scalar_relationship_order_and_bounded_escalation() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let prepare = process
+        .split_once("pub fn prepare_selected_owner_exit<DetachError>")
+        .expect("selected owner-exit preparation remains present")
+        .1
+        .split_once("pub fn commit_selected_owner_exit(")
+        .expect("selected owner-exit preparation precedes commit")
+        .0;
+    let scalar_links = prepare
+        .rfind("if kind != SelectedOwnerExitReasonKind::Abnormal && trace_parts.is_none()")
+        .expect("rootless scalar links remain explicit");
+    let scalar_monitors = prepare
+        .rfind("if kind != SelectedOwnerExitReasonKind::Abnormal {")
+        .expect("scalar monitor publications remain explicit");
+    assert!(scalar_links < scalar_monitors);
+    assert!(prepare.contains("kind == SelectedOwnerExitReasonKind::SystemLimit"));
 }
 
 #[test]

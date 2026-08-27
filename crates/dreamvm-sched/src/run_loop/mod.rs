@@ -1872,6 +1872,8 @@ impl Scheduler {
                 // the next slot boundary.
                 self.drain_fiber_apply_cancels();
                 self.drain_native_resource_finalizers();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.drain_pending_selected_owner_exits();
 
                 // Poll the VM-wide halt cell. If another worker published a halt
                 // and this scheduler has no local halt activity, wind down too.
@@ -5193,7 +5195,7 @@ impl Scheduler {
     /// (`time.c` / `erl_time_sup.c`). DREAM uses a bounded sleep or notify-select
     /// on `next_timer_deadline` for each worker.
     pub(crate) fn park_until_next_timer(&mut self) -> bool {
-        let Some(deadline) = self.kernel.state_mut().next_timer_deadline() else {
+        let Some(deadline) = self.kernel.next_scheduler_deadline() else {
             return false;
         };
         #[cfg(feature = "test-observability")]

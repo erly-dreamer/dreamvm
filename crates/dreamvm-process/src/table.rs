@@ -3000,7 +3000,7 @@ impl<DetachError> SelectedOwnerExitPrepareError<DetachError> {
 pub struct PreparedSelectedOwnerExit {
     pid: Pid,
     close: ResidentStateClose,
-    external_reason: OwnedTerm,
+    external_reason: Option<OwnedTerm>,
     publications: Vec<(Pid, crate::ResidentSignalPublicationRecipe)>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
@@ -3014,7 +3014,21 @@ impl PreparedSelectedOwnerExit {
     /// Exact reason owner borrowed by scheduler-owned resource cleanup.
     #[doc(hidden)]
     pub fn external_reason(&self) -> &OwnedTerm {
-        &self.external_reason
+        self.external_reason
+            .as_ref()
+            .expect("the prepared owner exit retains its external reason")
+    }
+
+    /// Move the external reason to a scheduler-owned terminal result.
+    ///
+    /// Relationship publication already owns its exact per-destination
+    /// cohorts. Taking this role therefore cannot deprive a link, monitor, or
+    /// distribution peer of its reason.
+    #[doc(hidden)]
+    pub fn take_external_reason(&mut self) -> OwnedTerm {
+        self.external_reason
+            .take()
+            .expect("the prepared owner exit yields its external reason once")
     }
 
     /// Port monitor origin halves removed by scheduler-owned port state.
@@ -3217,7 +3231,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
         })
         .expect("the exact selected resident remains present during preflight");
     let distributed = owner.state().has_distribution_identity();
-    let trace_parts = snapshot.trace.as_ref().map(|trace| trace.fanout_parts());
+    // `system_limit` is the selected containment terminal for an exhausted
+    // representation bound. Keep its second preparation rootless: retaining
+    // a sequence-trace label here could reproduce the same failed inverse
+    // detach and turn one bounded escalation into an unfinishable retry.
+    let trace_parts = if kind == SelectedOwnerExitReasonKind::SystemLimit {
+        None
+    } else {
+        snapshot.trace.as_ref().map(|trace| trace.fanout_parts())
+    };
     let mut detach = Some(detach);
     let prepared_close = owner.state_mut().prepare_selected_resident_close(
         &exact_pid,
@@ -3239,16 +3261,6 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
 
             if kind != SelectedOwnerExitReasonKind::Abnormal {
-                for (reference, observer, object) in &snapshot.monitors_in {
-                    let recipe = crate::ResidentSignalPublicationRecipe::down(
-                        reference.clone(),
-                        object.clone(),
-                        kind.scalar_cohort()
-                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
-                    )
-                    .expect("a scalar monitor reason has one exact root");
-                    publications.push((observer.clone(), recipe));
-                }
                 for _ in 0..off_vm_count {
                     off_vm_reasons.push(
                         kind.portable()
@@ -3444,6 +3456,18 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     ));
                 }
             }
+            if kind != SelectedOwnerExitReasonKind::Abnormal {
+                for (reference, observer, object) in &snapshot.monitors_in {
+                    let recipe = crate::ResidentSignalPublicationRecipe::down(
+                        reference.clone(),
+                        object.clone(),
+                        kind.scalar_cohort()
+                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
+                    )
+                    .expect("a scalar monitor reason has one exact root");
+                    publications.push((observer.clone(), recipe));
+                }
+            }
             Ok(SelectedOwnerExitDetached {
                 external_reason: external_reason
                     .expect("every owner exit retains one external cleanup reason"),
@@ -3475,7 +3499,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     Ok(Some(PreparedSelectedOwnerExit {
         pid: exact_pid,
         close,
-        external_reason: detached.external_reason,
+        external_reason: Some(detached.external_reason),
         publications: detached.publications,
         dist_link_exit: detached.dist_link_exit,
         off_vm_reasons: detached.off_vm_reasons,

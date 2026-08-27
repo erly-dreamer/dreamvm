@@ -15,6 +15,11 @@ type SchedulerExitValue = Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 type SchedulerExitValue = OwnedTerm;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_owner_exit_retry_delay_ms(attempt: u8) -> u64 {
+    1u64 << u32::from(attempt.min(10))
+}
+
 impl Scheduler {
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
@@ -160,9 +165,12 @@ impl Scheduler {
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
     /// then raises `:badarg` and the cascade repeats.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let Some(owner) = self.kernel.resident_pid(pid) else {
             return;
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let owner = pid.clone();
         let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
         // handle_owner_exit mutates the directory: write lock.
         let transfers = self
@@ -205,6 +213,7 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(owner) = self.kernel.resident_pid(pid) {
             self.env.resource_owner_registry.fire_owner_down(&owner);
         }
@@ -221,8 +230,6 @@ impl Scheduler {
     pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_term = reason.term_clone(&self.env.atom_table);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let reason_term = reason.owned_signal_reason(false);
         // The parked signal fold may already have transitioned the exact
         // resident to Exiting. Liveness lookup deliberately excludes that
         // state, but physical Store presence is the authority needed here:
@@ -241,7 +248,10 @@ impl Scheduler {
             | crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.finish_selected_process_immediately(pid, reason_term, selected);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.finish_selected_process_immediately(selected, 0);
     }
 
     /// Finish a host FIFO completion through its already-selected tombstone.
@@ -252,8 +262,6 @@ impl Scheduler {
     ) {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_term = event_reason.term_clone(&self.env.atom_table);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let reason_term = event_reason.owned_signal_reason(false);
         let selected = match self
             .kernel
             .select_hosted_exit_completion(pid, event_reason)
@@ -265,7 +273,10 @@ impl Scheduler {
             }
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.finish_selected_process_immediately(pid, reason_term, selected);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.finish_selected_process_immediately(selected, 0);
     }
 
     /// Finish a supervised host task which stopped without its ordinary FIFO
@@ -291,12 +302,15 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
         };
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let reason_term = selected.reason().term_clone(&self.env.atom_table);
+        {
+            let reason_term = selected.reason().term_clone(&self.env.atom_table);
+            self.finish_selected_process_immediately(pid, reason_term, selected);
+        }
         #[cfg(feature = "term-heap-kernel-migration")]
-        let reason_term = selected.reason().owned_signal_reason(false);
-        self.finish_selected_process_immediately(pid, reason_term, selected);
+        self.finish_selected_process_immediately(selected, 0);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn finish_selected_process_immediately(
         &mut self,
         pid: &DreamPid,
@@ -352,22 +366,138 @@ impl Scheduler {
         }
     }
 
+    /// Prepare, clean, publish, and close one selected owner-exit terminal.
+    ///
+    /// Recoverable storage failures retain the exact move-only reason and
+    /// attachment in the purpose-bound pending index. No external cleanup is
+    /// visible until source fanout succeeds. Representation capacity escalates
+    /// once to the rootless `system_limit` reason; structural violations are
+    /// retained before the scheduler fails fast.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn finish_selected_process_immediately(
+        &mut self,
+        selected: crate::process_kernel::SelectedResidentTerminal,
+        attempt: u8,
+    ) {
+        self.finish_selected_process_immediately_inner(selected, attempt, true);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_process_immediately_inner(
+        &mut self,
+        mut selected: crate::process_kernel::SelectedResidentTerminal,
+        attempt: u8,
+        arm_retry_wake: bool,
+    ) {
+        let pid = selected.pid().clone();
+        let was_application_controller = self
+            .kernel
+            .state()
+            .registered_name(&pid)
+            .is_some_and(|name| name.as_str() == "application_controller");
+        let mut capacity_escalated = false;
+        let mut prepared = loop {
+            match self.kernel.prepare_selected_resident_terminal(selected) {
+                Ok(prepared) => break prepared,
+                Err(failure) => {
+                    let disposition = failure.disposition();
+                    selected = failure.into_terminal();
+                    match disposition {
+                        crate::process_kernel::SelectedOwnerExitPrepareDisposition::Retry => {
+                            let next_attempt = attempt.saturating_add(1);
+                            let delay = selected_owner_exit_retry_delay_ms(next_attempt);
+                            self.kernel.park_selected_owner_exit_retry(
+                                selected,
+                                next_attempt,
+                                dreamvm_timer::now_ms().saturating_add(delay),
+                            );
+                            if arm_retry_wake {
+                                self.schedule_timer_wake(delay);
+                            }
+                            return;
+                        }
+                        crate::process_kernel::SelectedOwnerExitPrepareDisposition::Capacity
+                            if !capacity_escalated =>
+                        {
+                            selected.replace_reason(ExitReason::SystemLimit);
+                            capacity_escalated = true;
+                        }
+                        crate::process_kernel::SelectedOwnerExitPrepareDisposition::Capacity
+                        | crate::process_kernel::SelectedOwnerExitPrepareDisposition::Invariant => {
+                            self.kernel
+                                .park_selected_owner_exit_retry(selected, attempt, u64::MAX);
+                            panic!("selected owner-exit preparation violated its invariant");
+                        }
+                    }
+                }
+            }
+        };
+
+        let node_down = was_application_controller
+            && !prepared
+                .reason()
+                .as_portable_atom()
+                .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(key) = self.apply_result_route_key(&pid) {
+                self.io.apply_result_routes.remove(&key);
+            }
+            self.io.eval_runners.retain(|_, runner| runner != &pid);
+            for (reference, target) in prepared.port_monitors_out() {
+                let _ = self
+                    .io
+                    .port_table
+                    .remove_port_monitor(&target.port, reference);
+            }
+            self.close_owned_ports_with_reason(&pid, prepared.reason());
+            self.cleanup_owned_ets_tables(&pid);
+            self.cleanup_owned_resources(&pid);
+        }));
+        let node_reason = node_down.then(|| prepared.take_reason());
+        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .finish_prepared_selected_resident_terminal(prepared);
+        }));
+        if let Err(first) = cleanup {
+            std::panic::resume_unwind(first);
+        }
+        if let Err(payload) = close {
+            std::panic::resume_unwind(payload);
+        }
+        if self.io.pending_node_termination.is_none() {
+            self.io.pending_node_termination = node_reason;
+        }
+    }
+
+    /// Drive one bounded FIFO pass over due selected owner-exit retries.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn drain_pending_selected_owner_exits(&mut self) {
+        let now = dreamvm_timer::now_ms();
+        let candidates = self.kernel.pending_owner_exit_retry_len();
+        for _ in 0..candidates {
+            let Some(claim) = self.kernel.claim_due_pending_owner_exit(now) else {
+                break;
+            };
+            let (selected, attempt) = claim.commit();
+            self.finish_selected_process_immediately_inner(selected, attempt, false);
+        }
+        if let Some(deadline) = self.kernel.pending_owner_exit_retry_deadline() {
+            self.schedule_timer_wake(deadline.saturating_sub(dreamvm_timer::now_ms()));
+        }
+    }
+
     /// Surface an abnormal exit from OTP's application controller as node
     /// termination.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn apply_application_controller_exit_policy(
         &mut self,
         exited_pid: &DreamPid,
         reason_term: &SchedulerExitValue,
     ) -> Option<SchedulerExitValue> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason_atom = match reason_term.view() {
             ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let reason_atom = reason_term
-            .as_portable_atom()
-            .map(|atom| atom.as_str().to_owned());
 
         // The real OTP `application_controller` gen_server (booted via the
         // KernelProcess path -- ADR 0012) makes its OWN start-type node-down

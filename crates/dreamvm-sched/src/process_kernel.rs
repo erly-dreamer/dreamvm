@@ -4546,6 +4546,10 @@ impl PreparedSelectedResidentTerminal {
         self.owner_exit.external_reason()
     }
 
+    pub(crate) fn take_reason(&mut self) -> OwnedTerm {
+        self.owner_exit.take_external_reason()
+    }
+
     pub(crate) fn port_monitors_out(&self) -> &[(DreamRef, dreamvm_process::PortMonitorOut)] {
         self.owner_exit.port_monitors_out()
     }
@@ -4558,6 +4562,18 @@ pub(crate) struct SelectedResidentTerminalPrepareFailure {
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
 }
 
+/// Scheduler action for one selected owner-exit preparation rejection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectedOwnerExitPrepareDisposition {
+    /// Allocation-backed storage may become available on a later timer turn.
+    Retry,
+    /// A representation bound requires one rootless `system_limit` escalation.
+    Capacity,
+    /// Owner, cardinality, or structural validation failed.
+    Invariant,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedResidentTerminalPrepareFailure {
     pub(crate) fn into_terminal(self) -> SelectedResidentTerminal {
@@ -4567,9 +4583,56 @@ impl SelectedResidentTerminalPrepareFailure {
     pub(crate) fn lower(&self) -> Option<&dreamvm_gc::ProcessOwnedTermFanoutDetachFailure> {
         self.lower.as_ref()
     }
+
+    pub(crate) fn disposition(&self) -> SelectedOwnerExitPrepareDisposition {
+        use dreamvm_gc::{
+            ProcessOwnedTermCohortDetachFailure as CohortDetach,
+            ProcessOwnedTermFanoutDetachFailure as FanoutDetach,
+        };
+        use dreamvm_term::{
+            OwnedTermCohortRejection as Cohort, OwnedTermPublicationRejection as Publication,
+            RegionSetFragmentDetachRejection as Fragment,
+            SharedRootPublicationRejection as SharedRoots,
+        };
+
+        let Some(lower) = self.lower() else {
+            return SelectedOwnerExitPrepareDisposition::Retry;
+        };
+        match lower {
+            FanoutDetach::Scratch => SelectedOwnerExitPrepareDisposition::Retry,
+            FanoutDetach::Detach(CohortDetach::Scratch)
+            | FanoutDetach::Detach(CohortDetach::Fragment(Fragment::AllocationFailure))
+            | FanoutDetach::Detach(CohortDetach::Publication(Publication::Roots(
+                SharedRoots::Storage,
+            )))
+            | FanoutDetach::Detach(CohortDetach::Cohort(Cohort::Storage))
+            | FanoutDetach::Cohort {
+                rejection: Cohort::Storage,
+                ..
+            } => SelectedOwnerExitPrepareDisposition::Retry,
+            FanoutDetach::Detach(CohortDetach::Fragment(Fragment::Capacity)) => {
+                SelectedOwnerExitPrepareDisposition::Capacity
+            }
+            FanoutDetach::EmptySources
+            | FanoutDetach::EmptyDestinations
+            | FanoutDetach::DestinationArity { .. }
+            | FanoutDetach::Detach(_)
+            | FanoutDetach::Cohort { .. } => SelectedOwnerExitPrepareDisposition::Invariant,
+        }
+    }
 }
 
 impl SelectedResidentTerminal {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pid(&self) -> &DreamPid {
+        &self.prepared.pid
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn replace_reason(&mut self, reason: ExitReason) {
+        self.reason = reason;
+    }
+
     /// Borrow the exact reason selected for external cleanup and relationship
     /// publication before this token is consumed by the close tail.
     #[cfg(feature = "beam")]
@@ -9310,6 +9373,29 @@ impl ProcessKernel {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
         self.residents.pending_owner_exit_earliest_deadline()
+    }
+
+    /// Nearest scheduler-owned deadline across process timers and owner-exit
+    /// retries.
+    ///
+    /// The retry holder is resident-store state rather than a process timer,
+    /// but idle parking and virtual-clock compression must observe both through
+    /// one scalar authority or a short owner-exit retry can hide behind a much
+    /// later receive timer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
+        let process = self.state.next_timer_deadline();
+        let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
+        match (process, owner_exit) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
+        self.state.next_timer_deadline()
     }
 
     /// Claim one due retry while rotating later deadlines behind their FIFO

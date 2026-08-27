@@ -3332,7 +3332,7 @@ impl Scheduler {
     /// caller is between scheduler slots and the clock is not installed in the
     /// current thread-local timer context.
     pub fn time_until_next_timer(&mut self) -> Option<Duration> {
-        let deadline = self.kernel.state_mut().next_timer_deadline()?;
+        let deadline = self.kernel.next_scheduler_deadline()?;
         let virtual_clock = &self.env.vm_registries.virtual_clock;
         let now = if virtual_clock.is_enabled() {
             u64::try_from(virtual_clock.mono_ns().max(0) / 1_000_000).unwrap_or(u64::MAX)
@@ -3821,7 +3821,7 @@ impl Scheduler {
     }
 
     pub(crate) fn next_process_timer_deadline(&mut self) -> Option<u64> {
-        self.kernel.state_mut().next_timer_deadline()
+        self.kernel.next_scheduler_deadline()
     }
 
     pub(crate) fn recoverable_stuck_waiters(&self) -> Vec<DreamPid> {
@@ -4494,7 +4494,7 @@ impl Scheduler {
         {
             return false;
         }
-        let Some(deadline) = self.kernel.state_mut().next_timer_deadline() else {
+        let Some(deadline) = self.kernel.next_scheduler_deadline() else {
             return false;
         };
         self.env

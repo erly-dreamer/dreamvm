@@ -1783,17 +1783,29 @@ raw Term root list, an aggregate mailbox root list, or a second RegionSet scan.
 The default collector transition, dynamic native statepoints, remaining
 root-bearing publishers, and final all-holder closure are still open.
 
-The selected stable-producer consumer currently admits rootless identity
-signals. One exact resident lease reserves and prevalidates the inbox
-transition, then publishes through the process-owned postcommit terminal. The
-guarded front stays live through publication. A permanent failure closes
-producer admission, retires the current source and staged suffix outside the
-producer lock, and carries scalar `system_limit` into the selected exit
-authority. The canonical atom is materialized only when a recipient needs a
-BEAM term. Pending-spawn work waits for activation, and an unexpected rooted
-front remains parked without a retry loop. Routed ready-link delivery is the
-current production consumer; selected message and exit producers must add the
-rooted installation vertical.
+The selected stable-producer consumer admits rootless identity signals and
+rooted message or signal recipes for BEAM and taskless destinations. One exact
+resident lease reserves and prevalidates the inbox transition, admits the
+complete destination root inventory, installs every owned role, and publishes
+through the process-owned postcommit terminal. The guarded front stays live
+through publication. A permanent failure closes producer admission, retires
+the current source and staged suffix outside the producer lock, and carries
+scalar `system_limit` into the selected exit authority. Pending-spawn work
+waits for activation. A rooted front for a native fiber or Rust host remains
+parked until that holder gains a complete selected root inventory.
+
+Selected owner-exit preparation now retains one exact terminal in a
+generation-stamped pending index when owned fanout storage is unavailable.
+The scheduler retries one bounded FIFO cohort at its monotonic deadline, and
+idle parking and virtual-clock compression take the minimum of process timers
+and owner-exit deadlines. External cleanup begins only after fanout succeeds;
+relationship publication and physical close remain the final consuming tail.
+Representation capacity escalates once to rootless `system_limit`, suppressing
+sequence-trace label fanout so the containment terminal cannot repeat the
+failed rooted detach. The remaining owner-exit cut must fold the sealed stable
+producer prefix under the destination holder's complete inventory before the
+relationship snapshot. It must also allocate independent selected reason
+roles for startup cleanup and live Rust-host terminal deferral.
 
 The selected inbox maintains O(1) counts for resident message payloads and
 live sequence-trace labels. Its single process-owned visitor yields those

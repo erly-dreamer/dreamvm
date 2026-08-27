@@ -694,21 +694,26 @@ opaque `YieldingRootId` values instead of owning execution-word fields or a
 root visitor. The interpreter's generational slab owns their resident words
 and contributes only occupied slots to the complete root inventory.
 
-The stable `InboxProducer` now has a selected owner-side consumer for rootless
-identity signals. Its guarded front restores automatically on unwind and stays
-live through reservation, prevalidation, and publication. A permanent failure
-closes producer admission and retires the current source plus its suffix
-outside the producer lock. The drain passes scalar `system_limit` into the
-selected exit authority, which materializes the canonical atom only when a
-recipient needs a BEAM term. Beam, taskless, fiber, and Rust-host holders use
-the same rootless terminal. Holder activation nominates admitted producer work
+The stable `InboxProducer` has one selected owner-side consumer. Its guarded
+front restores automatically on unwind and stays live through reservation,
+prevalidation, destination root admission, install, and publication. A
+permanent failure closes producer admission and retires the current source
+plus its suffix outside the producer lock. Beam and taskless holders install
+rooted messages and signal recipes through their complete root inventories;
+fiber and Rust-host holders consume the same rootless identity terminal and
+park at a rooted front. Holder activation nominates admitted producer work
 instead of posting a retry loop.
 
-The routed native-child ready link is the first selected producer. It stages
-the link through the observed parent's stable producer, posts the paired exact
-wake, and lets the parent owner publish and fold that identity signal. Rooted
-message and recipe staging remains outside this consumer until selected send
-and exit routes supply complete detached owners and destination root admission.
+The routed native-child ready link is the first selected identity producer.
+The prepared owner-exit transaction can supply rooted relationship recipes
+from one pre-reserved fanout transaction. Scalar exit kinds publish links
+before monitor DOWN records just like arbitrary reasons, and a failed fanout
+leaves the source reason, relationship snapshot, sequence clock, and lifecycle
+unchanged. Completing that transaction still requires a holder-aware fold of
+the sealed producer prefix before the relationship snapshot. Startup cleanup
+and live Rust-host callbacks also need explicit owned reason fanout roles.
+Native rooted destination inventory and the remaining selected send producers
+remain outside this cut.
 
 The selected process types do not complete every publisher. Direct, exit,
 distribution, timer, socket, native-inbox, and remaining raw
