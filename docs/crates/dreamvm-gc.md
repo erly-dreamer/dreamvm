@@ -101,6 +101,15 @@ the caller's exact destination order and performs no allocation after the
 source is consumed. Existing trace-label roles remain in the prepared
 owner-exit transaction and never enter this replacement fanout.
 
+When a private process recipe pairs a replacement reason with a retained trace
+label from another backing, `prepare_guarded_owned_term_import_batch_install`
+admits the complete holder root inventory and reserves exact root scratch
+before consuming the independently backed owners. Inventory and scratch
+rejection therefore leave the pair available for stable-front retry. After
+those retryable gates, the existing import-batch planner and installer move
+both roles through one atomic destination-owned RegionSet transaction. This
+boundary does not join the sources into a cohort or expose either value.
+
 Message detachment retains the source-resident positive-integer
 classification needed by I/O geometry replies beside the selected detached
 body. The classification is complete before immutable ownership leaves the

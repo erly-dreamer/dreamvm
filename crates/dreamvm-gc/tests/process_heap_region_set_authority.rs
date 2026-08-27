@@ -2772,19 +2772,20 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
             scope.nil(),
         ]
     });
+    let mut guarded_batch = Some(vec![
+        first_tuple,
+        first_alias,
+        second_tuple,
+        OwnedTerm::portable_atom(destination_atom.atom().clone()),
+        OwnedTerm::portable_nil(),
+    ]);
     let mut resolver_calls = 0_usize;
     let commit = heap
         .with_term_scope(|mut scope| {
             scope
-                .prepare_same_vm_owned_term_import_batch_install(
+                .prepare_guarded_owned_term_import_batch_install(
                     &lease,
-                    vec![
-                        first_tuple,
-                        first_alias,
-                        second_tuple,
-                        OwnedTerm::portable_atom(destination_atom.atom().clone()),
-                        OwnedTerm::portable_nil(),
-                    ],
+                    &mut guarded_batch,
                     |atom| {
                         resolver_calls += 1;
                         assert_eq!(&atom, destination_atom.atom());
@@ -2805,6 +2806,7 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
         })
         .unwrap();
 
+    assert!(guarded_batch.is_none());
     assert_eq!(resolver_calls, 1);
     assert_eq!(commit.installed_values, outputs.len());
     assert_eq!(commit.report.exported_roots, 3);

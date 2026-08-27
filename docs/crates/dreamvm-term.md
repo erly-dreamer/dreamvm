@@ -299,6 +299,10 @@ plan preserves aliases. The import-batch path groups independently backed
 owns a portable immediate or one selected unique Fragment root and is consumed
 by transfer, installation, sharing, or retirement. None of these types exposes
 an execution word, Fragment coordinate, manifest entry, or RegionSet owner.
+Pairing an independently backed replacement reason with a retained trace label
+uses the same atomic multi-backing import batch. The one-backing cohort law
+remains unchanged; the GC layer delays consuming the separate owners until its
+complete holder root inventory and exact root scratch are ready.
 
 One upper GC boundary may duplicate the opaque shared owner for a deferred
 Rust-host panic replacement, but it cannot inspect or rebuild the value. That
